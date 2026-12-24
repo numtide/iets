@@ -226,8 +226,10 @@ impl Vm {
     /// The file of `attr_pos`. It is known without a compile.
     pub fn attr_file(&mut self, origin: OriginId, name: Sym) -> Option<FileId> {
         let file = match self.written(origin, name)? {
-            (OriginEntry::Lit(literal), _) => self.code.units[self.unit_of_literal(literal)? as usize].file,
-            (OriginEntry::Formals(body), _) => self.code.units[self.unit_of(self.code.body(body).pc)? as usize].file,
+            (OriginEntry::Lit(literal), _) => self.code.units.get(self.code.unit_of_literal(literal)?).of.file,
+            (OriginEntry::Formals(body), _) => {
+                self.code.units.get(self.code.unit_of(self.code.body(body).pc)?).of.file
+            }
             (OriginEntry::Dynamic { at, .. }, _) => at.file,
             _ => return None,
         };
@@ -244,7 +246,7 @@ impl Vm {
                     return self.shapes.find(shape, name).map(|_| (entry, name));
                 }
                 OriginEntry::Formals(body) => {
-                    let form = &self.code.forms[self.code.body(body).form as usize];
+                    let form = self.code.form(self.code.body(body).form);
                     return form.names.binary_search(&name).ok().map(|_| (entry, name));
                 }
                 OriginEntry::Dynamic { .. } => return Some((entry, name)),
@@ -274,18 +276,14 @@ impl Vm {
         None
     }
 
-    fn unit_of_literal(&self, literal: LitId) -> Option<u32> {
-        self.last_unit(|unit| unit.lit <= literal)
-    }
-
     fn literal_pos(&mut self, literal: LitId, name: Sym) -> Option<Pos> {
-        let unit = self.unit_of_literal(literal)?;
-        let file = self.code.units[unit as usize].file;
+        let unit = self.code.unit_of_literal(literal)?;
+        let file = self.code.units.get(unit).of.file;
         self.source_of(unit).name(literal, name).map(|byte| Pos { file, byte })
     }
 
     fn formal_pos(&mut self, b: BodyId, name: Sym) -> Option<Pos> {
-        let form = &self.code.forms[self.code.body(b).form as usize];
+        let form = self.code.form(self.code.body(b).form);
         let at = form.names.binary_search(&name).ok()?;
         let (file, source) = self.body_source(b)?;
         Some(Pos { file, byte: source.formals[at] })

@@ -268,7 +268,7 @@ impl<'c> Evaluation<'c> {
         let mut out = Vec::new();
         let result = self.format(value, at, &mut out);
         // Nix writes XML while it evaluates, so there is a part of it before an error. Only one thread finds that part.
-        let has_part = matches!(self.command.format, Format::Json | Format::Xml) && !out.is_empty() && !par::is_on();
+        let has_part = matches!(self.command.format, Format::Json | Format::Xml) && !out.is_empty() && !par::has_helpers();
         if result.is_ok() || has_part {
             self.write(&out)?;
         }
@@ -281,8 +281,7 @@ impl<'c> Evaluation<'c> {
         let mut contexts = Union::default();
         let shows_cells = !strict && self.command.format != Format::Raw;
         if shows_cells && (self.vm.is_set(value) || self.vm.heap.is_list(value)) {
-            // The text shows which parts have no value yet.
-            self.vm.need_order()?;
+            self.vm.prepare_to_show();
         }
         match self.command.format {
             Format::Nix => {

@@ -7,6 +7,9 @@
 use std::mem::swap;
 
 use crate::drv::Drafts;
+
+use native::near::Processors;
+
 use crate::error::{Class, Errors, Failed};
 use crate::r#gen::Parser;
 use crate::heap::{self, Area, at, both, read_shared, state, write_pair};
@@ -38,6 +41,8 @@ pub struct Par {
     pub(crate) stopped: bool,
     needs_order: bool,
     is_second: bool,
+    /// See `Vm::note_mixed`.
+    has_mixed: bool,
     /// The first pass did not come to the texts of what runs now, or not to all those before them.
     has_new_texts: bool,
     /// The text of an `addErrorContext` runs whose error a `tryEval` catches. So an error in it has no second pass.
@@ -56,6 +61,10 @@ pub struct Par {
     pub(crate) has_forgotten: bool,
     /// How many cells were given away before there were helpers.
     pub(crate) offered: u32,
+    /// Where the helpers run that this thread starts, if that is not where it runs itself. Threads with one L3 cache need up to
+    /// a third less time than threads with two. The main thread can go everywhere, because it is a thread of the caller, but
+    /// the system keeps it near those that wake it.
+    pub(crate) near: Option<Processors>,
 }
 
 /// A thunk that failed in the first pass, as it was before.
@@ -114,6 +123,7 @@ impl Par {
             stopped: false,
             needs_order: false,
             is_second: false,
+            has_mixed: false,
             has_new_texts: false,
             is_caught_context: false,
             caught: 0,
@@ -124,6 +134,7 @@ impl Par {
             has_skipped: false,
             has_forgotten: false,
             offered: 0,
+            near: None,
         }
     }
 
@@ -149,13 +160,14 @@ impl Vm {
 
     /// Whether this thread can go on with its evaluation.
     #[inline(always)]
-    pub(crate) fn can_start(&mut self) -> bool {
-        self.heap.keep_room(self.is_helper()) && !self.par.stopped
+    pub(crate) fn can_start<const HELPER: bool>(&mut self) -> bool {
+        let has_to_stop = self.par.stopped || HELPER && self.par.team.must_stop();
+        self.heap.keep_room(HELPER) && !has_to_stop
     }
 
     /// Marks a thunk with the state `busy`. `state` and `second` are what it had.
     #[inline(always)]
-    pub(crate) unsafe fn claim(
+    pub(crate) unsafe fn claim<const HELPER: bool>(
         &mut self,
         thunk: *mut u32,
         state: u32,
@@ -164,19 +176,26 @@ impl Vm {
         (sp, cs): (*mut u32, *mut Record),
     ) -> Claim {
         let is_full = || cs.addr() > self.machine.control_limit || sp.addr() > self.machine.operand_limit;
-        if self.is_helper() && (self.par.stopped || self.par.team.must_stop() || is_full())
-            || !self.heap.keep_room(self.is_helper())
-        {
+        if HELPER && (self.par.stopped || self.par.team.must_stop() || is_full()) || !self.heap.keep_room(HELPER) {
             return Claim::Stop;
         }
-        let claimed = both(busy | self.par.me << par::OWNER_SHIFT, second);
+        let owner = if HELPER { self.par.me } else { 0 };
+        let claimed = both(busy | owner << par::OWNER_SHIFT, second);
         if unsafe { par::change_both(thunk, both(state, second), claimed) } { Claim::Mine } else { Claim::Again }
     }
 
     /// Writes the value of a thunk that this thread has claimed. False if this thread has to give up.
     #[inline(always)]
-    pub(crate) unsafe fn finish_thunk(&mut self, cell: Word, done: u32, value: Word) -> bool {
-        if self.is_helper() {
+    pub(crate) unsafe fn finish_thunk<const HELPER: bool>(
+        &mut self,
+        record: *mut Record,
+        done: u32,
+        value: Word,
+    ) -> bool {
+        let cell = unsafe { (*record).kind };
+        if HELPER {
+            let height = unsafe { self.close_height(record) };
+            let done = done | state::EARLY | height as u32;
             return unsafe { self.finish_as_helper(cell, done, value) };
         }
         let before = unsafe { par::swap_both(at(cell), both(done, value)) } as u32;
@@ -336,7 +355,7 @@ impl Vm {
     /// Whether everything ran in the order of Nix until now.
     #[inline(always)]
     pub(crate) fn knows_order(&self) -> bool {
-        !par::is_on() && !self.par.is_second
+        !par::has_helpers() && !self.par.is_second
     }
 
     /// Whether the program has to start again with one thread.
@@ -365,10 +384,30 @@ impl Vm {
         self.par.has_forgotten
     }
 
-    /// Whether a cell has a value that is perhaps from the first pass, so Nix perhaps does not have it yet. Nobody reads the
-    /// texts of the first pass itself.
+    /// Whether a cell has a value that Nix perhaps does not have now. This is for the end of an evaluation, or its error.
     pub(crate) fn is_early(&self, cell: Word) -> bool {
-        self.par.is_second && is_thunk(cell) && self.heap.done(cell).is_some()
+        self.heap.is_early(cell) || self.par.has_mixed && self.has_run(cell)
+    }
+
+    /// As `is_early`, for the start of an evaluation that can fail. In the second pass, the first one has done a part of it.
+    pub(crate) fn is_early_at_start(&self, cell: Word) -> bool {
+        self.is_early(cell) || self.par.is_second && self.has_run(cell)
+    }
+
+    fn has_run(&self, cell: Word) -> bool {
+        is_thunk(cell) && self.heap.done(cell).is_some()
+    }
+
+    /// The main thread has evaluated something that Nix perhaps does not evaluate, or not yet.
+    pub(crate) fn note_mixed(&mut self) {
+        self.par.has_mixed |= !self.is_helper();
+    }
+
+    /// Before a text that shows which cells have a value, at the end of an evaluation. After this, no cell gets a value.
+    pub fn prepare_to_show(&mut self) {
+        par::wait_idle(self);
+        // The thunks of a helper that has left are still busy.
+        self.par.needs_order |= self.par.team.has_lost();
     }
 
     /// Calls a function that goes through so many cells of a set in any order. Its result does not depend on the order, but its
@@ -394,8 +433,12 @@ impl Vm {
     /// Whether other threads can help. Until `end_ahead`, this thread evaluates what Nix evaluates later, or not at all if the
     /// others find an error.
     pub(crate) fn start_ahead(&mut self) -> bool {
-        self.par.unordered += par::is_on() as u32;
-        par::is_on()
+        // Before the first helper, a text would not ask for a new start.
+        if par::is_on() && !par::has_helpers() {
+            self.start_helpers();
+        }
+        self.par.unordered += par::has_helpers() as u32;
+        par::has_helpers()
     }
 
     pub(crate) fn end_ahead(&mut self) {
@@ -467,9 +510,7 @@ impl Vm {
     ///
     /// The thunks that failed get their recipes back. Nearly all other thunks have their values.
     pub fn go_alone(&mut self) -> bool {
-        par::wait_idle(self);
-        // The thunks of a helper that has left are still busy.
-        self.par.needs_order |= self.par.team.has_lost();
+        self.prepare_to_show();
         self.par.team.end();
         if self.par.needs_order {
             return false;
@@ -489,7 +530,7 @@ impl Vm {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{eval, eval_and_count, eval_deep, eval_with_threads, many, vm_with};
+    use crate::testing::{eval, eval_and_count, eval_as, eval_as_program, eval_deep, eval_with_threads, many, vm_with};
     use crate::vm::Options;
 
     /// `work i` takes long enough for a helper to start.
@@ -569,13 +610,40 @@ mod tests {
     }
 
     #[test]
+    fn a_chain_that_helpers_evaluate_is_too_deep_for_nix() {
+        let chain = "let xs = builtins.genList (i: if i == 0 then 0 else builtins.elemAt xs (i - 1) + 1) 9000;
+            in builtins.genList (i: builtins.elemAt xs (8999 - i * 10)) 900";
+        let threads = native::stack::with_stack(1 << 30, move || eval_with_threads(8, chain));
+        assert_eq!(threads, "error: stack overflow; max-call-depth exceeded");
+    }
+
+    #[test]
+    fn a_text_shows_what_nix_has_evaluated() {
+        let options = || Options { threads: many(4), ..Options::default() };
+        for (body, can_start_again) in [
+            ("let l = map work [ 1 2 3 4 ]; in builtins.deepSeq l { inherit l; a = work 5; b = [ (work 6) ]; }", false),
+            ("let l = map work [ 1 2 3 4 ]; in [ (builtins.tryEval (builtins.deepSeq [ (throw \"x\") l ] 1)).success l ]", true),
+            ("let l = map work [ 1 2 3 4 ]; in builtins.seq (builtins.any (x: x > 0) l) l", true),
+        ] {
+            let text = format!("let {WORK} in {body}");
+            let expected = eval_as(Options::default(), &text, false);
+            assert!(expected.contains("CODE"), "{expected}");
+            for _ in 0..10 {
+                assert!(can_start_again || !eval_and_count(options(), &text, false).1);
+                assert_eq!(eval_as_program(options(), &text, false), expected);
+            }
+        }
+    }
+
+    #[test]
     fn a_caught_error_that_comes_again_needs_the_order() {
         let options = || Options { threads: many(4), ..Options::default() };
-        let start = "let bad = builtins.toJSON (throw \"x\"); try = builtins.tryEval (builtins.getEnv bad); in";
+        let start = "let many = builtins.deepSeq (builtins.genList (i: i + 1) 9) 1;
+            bad = builtins.toJSON (throw \"x\"); try = builtins.tryEval (builtins.getEnv bad); in";
         // The second pass keeps the list, and with it `try`.
-        let again = format!("{start} [ (if try.success then 1 else builtins.stringLength bad) ]");
+        let again = format!("{start} [ many (if try.success then 1 else builtins.stringLength bad) ]");
         assert_eq!(eval_and_count(options(), &again, true), ("error: x".into(), true));
-        let other = format!("{start} [ (if try.success then 1 else throw \"y\") ]");
+        let other = format!("{start} [ many (if try.success then 1 else throw \"y\") ]");
         assert_eq!(eval_and_count(options(), &other, true), ("error: y".into(), false));
     }
 
@@ -587,6 +655,32 @@ mod tests {
         assert_eq!(eval_with_threads(4, &format!("{list} builtins.deepSeq l 1")), "1");
         let text = format!("{list} builtins.tryEval (builtins.toJSON [ (throw \"x\") l l ])");
         assert_eq!(eval_with_threads(4, &text), "{ success = false; value = false; }");
+    }
+
+    #[test]
+    fn one_thread_alone_knows_the_order() {
+        let options = |threads| Options { threads, ..Options::default() };
+        for (text, strict) in [
+            ("let s = { a = 1 + 1; b = 2; }; in builtins.seq s.a s", false),
+            ("{ a = throw \"a\"; b = throw \"b\"; } == { b = 1; a = 2; }", true),
+        ] {
+            let one = eval_and_count(options(Settings::with_threads(1)), text, strict);
+            assert_eq!(eval_and_count(options(Settings::with_threads(8)), text, strict), one, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_tasks_of_a_failed_evaluation_end() {
+        let (_lock, mut vm) = vm_with(Options { threads: many(4), ..Options::default() });
+        let text = format!(
+            "let {WORK} endless = builtins.genericClosure {{ startSet = [ {{ key = 0; }} ]; operator = e: [ {{ key = e.key + 1; }} ]; }};
+            in builtins.tryEval (builtins.deepSeq [ (builtins.seq (work 1) (throw \"x\")) endless [ endless (work 2) ] ] 1)"
+        );
+        let cell = vm.eval_text(text.as_bytes(), b"/");
+        assert!(vm.forced(cell).is_ok());
+        while !vm.par.team.is_idle() {
+            std::thread::yield_now();
+        }
     }
 
     #[test]

@@ -1,13 +1,13 @@
 # Status
 
-This is the state of `rattle-Q` on 2026-12-24: the merge of the threads (package A of the plan), the tests (package F) and
-`scaling.sh`, and then the faster single thread (package Q). The oracle is Nix 2.36.0. "Rattle" is `tools/build.sh o3`, and
-"rustc" is `cargo build --release`. `README.md` explains the suites and the states of a case.
+This is the state of 2026-12-24, after the second package for the threads (A2). The parts about the caches and wide inputs are
+from 2026-12-23. The oracle is Nix 2.36.0. "Rattle" is `tools/build.sh o3`, and "rustc" is `cargo build --release`. `README.md`
+explains the suites and the states of a case.
 
 ## Results
 
-By default, 4 threads evaluate one result, and 8 a set of many results. "Small tasks" is 8 threads with `NIXEVAL_START=0
-NIXEVAL_BATCH=1`, where nearly each cell is a task of its own.
+By default, 8 threads evaluate. "Small tasks" is 8 threads with `NIXEVAL_START=0 NIXEVAL_BATCH=1`, where nearly each cell is a
+task of its own.
 
 | Suite | Cases | Rattle: 1 thread | default | 8 threads | small tasks | `--check all` | rustc |
 |---|---|---|---|---|---|---|---|
@@ -33,13 +33,16 @@ NIXEVAL_BATCH=1`, where nearly each cell is a task of its own.
 - The suite `garbage` runs 60 programs that make much garbage. Two of them need more memory than Nix with one thread:
   `loop-fold` (467 MB and 466 MB) and `loop-try` (110 MB and 80 MB). A collector can repair both.
 - With 16 threads, nixos-server was right in 100 of 100 runs, and all of nixpkgs in 10 of 10.
-- ThreadSanitizer (`gate.sh races`, a build with rustc, 8 threads and small tasks): all quick suites are good, and no program
-  had a race.
-- Unit tests: 215 passed with Rattle and 218 with rustc, 0 failed.
+- ThreadSanitizer (`gate.sh races`, a build with rustc, 8 threads and small tasks): five runs during package A2, the last two
+  with its final code. Four had no report. The fourth had one: the exchange in `par::replace` that fails, against a later
+  plain read of the slot (`fill_all`). That is no race, because a failed exchange writes nothing. A small C program gives the
+  same report. All quick suites were good, except `edits/time` in the last run: with a load above 100, more than 3 s went by
+  before the first result.
+- Unit tests: 216 passed with Rattle and 219 with rustc, 0 failed.
 - Random programs in one run of `gate.sh`: 3,000 about scopes with both kinds of checks, 3,000 with shared items and 200 with
   packages in each way, 20,000 short ones with 1 and with 8 threads, 800 edits of projects, 80 edits of systems, 1,000 TOML
   documents, and 39,996 of the fuzz tool. The only difference is `random/items` below. One more run of 100,000 short programs
-  with 8 threads and small tasks had no wrong value or error; 26,627 of them started again.
+  with 8 threads and small tasks had no wrong value or error; about 12 % of them start again.
 
 `quick.sh` has no case that is not in the files `known` or `starts`.
 
@@ -49,28 +52,31 @@ The file `known` has them. Each other difference makes `quick.sh` and `gate.sh` 
 
 | Case | State | Cause |
 |---|---|---|
-| ways `depth-of-a-chain`, with small tasks | exit | **A value where Nix has "max-call-depth exceeded".** A helper computed a part of the chain at a lower depth. With larger tasks, only the position differs in most runs |
 | edits `links-of-a-chain` | exit | A file behind more than 40 links. Nix follows 1,024, but the system follows 40 when the program opens the file |
 | ways `garbage-20-gb`, only with `SLOW=1` | exit | "evaluator heap is full": there is no collector yet |
 | semantics `trace-caught-then-thrown`, ways `error-of-caught-value`, `random/items` | place | An error that `tryEval` caught, and that is thrown again, has the traces of its first evaluation in Nix. Here it has only a part |
 | semantics `ctx-errors-path` | place | `path + string` with a context: the position |
 | semantics `rec-eq-deep-over` | place | `==` of lists that are nested 10,100 deep: there is no position |
 | ways `cycle-of-items`, `depth-of-a-chain` | place | The position of "max-call-depth exceeded": Nix counts `elemAt` and `+` in another way |
-| ways `unneeded-endless-memory`, only with `SLOW=1` | memory | Helpers work on a value that nobody needs in the end: 3.4 GB instead of 2.5 GB |
 | ways `one-warning` | again | See below |
 | iets `eval-fail-regex-backtracking` | unknown | Nix does not end in 20 s, so there is nothing to compare. We give a value |
 
 ## Several threads
 
 - **New starts.** Some results need the order of a sequential evaluation. Then the program starts again with one thread, and
-  all work is done two times. The file `starts` lists the 203 cases that can do it: they print or trace a set or a list
-  without `--strict`, or they have an error in a set whose order counts. With the default, 198 of the 2,958 quick cases do it.
-  No workload, no private system and no name of nixpkgs starts again.
-- **Each command that prints a set or a list without `--strict` starts again**, also with `--json`. For a large evaluation
-  this costs more than one thread alone.
+  all work is done two times. The file `starts` lists the 40 cases that can do it: they have an error in a set whose order
+  counts, a text whose order only one thread knows, or a printed cell whose state in Nix is not known. With the default, 11 of
+  the 2,933 quick cases do it, and before package A2 it was 190. No workload, no private system and no name of nixpkgs starts
+  again.
+- **A print of a set or a list without `--strict`** starts again only if a helper took part, and the main thread used something
+  in another order than Nix. Before the first helper starts, the order is that of Nix.
+- **The depth of a thunk.** A helper writes to each thunk how many calls its evaluation needed (`height.rs`). If this is too much
+  at the place where the main thread uses the value first, the program starts again and gives the error of Nix. A short
+  evaluation has an estimate that can be too high, so a chain of more than 1,000 thunks can start again without need. The
+  largest height in nixos-server and nixos-plasma is 1,933 calls, and an estimate gives at most 4,600 there. The limit is
+  10,000.
 - **A long comparison starts again.** Without a sequential order, nobody knows if `==` of sets that contain themselves ends.
-  So a comparison with very many pairs, after one that is different, starts again. Before `de687017`, the limit counted all
-  comparisons of a thread, and all of nixpkgs started again with 2 threads.
+  So a comparison with very many pairs, after one that is different, starts again.
 - **Errors.** After an error, one thread evaluates again what failed, to find the first error of Nix with all its text. After
   nixos-server this took no time that could be measured (275 ms against 273 ms, the best of 15 runs).
 - **Memory.** In the worst test, with strings that double and that nobody needs, a helper takes 14 GB where one thread takes
@@ -78,6 +84,10 @@ The file `known` has them. Each other difference makes `quick.sh` and `gate.sh` 
 - **Memory of ordinary systems.** 4 threads need more memory than one, because up to 28 helpers exist, and about 1 MB for each
   one. MEASURED with `--check off` at a load of 40, one thread and the median of 4 threads: nixpkgs-hello 29 and 43 MB (79 MB
   before the caches went with the turn), nixos-server 262 and 300 MB (335), nixos-plasma 355 and 416 MB (485).
+- **Memory.** A helper gives up a task that takes more than 512 MB, or more than the main thread has, if the main thread does not
+  wait for it. The tasks that it gave away end, too. In the worst test (`unneeded-doubling`, strings that double and that nobody
+  needs), 8 threads take 3.7 GB, and one thread 2.5 GB. Before, they took 15.2 GB. An endless recursion through many items
+  (`cycle-of-items`) takes 5.5 GB with 8 threads and 2.1 GB with one.
 - **Copies of the process.** Only one thread uses them: above 512 MiB of heap, a copy writes each part of a `--json`, and its
   memory goes back at its end. A value that many parts share is computed again in each copy. If the evaluation ends with an
   error after a copy, or shows a cell without a value, it starts again without copies. `NIXEVAL_HEAP_STEP=100000` turns them
@@ -88,6 +98,15 @@ The file `known` has them. Each other difference makes `quick.sh` and `gate.sh` 
 - **One thread pays for it**: 2.1 to 2.4 % more instructions for nixpkgs-hello, nixos-server and nixos-plasma than before the
   threads, and at most 3.3 % in the small programs of `synthetic`. PLAN2.md accepts 2 %. Package Q took away 3.2, 3.9 and 10.5 %
   after that, or 10.5, 11.7 and 20.7 % in the build of rustc.
+- **One thread pays for it.** Against `c74ca792`, the last program without threads, it needs 3.1 % more instructions for
+  nixpkgs-hello, 3.3 % for nixos-server and 3.2 % for nixos-plasma. Two small programs of `synthetic` are above the 3.5 % that
+  DECISIONS.md, point 48, accepts: `strings` has 5.1 % and `attrs` 4.6 %. Package A2 added 0.7 to 1.8 % of that.
+- **The number of bodies has a limit** (`par::MAX_BODIES`). With more than 3.1 million, the program starts again with one
+  thread. All of nixpkgs has 1.28 million with several threads, because each thread leaves a part of its blocks empty.
+- **What uses processor time.** With 8 threads, nixos-server needs 1.9 times the cycles of one thread, but 24 % more
+  instructions. In a profile of 4,600 million cycles, 160 million were waits for locks, and 200 to 300 million were helpers
+  that look for a task before they sleep. Before each thread had its own blocks of code, a third of all cycles were waits for
+  the lock of the code. The rest is slower instructions, probably from misses in the caches and from two threads on one core.
 
 ## Do the tests find a fault?
 
@@ -206,45 +225,34 @@ The files of a store with another `root` are not found. A socket path with more 
 
 ## Speed
 
-iets is `iets-rust-c3427aca`: "1" has `--workers 1`, and its default is 4 workers. The new program uses 4 threads for one
-result, and 8 for all of nixpkgs. Both have no cache in the first two tables. The machine has 16 cores with 2 threads each,
-and other programs always ran there too.
+iets is `iets-rust-c3427aca`: "1" has `--workers 1`, and its default is 4 workers. The new program uses 8 threads. Both have no
+cache in the first two tables. The machine has 16 cores with 2 threads each, and other programs always ran there too.
 
-Time in ms against the number of threads, from `scaling.sh` for `b26767d1`: the median of up to 10 rounds. Other programs used
-1 to 17 % of the machine, and for all of nixpkgs 14 to 42 %. `scaling.csv` has all numbers.
+Time in ms against the number of threads, from `scaling.sh` for `338d3aa0`: the median of up to 8 rounds. **Other programs used
+30 to 49 % of the machine**, so the times are too long, and the gains with many threads too small. `scaling.csv` has all numbers.
 
-| | 1 | 2 | 3 | 4 | 6 | 8 | 12 | 16 | 24 | 32 | best gain |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| nixpkgs-hello | 57 | 57 | 56 | 52 | 46 | 49 | 51 | 59 | 65 | | 1.2 |
-| iets | 72 | 60 | 57 | 45 | 54 | 54 | 59 | 64 | 70 | 78 | 1.6 |
-| nixos-minimal | 371 | 278 | 230 | 204 | 205 | 196 | 196 | 208 | 222 | 252 | 1.9 |
-| iets | 631 | 373 | 287 | 245 | 214 | 209 | 212 | 220 | 230 | 243 | 3.0 |
-| nixos-server | 519 | 383 | 326 | 289 | 326 | 331 | 302 | 284 | 293 | 315 | 1.8 |
-| iets | 820 | 482 | 383 | 338 | 305 | 304 | 298 | 305 | 315 | 325 | 2.8 |
-| nixos-plasma | 844 | 528 | 435 | 394 | 459 | 455 | 405 | 378 | 373 | 402 | 2.3 |
-| iets | 1,201 | 704 | 547 | 437 | 371 | 356 | 344 | 344 | 352 | 365 | 3.5 |
-| systems (16 hosts) | 4,759 | 2,948 | 2,348 | 2,308 | 2,171 | 2,141 | 2,329 | 2,156 | 2,439 | 2,819 | 2.2 |
-| iets | 7,841 | 4,374 | 3,048 | 2,380 | 1,794 | 1,480 | 1,230 | 1,145 | 1,162 | 1,253 | 6.9 |
-| all of nixpkgs | 17,570? | | 5,470? | 4,330 | 3,165 | 2,918 | 2,445 | 2,140? | 2,290? | 2,375 | 7 to 8 |
-| iets | 27,440? | 16,160? | 11,830 | 10,443 | 8,630? | 7,723? | 7,673 | 7,723? | 8,648? | 8,444 | 3.6 |
+| | 1 | 2 | 4 | 8 | 16 | gain with 8 | processor time: 1 / 8 | memory: 1 / 8 |
+|---|---|---|---|---|---|---|---|---|
+| nixpkgs-hello | 52 | 56 | 51 | 55 | 64 | 1.0 | 58 / 127 ms | 32 / 124 MB |
+| iets | 72 | 54 | 53 | 59 | 70 | 1.2 | 72 / 219 ms | 93 / 215 MB |
+| nixos-minimal | 411 | 295 | 214 | 199 | 204 | 2.1 | 479 / 946 ms | 222 / 326 MB |
+| iets | 755 | 435 | 283 | 258 | 268 | 2.9 | 753 / 1,400 ms | 571 / 730 MB |
+| nixos-server | 601 | 433 | 328 | 294 | 323 | 2.0 | 686 / 1,280 ms | 265 / 395 MB |
+| iets | 933 | 570 | 409 | 393 | 403 | 2.4 | 929 / 2,027 ms | 660 / 849 MB |
+| nixos-plasma | 898 | 505 | 412 | 342 | 339 | 2.6 | 967 / 1,617 ms | 380 / 505 MB |
+| iets | 1,328 | 771 | 464 | 400 | 401 | 3.3 | 1,321 / 2,274 ms | 792 / 1,061 MB |
 
-"?": less than two runs without much foreign load.
+- **With each number of threads, this program is faster than iets for the three systems.** iets gains more from threads.
+- **nixos-server and nixos-minimal gain only 2.0 to 2.3 times from 8 threads.** The aim was 2.5. In 28 % of the time at most two
+  threads have work: at the start, and in two parts of about 20 ms in the middle. nixpkgs-hello gains nothing, and takes 4 times
+  the memory of one thread.
+- The new default against the old one (`f6de4c38` with 4 threads), 11 alternating rounds with `--check off`, others used 39 to
+  58 %: nixos-server 383 ms instead of 493 ms, nixos-plasma 384 ms instead of 658 ms. The processor time is 1,303 ms instead of
+  1,236 ms, and 1,607 ms instead of 1,764 ms. The memory is 381 MB instead of 340 MB, and 486 MB instead of 485 MB.
 
-- **Against iets with the same number of threads**, this program is faster up to 4 threads, except for nixpkgs-hello with 4.
-  **With 6 threads or more, iets is faster for nixos-plasma and for many hosts, and from 6 to 12 for nixos-server.** For all
-  of nixpkgs, this program is 2.4 to 3.8 times faster with 4 threads and more.
-- **One system does not gain from more than 4 threads.** Only the main thread starts more helpers when some wait, and it can
-  wait itself. A build that starts all helpers at once has 270 ms instead of 320 ms for nixos-server with 8 threads, and 339
-  ms instead of 430 ms for nixos-plasma (medians of 15 and 9 alternating rounds, load 8). It needs 34 to 42 % more processor
-  time and 21 to 26 % more memory. The next package must do this better.
-- **The merged program is not clearly slower than prototype P** (`d43edcc1`), which PLAN2.md measured with a gain of 1.87. In
-  two series of alternating runs with `--check off`, nixos-server had 542 and 526 ms in P with one thread, and 528 and 524 ms
-  here. With 4 threads, P had 291 and 295 ms, and this program 318 and 292 ms. So the gain is 1.86 and 1.78 for P, and 1.66
-  and 1.79 here. With 8 threads P is 13 to 20 % faster, for the reason above.
-
-With the caches, from `bench.sh` for `de687017`: the median of 10 rounds, and 3 for all of nixpkgs. **Other programs used 32
-to 62 % of the machine**, so the times are too long, and only the instructions are exact. "Warm" is the same question again,
-and "edit" is a new `networking.hostName`.
+With the caches, from `bench.sh` for `de687017`, where the default was 4 threads: the median of 10 rounds, and 3 for all of
+nixpkgs. **Other programs used 32 to 62 % of the machine**, so the times are too long, and only the instructions are exact.
+"Warm" is the same question again, and "edit" is a new `networking.hostName`.
 
 | Workload | Cache | 1 thread | default | iets 1 | iets default | instructions: 1 / iets 1 |
 |---|---|---|---|---|---|---|
@@ -270,8 +278,5 @@ and "edit" is a new `networking.hostName`.
 
 `design/PLAN2.md` and `design/DECISIONS.md` have the plan. These come from this merge:
 
-1. Better scaling for one system: each thread can start a helper, all threads stay on one L3 cache (DECISIONS.md, point 36).
-2. A command that prints a set or a list without `--strict` can start with one thread at once. Today it does all its work twice.
-3. A depth for each thunk, so that `depth-of-a-chain` is right with small tasks.
-4. A collector (`garbage-20-gb`). It makes the line `borders` in `ways/ways` active.
-5. Downloads, submodules, and a lock file in memory. They are the largest part that is missing.
+1. A collector (`garbage-20-gb`). It makes the line `borders` in `ways/ways` active.
+2. Downloads, submodules, and a lock file in memory. They are the largest part that is missing.

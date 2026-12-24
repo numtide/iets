@@ -23,6 +23,8 @@
 //!
 //! A debug build knows where each object and each thunk starts, and checks each word that these functions get.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use crate::par::{self, Team};
 use crate::sym::Syms;
 use crate::sys::{self, LARGE_WORDS, OBJECT_START, Part, Region};
@@ -44,6 +46,9 @@ pub mod state {
     pub const APPLY: u32 = 3;
     /// Done with a value whose identity Nix can see, so a slot keeps the thunk word.
     pub const DONE_CELL: u32 = 4;
+    /// In a thunk that is done: a helper finished it, and the main thread has not used its value yet. The bits after this one have
+    /// the height of the evaluation. See `height.rs`.
+    pub const EARLY: u32 = 8;
     /// Marks an application that runs: `BUSY_APPLY | n << 2 | BUSY`.
     pub const BUSY_APPLY: u32 = 1 << 31;
     /// Then the number of the error. A body number has 24 bits, so no busy thunk looks like this.
@@ -270,10 +275,14 @@ pub struct Heap {
     region: Option<Region>,
     /// `None` in the main thread.
     team: Option<Team>,
+    /// The bits that are 0 in the state of a thunk whose value this thread can use at once. See `height.rs`.
+    unsettled: u32,
     /// The bytes for objects and for thunks.
     rooms: (usize, usize),
     /// The main thread stops if all threads have taken so many bytes. See `start_guess`.
     guess_limit: usize,
+    /// The bytes of the parts that a helper took for its task.
+    task_bytes: usize,
     /// The frame of a file: no slots, no outer frame.
     pub root_frame: Word,
     pub counts: Counts,
@@ -287,9 +296,18 @@ pub struct Heap {
 const SMALL_WORDS: usize = 1 << 18;
 const FIRST_OBJECT: Word = (OBJECT_START / 8) as Word;
 
+/// Each task of a helper may have so much memory.
+const LEAST_SHARE: usize = 512 << 20;
+/// The bytes of the parts that the main thread took.
+static MAIN_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// The bytes of the parts for tasks that needed too much memory.
+static LOST_BYTES: AtomicUsize = AtomicUsize::new(0);
+
 impl Heap {
     pub fn new() -> std::io::Result<Heap> {
         let region = Region::new()?;
+        MAIN_BYTES.store(0, Ordering::Relaxed);
+        LOST_BYTES.store(0, Ordering::Relaxed);
         let mut heap = Heap::empty(region.rooms());
         heap.region = Some(region);
         if !par::is_on() {
@@ -303,7 +321,8 @@ impl Heap {
 
     /// The heap of a helper thread. Its first part comes from the thread that wakes it.
     pub fn again(&self, team: Team) -> Heap {
-        Heap { root_frame: self.root_frame, team: Some(team), recent_texts: Vec::new(), ..Heap::empty(self.rooms) }
+        const HEIGHT: u32 = !(2 * state::EARLY - 1);
+        Heap { root_frame: self.root_frame, team: Some(team), recent_texts: Vec::new(), unsettled: 3 | HEIGHT, ..Heap::empty(self.rooms) }
     }
 
     /// For something that has no room. Perhaps nobody needs what a helper makes, so only the main thread ends the program.
@@ -328,8 +347,10 @@ impl Heap {
             thunk_end: 0,
             region: None,
             team: None,
+            unsettled: 3 | state::EARLY,
             rooms,
             guess_limit: usize::MAX,
+            task_bytes: 0,
             root_frame: 0,
             counts: Counts::default(),
             recent_texts: no_texts(),
@@ -400,6 +421,44 @@ impl Heap {
         self.guess_limit = before;
     }
 
+    /// For a helper, before it takes a task.
+    pub(crate) fn start_task(&mut self) {
+        self.task_bytes = 0;
+        self.check_share();
+    }
+
+    fn check_share(&self) -> bool {
+        let is_over = self.is_over_share();
+        if is_over && let Some(team) = &self.team {
+            team.stop_task();
+        }
+        !is_over
+    }
+
+    /// The next tasks can need the same value, so they get less memory.
+    pub(crate) fn give_up_task(&mut self) {
+        if self.is_over_share() {
+            LOST_BYTES.fetch_add(self.task_bytes, Ordering::Relaxed);
+        }
+    }
+
+    /// Perhaps nobody needs the value of a task. So it may not take more memory than all that the main thread did, except if
+    /// the main thread waits for it.
+    fn is_over_share(&self) -> bool {
+        let share = MAIN_BYTES.load(Ordering::Relaxed).max(LEAST_SHARE);
+        let is_over = self.task_bytes + LOST_BYTES.load(Ordering::Relaxed) > share;
+        is_over && self.team.as_ref().is_some_and(|team| !team.has_waiting_main())
+    }
+
+    fn note_part(&mut self, (start, end): (usize, usize)) {
+        if self.team.is_none() {
+            MAIN_BYTES.fetch_add(end - start, Ordering::Relaxed);
+        } else {
+            self.task_bytes += end - start;
+            self.check_share();
+        }
+    }
+
     /// The last parts are for the main thread, and for what a helper makes before its next call of `keep_room`.
     #[cold]
     #[inline(never)]
@@ -412,9 +471,12 @@ impl Heap {
         if !is_helper && Part::Objects.taken() + Part::Thunks.taken() > self.guess_limit {
             return false;
         }
-        if self.hp.addr() > self.object_limit {
-            self.more_objects(0);
+        if is_helper && !self.check_share() {
+            return false;
         }
+        if self.hp.addr() > self.object_limit {
+        self.more_objects(0);
+    }
         if self.tp.addr() > self.thunk_limit {
             self.more_thunks(0);
         }
@@ -432,6 +494,7 @@ impl Heap {
                 sys::start_small(part.0);
             }
             self.set_objects(Space::new(part));
+            self.note_part(part);
         }
     }
 
@@ -446,6 +509,7 @@ impl Heap {
                 sys::start_small(part.0);
             }
             self.set_thunks(Space::new(part));
+            self.note_part(part);
         }
     }
 
@@ -569,6 +633,36 @@ impl Heap {
         if state & 3 == state::DONE { Some(value) } else { None }
     }
 
+    /// As `done`, for a use of the value. `None` also if this thread has to look at the height: then `Vm::force` gives the value.
+    #[inline(always)]
+    pub fn settled(&self, cell: Word) -> Option<Word> {
+        if !is_thunk(cell) {
+            return Some(cell);
+        }
+        debug_assert!(self.thunks.has(cell), "no thunk starts at the word {cell:#x}");
+        let (state, value) = unsafe { read_shared::<true>(at(cell)) };
+        if state & self.unsettled == 0 { Some(value) } else { None }
+    }
+
+    /// See `state::EARLY`.
+    pub(crate) fn is_early(&self, cell: Word) -> bool {
+        // SAFETY: the address of a thunk.
+        is_thunk(cell) && {
+            let state = unsafe { par::read(at(cell)) };
+            state & 3 == state::DONE && state & state::EARLY != 0
+        }
+    }
+
+    /// Nix perhaps does not evaluate this thunk, which has a value now.
+    pub(crate) fn make_early(&mut self, cell: Word) {
+        assert!(is_thunk(cell));
+        unsafe {
+            let state = par::read(at(cell));
+            assert!(state & 3 == state::DONE);
+            par::publish(at(cell), state | state::EARLY);
+        }
+    }
+
     /// The body of a thunk that nobody has forced.
     pub(crate) fn waiting_body(&self, cell: Word) -> Option<BodyId> {
         if !is_thunk(cell) {
@@ -576,6 +670,12 @@ impl Heap {
         }
         let (state, _) = unsafe { read_shared::<true>(at(cell)) };
         if state & 3 == state::CODE { Some(state >> 2) } else { None }
+    }
+
+    /// The body of a thunk that runs. An application can run a second time inside of itself, and that one can have failed.
+    pub(crate) fn busy_body(&self, thunk: Word) -> Option<BodyId> {
+        let state = unsafe { par::read(at(thunk)) };
+        (par::is_busy(state) && state & state::BUSY_APPLY == 0).then(|| par::unclaimed(state) >> 2)
     }
 
     /// Whether a thunk is the application of a function that runs.
@@ -603,9 +703,9 @@ impl Heap {
         Recipe(unsafe { read_pair(at(cell)) })
     }
 
-    /// Makes a thunk as it was. Nobody may have seen its value, and there is one thread.
+    /// Makes a thunk as it was. Nobody may have seen its value, and no helper may exist.
     pub(crate) fn set_recipe(&mut self, cell: Word, Recipe((state, frame)): Recipe) {
-        assert!(is_thunk(cell) && !par::is_on());
+        assert!(is_thunk(cell) && !par::has_helpers());
         // SAFETY: the address of a thunk.
         unsafe { write_pair(at(cell), state, frame) };
     }

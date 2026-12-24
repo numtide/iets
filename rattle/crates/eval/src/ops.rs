@@ -202,10 +202,7 @@ impl Vm {
     /// `force` for a function that returns a `Result`.
     #[inline(always)]
     pub fn forced(&mut self, cell: Word) -> Result<Word, Failed> {
-        let value = match self.heap.done(cell) {
-            Some(value) => value,
-            None => self.force(cell),
-        };
+        let value = self.force(cell);
         if value == ERR { Err(Failed) } else { Ok(value) }
     }
 
@@ -288,6 +285,7 @@ impl Vm {
         self.start_doubt();
         self.count_doubt()?;
         let equal = self.objects_eq(value, value);
+        self.note_mixed();
         self.par.is_in_doubt = was_in_doubt;
         if equal.is_err() || equal == Ok(false) {
             self.need_order()?;
@@ -450,6 +448,9 @@ impl Vm {
                 equal &= vm.cell_eq(x, y)?;
             }
             vm.par.is_in_doubt = was_in_doubt;
+            if !equal {
+                vm.note_mixed();
+            }
             Ok(equal)
         });
         self.heap.end_guess(limit);
@@ -462,6 +463,9 @@ impl Vm {
         let &mut Comparison { a, b, shape, at, settled, .. } = comparison;
         if at == settled {
             return;
+        }
+        if !self.knows_order() {
+            self.note_mixed();
         }
         let slots: Vec<u32> = comparison.literals.iter().copied().chain([at]).collect();
         let names: Vec<Sym> = slots.iter().map(|&i| self.shapes.names(shape)[i as usize]).collect();
@@ -517,8 +521,9 @@ impl Vm {
             return None;
         }
         if !self.knows_order() {
-            // A printer that comes to this cell asks for the order, as it does for each early value.
-            return self.forced(cell).ok();
+            let value = self.forced(cell).ok()?;
+            self.heap.make_early(cell);
+            return Some(value);
         }
         self.ops.evaluated.push((cell, self.heap.recipe(cell)));
         self.forced(cell).ok()
@@ -881,7 +886,7 @@ impl Vm {
         why: &str,
         at: Place,
     ) -> Result<T, Failed> {
-        if result.is_err() && !par::is_on() {
+        if result.is_err() && !par::has_helpers() {
             self.place_call_at(at);
             self.error.place_wrong_type(at);
             self.trace_at(why, at);
@@ -891,7 +896,7 @@ impl Vm {
 
     #[cold]
     pub(crate) fn trace_part(&mut self, set: Word, name: Sym, text: impl Into<Msg>) -> Failed {
-        if par::is_on() {
+        if par::has_helpers() {
             return Failed;
         }
         let at = self.attr_place(self.origin_of(set), name);
@@ -912,7 +917,7 @@ impl Vm {
     fn coerced_with(&mut self, v: Word, how: Coerce, line: Line) -> Result<Word, Failed> {
         let is_copy = line.at == Place::Caller;
         let cell = if is_copy { 0 } else { v };
-        if let Some(v) = self.heap.done(v).filter(|&v| self.heap.is_string(v)) {
+        if let Some(v) = self.heap.settled(v).filter(|&v| self.heap.is_string(v)) {
             return Ok(v);
         }
         self.nested(|vm| {
@@ -961,7 +966,7 @@ impl Vm {
         out: &mut Vec<u8>,
         c: &mut Union,
     ) -> Result<(), Failed> {
-        if let Some((text, context)) = self.heap.done(v).and_then(|v| self.heap.str(&self.syms, v)) {
+        if let Some((text, context)) = self.heap.settled(v).and_then(|v| self.heap.str(&self.syms, v)) {
             append(text, out);
             c.add(context);
             return Ok(());
@@ -1143,12 +1148,12 @@ impl Vm {
     /// Whether `deep` has surely nothing to do for the cell.
     fn is_deep(&mut self, set: Word, i: u32) -> bool {
         let cell = self.slot(set, i);
-        self.heap.done(cell).is_some_and(|v| !self.is_set(v) && !self.heap.is_list(v))
+        self.heap.settled(cell).is_some_and(|v| !self.is_set(v) && !self.heap.is_list(v))
     }
 
     #[cold]
     fn trace_attribute(&mut self, set: Word, i: u32) -> Failed {
-        if par::is_on() {
+        if par::has_helpers() {
             return Failed;
         }
         let shape = self.shape_of(set);

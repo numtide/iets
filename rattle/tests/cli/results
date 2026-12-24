@@ -4706,6 +4706,84 @@ $ d=$(scratch); touch $d/{100..399}; chmod 0 $d/250; nix --eval -E "builtins.pat
 > 
 >        error: opening '/folder/250': Permission denied
 = 0
+$ d=$(scratch); touch $d/{100..399}; chmod 0 $d/166; nix --eval -E "builtins.path { path = $d; filter = p: _: builtins.trace (baseNameOf p) true; }" 2>&1 | sed "s!$d!/folder!"
+> trace: 100
+> trace: 101
+> trace: 102
+> trace: 103
+> trace: 104
+> trace: 105
+> trace: 106
+> trace: 107
+> trace: 108
+> trace: 109
+> trace: 110
+> trace: 111
+> trace: 112
+> trace: 113
+> trace: 114
+> trace: 115
+> trace: 116
+> trace: 117
+> trace: 118
+> trace: 119
+> trace: 120
+> trace: 121
+> trace: 122
+> trace: 123
+> trace: 124
+> trace: 125
+> trace: 126
+> trace: 127
+> trace: 128
+> trace: 129
+> trace: 130
+> trace: 131
+> trace: 132
+> trace: 133
+> trace: 134
+> trace: 135
+> trace: 136
+> trace: 137
+> trace: 138
+> trace: 139
+> trace: 140
+> trace: 141
+> trace: 142
+> trace: 143
+> trace: 144
+> trace: 145
+> trace: 146
+> trace: 147
+> trace: 148
+> trace: 149
+> trace: 150
+> trace: 151
+> trace: 152
+> trace: 153
+> trace: 154
+> trace: 155
+> trace: 156
+> trace: 157
+> trace: 158
+> trace: 159
+> trace: 160
+> trace: 161
+> trace: 162
+> trace: 163
+> trace: 164
+> trace: 165
+> trace: 166
+> error:
+>        … while calling the 'path' builtin
+>          at «string»:1:1:
+>             1| builtins.path { path = /folder; filter = p: _: builtins.trace (baseNameOf p) true; }
+>              | ^
+> 
+>        … while adding path '/folder'
+> 
+>        error: opening '/folder/166': Permission denied
+= 0
 $ d=$(scratch); touch $d/{100..399}; chmod 0 $d/250; nix --eval -E "builtins.path { path = $d; filter = p: _: baseNameOf p != \"260\" || throw \"late\"; }" 2>&1 | sed "s!$d!/folder!"
 > error:
 >        … while calling the 'path' builtin

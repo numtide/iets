@@ -87,6 +87,11 @@ pub fn is_on() -> bool {
 /// Whether a helper has a handle of a shared table. Before that, the main thread needs no lock.
 static HAS_HELPERS: AtomicBool = AtomicBool::new(false);
 
+/// Whether the main thread has started a helper. Until then, it does all as a sequential evaluation does.
+pub fn has_helpers() -> bool {
+    HAS_HELPERS.load(Ordering::Relaxed)
+}
+
 fn set_on(is_on: bool) {
     HAS_HELPERS.store(false, Ordering::Relaxed);
     unsafe { *ON.at() = is_on }
@@ -183,7 +188,8 @@ pub unsafe fn replace(p: *mut u32, start: Word, word: Word) -> Word {
         return word;
     }
     let place = unsafe { &*(p as *const AtomicU32) };
-    // An exchange that fails is no write, but ThreadSanitizer takes it for one.
+    // An exchange that fails is no write, but ThreadSanitizer takes it for one. If two threads fill a slot at the same time, it
+    // can still report a race with a plain read after that.
     let now = place.load(Ordering::Acquire);
     if now != start {
         return now;
@@ -236,6 +242,8 @@ pub struct Shared<T> {
 struct Inner<T> {
     table: T,
     lock: Lock,
+    /// Whether a helper has a handle. Only a debug build reads it.
+    has_helper: AtomicBool,
 }
 
 // SAFETY: the rules above.
@@ -243,12 +251,14 @@ unsafe impl<T> Send for Shared<T> {}
 
 impl<T> Shared<T> {
     pub fn new(table: T) -> Shared<T> {
-        Shared { at: Box::into_raw(Box::new(Inner { table, lock: Lock::new() })), me: 0 }
+        let inner = Inner { table, lock: Lock::new(), has_helper: AtomicBool::new(false) };
+        Shared { at: Box::into_raw(Box::new(inner)), me: 0 }
     }
 
     /// The handle of a helper thread.
     pub fn again(&self, helper: u32) -> Shared<T> {
         HAS_HELPERS.store(true, Ordering::Relaxed);
+        unsafe { (*self.at).has_helper.store(true, Ordering::Relaxed) };
         Shared { at: self.at, me: helper }
     }
 
@@ -261,6 +271,15 @@ impl<T> Shared<T> {
         let lock = unsafe { &(*self.at).lock };
         lock.lock(self.me);
         Guard(Some(lock))
+    }
+
+    /// The lock, if no thread has it now.
+    pub fn try_lock(&self) -> Option<Guard> {
+        if !is_on() {
+            return Some(Guard(None));
+        }
+        let lock = unsafe { &(*self.at).lock };
+        lock.try_lock(self.me).then(|| Guard(Some(lock)))
     }
 
     pub fn is_locked_here(&self) -> bool {
@@ -288,7 +307,9 @@ impl<T> Deref for Shared<T> {
 impl<T> DerefMut for Shared<T> {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut T {
-        debug_assert!(!HAS_HELPERS.load(Ordering::Relaxed) || self.is_locked_here(), "a write without the lock");
+        // In a unit test, the helpers can be those of another evaluator.
+        let has_helper = || has_helpers() && unsafe { (*self.at).has_helper.load(Ordering::Relaxed) };
+        debug_assert!(!has_helper() || self.is_locked_here(), "a write without the lock");
         unsafe { &mut (*self.at).table }
     }
 }
@@ -321,6 +342,14 @@ impl Lock {
         while self.owner.compare_exchange(0, me + 1, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             wait_until(|| self.owner.load(Ordering::Relaxed) == 0);
         }
+    }
+
+    fn try_lock(&self, me: u32) -> bool {
+        let is_free = || self.owner.load(Ordering::Relaxed) == 0;
+        let take = || self.owner.compare_exchange(0, me + 1, Ordering::SeqCst, Ordering::SeqCst);
+        let is_mine = is_free() && take().is_ok();
+        LOCKS.set(LOCKS.get() + is_mine as u32);
+        is_mine
     }
 
     fn is_of(&self, me: u32) -> bool {

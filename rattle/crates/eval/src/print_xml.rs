@@ -225,7 +225,7 @@ impl Writer<'_> {
     }
 
     fn pattern(&mut self, form: u32, argument: Option<&[u8]>) -> Result<(), Failed> {
-        let form = self.vm.code.forms[form as usize].clone();
+        let form = self.vm.code.form(form);
         let mut attributes: Vec<Attribute> = Vec::new();
         if form.ellipsis {
             attributes.push(("ellipsis", b"1"));

@@ -6,10 +6,13 @@
 //!
 //! A `pc` is the address of a word. The code lies below 4 GiB, so it has 32 bits.
 
-use crate::par;
-use crate::sys::{CODE_BYTES, CODE_START, FixedTable, exit_full};
-use crate::table::{NumberMap, Table};
+use crate::par::{self, Shared};
+use crate::room::Blocks;
+use crate::sys::{CODE_BYTES, CODE_START, Cursor, FixedTable, TABLE_COUNT, exit_full};
+use crate::table::NumberMap;
 use crate::word::*;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU32;
 
 /// What the upper 24 bits of an operation word are.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -349,22 +352,28 @@ pub struct Scope {
 }
 
 /// A set pattern. Slot 0 of the frame is the argument, and slot `i + 1` has the name `names[i]`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Form {
     /// Sorted by symbol.
-    pub names: Vec<Sym>,
+    pub names: &'static [Sym],
     /// A descriptor for each name, or `NONE`.
-    pub defaults: Vec<u32>,
+    pub defaults: &'static [u32],
     pub ellipsis: bool,
 }
 
-/// The code of one file or of one late value. Its code, bodies and sets are those from here to the next unit. A late value
-/// has the body `Late::body`, too.
+/// Where the names and the defaults of a `Form` lie in `Code::descs`.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct FormAt {
+    names: u32,
+    count: u32,
+    ellipsis: bool,
+}
+
+/// The text that a unit comes from.
 #[derive(Clone, Copy, Debug)]
-pub struct Unit {
-    pub pc: u32,
-    pub body: BodyId,
-    pub lit: LitId,
+pub struct UnitText {
+    /// `NONE` for a body that the evaluator made itself. It has no positions.
     pub file: FileId,
     /// `NONE` for a file.
     pub late: u32,
@@ -372,26 +381,44 @@ pub struct Unit {
     pub scope: u32,
     /// Whether the parser could leave long values out.
     pub leaves_out: bool,
+}
+
+/// The code of one file or of one late value. A late value has the body `Late::body`, too.
+#[derive(Clone, Copy, Debug)]
+pub struct Unit {
+    /// The first of its words, bodies and sets, and of its entries in `lates` and `names`.
+    pub pc: u32,
+    pub body: BodyId,
+    pub lit: LitId,
+    pub late: u32,
+    pub name: u32,
+    pub body_end: BodyId,
+    pub late_end: u32,
+    pub name_end: u32,
+    pub of: UnitText,
     /// Whether a dynamic name in a selection can call a function.
     pub calls_for_names: bool,
 }
 
-/// The number of entries in each table.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Ends {
-    pub pc: u32,
-    pub body: BodyId,
-    pub desc: u32,
-    pub lit: LitId,
-    pub cache: u32,
-    pub constant: u32,
-    pub scope: u32,
-    pub scope_name: u32,
-    pub late: u32,
-    pub form: u32,
-    pub assert: u32,
-    pub name: u32,
+/// The numbers of the tables. `sys.rs` has their addresses.
+pub mod table {
+    pub use crate::sys::WORDS;
+    pub const BODIES: usize = 0;
+    pub const LITS: usize = 1;
+    pub const CACHES: usize = 2;
+    pub const DESCS: usize = 3;
+    pub const CONSTS: usize = 4;
+    pub const SCOPE_NAMES: usize = 6;
+    pub const SCOPES: usize = 7;
+    pub const LATES: usize = 8;
+    pub const UNITS: usize = 9;
+    pub const FORMS: usize = 10;
+    pub const ASSERTS: usize = 11;
+    pub const NAMES: usize = 12;
 }
+
+/// The number of the next entry in each table.
+pub type Ends = [u32; TABLE_COUNT];
 
 /// An `assert`. For the message of a failed `assert a == b`, Nix evaluates `a` and `b` again.
 #[derive(Clone, Copy, Debug)]
@@ -415,24 +442,30 @@ pub const NO_OPERATION: u8 = u8::MAX;
 /// No set has this shape.
 pub const NEW_CACHE: u64 = u64::MAX;
 
+/// The handle of one thread for the tables. See `room.rs`.
 pub struct Code {
-    next: usize,
-    pub bodies: FixedTable<Body, 0>,
-    pub lits: FixedTable<Lit, 1>,
-    pub caches: FixedTable<u64, 2>,
-    pub descs: FixedTable<u32, 3>,
-    pub consts: FixedTable<Word, 4>,
-    pub scopes: Table<Scope>,
+    pub words: FixedTable<u32, { table::WORDS }>,
+    pub bodies: FixedTable<Body, { table::BODIES }>,
+    pub lits: FixedTable<Lit, { table::LITS }>,
+    pub caches: FixedTable<u64, { table::CACHES }>,
+    pub descs: FixedTable<u32, { table::DESCS }>,
+    pub consts: FixedTable<Word, { table::CONSTS }>,
     /// A symbol and its entry in `GenState::names`.
-    pub scope_names: Table<(Sym, u64)>,
-    pub lates: Table<Late>,
-    pub forms: Table<Form>,
-    pub units: Table<Unit>,
-    pub asserts: Table<Assert>,
-    /// By body number, only for functions with a name. `DYNAMIC` and an origin stand for the name that the attribute with
-    /// this origin got last.
-    pub names: Table<(BodyId, Sym)>,
-    /// The last name of each function that is the value of a dynamic name, by the body of its thunk.
+    pub scope_names: FixedTable<(Sym, u64), { table::SCOPE_NAMES }>,
+    pub scopes: FixedTable<Scope, { table::SCOPES }>,
+    pub lates: FixedTable<Late, { table::LATES }>,
+    pub units: FixedTable<Unit, { table::UNITS }>,
+    pub forms: FixedTable<FormAt, { table::FORMS }>,
+    pub asserts: FixedTable<Assert, { table::ASSERTS }>,
+    /// Only for functions with a name. `DYNAMIC` and an origin stand for the name that the attribute with this origin got last.
+    pub names: FixedTable<(BodyId, Sym), { table::NAMES }>,
+    pub(crate) blocks: Shared<Blocks>,
+    /// The end of the units that are complete in the block of this thread.
+    pub(crate) units_end: Arc<AtomicU32>,
+    /// Whether there was never another thread, so all tables are for this one.
+    pub(crate) is_alone: bool,
+    /// The last name of each function that is the value of a dynamic name, by the body of its thunk. Only a sequential
+    /// evaluation has them.
     pub(crate) later_names: NumberMap,
 }
 
@@ -440,48 +473,106 @@ impl Code {
     /// The address of a `RET`. A control record can continue there.
     pub const RETURN: u32 = CODE_START as u32;
 
-    /// `Region` keeps the memory for the words.
+    /// `Region` keeps the memory for the tables.
     pub fn new() -> Code {
-        let mut code = Code {
-            next: CODE_START,
-            bodies: FixedTable::new("table of functions"),
-            lits: FixedTable::new("table of sets"),
-            caches: FixedTable::new("table of selections"),
-            descs: FixedTable::new("table of descriptors"),
-            consts: FixedTable::new("table of constants"),
-            scopes: Table::new("table of scopes", 1 << 24),
-            scope_names: Table::new("table of names", 1 << 26),
-            lates: Table::new("table of late values", 1 << 24),
-            forms: Table::shared("table of patterns", 1 << 22, 1 << 8),
-            units: Table::shared("table of units", 1 << 24, 1 << 8),
-            asserts: Table::shared("table of asserts", 1 << 24, 1 << 8),
-            names: Table::shared("table of function names", 1 << 24, 1 << 8),
-            later_names: NumberMap::new(1 << 8),
-        };
+        let units_end = Arc::default();
+        let mut code = Code::with(Shared::new(Blocks::new(&units_end)), units_end);
         code.push_words(&[operation(op::RET, 0)]);
         code.scopes.push(Scope { parent: 0, level: 0, first: 0, end: 0, at: 0 });
         code
     }
 
-    /// The address of the first of the new words.
-    pub fn push_words(&mut self, words: &[u32]) -> u32 {
-        let pc = self.next;
-        if CODE_START + CODE_BYTES - pc < words.len() * 4 {
-            exit_full("code area");
+    pub(crate) fn with(blocks: Shared<Blocks>, units_end: Arc<AtomicU32>) -> Code {
+        Code {
+            words: FixedTable::new("code area"),
+            bodies: FixedTable::new("table of functions"),
+            lits: FixedTable::new("table of sets"),
+            caches: FixedTable::new("table of selections"),
+            descs: FixedTable::new("table of descriptors"),
+            consts: FixedTable::new("table of constants"),
+            scope_names: FixedTable::new("table of names"),
+            scopes: FixedTable::new("table of scopes"),
+            lates: FixedTable::new("table of late values"),
+            units: FixedTable::new("table of units"),
+            forms: FixedTable::new("table of patterns"),
+            asserts: FixedTable::new("table of asserts"),
+            names: FixedTable::new("table of function names"),
+            blocks,
+            units_end,
+            is_alone: true,
+            later_names: NumberMap::new(1 << 8),
         }
-        self.next += words.len() * 4;
-        unsafe { std::slice::from_raw_parts_mut(at(pc as u32) as *mut u32, words.len()) }.copy_from_slice(words);
-        pc as u32
+    }
+
+    /// By the number of the table.
+    pub(crate) fn cursors(&mut self) -> [&mut Cursor; TABLE_COUNT] {
+        [
+            &mut self.bodies.cursor,
+            &mut self.lits.cursor,
+            &mut self.caches.cursor,
+            &mut self.descs.cursor,
+            &mut self.consts.cursor,
+            &mut self.words.cursor,
+            &mut self.scope_names.cursor,
+            &mut self.scopes.cursor,
+            &mut self.lates.cursor,
+            &mut self.units.cursor,
+            &mut self.forms.cursor,
+            &mut self.asserts.cursor,
+            &mut self.names.cursor,
+        ]
+    }
+
+    /// The number of the next entry in each table.
+    pub fn ends(&self) -> Ends {
+        [
+            self.bodies.len(),
+            self.lits.len(),
+            self.caches.len(),
+            self.descs.len(),
+            self.consts.len(),
+            self.words.len(),
+            self.scope_names.len(),
+            self.scopes.len(),
+            self.lates.len(),
+            self.units.len(),
+            self.forms.len(),
+            self.asserts.len(),
+            self.names.len(),
+        ]
+    }
+
+    /// The memory of all tables beside the code.
+    pub fn table_bytes(&self) -> usize {
+        let ends = self.all_ends();
+        let read = self.bodies.bytes(ends[table::BODIES])
+            + self.lits.bytes(ends[table::LITS])
+            + self.caches.bytes(ends[table::CACHES])
+            + self.descs.bytes(ends[table::DESCS])
+            + self.consts.bytes(ends[table::CONSTS]);
+        let scopes = self.scope_names.bytes(ends[table::SCOPE_NAMES]) + self.scopes.bytes(ends[table::SCOPES]);
+        let units = self.lates.bytes(ends[table::LATES]) + self.units.bytes(ends[table::UNITS]);
+        let others = self.forms.bytes(ends[table::FORMS]) + self.asserts.bytes(ends[table::ASSERTS]);
+        read + scopes + units + others + self.names.bytes(ends[table::NAMES])
+    }
+
+    /// The address of a word.
+    pub(crate) fn address(number: u32) -> u32 {
+        Code::RETURN + 4 * number
+    }
+
+    pub(crate) fn number_of_word(pc: u32) -> Option<u32> {
+        pc.checked_sub(Code::RETURN).map(|bytes| bytes / 4)
     }
 
     /// The address of the next word.
     pub fn end(&self) -> u32 {
-        self.next as u32
+        Code::address(self.words.len())
     }
 
-    /// The number of words.
-    pub fn len(&self) -> usize {
-        (self.next - CODE_START) / 4
+    /// The address of the first of the new words.
+    pub fn push_words(&mut self, words: &[u32]) -> u32 {
+        Code::address(self.words.extend(words))
     }
 
     /// The address comes from a thread that has written the word.
@@ -492,8 +583,7 @@ impl Code {
 
     #[cfg(test)]
     pub(crate) fn change_word(&mut self, pc: u32, word: u32) {
-        assert!((CODE_START..self.next).contains(&(pc as usize)) && pc & 3 == 0);
-        unsafe { *(at(pc) as *mut u32) = word };
+        unsafe { *self.words.place((pc - Code::RETURN) / 4) = word };
     }
 
     #[inline(always)]
@@ -514,13 +604,15 @@ impl Code {
         number
     }
 
-    /// Gives a late body its code.
-    pub fn place_late(&mut self, late: u32, words: &[u32]) -> u32 {
-        let pc = self.push_words(words);
-        let body = self.bodies.place(self.lates.get(late).body);
+    /// Gives a late body its code, if no other thread was faster. The result is the code that it has then.
+    pub fn place_late(&mut self, late: u32, pc: u32) -> u32 {
+        let body = self.lates.get(late).body;
+        let before = self.body(body).pc;
+        if self.word(before) & 0xFF != op::LATE {
+            return before;
+        }
         // SAFETY: a field of the body. A reader that sees the address finds the code.
-        unsafe { par::publish(&raw mut (*body).pc, pc) };
-        pc
+        unsafe { par::replace(&raw mut (*self.bodies.place(body)).pc, before, pc) }
     }
 
     pub fn push_late(&mut self, late: Late) -> BodyId {
@@ -529,89 +621,48 @@ impl Code {
         self.push_body(&[operation(op::LATE, number)], Body::THUNK)
     }
 
-    /// The memory of the tables beside the code.
-    pub fn table_bytes(&self) -> usize {
-        let forms =
-            self.forms.all().iter().map(|form| (form.names.len() + form.defaults.len()) * 4 + size_of::<Form>());
-        let lists = self.units.bytes() + self.asserts.bytes() + self.names.bytes();
-        let code = self.bodies.bytes() + self.descs.bytes() + self.lits.bytes() + self.caches.bytes();
-        let scopes = self.consts.bytes() + self.scopes.bytes() + self.scope_names.bytes() + self.lates.bytes();
-        forms.sum::<usize>() + lists + code + scopes
+    pub fn push_form(&mut self, names: &[Sym], defaults: &[u32], ellipsis: bool) -> u32 {
+        let first = self.descs.extend(names);
+        self.descs.extend(defaults);
+        self.forms.push(FormAt { names: first, count: names.len() as u32, ellipsis })
     }
 
-    // The next functions search in a table, so they are for a thread that has the lock.
-
-    /// The number of the unit that a code address belongs to.
-    pub fn unit_of(&self, pc: u32) -> Option<u32> {
-        self.last_unit(|unit| unit.pc <= pc)
+    #[inline(always)]
+    pub fn form(&self, number: u32) -> Form {
+        let FormAt { names, count, ellipsis } = self.forms.get(number);
+        Form { names: self.descs.part(names, count), defaults: self.descs.part(names + count, count), ellipsis }
     }
 
-    /// The last unit that starts before something. `is_before` is false from some unit on.
-    pub(crate) fn last_unit(&self, is_before: impl Fn(&Unit) -> bool) -> Option<u32> {
-        (self.units.all().partition_point(is_before) as u32).checked_sub(1)
-    }
+    // Searches for what a unit has.
 
     /// The bodies of a unit. The body of a late value comes last.
     pub(crate) fn bodies_of(&self, unit: u32) -> impl Iterator<Item = BodyId> {
-        let Unit { body, late, .. } = self.units[unit as usize];
-        let end = self.units.all().get(unit as usize + 1).map_or(self.bodies.len(), |next| next.body);
-        let own = if late == NONE { None } else { Some(self.lates.get(late).body) };
-        (body..end).chain(own)
-    }
-
-    /// The late value that has this body.
-    pub(crate) fn late_of(&self, b: BodyId) -> Option<u32> {
-        self.lates.all().binary_search_by_key(&b, |late| late.body).ok().map(|at| at as u32)
+        let Unit { body, body_end, of, .. } = self.units.get(unit);
+        let own = if of.late == NONE { None } else { Some(self.lates.get(of.late).body) };
+        (body..body_end).chain(own)
     }
 
     /// The values that the parser left out when it read the whole file, in the order of the text. None is inside of another one.
+    /// There is an answer only for one thread alone.
     pub(crate) fn left_out_of(&self, file: FileId) -> &[Late] {
-        let lates = self.lates.all();
-        let first = lates.iter().position(|late| late.file == file).unwrap_or(lates.len());
-        let next = |i: &usize| lates[*i].file != file || lates[*i].start < lates[*i - 1].end;
-        let end = (first + 1..lates.len()).find(next).unwrap_or(lates.len());
-        &lates[first..end]
+        let units = if self.is_alone { self.units.part(0, self.units.len()) } else { &[] };
+        let whole = units.iter().find(|unit| unit.of.file == file && unit.of.late == NONE && unit.of.leaves_out);
+        whole.map_or(&[], |unit| self.lates.part(unit.late, unit.late_end - unit.late))
     }
 
     /// The body that a code address belongs to.
     pub fn body_of(&self, pc: u32) -> Option<BodyId> {
         let unit = self.unit_of(pc)?;
-        let start = self.units[unit as usize].pc;
+        let start = self.units.get(unit).pc;
         let found = self.bodies_of(unit).filter(|&body| (start..=pc).contains(&self.body(body).pc));
         found.max_by_key(|&body| self.body(body).pc)
     }
 
-    pub fn ends(&self) -> Ends {
-        Ends {
-            pc: self.end(),
-            body: self.bodies.len(),
-            desc: self.descs.len(),
-            lit: self.lits.len(),
-            cache: self.caches.len(),
-            constant: self.consts.len(),
-            scope: self.scopes.len(),
-            scope_name: self.scope_names.len(),
-            late: self.lates.len(),
-            form: self.forms.len(),
-            assert: self.asserts.len(),
-            name: self.names.len(),
-        }
-    }
-
-    /// Drops everything that was made after `ends`. Nobody may have run it.
-    pub(crate) fn roll_back(&mut self, ends: &Ends) {
-        self.next = ends.pc as usize;
-        self.bodies.truncate(ends.body);
-        self.descs.truncate(ends.desc);
-        self.lits.truncate(ends.lit);
-        self.caches.truncate(ends.cache);
-        self.consts.truncate(ends.constant);
-        self.scopes.truncate(ends.scope);
-        self.scope_names.truncate(ends.scope_name);
-        self.lates.truncate(ends.late);
-        self.forms.truncate(ends.form);
-        self.asserts.truncate(ends.assert);
-        self.names.truncate(ends.name);
+    /// The late value that has this body.
+    pub(crate) fn late_of(&self, b: BodyId) -> Option<u32> {
+        let Unit { late, late_end, .. } = self.units.get(self.unit_of_body(b)?);
+        let lates = self.lates.part(late, late_end - late);
+        lates.binary_search_by_key(&b, |late| late.body).ok().map(|at| late + at as u32)
     }
 
     /// The code of a body in words. The number of words of the last operation is not checked.

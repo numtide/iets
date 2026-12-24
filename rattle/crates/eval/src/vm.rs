@@ -14,6 +14,7 @@ use crate::files::Files;
 use crate::flake::Flakes;
 use crate::r#gen::{GenState, Parser};
 use crate::heap::Heap;
+use crate::height::Heights;
 use crate::ops::OpsState;
 use crate::origin::Origins;
 use crate::par::{Settings, Shared};
@@ -111,9 +112,8 @@ pub struct Vm {
     pub shapes: Shapes,
     pub sets: SetState,
     pub origins: Origins,
-    pub code: Shared<Code>,
-    /// The lock of `code` is for this, too.
-    pub generator: Shared<GenState>,
+    pub code: Code,
+    pub generator: GenState,
     pub(crate) parser: Parser,
     pub(crate) machine: Machine,
     pub(crate) slow: SlowState,
@@ -127,6 +127,7 @@ pub struct Vm {
     pub(crate) ranks: Ranks,
     pub(crate) aliases: Shared<Aliases>,
     pub(crate) depth: Depth,
+    pub(crate) heights: Heights,
     pub drvs: Shared<Drvs>,
     pub(crate) drafts: Drafts,
     pub flakes: Flakes,
@@ -158,9 +159,8 @@ impl Vm {
     /// `native::stack::with_stack`.
     pub fn new(options: Options) -> std::io::Result<Vm> {
         let par = Par::new(options.threads);
-        // Its region holds the code and the operand stack, too.
+        // Its region holds the code, its tables and the operand stack, too.
         let heap = Heap::new()?;
-        let code = Code::new();
         let mut vm = Vm {
             par,
             options,
@@ -168,9 +168,9 @@ impl Vm {
             shapes: Shapes::new(),
             sets: SetState::new(),
             origins: Origins::default(),
-            generator: Shared::new(GenState::new(&code)),
+            generator: GenState::new()?,
             parser: Parser::new(),
-            code: Shared::new(code),
+            code: Code::new(),
             machine: Machine::new(heap.stacks()),
             heap,
             slow: SlowState::new(1 << 12),
@@ -183,6 +183,7 @@ impl Vm {
             ranks: Ranks::new(),
             aliases: Shared::new(Aliases::default()),
             depth: Depth::default(),
+            heights: Heights::default(),
             drvs: Shared::new(Drvs::new()),
             drafts: Drafts::default(),
             flakes: Flakes::default(),
@@ -205,7 +206,7 @@ impl Vm {
             sets: SetState::default(),
             origins: self.origins.again(helper),
             code: self.code.again(helper),
-            generator: self.generator.again(helper),
+            generator: self.generator.again(helper)?,
             parser: Parser::default(),
             machine: Machine::new(Stacks::of_helper(helper)?),
             slow: SlowState::new(1 << 8),
@@ -218,6 +219,7 @@ impl Vm {
             ranks: Ranks::unused(),
             aliases: self.aliases.again(helper),
             depth: Depth::default(),
+            heights: Heights::default(),
             drvs: self.drvs.again(helper),
             drafts: Drafts::default(),
             flakes: Flakes::default(),

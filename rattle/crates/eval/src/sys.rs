@@ -3,6 +3,7 @@
 use std::io::{Error, ErrorKind, Read, Result};
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
+use std::ops::{Index, IndexMut};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -12,19 +13,41 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use native::files::{AFTER, HERE};
 
 use crate::par::MAX_THREADS;
-use crate::word::BASE;
+use crate::sym::MOST;
+use crate::word::{BASE, Sym};
 
 /// The tables of `code.rs` that the run loop reads, at addresses of 31 bits below all other areas. The data of the program ends
 /// at about `0x1070_0000`, because the allocator of Rattle has a table of 256 MB there.
 const TABLES: usize = 0x1800_0000;
-/// The distance between two of them, and how large each one can be.
+/// The other tables of `code.rs`, after the thunks.
+const MORE_TABLES: usize = BASE + THUNK_START + THUNKS.bytes;
 const TABLE_STEP: usize = 1 << 28;
-const TABLE_BYTES: [usize; 5] = [1 << 28, 1 << 28, 1 << 28, 1 << 28, 1 << 26];
-const _: () = assert!(TABLES + 4 * TABLE_STEP + TABLE_BYTES[4] <= BASE);
+/// How many tables `code.rs` has.
+pub const TABLE_COUNT: usize = 13;
+/// The number of the code itself.
+pub const WORDS: usize = 5;
+/// The address and the largest size of each table, by its number. See the constants in `code.rs`.
+const TABLE_AREAS: [(usize, usize); TABLE_COUNT] = [
+    (TABLES, 1 << 28),
+    (TABLES + TABLE_STEP, 1 << 28),
+    (TABLES + 2 * TABLE_STEP, 1 << 28),
+    (TABLES + 3 * TABLE_STEP, 1 << 28),
+    (TABLES + 4 * TABLE_STEP, 1 << 26),
+    (CODE_START, CODE_BYTES),
+    (MORE_TABLES, 1 << 29),
+    (MORE_TABLES + 2 * TABLE_STEP, 1 << 28),
+    (MORE_TABLES + 3 * TABLE_STEP, 1 << 28),
+    (MORE_TABLES + 4 * TABLE_STEP, 1 << 28),
+    (MORE_TABLES + 5 * TABLE_STEP, 1 << 26),
+    (MORE_TABLES + 6 * TABLE_STEP, 1 << 26),
+    (MORE_TABLES + 7 * TABLE_STEP, 1 << 26),
+];
+const _: () = assert!(TABLE_AREAS[4].0 + TABLE_AREAS[4].1 <= BASE);
 
-/// The address and the room of each table.
+/// The address and the room of each table that has an area of its own.
 fn table_areas() -> impl Iterator<Item = (usize, usize)> {
-    (0..TABLE_BYTES.len()).map(|number| (TABLES + number * TABLE_STEP, room_for(TABLE_BYTES[number])))
+    let own = |&(number, _): &(usize, &(usize, usize))| number != WORDS;
+    TABLE_AREAS.iter().enumerate().filter(own).map(|(_, &(at, bytes))| (at, room_for(bytes)))
 }
 
 /// The operand stack, the code, the objects, then the thunks. All of the first two parts has addresses of 32 bits.
@@ -53,7 +76,7 @@ pub const LARGE_WORDS: usize = GUARD_BYTES / 4;
 /// A limited address space has this for the areas with a fixed size, for the program and for `malloc`.
 const FIXED_BYTES: usize = 3 << 29;
 /// With this much more, each table and the native stack get the room that they want.
-const ENOUGH_BYTES: usize = 13 << 29;
+const ENOUGH_BYTES: usize = 20 << 29;
 
 /// How much room an area wants, and which part of a limited address space it can have. The tables of `code.rs` and the
 /// native stack need the rest.
@@ -182,6 +205,63 @@ impl Stacks {
     }
 }
 
+/// A number for each symbol, for one thread. It is 0 until the thread writes it, and only what is written takes memory.
+pub struct NameTable {
+    start: *mut u64,
+    room: usize,
+}
+
+impl NameTable {
+    /// That of helper `number`, or of the main thread for 0. The memory stays for the next one with this number.
+    pub fn of_thread(number: u32) -> Result<NameTable> {
+        static AREAS: [OnceLock<usize>; MAX_THREADS] = [const { OnceLock::new() }; MAX_THREADS];
+        let room = room_for(if cfg!(miri) { 1 << 23 } else { MOST * size_of::<u64>() });
+        let known = &AREAS[number as usize];
+        if known.get().is_none() {
+            let _ = known.set(memory::reserve(0, room, false)?.addr());
+        }
+        let start = pointer(*known.get().expect("a table")) as *mut u64;
+        if cfg!(miri) {
+            unsafe { start.write_bytes(0, room / size_of::<u64>()) };
+        }
+        Ok(NameTable { start, room: room / size_of::<u64>() })
+    }
+
+    /// Ends the process if there is no place for so many symbols.
+    pub fn check_room(&self, symbols: usize) {
+        if symbols > self.room {
+            exit_full("symbol table");
+        }
+    }
+}
+
+impl Index<Sym> for NameTable {
+    type Output = u64;
+
+    #[inline(always)]
+    fn index(&self, name: Sym) -> &u64 {
+        assert!((name as usize) < self.room);
+        // SAFETY: a place of the area, which only this thread uses.
+        unsafe { &*self.start.add(name as usize) }
+    }
+}
+
+impl IndexMut<Sym> for NameTable {
+    #[inline(always)]
+    fn index_mut(&mut self, name: Sym) -> &mut u64 {
+        assert!((name as usize) < self.room);
+        // SAFETY: as in `index`.
+        unsafe { &mut *self.start.add(name as usize) }
+    }
+}
+
+impl Drop for NameTable {
+    fn drop(&mut self) {
+        // SAFETY: the area of this thread.
+        unsafe { memory::discard(self.start.addr(), self.room * size_of::<u64>()) }.expect("madvise");
+    }
+}
+
 /// One of the two areas of the heap. With several threads, each one takes parts of them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Part {
@@ -297,14 +377,15 @@ mod memory {
 /// Miri has no `mmap`. Its first addresses are low, so one large allocation has the fixed address of the heap inside.
 #[cfg(miri)]
 mod memory {
-    use super::{BASE, TABLES, THUNK_START, THUNKS};
+    use super::{TABLE_AREAS, TABLE_COUNT, TABLES};
     use std::alloc::{Layout, alloc};
     use std::io::Result;
     use std::sync::Once;
 
     pub fn reserve(at: usize, bytes: usize, _huge_pages: bool) -> Result<*mut u8> {
         static HEAP: Once = Once::new();
-        HEAP.call_once(|| assert!(allocate(BASE + THUNK_START + THUNKS.bytes) <= TABLES));
+        let (last, last_bytes) = TABLE_AREAS[TABLE_COUNT - 1];
+        HEAP.call_once(|| assert!(allocate(last + last_bytes) <= TABLES));
         Ok(std::ptr::with_exposed_provenance_mut(if at == 0 { allocate(bytes) } else { at }))
     }
 
@@ -393,32 +474,71 @@ pub struct Texts {
     end: usize,
 }
 
-/// As a `Table::shared` of `table.rs`, but at a fixed address, so the run loop needs no load for it. `Region` keeps the memory.
-pub struct FixedTable<T, const NUMBER: usize> {
-    len: u32,
-    room: u32,
+/// Where a thread writes in a table. See `room.rs`.
+#[derive(Clone, Copy)]
+pub struct Cursor {
+    /// The number of the next entry.
+    pub next: u32,
+    /// The end of the part that this thread can fill.
+    pub end: u32,
+    /// The end of the table.
+    pub room: u32,
+    /// Something did not fit into the part.
+    pub is_over: bool,
     what: &'static str,
+}
+
+impl Cursor {
+    /// The number of the first of `count` new entries. `None` if they do not fit into the part of this thread.
+    #[inline(always)]
+    fn take(&mut self, count: usize) -> Option<u32> {
+        let first = self.next;
+        if count > (self.end - first) as usize {
+            self.overflow();
+            return None;
+        }
+        self.next += count as u32;
+        Some(first)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn overflow(&mut self) {
+        if self.end == self.room {
+            exit_full(self.what);
+        }
+        self.is_over = true;
+    }
+}
+
+/// As a `Table::shared` of `table.rs`, but at a fixed address, so the run loop needs no load for it. `Region` keeps the memory.
+/// This is the handle of one thread.
+pub struct FixedTable<T, const NUMBER: usize> {
+    pub cursor: Cursor,
     entry: PhantomData<T>,
 }
 
 impl<T: Copy, const NUMBER: usize> FixedTable<T, NUMBER> {
     pub fn new(what: &'static str) -> FixedTable<T, NUMBER> {
-        let room = room_for(TABLE_BYTES[NUMBER]) / size_of::<T>();
-        FixedTable { len: 0, room: room as u32, what, entry: PhantomData }
+        let bytes = TABLE_AREAS[NUMBER].1;
+        let room = (if NUMBER == WORDS { bytes } else { room_for(bytes) } / size_of::<T>()) as u32;
+        FixedTable { cursor: Cursor { next: 0, end: room, room, is_over: false, what }, entry: PhantomData }
     }
 
-    pub fn bytes(&self) -> usize {
-        self.len as usize * size_of::<T>()
+    /// The bytes of `count` entries.
+    pub fn bytes(&self, count: u32) -> usize {
+        count as usize * size_of::<T>()
     }
 
+    /// The number of the next entry.
     #[inline(always)]
     pub fn len(&self) -> u32 {
-        self.len
+        self.cursor.next
     }
 
     #[inline(always)]
     pub fn start(&self) -> *const T {
-        pointer(TABLES + NUMBER * TABLE_STEP) as *const T
+        pointer(TABLE_AREAS[NUMBER].0) as *const T
     }
 
     #[inline(always)]
@@ -429,40 +549,35 @@ impl<T: Copy, const NUMBER: usize> FixedTable<T, NUMBER> {
 
     #[inline(always)]
     pub fn place(&self, at: u32) -> *mut T {
-        assert!(at < self.room);
+        assert!(at < self.cursor.room);
         unsafe { self.start().cast_mut().add(at as usize) }
     }
 
-    /// All entries, for a thread that has the lock.
+    /// Entries that belong together.
     #[inline(always)]
-    pub fn all(&self) -> &[T] {
-        // SAFETY: `extend` wrote the first `len` entries.
-        unsafe { std::slice::from_raw_parts(self.start(), self.len as usize) }
+    pub fn part(&self, first: u32, count: u32) -> &'static [T] {
+        assert!(first as u64 + count as u64 <= self.cursor.room as u64);
+        // SAFETY: as in `get`. The memory stays until the end of the evaluator, and nobody writes an entry again.
+        unsafe { std::slice::from_raw_parts(self.start().add(first as usize), count as usize) }
     }
 
-    /// Returns the index of the entry.
+    /// Returns the number of the entry. It is 0 if it does not fit, and `Cursor::is_over` tells it.
     #[inline]
     pub fn push(&mut self, entry: T) -> u32 {
-        self.extend(&[entry])
+        let Some(number) = self.cursor.take(1) else { return 0 };
+        // SAFETY: there is room, and nobody has a reference to it.
+        unsafe { self.start().cast_mut().add(number as usize).write(entry) };
+        number
     }
 
-    /// Returns the index of the first entry.
+    /// As `push`, for some entries. Returns the number of the first one.
     pub fn extend(&mut self, entries: &[T]) -> u32 {
-        let first = self.len;
-        if entries.len() > (self.room - first) as usize {
-            exit_full(self.what);
-        }
+        let Some(first) = self.cursor.take(entries.len()) else { return 0 };
         // SAFETY: there is room, and nobody has a reference to it.
         unsafe {
             std::ptr::copy_nonoverlapping(entries.as_ptr(), self.start().cast_mut().add(first as usize), entries.len())
         };
-        self.len += entries.len() as u32;
         first
-    }
-
-    /// Drops the entries from `len` on.
-    pub fn truncate(&mut self, len: u32) {
-        self.len = self.len.min(len);
     }
 }
 

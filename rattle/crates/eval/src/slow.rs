@@ -78,7 +78,7 @@ impl Vm {
         if state & 3 != state::APPLY {
             return Place::Unknown;
         }
-        if self.is_early(function) {
+        if self.is_early_at_start(function) {
             return Place::Early;
         }
         let function = self.heap.done(function);
@@ -192,7 +192,7 @@ impl Vm {
     /// With several threads, the second pass makes the details of an error. A caught one has no second pass, and its details can
     /// print something.
     fn needs_details(&mut self) -> bool {
-        !par::is_on() || self.par.is_caught_context || self.is_caught()
+        !par::has_helpers() || self.par.is_caught_context || self.is_caught()
     }
 
     /// The result can be a cell. It is forced, and `pc` runs then.
@@ -218,7 +218,7 @@ impl Vm {
             let function = regs.acc;
             if is_thunk(function) {
                 // Another thread can finish it after the check in `run`.
-                if let Some(value) = self.heap.done(function) {
+                if let Some(value) = self.heap.settled(function) {
                     regs.acc = value;
                     return Next::Apply;
                 }
@@ -314,7 +314,10 @@ impl Vm {
                     let fp = word_of(regs.fp);
                     self.push_record(regs, kind, Code::RETURN, fp, args);
                 }
-                Last::Try => self.push_record(regs, record::TRY, last, 0, regs.sp),
+                Last::Try => {
+                    let given = self.par.team.given();
+                    self.push_record(regs, record::TRY, last, given, regs.sp);
+                }
                 Last::Context => self.push_record(regs, record::CONTEXT, *args, 0, regs.sp),
             }
             regs.acc = last;
@@ -353,15 +356,14 @@ impl Vm {
 
     /// Whether it is better to read one name at a time than to merge all names of an overlay.
     fn is_partial_overlay(&self, argument: Word, form: u32) -> bool {
-        self.heap.kind(argument) == Some(Kind::Overlay) && self.code.forms[form as usize].ellipsis
+        self.heap.kind(argument) == Some(Kind::Overlay) && self.code.form(form).ellipsis
     }
 
     /// Fills the slots. A slot without a value gets `HOLE`. True if there is one.
     unsafe fn bind_each(&mut self, set: Word, form: u32, function: Word, to: *mut u32) -> Result<bool, Failed> {
         let mut has_defaults = false;
-        for i in 0..self.code.forms[form as usize].names.len() {
-            let pattern = &self.code.forms[form as usize];
-            let (name, default) = (pattern.names[i], pattern.defaults[i]);
+        let pattern = self.code.form(form);
+        for (i, (&name, &default)) in pattern.names.iter().zip(pattern.defaults).enumerate() {
             let word = match self.get(set, name) {
                 Some(word) => word,
                 None if default == NONE => {
@@ -407,9 +409,9 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn make_pattern_plan(&mut self, form: u32, shape: ShapeId, function: Word) -> Result<u32, Failed> {
-        let pattern = &self.code.forms[form as usize];
+        let pattern = self.code.form(form);
         let mut plan = Vec::with_capacity(pattern.names.len());
-        for (&name, &default) in pattern.names.iter().zip(&pattern.defaults) {
+        for (&name, &default) in pattern.names.iter().zip(pattern.defaults) {
             let slot = self.shapes.find(shape, name).unwrap_or(NONE);
             if slot == NONE && default == NONE {
                 return Err(self.fail_missing(form, shape, function));
@@ -434,11 +436,10 @@ impl Vm {
     /// Fills the slots with `HOLE`, in the order of the symbols. The result is the frame, which can move.
     unsafe fn bind_defaults(&mut self, form: u32, mut frame: *mut u32) -> *mut u32 {
         unsafe {
-            for i in 0..self.code.forms[form as usize].defaults.len() {
+            for (i, &default) in self.code.form(form).defaults.iter().enumerate() {
                 if *frame.add(SLOTS + 1 + i) != HOLE {
                     continue;
                 }
-                let default = self.code.forms[form as usize].defaults[i];
                 let (word, new) = self.build::<true>(default, frame);
                 frame = new;
                 *frame.add(SLOTS + 1 + i) = word;
@@ -472,8 +473,8 @@ impl Vm {
 
     #[cold]
     fn fail_missing(&mut self, form: u32, shape: ShapeId, function: Word) -> Failed {
-        let pattern = &self.code.forms[form as usize];
-        let needed = pattern.names.iter().zip(&pattern.defaults).filter(|entry| *entry.1 == NONE);
+        let pattern = self.code.form(form);
+        let needed = pattern.names.iter().zip(pattern.defaults).filter(|entry| *entry.1 == NONE);
         let missing = needed.map(|entry| *entry.0).filter(|&name| self.shapes.find(shape, name).is_none());
         let missing: Vec<Sym> = missing.collect();
         let name = self.first_made(&missing).expect("a name");
@@ -482,12 +483,12 @@ impl Vm {
 
     #[cold]
     fn fail_unexpected(&mut self, form: u32, shape: ShapeId, function: Word) -> Failed {
-        let known = &self.code.forms[form as usize].names;
+        let known = self.code.form(form).names;
         let names = self.shapes.names(shape).iter().copied();
         let unexpected: Vec<Sym> = names.filter(|name| known.binary_search(name).is_err()).collect();
         let name = self.first_made(&unexpected).expect("a name");
         let failed = self.fail_names(Class::Type, function, "with unexpected", name);
-        let names = self.code.forms[form as usize].names.iter().map(|&name| self.syms.text(name));
+        let names = known.iter().map(|&name| self.syms.text(name));
         self.error.current.similar = similar_names(self.syms.text(name), names);
         failed
     }
@@ -537,35 +538,14 @@ impl Vm {
                 if top.kind & 0xFF != record::NATIVE {
                     (*regs.cs).pc = Code::RETURN;
                 }
-                if is_thunk(top.kind) && par::is_on() {
-                    let body = self.fail_shared(top.kind);
-                    self.add_waiting(top.pc, top.fp, body);
-                    continue;
-                }
                 if is_thunk(top.kind) {
-                    if !self.is_caught() && self.par.team.was_caught(top.kind) {
-                        self.note_order();
+                    if self.is_helper() {
+                        self.close_height(regs.cs);
                     }
-                    if self.error.cycle == top.kind {
-                        self.add_note("entering the infinite recursion", Place::Unknown);
+                    if !par::has_helpers() {
+                        self.explain_thunk(top.kind);
                     }
-                    let state = *at(top.kind);
-                    // An application can run a second time inside of itself, and that one failed first.
-                    let is_code = state != state::FAILED && state & state::BUSY_APPLY == 0;
-                    let body = if is_code { Some(state >> 2) } else { None };
-                    if !self.is_caught()
-                        && let Some((function, args)) = self.heap.busy_call(top.kind)
-                        && let Some(function) = self.heap.done(function)
-                    {
-                        self.add_result(function, &args);
-                    }
-                    if let Some(body) = body
-                        && !self.is_caught()
-                        && let Some(file) = self.file_of(top.kind, self.code.body(body).pc)
-                    {
-                        self.trace(Msg::new("while evaluating the file '").bytes(file).text("':"), None);
-                    }
-                    write_pair(at(top.kind), state::FAILED, self.error.keep());
+                    let body = if par::is_on() { self.fail_shared(top.kind) } else { self.fail_thunk(top.kind) };
                     self.add_waiting(top.pc, top.fp, body);
                     continue;
                 }
@@ -584,6 +564,7 @@ impl Vm {
                     record::MORE if top.pc != 0 => self.add_builtin_result(top.pc - FIRST_BUILTIN),
                     record::PATTERN => self.trace_at(CALL_SITE, Place::PlacedCaller),
                     record::TRY if self.error.current.class.is_caught() && self.may_catch() => {
+                        self.par.team.drop_tasks(top.fp);
                         regs.acc = self.try_result(false, FALSE);
                         self.return_next(regs);
                         return Next::Run;
@@ -602,6 +583,36 @@ impl Vm {
                 }
             }
         }
+    }
+
+    /// Adds what Nix says about a thunk that fails now.
+    fn explain_thunk(&mut self, thunk: Word) {
+        if !self.is_caught() && self.par.team.was_caught(thunk) {
+            self.note_order();
+        }
+        if self.error.cycle == thunk {
+            self.add_note("entering the infinite recursion", Place::Unknown);
+        }
+        if self.is_caught() {
+            return;
+        }
+        if let Some((function, args)) = self.heap.busy_call(thunk)
+            && let Some(function) = self.heap.done(function)
+        {
+            self.add_result(function, &args);
+        }
+        if let Some(body) = self.heap.busy_body(thunk)
+            && let Some(file) = self.file_of(thunk, self.code.body(body).pc)
+        {
+            self.trace(Msg::new("while evaluating the file '").bytes(file).text("':"), None);
+        }
+    }
+
+    /// Writes the current error to a thunk that runs. The result is the body that failed.
+    unsafe fn fail_thunk(&mut self, thunk: Word) -> Option<BodyId> {
+        let body = self.heap.busy_body(thunk);
+        unsafe { write_pair(at(thunk), state::FAILED, self.error.keep()) };
+        body
     }
 
     /// Writes the current error to a thunk that this thread runs, or gives the thunk back. The result is the body that failed.
@@ -644,7 +655,7 @@ impl Vm {
     fn add_context(&mut self, text: Word) {
         // The first pass leaves out the texts of the names before this context. See `needs_details`.
         let is_caught = self.is_caught();
-        let are_new = par::is_on() && !is_caught;
+        let are_new = par::has_helpers() && !is_caught;
         let was_caught = self.par.is_caught_context;
         self.par.is_caught_context |= is_caught;
         let waiting = self.error.set_aside();
@@ -680,6 +691,9 @@ impl Vm {
         self.machine.cs = cs;
         let excess = self.excess(0);
         if excess == 0 {
+            if self.is_helper() {
+                self.note_top(cs);
+            }
             return true;
         }
         self.fail_here(Class::Recursion, TOO_MANY_CALLS);
@@ -860,7 +874,14 @@ impl Vm {
             let (count, name) = (*pc >> 8, *pc.add(1));
             for i in 0..count {
                 let place = place_of_local(&self.code, *pc.add(2 + i as usize), fp);
-                let Some(set) = self.heap.done(*place) else { return (Found::Unforced, *place) };
+                let set = match self.heap.settled(*place) {
+                    Some(set) => set,
+                    None if self.heap.done(*place).is_none() => return (Found::Unforced, *place),
+                    None => self.force(*place),
+                };
+                if set == ERR {
+                    return (Found::Nothing, ERR);
+                }
                 if !self.is_set(set) {
                     self.fail_cell_type("a set", *place);
                     let used = Place::Used(pc.addr() as u32 + 8 + 4 * i);

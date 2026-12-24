@@ -168,7 +168,7 @@ const RECENT: usize = 4096;
 
 const SLOTS: usize = 1 << 17;
 /// A symbol has 28 bits in a word.
-const MOST: usize = 1 << 28;
+pub(crate) const MOST: usize = 1 << 28;
 /// No text has this size.
 const NOTHING: (Short, Sym) = (Short { first: 0, last: 0, size: u32::MAX }, 0);
 

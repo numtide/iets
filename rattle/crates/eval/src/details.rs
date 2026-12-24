@@ -9,7 +9,6 @@ use crate::builtins::messages::quietly;
 use crate::builtins::{BUILTINS, Last};
 use crate::code::{Arg, Body, Code, MAX_LOCAL_SLOT, OPERATIONS, desc, length_of, op};
 use crate::error::{Failed, Msg, Place, Step, Trace};
-use crate::par::Shared;
 use crate::pos::Pos;
 use crate::report::SELECTION;
 use crate::slow::ActiveFrame;
@@ -17,8 +16,7 @@ use crate::vm::Vm;
 use crate::word::*;
 
 /// The operation that ends at this address, or the one that starts there if it runs again after a force.
-pub(crate) fn operation_before(code: &Shared<Code>, end: u32) -> Option<u32> {
-    let _lock = code.lock();
+pub(crate) fn operation_before(code: &Code, end: u32) -> Option<u32> {
     if runs_again(code, end) {
         return Some(end);
     }
@@ -265,10 +263,10 @@ impl Vm {
             self.slow.copied.iter().rev().find(|copied| (1..=copied.length).contains(&end.wrapping_sub(copied.copy)));
         let part = copied.map(|copied| copied.original..copied.original + copied.length);
         let end = copied.map_or(end, |copied| end - copied.copy + copied.original);
-        if is_caught && !self.unit_of(end).is_some_and(|unit| self.code.units[unit as usize].calls_for_names) {
+        if is_caught && !self.code.unit_of(end).is_some_and(|unit| self.code.units.get(unit).calls_for_names) {
             return;
         }
-        let Some(body) = end.checked_sub(4).and_then(|pc| self.body_of(pc)) else { return };
+        let Some(body) = end.checked_sub(4).and_then(|pc| self.code.body_of(pc)) else { return };
         let operations = Operations::of(&self.code, body);
         let Some(failed) = operations.ending_at(end) else { return };
         let paths = self.paths_around(body, &operations, failed, part);
@@ -436,10 +434,7 @@ impl Vm {
         let (original, end) = (operations[first].pc, operations[end].pc);
         let words = (original..end).step_by(4).map(|pc| self.code.word(pc));
         let words: Vec<u32> = words.chain([op::RET]).collect();
-        let body = {
-            let _lock = self.code.lock();
-            self.code.push_body(&words, Body::THUNK)
-        };
+        let body = self.add_body(|code| code.push_body(&words, Body::THUNK));
         self.slow.copied.push(Copied { copy: self.code.body(body).pc, original, length: end - original });
         self.evaluated_in(body, failure.frame_at(first))
     }

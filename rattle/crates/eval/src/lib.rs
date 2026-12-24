@@ -28,6 +28,7 @@ pub mod git;
 pub mod grammar;
 pub mod hash;
 pub mod heap;
+mod height;
 pub mod internal;
 pub mod json;
 #[cfg(feature = "rattle")]
@@ -58,6 +59,7 @@ pub mod rank;
 pub mod print_xml;
 pub mod regex;
 mod report;
+mod room;
 pub mod run;
 pub mod scan;
 pub mod set;

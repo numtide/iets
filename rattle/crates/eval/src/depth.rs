@@ -9,8 +9,6 @@
 //!
 //! Many builtins give a cell, and `run` forces it after the builtin. For Nix this is a part of the call.
 
-use std::collections::HashMap;
-
 use crate::builtins::BUILTINS;
 use crate::code::{length_of, op};
 use crate::details::operation_before;
@@ -20,12 +18,16 @@ use crate::word::*;
 
 /// How many of these operators can lie in each other. The compiler makes calls of the inner ones.
 pub(crate) const MAX_OPERATORS: u32 = 6;
-/// The most calls that a record stands for: a native call that a builtin without a record makes, inside of operators.
-const MOST: usize = 2 + MAX_OPERATORS as usize;
+/// The most calls that a record stands for: a native call that a builtin without a record makes,
+pub(crate) const MOST_ALONE: usize = 2;
+/// and the operators around it.
+const MOST: usize = MOST_ALONE + MAX_OPERATORS as usize;
 /// This many records can be counted again and again.
 const FEW: usize = 64;
 /// `active_calls` counts at most about so many.
 const SPAN: usize = 512;
+/// The places of `Depth::waiting`.
+const KNOWN: usize = 1 << 12;
 
 /// Builtins with `Last::Value` where Nix has one more level when it forces the argument.
 const NESTING: [&str; 10] = [
@@ -62,8 +64,8 @@ pub struct Depth {
     limit: usize,
     /// The calls around the task of a helper thread.
     before: usize,
-    /// The answers of `calls_waiting_at`.
-    waiting: HashMap<(u32, bool), usize>,
+    /// The last answers of `calls_waiting_at`: what it was asked, and the calls. `height.rs` asks very often.
+    waiting: Vec<(u32, u32)>,
     /// The operator that is one call too many.
     pub(crate) failed: Option<u32>,
 }
@@ -80,6 +82,26 @@ impl Vm {
         self.depth.before = calls as usize;
         self.depth.marks.clear();
         self.set_limit(self.limit_after(0, self.depth.before, 0));
+    }
+
+    /// The calls that are active at the place `cs`, where the main thread is.
+    pub(crate) fn active_calls_at(&mut self, cs: *mut Record) -> usize {
+        self.machine.cs = cs;
+        let height = self.records().len();
+        self.calls_of(height) + self.native_calls()
+    }
+
+    /// How many records the thunk that runs has up to the place `cs`, with its own one. `None` if no thunk runs.
+    pub(crate) fn records_since_thunk(&mut self, cs: *mut Record) -> Option<usize> {
+        self.machine.cs = cs;
+        let height = self.records().len();
+        (1..=height).find(|&count| is_thunk(self.kind_at(height - count)))
+    }
+
+    /// The calls of so many records at the end.
+    pub(crate) fn calls_of_last(&mut self, count: usize) -> usize {
+        let height = self.records().len();
+        (height - count..height).map(|place| self.calls_at(place)).sum()
     }
 
     /// At least as many calls as are active now, for a helper that evaluates a part of them. With too many, it can only give up
@@ -180,8 +202,10 @@ impl Vm {
     /// The kind that a record had before its mark.
     pub(crate) fn kind_at(&mut self, place: usize) -> u32 {
         let kind = self.records()[place].kind;
-        let mark = self.depth.marks.iter().find(|mark| kind == record::MARK && mark.place == place);
-        mark.map_or(kind, |mark| mark.kind)
+        if kind != record::MARK {
+            return kind;
+        }
+        self.depth.marks.iter().find(|mark| mark.place == place).expect("a mark").kind
     }
 
     /// Whether a `tryEval` waits.
@@ -198,18 +222,20 @@ impl Vm {
 
     /// The calls that wait at an address: operators, and a builtin in front of it whose result is a thunk that runs.
     fn calls_waiting_at(&mut self, pc: u32, is_thunk: bool) -> usize {
-        if let Some(&known) = self.depth.waiting.get(&(pc, is_thunk)) {
-            return known;
+        let (asked, place) = (pc | is_thunk as u32, (pc / 2 + is_thunk as u32) as usize % KNOWN);
+        if let Some(&(_, calls)) = self.depth.waiting.get(place).filter(|known| known.0 == asked) {
+            return calls as usize;
         }
         let has_builtin =
             is_thunk && operation_before(&self.code, pc).is_some_and(|pc| self.code.word(pc) & 0xFF == op::CALL);
         let calls = self.operators_from(pc).len() + has_builtin as usize;
-        self.depth.waiting.insert((pc, is_thunk), calls);
+        self.depth.waiting.resize(KNOWN, (0, 0));
+        self.depth.waiting[place] = (asked, calls as u32);
         calls
     }
 
     fn calls_at(&mut self, place: usize) -> usize {
-        let record = self.records()[place];
+        let record = Record { kind: self.kind_at(place), ..self.records()[place] };
         let waiting = if is_thunk(record.kind) {
             self.calls_waiting_at(record.pc, true)
         } else if matches!(record.kind & 0xFF, record::RETURN | record::NATIVE | record::BUILTIN) {

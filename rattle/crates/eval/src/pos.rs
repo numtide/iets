@@ -55,10 +55,7 @@ pub fn line_col(text: &[u8], byte: u32) -> (u32, u32) {
 impl Vm {
     /// The positions of the body that has a code address, and the word offset of the address.
     fn source_at(&mut self, pc: u32) -> Option<(FileId, &BodySource, u32)> {
-        let body = {
-            let _lock = self.code.lock();
-            self.code.body_of(pc)?
-        };
+        let body = self.code.body_of(pc)?;
         let offset = (pc - self.code.body(body).pc) / 4;
         self.body_source(body).map(|(file, source)| (file, source, offset))
     }

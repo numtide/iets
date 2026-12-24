@@ -445,7 +445,7 @@ impl Vm {
 
     #[cold]
     pub(crate) fn trace_at(&mut self, msg: impl Into<Msg>, at: Place) {
-        if par::is_on() {
+        if par::has_helpers() {
             return;
         }
         self.error.add_trace(Trace { msg: msg.into(), at, always: false });

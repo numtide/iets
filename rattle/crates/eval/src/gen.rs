@@ -13,7 +13,7 @@ use crate::error::Msg;
 use crate::heap::{Heap, header};
 use crate::lex::{Lexer, class, is_class};
 use crate::origin::Origins;
-use crate::par::{self, Guard};
+use crate::par;
 use crate::parse::*;
 use crate::pos::{Lines, Pos};
 use crate::set::SMALL_LITERAL;
@@ -22,7 +22,8 @@ use crate::source::{
     DynamicName, SELECTING, Trail, UnitSource, WHOLE_SET, interpolation_of, position_of, selection_text, start_of,
 };
 use crate::sym::{self, Syms};
-use crate::table::{NumberMap, Spare, Table, pair};
+use crate::sys::NameTable;
+use crate::table::{NumberMap, Spare, pair};
 use crate::vm::Vm;
 use crate::word::*;
 
@@ -56,7 +57,7 @@ const MAX_STACK_FRAME: u32 = 0xFFFF;
 /// The fields of `Vm` for this module.
 pub struct GenState {
     /// By symbol.
-    names: Table<u64>,
+    names: NameTable,
     /// The index in `Code::consts` of a word.
     consts: NumberMap,
     words: Vec<u32>,
@@ -72,6 +73,10 @@ pub struct GenState {
     pairs: Spare<(Sym, u32)>,
     /// For `push_literal`.
     literal_names: Vec<Sym>,
+    /// The names of all files, with their entries.
+    globals: Vec<(Sym, u64)>,
+    /// See `Unit::calls_for_names`.
+    calls_for_names: bool,
     /// The ends of the tables before the last unit.
     pub(crate) first: Ends,
 }
@@ -91,10 +96,16 @@ impl Parser {
 }
 
 impl GenState {
-    pub fn new(code: &Code) -> GenState {
+    /// For the main thread.
+    pub fn new() -> std::io::Result<GenState> {
+        Ok(GenState::with(NameTable::of_thread(0)?, 1 << 14))
+    }
+
+    /// `consts` is the size of the table of constants.
+    fn with(names: NameTable, consts: usize) -> GenState {
         GenState {
-            names: Table::growing(1 << 14),
-            consts: NumberMap::new(1 << 14),
+            names,
+            consts: NumberMap::new(consts),
             words: Vec::new(),
             scope: 0,
             outer: Vec::new(),
@@ -103,30 +114,39 @@ impl GenState {
             descs: Spare::default(),
             pairs: Spare::default(),
             literal_names: Vec::new(),
-            first: code.ends(),
+            globals: Vec::new(),
+            calls_for_names: false,
+            first: Ends::default(),
         }
     }
 
+    /// For a helper thread.
+    pub fn again(&self, helper: u32) -> std::io::Result<GenState> {
+        let mut state = GenState::with(NameTable::of_thread(helper)?, 1 << 10);
+        state.globals.clone_from(&self.globals);
+        for &(name, entry) in &self.globals {
+            state.names[name] = entry;
+        }
+        Ok(state)
+    }
+
     pub fn bytes(&self) -> usize {
-        self.names.bytes() + self.consts.bytes()
+        self.consts.bytes()
     }
 
     /// Defines a name for all files.
     pub fn define(&mut self, name: Sym, value: Word) {
-        self.make_room(name as usize + 1);
-        self.names[name as usize] = entry::CONSTANT | entry::BUILTIN | value as u64;
+        let entry = entry::CONSTANT | entry::BUILTIN | value as u64;
+        self.names[name] = entry;
+        self.globals.retain(|global| global.0 != name);
+        self.globals.push((name, entry));
     }
 
     /// The names that `define` got, by symbol.
-    pub fn global_names(&self) -> impl Iterator<Item = Sym> + '_ {
-        let is_global = |entry: &u64| entry & entry::BUILTIN != 0 && entry & entry::CONSTANT != 0;
-        self.names.all().iter().enumerate().filter(move |(_, entry)| is_global(entry)).map(|(name, _)| name as Sym)
-    }
-
-    fn make_room(&mut self, symbols: usize) {
-        if (self.names.len() as usize) < symbols {
-            self.names.fill_up(symbols + 1024, entry::UNKNOWN);
-        }
+    pub fn global_names(&self) -> Vec<Sym> {
+        let mut names: Vec<Sym> = self.globals.iter().map(|global| global.0).collect();
+        names.sort_unstable();
+        names
     }
 }
 
@@ -203,48 +223,50 @@ impl Vm {
     pub fn compile_file(&mut self, f: FileId, extra: &[(Sym, Word)]) -> std::result::Result<BodyId, SyntaxError> {
         let leaves_out = self.options.late && !self.is_exact(f);
         let scope = self.scope_of_names(extra);
-        self.compile_unit(f, NONE, scope, leaves_out)
+        self.compile_unit(UnitText { file: f, late: NONE, scope, leaves_out })
     }
 
     /// Makes the code of a late value. The result is its address.
     #[inline(never)]
     pub fn compile_late(&mut self, late: u32) -> std::result::Result<u32, SyntaxError> {
         let Late { file, scope, .. } = self.code.lates.get(late);
-        self.compile_unit(file, late, scope, true)
+        self.compile_unit(UnitText { file, late, scope, leaves_out: true })
     }
 
     /// The result is the body of a file, or the address of the code of a late value.
-    fn compile_unit(
-        &mut self,
-        file: FileId,
-        late: u32,
-        scope: u32,
-        leaves_out: bool,
-    ) -> std::result::Result<u32, SyntaxError> {
-        let mut unit = Unit { pc: 0, body: 0, lit: 0, file, late, scope, leaves_out, calls_for_names: false };
+    fn compile_unit(&mut self, of: UnitText) -> std::result::Result<u32, SyntaxError> {
         let mut tree = self.parser.tree.take().expect("one compile at a time");
-        // The other threads do not wait for the parser.
-        let parsed = self.parse_unit(&unit, &mut tree);
-        let _lock = self.lock_compiler();
-        let has_room = self.has_room_for_unit();
-        let made = parsed.and(has_room).and_then(|()| match self.code_of_late(late) {
-            Some(pc) => Ok(pc),
-            None => {
-                let first = self.code.ends();
-                (unit.pc, unit.body, unit.lit) = (first.pc, first.body, first.lit);
-                self.code.units.push(unit);
-                self.generator.first = first;
-                self.with_gen(&tree, &unit, None, |r#gen| r#gen.unit(late)).map(|made| made.0)
-            }
+        let parsed = self.parse_unit(&of, &mut tree).and_then(|()| self.has_room_for_unit());
+        let made = parsed.and_then(|()| match self.code_of_late(of.late) {
+            Some(pc) => Ok((pc, None)),
+            None => self.add_unit(&tree, of).map(|(made, unit)| (made, Some(unit))),
         });
         self.parser.tree = Some(tree);
+        let (made, unit) = made?;
         if cfg!(debug_assertions)
-            && unit.pc != 0
-            && let Ok(made) = made
+            && let Some(unit) = unit
         {
-            self.check_unit(made);
+            self.check_unit(unit, made);
         }
-        made
+        Ok(if of.late == NONE { made } else { self.code.place_late(of.late, made) })
+    }
+
+    /// The second value is the number of the unit.
+    fn add_unit(&mut self, tree: &Tree, of: UnitText) -> std::result::Result<(u32, u32), SyntaxError> {
+        self.in_block(|vm, first| {
+            vm.generator.first = *first;
+            vm.generator.calls_for_names = false;
+            let made = vm.with_gen(tree, &of, None, |r#gen| r#gen.unit(of.late));
+            match made {
+                Ok((made, _)) => Ok((made, vm.code.end_unit(of, vm.generator.calls_for_names, first))),
+                Err(error) => {
+                    if !vm.code.is_over() {
+                        vm.code.drop_unit(first);
+                    }
+                    Err(error)
+                }
+            }
+        })
     }
 
     /// With several threads, the state of a busy thunk has no room for the numbers of very many bodies. Then the error says
@@ -258,7 +280,7 @@ impl Vm {
 
     /// The address of the code of a late value, if another thread has made it.
     fn code_of_late(&self, late: u32) -> Option<u32> {
-        if late == NONE || !par::is_on() {
+        if late == NONE || self.code.is_alone {
             return None;
         }
         let pc = self.code.body(self.code.lates.get(late).body).pc;
@@ -267,14 +289,18 @@ impl Vm {
 
     /// Compiles a unit again, calls `look` with the ends of the tables before the new code, then drops this code.
     pub(crate) fn compile_again(&mut self, number: u32, look: impl FnOnce(&mut Vm, &Ends)) -> UnitSource {
-        let _lock = self.lock_compiler();
-        let unit = self.code.units[number as usize];
-        let now = self.code.ends();
-        let trail = Some(Box::new(Trail::new(number, &unit, &now)));
-        let (_, trail) = self.generate(&unit, trail).unwrap_or_else(|error| panic!("the second compile: {error:?}"));
-        look(self, &now);
-        self.code.roll_back(&now);
-        trail.expect("a trail").end()
+        let unit = self.code.units.get(number);
+        let mut look = Some(look);
+        self.in_block(|vm, now| {
+            let made = vm.generate(&unit.of, Some(Box::new(Trail::new(number, &unit, now))));
+            if vm.code.is_over() {
+                return UnitSource::default();
+            }
+            let (_, trail) = made.unwrap_or_else(|error| panic!("the second compile: {error:?}"));
+            look.take().expect("one compile that fits")(vm, now);
+            vm.code.roll_back(now);
+            trail.expect("a trail").end()
+        })
     }
 
     /// The word offsets of the operations of a body, and their bytes in the text. `body_source` has more.
@@ -286,6 +312,9 @@ impl Vm {
 
     /// The value of a cell, if Nix has made it at this time. A late value such as a long string is not a thunk for Nix.
     pub(crate) fn known_value(&mut self, cell: Word) -> Option<Word> {
+        if self.is_early(cell) {
+            self.note_order();
+        }
         if let Some(value) = self.heap.done(cell) {
             return Some(value);
         }
@@ -294,10 +323,7 @@ impl Vm {
             return Some(value);
         }
         let body = self.heap.waiting_body(cell)?;
-        let late = {
-            let _lock = self.code.lock();
-            self.code.late_of(body)?
-        };
+        let late = self.code.late_of(body)?;
         if self.code.word(self.code.body(body).pc) & 0xFF == op::LATE {
             self.compile_late(late).ok()?;
         }
@@ -310,30 +336,25 @@ impl Vm {
         }
     }
 
-    /// For the tables of the code and for the state of the generator, which all threads share.
-    fn lock_compiler(&self) -> (Guard, Guard) {
-        (self.code.lock(), self.generator.lock())
-    }
-
     fn generate(
         &mut self,
-        unit: &Unit,
+        of: &UnitText,
         trail: Option<Box<Trail>>,
     ) -> std::result::Result<(u32, Option<Box<Trail>>), SyntaxError> {
         let mut tree = self.parser.tree.take().expect("one compile at a time");
-        let parsed = self.parse_unit(unit, &mut tree);
-        let made = parsed.and_then(|()| self.with_gen(&tree, unit, trail, |r#gen| r#gen.unit(unit.late)));
+        let parsed = self.parse_unit(of, &mut tree);
+        let made = parsed.and_then(|()| self.with_gen(&tree, of, trail, |r#gen| r#gen.unit(of.late)));
         self.parser.tree = Some(tree);
         made
     }
 
-    fn parse_unit(&mut self, unit: &Unit, tree: &mut Tree) -> std::result::Result<(), SyntaxError> {
-        let file = self.files.file(unit.file);
-        if unit.late != NONE {
-            let Late { start, end, .. } = self.code.lates.get(unit.late);
+    fn parse_unit(&mut self, of: &UnitText, tree: &mut Tree) -> std::result::Result<(), SyntaxError> {
+        let file = self.files.file(of.file);
+        if of.late != NONE {
+            let Late { start, end, .. } = self.code.lates.get(of.late);
             return parse_at(file.text, start, end, &mut self.syms, file.dir, tree);
         }
-        let parsed = parse(file.text, &mut self.syms, file.dir, unit.leaves_out, tree);
+        let parsed = parse(file.text, &mut self.syms, file.dir, of.leaves_out, tree);
         if let Some(map) = file.map {
             map.let_go();
         }
@@ -346,41 +367,42 @@ impl Vm {
         }
         let entries: Vec<(Sym, u64)> =
             names.iter().map(|&(name, word)| (name, entry::CONSTANT | word as u64)).collect();
-        let _lock = self.code.lock();
-        let first = self.code.scope_names.extend(&entries);
-        let end = self.code.scope_names.len();
-        self.code.scopes.push(Scope { parent: 0, level: 0, first, end, at: 0 })
+        self.in_block(|vm, _| {
+            let first = vm.code.scope_names.extend(&entries);
+            let end = vm.code.scope_names.len();
+            vm.code.scopes.push(Scope { parent: 0, level: 0, first, end, at: 0 })
+        })
     }
 
     fn with_gen<T>(
         &mut self,
         tree: &Tree,
-        unit: &Unit,
+        of: &UnitText,
         trail: Option<Box<Trail>>,
         make: impl FnOnce(&mut Gen) -> Result<T>,
     ) -> std::result::Result<(T, Option<Box<Trail>>), SyntaxError> {
-        self.generator.make_room(self.syms.len());
-        self.generator.enter_scope(unit.scope, &self.code);
+        self.generator.names.check_room(self.syms.len());
+        self.generator.enter_scope(of.scope, &self.code);
         self.generator.sources.clear();
         self.generator.sources.resize(tree.sources.len(), SourceAt::Constant(NULL));
         let mut words = std::mem::take(&mut self.generator.words);
         words.clear();
-        let file = self.files.file(unit.file);
+        let file = self.files.file(of.file);
         let mut r#gen = Gen {
             syms: &self.syms,
             heap: &mut self.heap,
             shapes: &mut self.shapes,
             origins: &mut self.origins,
-            level: if unit.late == NONE { 0 } else { self.code.lates.get(unit.late).level },
+            level: if of.late == NONE { 0 } else { self.code.lates.get(of.late).level },
             code: &mut self.code,
             state: &mut self.generator,
             tree,
-            file: unit.file,
+            file: of.file,
             text: file.text,
             path: file.path,
             is_in_file: file.path.starts_with(b"/"),
             words,
-            scope: unit.scope,
+            scope: of.scope,
             frames: Vec::new(),
             has_frame: false,
             at: NONE,
@@ -402,22 +424,19 @@ impl Vm {
         }
     }
 
-    /// `made` is the result of `compile_unit`.
-    fn check_unit(&mut self, made: u32) {
-        let number = self.code.units.len() - 1;
-        let late = self.code.units[number as usize].late;
-        let root = if late == NONE { made } else { self.code.lates.get(late).body };
-        if let Err((body, error)) = self.code.verify_unit(number, root, &self.shapes) {
+    /// Nobody uses the unit now, so no other thread gives code to its late values. `made` is as for `verify_unit`.
+    fn check_unit(&mut self, number: u32, made: u32) {
+        if let Err((body, error)) = self.code.verify_unit(number, made, &self.shapes) {
             panic!("{error}\n{}", self.show_body(body));
         }
-        self.check_second_compile();
+        self.check_second_compile(number);
     }
 }
 
 impl GenState {
     fn leave_scope(&mut self) {
         while let Some((name, old)) = self.outer.pop() {
-            self.names[name as usize] = old;
+            self.names[name] = old;
         }
         self.withs.clear();
         self.scope = 0;
@@ -449,14 +468,14 @@ impl GenState {
     }
 
     fn bind(&mut self, name: Sym, new: u64) {
-        let old = std::mem::replace(&mut self.names[name as usize], new);
+        let old = std::mem::replace(&mut self.names[name], new);
         self.outer.push((name, old));
     }
 
     fn unbind(&mut self, mark: usize) {
         while self.outer.len() > mark {
             let (name, old) = self.outer.pop().expect("a name");
-            self.names[name as usize] = old;
+            self.names[name] = old;
         }
     }
 }
@@ -578,9 +597,8 @@ impl Gen<'_> {
         self.named_expr(self.tree.root, name, true)?;
         if let Some(trail) = &mut self.trail {
             trail.end_known(0, body, Vec::new(), Vec::new());
-            return Ok(self.code.push_words(&self.words));
         }
-        Ok(self.code.place_late(late, &self.words))
+        Ok(self.code.push_words(&self.words))
     }
 
     /// `name` is the name of a function, if the value is one.
@@ -612,7 +630,7 @@ impl Gen<'_> {
     }
 
     fn set_ready(&mut self, name: Sym) {
-        self.state.names[name as usize] |= 1;
+        self.state.names[name] |= 1;
     }
 
     fn open_mark(&self) -> Mark {
@@ -625,7 +643,7 @@ impl Gen<'_> {
         for i in mark.names..self.state.outer.len() {
             let name = self.state.outer[i].0;
             // A late value runs after all slots are filled.
-            let entry = self.state.names[name as usize] | 1;
+            let entry = self.state.names[name] | 1;
             self.code.scope_names.push((name, entry));
         }
         let end = self.code.scope_names.len();
@@ -639,7 +657,7 @@ impl Gen<'_> {
 
     #[inline(always)]
     fn meaning(&self, name: Sym) -> Meaning {
-        let found = self.state.names[name as usize];
+        let found = self.state.names[name];
         if found & entry::CONSTANT != 0 {
             return Meaning::Constant(found as u32);
         }
@@ -654,7 +672,7 @@ impl Gen<'_> {
 
     /// Nix looks up the function of an operator by name, and only a `let` or the like can change it, not a `with`.
     fn is_changed(&self, operator: Sym) -> bool {
-        self.state.names[operator as usize] & entry::BUILTIN == 0
+        self.state.names[operator] & entry::BUILTIN == 0
     }
 
     // Constants and descriptors.
@@ -681,8 +699,8 @@ impl Gen<'_> {
         let known = self.state.consts.get(word as u64);
         let index = known.unwrap_or_else(|| {
             let index = self.code.consts.push(word);
-            // The table loses this entry when a second compile ends.
-            if self.trail.is_none() {
+            // The table loses this entry when a second compile ends, and it has none if it is full.
+            if self.trail.is_none() && !self.code.consts.cursor.is_over {
                 self.state.consts.insert(word as u64, index);
             }
             index
@@ -870,8 +888,8 @@ impl Gen<'_> {
         for formal in formals {
             self.set_ready(formal.name);
         }
-        let names = formals.iter().map(|formal| formal.name).collect();
-        let form = self.code.forms.push(Form { names, defaults, ellipsis: lambda.ellipsis });
+        let names: Vec<Sym> = formals.iter().map(|formal| formal.name).collect();
+        let form = self.code.push_form(&names, &defaults, lambda.ellipsis);
         Ok((Body { arity: 1, form, ..Body::THUNK }, lambda.body))
     }
 
@@ -889,7 +907,7 @@ impl Gen<'_> {
                 op::MK | op::ADYN => keeps(&self.words[at + 1]),
                 op::SET | op::UPDL | op::LUPD => {
                     let lit = self.code.lits.get(a as u32);
-                    self.code.descs.all()[lit.desc as usize..][..lit.n as usize].iter().any(keeps)
+                    self.code.descs.part(lit.desc, lit.n).iter().any(keeps)
                 }
                 // The last argument can run at once, without a thunk.
                 op::CALL => self.words[list..next - 1].iter().any(keeps),
@@ -1349,8 +1367,8 @@ impl Gen<'_> {
                 self.jump(node.a, true, &mut passed, "in the condition of the assert statement")?;
                 self.at = node.at;
                 let assert = Assert { file: self.file, at: node.at, scope: self.scope, level: self.level };
-                self.code.asserts.push(assert);
-                self.emit(op::FAIL, self.code.asserts.len() - 1);
+                let number = self.code.asserts.push(assert);
+                self.emit(op::FAIL, number);
                 self.land(passed);
                 return self.expr(node.b, tail);
             }
@@ -1612,6 +1630,7 @@ impl Gen<'_> {
     fn operands(&mut self, make: impl FnOnce(&mut Self) -> Result<()>) -> Result<u32> {
         let first = self.words.len();
         self.operators += 1;
+        self.code.note_operators(self.operators);
         make(self)?;
         self.operators -= 1;
         Ok((self.words.len() - first) as u32)
@@ -1792,7 +1811,7 @@ impl Gen<'_> {
         if let Some(trail) = &mut self.trail {
             trail.used(self.words.len(), at);
         } else if self.has_call(first) {
-            self.code.units.all_mut().last_mut().expect("this unit").calls_for_names = true;
+            self.state.calls_for_names = true;
         }
         Ok(())
     }

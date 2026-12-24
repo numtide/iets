@@ -2,6 +2,8 @@
 
 use std::thread::Builder;
 
+use native::near::Processors;
+
 use crate::error::Failed;
 use crate::heap::{at, read_shared, state};
 use crate::par::{self, How, Task, Work};
@@ -77,7 +79,7 @@ impl Vm {
                 end = i + 1;
             }
         }
-        (found > 1).then_some(Task { how, source, next, end, calls: 0 })
+        (found > 1).then_some(Task::new(how, source, next..end))
     }
 
     /// Whether a cell has work that nobody does yet. Most cells of a derivation have none.
@@ -134,7 +136,7 @@ impl Vm {
             return None;
         }
         let made = self.heap.list_of(count, |heap, i| heap.app(function, &[heap.item(list, i)]));
-        self.offer(Task { how: How::Value, source: made, next: 1, end: count as u32, calls: 0 });
+        self.offer(Task::new(How::Value, made, 1..count as u32));
         Some(made)
     }
 
@@ -149,31 +151,43 @@ impl Vm {
         }
         let calls = self.active_calls();
         self.par.team.push(Task { calls, ..task });
-        if !self.is_helper() {
-            self.start_helpers();
-        }
+        self.start_for_task();
     }
 
     /// Lets another thread do something that needs no `Vm`. Perhaps nobody does it.
     pub(crate) fn offer_work(&mut self, work: Work) {
         self.par.team.push_work(work);
-        if !self.is_helper() {
+        self.start_for_task();
+    }
+
+    fn start_for_task(&mut self) {
+        if !self.is_helper() || self.par.team.has_open_turn() {
             self.start_helpers();
         }
     }
 
     /// Without a new thread, the others do the work.
-    fn start_helpers(&mut self) {
+    #[cold]
+    pub(crate) fn start_helpers(&mut self) {
         while let Some(number) = self.par.team.needs_helper() {
+            if number == 1 {
+                let most = self.par.team.settings.most as usize;
+                self.par.near = Processors::near().filter(|near| near.count >= most);
+            }
+            let near = self.par.near;
+            self.code.share();
             let Ok(vm) = self.for_helper(number) else { return };
             let vm = Moved(Box::new(vm));
             let body = move || {
                 let Moved(vm) = { vm };
                 native::fault::use_signal_stack();
+                if let Some(near) = near {
+                    near.stay();
+                }
                 vm.help();
             };
             let Ok(thread) = Builder::new().stack_size(NATIVE_STACK).spawn(body) else { return };
-            self.par.team.add_helper(thread);
+            self.par.team.add_helper(number, thread);
         }
     }
 
@@ -183,6 +197,9 @@ impl Vm {
         while let Some(area) = turn {
             self.set_area(area);
             while let Some(task) = self.next_task() {
+                if self.par.team.has_open_turn() {
+                    self.start_helpers();
+                }
                 self.do_task(task);
                 if !self.par.team.has_ready() {
                     continue;
@@ -198,12 +215,45 @@ impl Vm {
 
     fn next_task(&mut self) -> Option<Task> {
         for _ in 0..LOOKS {
-            if let Some(task) = self.par.team.take() {
-                return Some(task);
+            match self.par.team.take() {
+                Some(task) => {
+                    if let Some(part) = self.part_of(task) {
+                        return Some(part);
+                    }
+                }
+                None => std::hint::spin_loop(),
             }
-            std::hint::spin_loop();
         }
         None
+    }
+
+    /// The cells of a task for this thread. The rest goes back to the queue, without the cells at both ends that need nobody.
+    /// Most cells of a task are done when a helper comes to them, and this look at them needs no lock.
+    fn part_of(&mut self, mut task: Task) -> Option<Task> {
+        if task.how == How::Work {
+            return Some(task);
+        }
+        task.next = (task.next..task.end).find(|&i| self.needs_help(&task, i))?;
+        while task.end > task.next + 1 && !self.needs_help(&task, task.end - 1) {
+            task.end -= 1;
+        }
+        let end = task.end.min(task.next + self.par.team.settings.batch);
+        if end < task.end {
+            self.par.team.give_back(Task { next: end, ..task });
+        }
+        Some(Task { end, ..task })
+    }
+
+    fn needs_help(&mut self, task: &Task, i: u32) -> bool {
+        let cell = self.cell_of(task, i);
+        self.has_work(cell, task.how, 0)
+    }
+
+    fn cell_of(&mut self, task: &Task, i: u32) -> Word {
+        match self.is_set(task.source) {
+            true => self.slot(task.source, i),
+            false => self.heap.item(task.source, i as usize),
+        }
     }
 
     fn do_task(&mut self, task: Task) {
@@ -211,18 +261,21 @@ impl Vm {
             return self.par.team.do_work();
         }
         self.set_calls_before(task.calls);
+        self.heap.start_task();
+        let given = self.par.team.given();
         for i in task.next..task.end {
             if self.par.team.must_stop() {
-                return;
+                break;
             }
             self.par.start_task();
-            let cell = match self.is_set(task.source) {
-                true => self.slot(task.source, i),
-                false => self.heap.item(task.source, i as usize),
-            };
+            let cell = self.cell_of(&task, i);
             if !self.is_running(cell) {
                 let _ = self.help_with(cell, task.how, 0);
             }
+        }
+        if self.par.team.must_stop() {
+            self.heap.give_up_task();
+            self.par.team.drop_tasks(given);
         }
     }
 

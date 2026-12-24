@@ -70,7 +70,7 @@ pub fn eval_and_count(options: Options, expression: &str, strict: bool) -> (Stri
     let (_lock, mut vm) = vm_with(options);
     let value = vm.eval_text(expression.as_bytes(), b"/");
     let mut text = printed(&mut vm, value, strict);
-    if text.is_err() && value != ERR && par::is_on() && vm.go_alone() {
+    if text.is_err() && value != ERR && par::has_helpers() && vm.go_alone() {
         text = printed(&mut vm, value, strict);
     }
     par::wait_idle(&mut vm);
@@ -87,6 +87,8 @@ fn printed(vm: &mut Vm, cell: Word, strict: bool) -> Result<Vec<u8>, Failed> {
     let value = vm.forced(cell)?;
     if strict {
         vm.deep(value)?;
+    } else {
+        vm.prepare_to_show();
     }
     vm.print(value, &mut out)?;
     Ok(out)

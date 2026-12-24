@@ -134,9 +134,13 @@ void native_catch_for_host(void (*handler)(const char *text, size_t size)) {
   for (size_t i = 0; i < sizeof faults / sizeof *faults; i++) catch_with(faults[i], i < 2 ? on_fault : on_trap);
 }
 
-/* Gives the signals back to the host. */
+/* Gives the signals back to the host, but not those for which it has another handler now. */
 void native_uncatch(void) {
-  for (size_t i = 0; i < sizeof faults / sizeof *faults; i++) sigaction(faults[i], &before[faults[i]], NULL);
+  for (size_t i = 0; i < sizeof faults / sizeof *faults; i++) {
+    struct sigaction now;
+    sigaction(faults[i], NULL, &now);
+    if (now.sa_sigaction == on_fault || now.sa_sigaction == on_trap) sigaction(faults[i], &before[faults[i]], NULL);
+  }
   on_end = NULL;
   atomic_store(&stack_count, 0);
 }

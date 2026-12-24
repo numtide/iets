@@ -14,7 +14,7 @@ use crate::sym;
 use crate::word::*;
 
 /// The order of the names decides which error Nix shows first. Nobody reads the order of a larger set.
-const MOST_IN_ORDER: u32 = 100;
+const MOST_IN_ORDER: u32 = 2000;
 
 /// What the last answer points to.
 #[derive(Default)]

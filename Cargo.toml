@@ -65,6 +65,7 @@ ring = "0.17"
 sha2 = "0.11"
 iets-core = { path = "crates/core", features = ["testkit"] }
 iets-e2e = { path = "crates/e2e" }
+buffa = { version = "0.10", default-features = false, features = ["std", "fast-utf8"] }
 rstest = { version = "0.28.0", default-features = false }
 
 # hegeltest's engine does not build for WASI

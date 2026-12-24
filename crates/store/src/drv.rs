@@ -101,6 +101,14 @@ pub struct Derivation {
     pub structured_attrs: Option<String>,
 }
 
+/// Scheduling subset of Nix's `DerivationOptions`, extracted in one pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SchedulingOptions {
+    pub required_system_features: BTreeSet<String>,
+    pub allow_substitutes: bool,
+    pub prefer_local_build: bool,
+}
+
 /// Mirrors derivations.hh:DrvHash.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DrvHash {
@@ -719,6 +727,57 @@ impl Derivation {
     /// `env_get` of a value that is UTF-8; `None` for one that is not.
     pub fn env_str(&self, key: &str) -> Option<&str> {
         self.env_get(key).and_then(|v| str::from_utf8(v).ok())
+    }
+
+    /// Extracts `requiredSystemFeatures` (including inferred `ca-derivations`),
+    /// `allowSubstitutes`, and `preferLocalBuild` in one pass over `__json`.
+    pub fn scheduling_options(&self) -> SchedulingOptions {
+        let mut allow_substitutes = true;
+        let mut prefer_local_build = false;
+        let mut required_system_features = BTreeSet::new();
+        if let Some(json) = &self.structured_attrs {
+            for (key, value) in members(json.as_bytes(), |k| match k {
+                "allowSubstitutes" => Some("allowSubstitutes"),
+                "preferLocalBuild" => Some("preferLocalBuild"),
+                "requiredSystemFeatures" => Some("requiredSystemFeatures"),
+                _ => None,
+            }) {
+                match key {
+                    "allowSubstitutes" => allow_substitutes = value == "true",
+                    "preferLocalBuild" => prefer_local_build = value == "true",
+                    "requiredSystemFeatures" => {
+                        if let Ok(serde_json::Value::Array(items)) =
+                            serde_json::from_str::<serde_json::Value>(&value)
+                        {
+                            required_system_features.extend(items.into_iter().filter_map(
+                                |v| match v {
+                                    serde_json::Value::String(s) => Some(s),
+                                    _ => None,
+                                },
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            allow_substitutes = self.env_get("allowSubstitutes").is_none_or(|v| v == b"1");
+            prefer_local_build = self.env_get("preferLocalBuild").is_some_and(|v| v == b"1");
+            required_system_features = self
+                .env_str("requiredSystemFeatures")
+                .unwrap_or_default()
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect();
+        }
+        if !self.has_known_output_paths() {
+            required_system_features.insert("ca-derivations".into());
+        }
+        SchedulingOptions {
+            required_system_features,
+            allow_substitutes,
+            prefer_local_build,
+        }
     }
 
     pub fn allow_substitutes(&self) -> bool {

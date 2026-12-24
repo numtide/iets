@@ -186,6 +186,7 @@ Walk a jobset and print one JSON line per derivation, like nix-eval-jobs
   --provenance          add each derivation's source position as pos
   --no-instantiate      do not write the .drv files
   --dump-drvs DIR       write each derivation's ATerm to DIR
+  --format proto        write the derivations as Protobuf, without a daemon
   --eval-store URL      the daemon that gets the .drv files (default daemon)
   --gc-roots-dir DIR    add a GC root for each job in DIR
   --reference-lock-file PATH  read PATH instead of the flake's flake.lock

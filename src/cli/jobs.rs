@@ -12,6 +12,7 @@ use crate::jobs::cache::Resolver;
 use crate::jobs::collector::{MSG_NIX_CONFIG, Out, Sink, run_collector, run_worker, write_out};
 use crate::jobs::emit::Emitter;
 use crate::jobs::instantiate::{self, Instantiator, Store};
+use crate::jobs::proto::ProtoStream;
 use crate::jobs::trace_handoff::{self, CachedJobs, Handoff, KeyFields, SharedTables, capture};
 use crate::jobs::{self, Line, Opts};
 use crate::remote::worker::{self, Connection, Transport};
@@ -55,6 +56,9 @@ struct JobsArgs {
     /// The run keeps the drv, source and fetched tables, to upload with or
     /// for `--dump-drvs`; set once that flag is known.
     tables: bool,
+    /// `--format proto`. Runs in one process, because the node handles have to
+    /// be unique across the stream.
+    proto: bool,
     flake: bool,
     /// `--max-jobs`: caps the builds of imports.
     max_jobs: Option<String>,
@@ -133,16 +137,18 @@ fn parse_jobs_args(argv: &[String]) -> (JobsArgs, EvalArgs) {
         eval_store: "daemon".into(),
         apply: None,
         select: None,
-        max_memory: DEFAULT_MAX_MEMORY_MB,
+        max_memory: 0,
         sources: BTreeMap::new(),
         worker: false,
         trace_dir: None,
         tables: false,
+        proto: false,
         flake: false,
         max_jobs: None,
         impure: false,
         quiet: false,
     };
+    let mut max_memory = None;
     let unsupported = |flag: &str, why: &str| -> ! {
         exit(
             CrateError::Unsupported(format!(
@@ -151,7 +157,7 @@ fn parse_jobs_args(argv: &[String]) -> (JobsArgs, EvalArgs) {
             .report(),
         )
     };
-    let (mut a, overrides) = cli::parse_eval_args_with(argv, |flag, s, next, f| {
+    let (a, overrides) = cli::parse_eval_args_with(argv, |flag, s, next, f| {
         let num = |v: String| {
             v.parse::<u64>()
                 .unwrap_or_else(|_| arg_error(format!("{s} wants a number, got '{v}'")))
@@ -167,7 +173,14 @@ fn parse_jobs_args(argv: &[String]) -> (JobsArgs, EvalArgs) {
             "--chunks" => j.opts.chunks = (num(next()) as u32).max(1),
             "--chunk" => j.opts.chunk = num(next()) as u32,
             "--chunk-depth" => j.opts.chunk_depth = num(next()) as u32,
-            "--max-memory-size" => j.max_memory = num(next()),
+            "--max-memory-size" => max_memory = Some(num(next())),
+            "--format" => {
+                j.proto = match next().as_str() {
+                    "json" => false,
+                    "proto" => true,
+                    v => arg_error(format!("--format wants json or proto, got '{v}'")),
+                }
+            }
             "--apply" => j.apply = Some(next()),
             "--select" => j.select = Some(next()),
             "--gc-roots-dir" => j.gc_roots_dir = Some(abs_pathbuf(&next(), &cwd())),
@@ -212,10 +225,24 @@ fn parse_jobs_args(argv: &[String]) -> (JobsArgs, EvalArgs) {
     if j.worker {
         ignored::hush();
     }
+    if j.proto {
+        j.opts.no_instantiate = true;
+        if max_memory.is_some_and(|mb| mb > 0) {
+            arg_error("--format proto runs in one process, so it takes no --max-memory-size");
+        }
+        if j.apply.is_some() {
+            arg_error("--format proto has no place for the result of --apply");
+        }
+    }
+    j.max_memory = max_memory.unwrap_or(if j.proto { 0 } else { DEFAULT_MAX_MEMORY_MB });
     Config::load_native(&overrides).unwrap_or_else(|e| exit(e.report()));
-    // Read before the cache lookup, as the key holds the bytes, and in the order
-    // Nix visits the bindings. A file that cannot be read fails the run only
-    // when evaluation reaches its binding, as in Nix.
+    (j, a)
+}
+
+/// Reads the file and stdin bindings: before the cache lookup, as the key holds
+/// the bytes, and in the order Nix visits the bindings. A file that cannot be
+/// read fails the run only when evaluation reaches its binding, as in Nix.
+fn read_sources(j: &mut JobsArgs, a: &mut EvalArgs) {
     let collector = j.collector();
     for i in job_arg_order(&a.args) {
         let Some(b) = j.sources.get_mut(&i) else {
@@ -232,7 +259,11 @@ fn parse_jobs_args(argv: &[String]) -> (JobsArgs, EvalArgs) {
         };
         b.read = Some(read);
     }
-    (j, a)
+    // the key would hold no bytes for a binding that could not be read, and
+    // the run fails on it
+    if j.sources.values().any(|b| matches!(b.read, Some(Err(_)))) {
+        a.no_tracing_cache = true;
+    }
 }
 
 /// A worker's arguments, and the directory they name, which must outlive every
@@ -301,7 +332,12 @@ fn check_jobs_args(j: &JobsArgs) -> error::Result<Transport> {
         }
         if !bad.is_empty() {
             return Err(CrateError::Usage(format!(
-                "--no-instantiate is incompatible with: {}. These features require instantiated derivations.",
+                "{} is incompatible with: {}. These features require instantiated derivations.",
+                if j.proto {
+                    "--format proto"
+                } else {
+                    "--no-instantiate"
+                },
                 bad.join(", ")
             )));
         }
@@ -320,11 +356,6 @@ fn check_jobs_args(j: &JobsArgs) -> error::Result<Transport> {
 /// See docs/reference/commands.md.
 pub fn cmd_eval_jobs(argv: &[String]) -> i32 {
     let (mut j, mut a) = parse_jobs_args(argv);
-    // the key would hold no bytes for a binding that could not be read, and
-    // the run fails on it
-    if j.sources.values().any(|b| matches!(b.read, Some(Err(_)))) {
-        a.no_tracing_cache = true;
-    }
     a.flake_whole = true;
     // nix-eval-jobs takes the argument as a file unless --flake says otherwise.
     a.input = match a.input.take() {
@@ -354,6 +385,8 @@ pub fn cmd_eval_jobs(argv: &[String]) -> i32 {
         Ok(t) => t,
         Err(e) => return e.report(),
     };
+    // after the checks, as stdin can block
+    read_sources(&mut j, &mut a);
     let t0 = Instant::now();
     // WASI cannot start a worker, so it is always one process.
     let has_worker_stats = j.max_memory > 0 && !cfg!(target_os = "wasi");
@@ -401,6 +434,11 @@ pub fn cmd_eval_jobs(argv: &[String]) -> i32 {
         return cli::run_parallel(run, move |ev, cache| {
             jobs_worker(ev, a, &j, &transport, cache.map(|c| c.key))
         });
+    }
+    if j.proto {
+        // not cached: an entry holds the JSON lines, and its key names no format
+        run.cfg = run.cfg.keep_aterm(true);
+        return cli::run_parallel(run, move |ev, _| jobs_proto(ev, a, &j, t0));
     }
     let mut run = run.cached_with(&a, "eval-jobs", key);
     run.cfg = run.cfg.keep_aterm(keep_aterm(run.cache.is_some()));
@@ -741,6 +779,47 @@ fn jobs_single(
     (finished, out)
 }
 
+/// Evaluates the jobs for `--format proto`.
+fn jobs_proto(ev: &mut Evaluator, a: EvalArgs, j: &JobsArgs, t0: Instant) -> i32 {
+    let mut stats = jobs::Stats::default();
+    let mut code = 0;
+    let streamed = ProtoStream::new(ev, BufWriter::new(io::stdout())).and_then(|mut out| {
+        // The walk goes on after a failed write, to still report its errors.
+        let mut sent = Ok(());
+        let walked = jobs_root(ev, a, j).and_then(|root| {
+            jobs::run(ev, root, &mut |line| {
+                if matches!(&line, Line::Error(e) if e.fatal) {
+                    code = 1;
+                }
+                if sent.is_ok() {
+                    sent = out.line(line);
+                }
+            })
+        });
+        if let Err(e) = walked {
+            code = report(ev, &e);
+            if sent.is_ok() {
+                sent = out.error(Vec::new(), e.msg.to_string(), true);
+            }
+        }
+        stats.jobs = out.targets();
+        stats.errors = out.errors();
+        sent?;
+        out.finish()
+    });
+    // BrokenPipe only reaches here on Windows; elsewhere SIGPIPE ends the process.
+    if let Err(e) = streamed
+        && e.kind() != io::ErrorKind::BrokenPipe
+    {
+        return CrateError::io("cannot write to stdout", e).report();
+    }
+    if ev.session().settings().stats >= 1 {
+        ev.print_stats();
+    }
+    jobs_summary(j, stats, None, t0);
+    code
+}
+
 fn worker_error(out: &Out, r: log::Report) -> i32 {
     let (msg, code) = (r.text(), r.emit());
     write_out(
@@ -943,7 +1022,8 @@ mod tests {
         ]
         .map(String::from)
         .to_vec();
-        let (j, _) = parse_jobs_args(&argv);
+        let (mut j, mut a) = parse_jobs_args(&argv);
+        read_sources(&mut j, &mut a);
         fs::write(&system, "x86_64-linux").unwrap();
         let (out, snapshots) = worker_argv(&argv, &j, true).unwrap();
         let snapshots = snapshots.expect("a snapshot directory");

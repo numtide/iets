@@ -690,6 +690,7 @@ lines have no `stats`.
 | instantiation (the default) | identical result | Every job's `.drv` is in the store before its line is printed. See **Instantiation** below. |
 | `--no-instantiate` | identical | `system` from the `system` attribute (`unknown` without one), no `requiredSystemFeatures`, no `inputDrvs`, no roots. Refused with `--show-input-drvs`, `--check-cache-status` or `--constituents`, with the same message. |
 | `--dump-drvs DIR` | iets only | Writes each derivation the evaluation creates to `DIR/<drv basename>`, but not the aggregates that `--constituents` rewrites afterwards. Needs no daemon with `--no-instantiate`. Also served from the tracing cache. |
+| `--format proto` | iets only | Writes the jobs with their full derivations as Protobuf instead of JSON lines. See **Protobuf output** below. |
 | `--eval-store URL` | supported | `daemon`, `unix:///path`, `ssh-ng://host`. Cache status and constituents read the `.drv`s back from `/nix/store`, so they need the local daemon, as nix-eval-jobs needs a local store. |
 | `--gc-roots-dir DIR` | identical | A `DIR/<drv basename>` link, registered as a GC root, for every job and every rewritten aggregate. Skipped when the link exists. Nothing with `--no-instantiate`. iets creates `DIR`; nix-eval-jobs gives an error per job when it is missing. |
 | `--check-cache-status` | identical | `isCached`, `cacheStatus`, `neededBuilds`, `neededSubstitutes`. See **Cache status** below. |
@@ -699,7 +700,7 @@ lines have no `stats`.
 | `--workers N` | different meaning | Worker processes (default: the cores, at most 4; nix-eval-jobs: 1), or fibers of one process with `--max-memory-size 0`. |
 | `--max-memory-size MB` | identical default | Worker processes restart above `MB`, 4096 like nix-eval-jobs. `0` is iets's own: one process with no limit. |
 | `--chunks M --chunk N`, `--chunk-depth D` | iets only | Evaluate part `N` (0 to M-1) of `M` parts of the tree, split at depth `D` (default 2). Each chunk caches independently in the tracing cache. |
-| `--no-tracing-cache`, `--no-ir-cache`, `--no-cache`, `--cache-dir DIR` | as for `eval` | See `docs/explanation/caching.md`. |
+| `--no-tracing-cache`, `--no-ir-cache`, `--no-cache`, `--cache-dir DIR` | as for `eval` | See `docs/explanation/caching.md`. `--format proto` never uses the tracing cache. |
 | `--impure` | identical | Turns off the pure evaluation that `--flake` implies. |
 | `--show-trace` | accepted | The trace is always in the error text. With `--log-format internal-json` it also goes into the error records, as in Nix. |
 | `--option k v` | as for `eval` | `allow-import-from-derivation`, `restrict-eval`, and `allowed-uris` are applied. `eval-cache` holds on its own: iets has no Nix evaluation cache. Unimplemented client settings and every store setting (substituters) give one `ignored-setting` warning. |
@@ -711,7 +712,7 @@ lines have no `stats`.
 | `--override-input`, `--override-flake` | error | iets evaluates a flake from a complete lock file only. |
 | `--repair` | error | iets never repairs store paths. |
 
-- stdout: one JSON line per job or error.
+- stdout: one JSON line per job or error, or the `--format proto` stream.
 - stderr: the summary line, unless `--quiet`.
 - Exit: 0 when only jobs fail (their errors are in the job lines); 1 on a
   fatal error, such as a stack overflow.
@@ -756,6 +757,34 @@ An error line:
 
 The error text has no color codes. It is also printed on stderr. An error
 line from a worker process has `stats` too.
+
+### Protobuf output
+
+`--format proto` writes a self-contained stream of the job set. It contains the
+jobs, their complete store derivation graph, and where to read each source. The
+stream holds `iets.eval.v1.EvalEvent` messages, defined in
+[`eval.proto`](../../crates/core/proto/iets/eval/v1/eval.proto). Each message
+is prefixed by its byte length as an unsigned varint.
+
+Each derivation and source appears once, after every node it references. The
+stream is byte-identical across runs on the same inputs, with one exception. If
+several paths give the same store object, its source names any one of them.
+`--workers 1` makes that choice stable too.
+
+Fetched inputs name entries in iets's packed input store at
+`StreamHeader.input_store_dir`, not unpacked directories. The stream does not
+keep them alive: iets removes an entry that it has not read for 30 days, and
+`iets cache gc` can remove it earlier. Read the sources soon, or evaluate again
+if an entry is gone. An existing store object, such as `builtins.storePath`,
+uses `existing` with no content. Its bytes live only in the originating store.
+
+Like `--no-instantiate`, this mode needs no daemon, writes nothing to the
+store, and does not build derivations for Import From Derivation. It refuses
+the same options as `--no-instantiate`, plus `--apply`. Evaluation runs in one
+process, so `--max-memory-size` accepts only 0.
+
+If the evaluation as a whole fails, the stream still ends with a fatal `error`
+and a `summary` whose `tree_complete` is false.
 
 ### Instantiation
 

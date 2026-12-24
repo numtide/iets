@@ -43,6 +43,7 @@ rawzip = "0.5.2"
 lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz", "lzip"] }
 bzip2 = "0.6"
 brotli-decompressor = "6"
+buffa = { version = "0.10", default-features = false, features = ["std", "fast-utf8"] }
 
 # WASI preview 1 has no sockets or threads, and mimalloc has no use without them.
 [target.'cfg(not(target_os = "wasi"))'.dependencies]
@@ -84,9 +85,9 @@ stats2 = []
 testkit = ["iets-store/testkit", "iets-sys/testkit"]
 
 [build-dependencies]
+buffa-build = "0.10"
 sha2 = "0.11"
 tonic-prost-build = "0.14"
-protox = "0.10"
 
 [dev-dependencies]
 iets-sys = { path = "../sys", features = ["testkit"] }

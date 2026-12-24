@@ -67,6 +67,7 @@ let
         pname = "iets-fuzz-diff";
         version = "0.0.0";
         strictDeps = true;
+        nativeBuildInputs = [ pkgs.buildPackages.protobuf ];
         src = sources.fuzz;
         cargoLock = ../fuzz/Cargo.lock;
         cargoToml = ../fuzz/Cargo.toml;
@@ -87,6 +88,7 @@ let
     pname = "iets-fuzzers";
     version = "0.0.0";
     strictDeps = true;
+    nativeBuildInputs = [ pkgs.buildPackages.protobuf ];
     src = sources.fuzz;
     cargoLock = ../fuzz/Cargo.lock;
     cargoToml = ../fuzz/Cargo.toml;

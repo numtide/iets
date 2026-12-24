@@ -32,6 +32,7 @@
             pname = "iets";
             inherit version;
             strictDeps = true;
+            nativeBuildInputs = [ pkgs.buildPackages.protobuf ];
           };
           sources = final.callPackage ./nix/sources.nix { };
           iets = final.callPackage ./nix/iets.nix { };
@@ -66,6 +67,8 @@
               nushell,
               direnv,
               ast-grep,
+              buf,
+              protobuf,
             }:
             mkShell {
               packages = [
@@ -79,6 +82,8 @@
                 nushell
                 direnv
                 ast-grep
+                buf
+                protobuf
               ]
               ++ lib.optional stdenv.hostPlatform.isLinux perf;
               RUST_SRC_PATH = "${rustPlatform.rustLibSrc}";

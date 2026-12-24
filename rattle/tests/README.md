@@ -25,8 +25,8 @@ copies of the process, if it can make them.
 - `QUICK=yes` is the short form, and `gate.sh scaling` runs it. It is information, never good or `BAD`.
 - `PLACE=packed` fills one L3 cache after the other. Without it, the system places the threads. `CPUS=0-7,16-23 PLACE=packed`
   stays in one L3 cache, and takes the second hardware threads after the 8 cores.
-- With one thread, the evaluator can write a large set of results with copies of the process, one after the other, to save memory.
-  This costs time, so the speedup for `systems` and `nixpkgs` is too good. `NIXEVAL_HEAP_STEP=100000` switches it off.
+- With one thread, the evaluator frees memory if the heap is large, and it can forget the values of finished results. This costs
+  time, so the speedup for `systems` and `nixpkgs` is too good.
 - `RECORD=yes COMMIT=c2301133` writes the numbers of a commit to `scaling.csv`. `scaling.sh commits` lists the commits, and
   `scaling.sh compare OLD NEW` shows two side by side. Look at the rows of iets first: they show how equal the conditions were.
 - `!` means less than two undisturbed runs. Do not use such a row; `RECORD=yes` leaves it out. `RAW=FILE ADD=yes` adds more
@@ -109,6 +109,7 @@ The random programs find less than half of the faults that somebody puts into th
 | `again REASON` | the evaluation started again with one thread. REASON is `order`, `error` (in a file) or `code` |
 | `copies N` | copies of the process that made a part of the output |
 | `collections N` | runs of the collector |
+| `returns N` | how often the evaluator went back to an older heap between two results |
 | `kept N` | results that came from an earlier run |
 
 A line that starts with `#` is for people. Without these counts, a setting that has no effect any more looks good. So a line of
@@ -120,6 +121,8 @@ A line that starts with `#` is for people. Without these counts, a setting that 
 - `SHOW=1` prints the differences in `lang.sh` and `cli/run.sh`. The others print them always.
 - `WAS=FOLDER quick.sh` names the cases that were good in an earlier run. `PARTS="cli edits" quick.sh BIN` runs only these.
 - `OPTIONS="--check all" quick.sh BIN` puts options in front of the arguments of each evaluation.
+- `NIXEVAL_COLLECT_STRESS=N` frees all that is possible at each `N`-th safe point, more rarely for a large heap, and fills it with
+  a pattern. After 200,000 safe points, only the size of the heap counts. Cases with an error have the state `again` then.
 - `NIXEVAL_WORKERS=8 quick.sh BIN` and other settings of the evaluator go to each evaluation.
 - `SLOWER=30` makes each limit of time longer, for a build with a sanitizer.
 - `SLOW=1 ways/run.sh` adds the programs that need much time. `WAYS=FILE` is another file of ways.

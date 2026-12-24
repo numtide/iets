@@ -34,7 +34,10 @@ mod check;
 mod held;
 mod mark;
 mod old;
+mod results;
 mod slide;
+#[cfg(test)]
+mod tests;
 mod uses;
 
 use crate::builtins::BUILTINS;
@@ -48,6 +51,7 @@ use crate::vm::Vm;
 use crate::word::*;
 
 pub use held::{Caller, Handle, Held, Seen};
+pub use results::Results;
 
 use area::Area;
 use held::Handles;
@@ -57,7 +61,7 @@ use uses::Uses;
 
 const MIB: usize = 1 << 20;
 /// Nothing is freed before the heap has so many bytes. An ordinary system needs less.
-const FIRST_GOAL: usize = 512 * MIB;
+pub(crate) const FIRST_GOAL: usize = 512 * MIB;
 /// How many bytes of objects are made between two looks at the heap.
 const STEP: usize = 32 * MIB;
 /// After a look that was too far inside to free enough, a place that is not further outside waits for this part of the heap.
@@ -85,11 +89,14 @@ pub(crate) struct Collector {
     /// The next collection is for a heap with so many bytes.
     goal: usize,
     /// Several threads have filled the heap, so there are gaps in it.
-    is_off: bool,
+    pub is_off: bool,
     /// The last look that was too far inside: the first record of its `run`, and the bytes in the heap.
     tried: (usize, usize),
-    /// How often the heap was collected.
+    /// How often the heap was collected, and how often a copy of it went back.
     count: u64,
+    returns: u64,
+    /// There is a copy of the heap. See `results.rs`.
+    has_copy: bool,
     /// The safe points after the last collection, and all of them, for `Options::collect_stress`.
     points: usize,
     all_points: usize,
@@ -117,6 +124,8 @@ impl Collector {
             is_off: par::is_on(),
             tried: (usize::MAX, 0),
             count: 0,
+            returns: 0,
+            has_copy: false,
             points: 0,
             all_points: 0,
             handles: Handles::default(),
@@ -169,15 +178,28 @@ impl Vm {
         }
         self.collector.tried = (usize::MAX, 0);
         if self.options.collect_stress == 0 {
-            return self.heap.look_after(STEP, false);
+            self.heap.look_after(STEP, false);
+        } else if self.has_many_tests() {
+            self.heap.look_after(MIB, false);
+        } else {
+            self.heap.look_after(0, true);
+            self.pull();
         }
-        self.heap.look_after(0, true);
-        self.pull();
+    }
+
+    /// A test with very many safe points would take hours if it looked at each of them.
+    fn has_many_tests(&self) -> bool {
+        self.collector.all_points >= 200_000 || self.collector.count >= 10_000
     }
 
     /// How often this evaluation has freed something.
     pub fn collections(&self) -> u64 {
         self.collector.count
+    }
+
+    /// How often it went back to an older heap.
+    pub fn returns(&self) -> u64 {
+        self.collector.returns
     }
 
     /// Everything in the heap stays for ever.
@@ -268,17 +290,22 @@ impl Vm {
 
     unsafe fn look(&mut self, active: Active) {
         let all = bytes_before(self.heap.end_words());
-        if self.options.collect_stress != 0 {
-            unsafe { self.look_in_test(all, active) };
+        let is_due = all >= self.collector.goal;
+        let (is_test, is_test_due) = self.look_in_test(all);
+        if is_test && !is_due && !is_test_due {
             return self.look_later();
         }
         let (first, fence) = self.fence();
         let old = bytes_before(fence);
         // A collection reads the old part, too.
-        let is_due = all >= self.collector.goal;
-        if is_due && (all - old) * 2 >= old {
+        let is_good = is_due && (all - old) * 2 >= old;
+        if is_good || is_test_due {
             unsafe { self.collect(first, fence, active) };
+        }
+        if is_good {
             self.collector.goal = FIRST_GOAL.max(bytes_before(self.heap.end_words()) * 2);
+        }
+        if is_good || is_test && !is_due {
             return self.look_later();
         }
         self.heap.look_after(STEP, is_due);
@@ -288,19 +315,20 @@ impl Vm {
         }
     }
 
-    /// `Options::collect_stress`. A test with a large heap or with very many safe points would take hours without the other limits.
-    unsafe fn look_in_test(&mut self, all: usize, active: Active) {
-        let has_many = self.collector.all_points >= 200_000 || self.collector.count >= 10_000;
-        let step = if has_many { 1 << 10 } else { MIB };
-        (self.collector.points, self.collector.all_points) = (self.collector.points + 1, self.collector.all_points + 1);
-        let is_due = self.collector.points >= self.options.collect_stress as usize * (1 + all / step);
-        if is_due || !has_many {
-            let (first, fence) = self.fence();
-            if is_due {
-                self.collector.points = 0;
-                unsafe { self.collect(first, fence, active) };
-            }
+    /// Whether this evaluation is a test (`Options::collect_stress`), and whether it wants a collection now. They come more rarely
+    /// for a large heap.
+    fn look_in_test(&mut self, all: usize) -> (bool, bool) {
+        let stress = self.options.collect_stress as usize;
+        if stress == 0 {
+            return (false, false);
         }
+        self.fence();
+        (self.collector.points, self.collector.all_points) = (self.collector.points + 1, self.collector.all_points + 1);
+        let is_due = self.collector.points >= stress * (1 + all / MIB);
+        if is_due {
+            self.collector.points = 0;
+        }
+        (true, is_due)
     }
 
     /// The first record that belongs to the active `run`, and the fence.
@@ -393,7 +421,7 @@ impl Vm {
             for &root in &roots {
                 *root = slide.word(*root);
             }
-            origins.move_lists(|list| slide.word(list));
+            origins.move_lists(|list| slide.new_word(list));
             aliases.move_words(|w| slide.new_word(w));
             error.cycle = slide.new_word(error.cycle).unwrap_or(NONE);
             sets.forget_searches();

@@ -5,14 +5,13 @@ use std::ops::Range;
 use native::copy::{Answer, Side};
 
 use super::float_text;
-use crate::collect::Caller;
+use crate::collect::{Caller, Results};
 use crate::ctx::Union;
 use crate::error::{Class, Failed, Msg, Place};
 use crate::escape::write_json_string;
 use crate::heap::Pending;
 use crate::ops::Peeled;
 use crate::par::How;
-use crate::safe_point;
 use crate::vm::Vm;
 use crate::word::*;
 
@@ -30,6 +29,7 @@ struct Writer<'w> {
     caller: Caller,
     /// If the caller is known: the sets and lists that have a part that is not written, from the outermost one.
     open: Vec<Word>,
+    results: Results,
 }
 
 /// When copies of this process write parts of the text. See `write_in_copy`.
@@ -75,8 +75,17 @@ impl Done {
 
 impl<'w> Writer<'w> {
     fn new(caller: Caller, out: &'w mut Vec<u8>, contexts: &'w mut Union) -> Writer<'w> {
-        let (problem, open) = (None, Vec::new());
-        Writer { out, contexts, problem, strict: true, share: NO_COPIES, is_outer: false, caller, open }
+        Writer {
+            out,
+            contexts,
+            problem: None,
+            strict: true,
+            share: NO_COPIES,
+            is_outer: false,
+            caller,
+            open: Vec::new(),
+            results: Results::default(),
+        }
     }
 
     fn string(&mut self, text: &[u8]) {
@@ -157,6 +166,7 @@ impl Vm {
         let mut writer =
             Writer { share: self.share_of_options(), is_outer: true, ..Writer::new(Caller::Program, out, c) };
         let written = self.write_json(v, false, Place::Unknown, &mut writer);
+        self.end_results(&mut writer.results);
         let result = match writer.problem.take() {
             Some((text, _)) if written.is_ok() => Err(self.failed(Class::Library, text)),
             _ => written,
@@ -192,9 +202,10 @@ impl Vm {
     }
 
     /// If the heap is larger than the limit in the options, copies of this process evaluate the rest. Then the context is not
-    /// complete. The second pass of several threads evaluates only a little.
+    /// complete. The second pass of several threads evaluates only a little. One thread goes back to an older heap instead, see
+    /// `collect::Results`, if the limit is not lower than for that.
     fn share_of_options(&self) -> Share {
-        if !self.knows_order() {
+        if !self.knows_order() || !self.collector.is_off && self.options.heap_step >= crate::collect::FIRST_GOAL {
             return NO_COPIES;
         }
         Share { limit: self.options.heap_step, step: self.options.heap_step }
@@ -202,7 +213,9 @@ impl Vm {
 
     fn json_with(&mut self, v: Word, copy: bool, at: Place, mut writer: Writer) -> Result<(), Failed> {
         let start = writer.out.len();
-        self.write_json(v, copy, at, &mut writer).inspect_err(|_| writer.out.truncate(start))?;
+        let written = self.write_json(v, copy, at, &mut writer);
+        self.end_results(&mut writer.results);
+        written.inspect_err(|_| writer.out.truncate(start))?;
         let Some((text, end)) = writer.problem else { return Ok(()) };
         writer.out.truncate(end);
         Err(self.failed(Class::Eval, format!("JSON serialization error: {text}")))
@@ -303,7 +316,7 @@ impl Vm {
                 self.border(i, count);
             }
             if to.caller.is_known() {
-                safe_point!(self, to.caller, [], [to.open]);
+                self.between_results(to.caller, &mut to.results, &mut to.open);
                 whole = *to.open.last().expect("the whole");
             }
             if self.heap.bytes() >= to.share.limit {

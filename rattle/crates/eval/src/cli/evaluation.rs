@@ -2,7 +2,7 @@
 
 use std::io::{Read, Write};
 
-use nixeval::collect::{Caller, Handle};
+use nixeval::collect::{Caller, Handle, Results};
 use nixeval::ctx::Union;
 use nixeval::error::{Class, Failed, Msg, Place};
 use nixeval::files::joined;
@@ -11,7 +11,6 @@ use nixeval::ops::Coerce;
 use nixeval::par;
 use nixeval::print::write_path;
 use nixeval::print_xml::Xml;
-use nixeval::safe_point;
 use nixeval::sys;
 use nixeval::vm::{Options, Vm};
 use nixeval::word::{ERR, Sym, Word};
@@ -37,6 +36,7 @@ pub struct Evaluation<'c> {
     /// How many results this evaluation has given. The first `skip` of them are not printed again.
     written: usize,
     first: FirstPass,
+    results: Results,
 }
 
 /// The inputs of the first pass and the results of its calls, in their order. The second pass takes them again, so their thunks
@@ -86,7 +86,16 @@ impl<'c> Evaluation<'c> {
     pub fn new(command: &'c Command, options: Options, stdin: Vec<u8>, skip: usize) -> std::io::Result<Evaluation<'c>> {
         let here = sys::current_dir().unwrap_or(b"/".to_vec());
         let vm = Vm::new(options)?;
-        Ok(Evaluation { vm, command, here, stdin, skip, written: 0, first: FirstPass::default() })
+        Ok(Evaluation {
+            vm,
+            command,
+            here,
+            stdin,
+            skip,
+            written: 0,
+            first: FirstPass::default(),
+            results: Results::default(),
+        })
     }
 
     /// How many results are printed.
@@ -107,6 +116,7 @@ impl<'c> Evaluation<'c> {
     /// The error is a report for the user.
     pub fn run(&mut self) -> Result<(), Vec<u8>> {
         let result = self.evaluate();
+        self.vm.end_results(&mut self.results);
         // An error of a file is older than an error of the evaluation: Nix would have stopped at the import.
         self.vm.end_checks().and(result).map_err(|Failed| {
             let mut report = Vec::new();
@@ -281,7 +291,7 @@ impl<'c> Evaluation<'c> {
             self.write(&out)?;
         }
         result?;
-        safe_point!(self.vm, Caller::Program, [], []);
+        self.vm.between_results(Caller::Program, &mut self.results, &mut Vec::new());
         Ok(())
     }
 

@@ -140,6 +140,12 @@ impl Drvs {
         self.known.words().chain(self.made.values_mut()).chain(first)
     }
 
+    /// Forgets the results that are not old.
+    pub(crate) fn forget_results(&mut self, is_old: impl Fn(Word) -> bool) {
+        self.made.retain(|_, made| is_old(*made));
+        self.first.retain(|_, (attrs, made)| is_old(*attrs) && is_old(*made));
+    }
+
     /// The memory for what stays of each derivation.
     pub fn table_bytes(&self) -> usize {
         self.known.bytes() + self.made.capacity() * size_of::<(u128, Word)>()

@@ -285,16 +285,19 @@ impl Numbers {
         }
     }
 
-    /// The hashes have changed. The things have the numbers below `count`. With one thread only.
-    pub fn index_again(&mut self, count: u32, hash_of: impl Fn(u32) -> u32) {
+    /// The hashes have changed. The things have the numbers below `count`, and one without a hash is not found again. With one
+    /// thread only.
+    pub fn index_again(&mut self, count: u32, hash_of: impl Fn(u32) -> Option<u32>) {
         let slots = self.slots.view();
         for at in 0..=slots.mask {
             // SAFETY: a place of the table.
             unsafe { *slots.place(at) = 0 };
         }
         for number in 0..count {
-            // SAFETY: a place of the table.
-            unsafe { *free_place(slots, hash_of(number)) = number + 1 };
+            if let Some(hash) = hash_of(number) {
+                // SAFETY: a place of the table.
+                unsafe { *free_place(slots, hash) = number + 1 };
+            }
         }
     }
 
@@ -320,7 +323,7 @@ fn populate<T>(entries: &Vec<T>, from: usize, to: usize) {
 }
 
 /// Drops a list. The heap of Rattle keeps freed blocks with their pages, so the memory goes back to the system first.
-fn give_back<T>(mut entries: Vec<T>) {
+pub(crate) fn give_back<T>(mut entries: Vec<T>) {
     entries.clear();
     crate::sys::give_back(entries.spare_capacity_mut());
 }

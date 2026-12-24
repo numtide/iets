@@ -70,7 +70,8 @@ pub struct Options {
     pub store: Reference,
     pub system: Vec<u8>,
     /// When the heap has more bytes than this, copies of the process evaluate the rest of a JSON result. The heap of each
-    /// copy can grow by as much.
+    /// copy can grow by as much. One thread does this only if the number is less than `collect::FIRST_GOAL`. If it is larger, the
+    /// evaluator can go back to an older heap between two results, and with `usize::MAX` it never forgets a value.
     pub heap_step: usize,
     /// How many threads evaluate.
     pub threads: Settings,

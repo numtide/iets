@@ -14,6 +14,7 @@ disagree, Nix is right.
 | E | `builtins/*` without `paths` and `stores`, `regex` `escape` `json` `toml` `version`, and `cases/*` |
 | F | `ctx` `hash` `spath` `nar` `drv` `files` `internal` `added` `store` `daemon` `sqlite` `git` `flake` `settings` `builtins/paths` `builtins/stores` `nix/*` |
 | G | `print` `print_xml` `cli` `main`, and `../../tests` |
+| Collector | `collect` `collect/*` |
 | Threads | `par` `par/schedule` `team` `offer` `cli/threads`, and `../native/src/park.rs` |
 
 `vm.rs` and `lib.rs` have no owner. Do not add a field to `Vm`: each module has its own struct there (`SetState`, `Drvs`,
@@ -22,8 +23,8 @@ disagree, Nix is right.
 In the file of another team, do only this: add a line to a table (a symbol, an operation, a builtin), or repair a bug with
 a test. Say both in your report.
 
-`unsafe` is allowed in `heap` `shape` `set` `run` `slow` `code` `lanes*` `sys` `par` `par/schedule` `team` `offer`, and in no
-other file.
+`unsafe` is allowed in `heap` `shape` `set` `run` `slow` `code` `lanes*` `sys` `par` `par/schedule` `team` `offer` `collect`
+`collect/*`, and in no other file.
 
 ## What is fixed
 
@@ -33,7 +34,8 @@ other file.
   `Class` decides whether `tryEval` catches it. There is no unwinding.
 - Each `pub` function that DESIGN.md section 20 names. New functions are free. To change a fixed one, report it.
 - A Rust reference into the heap ends at the next call that can evaluate or allocate. Copy the word or the text first.
-- A word that native code keeps over a call needs no root: nothing moves, and nothing is freed.
+- A word that native code keeps over a call needs no root: a collection inside of the call does not touch what existed before it.
+  Only after a `safe_point!` of its own are the old words wrong. See "Memory that nobody needs".
 - A string that you make can be an older object with the same bytes and context. So never change a string.
 - Make a descriptor only with `desc::{local, thunk, constant, function, wide_local}`, and read it with `desc::read`.
 - The tables of the code that the run loop reads are a `FixedTable`, each at a fixed address (`sys.rs`). A full one ends the
@@ -116,9 +118,28 @@ Only the second pass makes traces (`needs_details`). Two things need care there:
 | `par::wait_idle(vm)` | All helpers sleep, no task waits, nobody has a lock, and no thunk belongs to a helper. The next task wakes them. The only way to stop threads, for the main thread when it runs no thunk. `vm.par.team.has_lost()`: a helper without room kept its thunks |
 | `Vm::go_alone() -> bool` | The start of the second pass. False: start again |
 | `Heap::keep_room(is_helper) -> bool` | The only place between two steps that looks at the limits of the heap. False: the helper gives up |
-| `Vm::border(done, all)` | Between two items of the outermost set or list of `--json`. No thunk runs. Copies and collections go here |
+| `Vm::border(done, all)` | Between two items of the outermost set or list of `--json`. No thunk runs. Copies go here |
 | `Vm::may_print() -> bool` | See above |
 | state word of a thunk | Bits 0 and 1: the kind. `BUSY`: bits 24 to 29 are the thread, bit 30 is `WAITED`. `DONE`: bits 3 to 31 are 0 now, and later a number for `Tracked` |
+
+## Memory that nobody needs
+
+`collect.rs` has the design and the rule for all code. The parts that others need:
+
+| Name | Use |
+|---|---|
+| `safe_point!(vm, caller, [WORD..], [HELD..])` | Between two steps of a long loop in native code. The words that it names get their new values, and all other words, addresses and slices of this code are wrong after it |
+| `Caller::Builtin(args)`, `Caller::Program`, `Caller::Any` | Who called a function with a safe point. A function that has words which it does not name gives `Any` to what it calls, and then there is no safe point |
+| `Vm::hold`, `Vm::held`, `Vm::drop_handle` | The words of the program, which has nothing on the stacks: the command line, or a host such as Nix |
+| `Vm::between_results(caller, results, open)`, `Vm::end_results` | As `safe_point!`, for a loop that turns one value after the other into text and needs no value again. The evaluator can go back to an older heap there: `collect/results.rs` |
+| `Vm::keep_all()` | Everything in the heap stays for ever, because code has a word of it |
+| `Vm::has_forgotten()` | After an error, the traces can differ from those of Nix, and a cell can have no value where Nix has one. So evaluate again without `Options::heap_step` |
+
+A new builtin needs nothing of this. If it runs a loop that calls a function or forces cells, and what it keeps can be named, add a
+`safe_point!`: without it, only what each single call makes can be freed. There is no collection if several threads evaluate.
+
+Prove a change with `NIXEVAL_COLLECT_STRESS=1 NIXEVAL_WORKERS=1 tests/quick.sh BIN`. Then nearly each safe point frees all that it
+can, freed words are `0xC0C0C0C0`, and each result goes back to an older heap. A debug build checks each word of the heap, too.
 
 ## Add a builtin
 

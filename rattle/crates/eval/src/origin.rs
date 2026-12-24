@@ -98,18 +98,23 @@ impl Origins {
         self.all.entries.len() as usize
     }
 
-    /// `renew` gives the new words of the lists.
-    pub(crate) fn move_lists(&mut self, renew: impl Fn(Word) -> Word) {
+    /// `renew` gives the new words of the lists that are live. No set has the origin of another one.
+    pub(crate) fn move_lists(&mut self, renew: impl Fn(Word) -> Option<Word>) {
         let All { entries, index, lists } = &mut *self.all;
-        for &number in lists.iter() {
+        if lists.is_empty() {
+            return;
+        }
+        lists.retain(|&number| {
             let entry = &mut entries[number as usize];
-            if let OriginEntry::Each(list) = entry {
-                *list = renew(*list);
-            }
-        }
-        if !lists.is_empty() {
-            index.index_again(entries.len(), |number| entries.get(number).hash());
-        }
+            let OriginEntry::Each(list) = *entry else { unreachable!("an entry with a list") };
+            let new = renew(list);
+            *entry = OriginEntry::Each(new.unwrap_or(NONE));
+            new.is_some()
+        });
+        index.index_again(entries.len(), |number| {
+            let entry = entries.get(number);
+            (entry != OriginEntry::Each(NONE)).then(|| entry.hash())
+        });
     }
 
     fn find(&self, entry: OriginEntry) -> Result<OriginId, usize> {

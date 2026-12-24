@@ -24,9 +24,10 @@ pub fn note_work(vm: &Vm) {
     let team = &vm.par.team;
     let copies = native::copy::count();
     note(&format!(
-        "threads {}\ntasks {}\ncopies {copies}\ncollections {}",
+        "threads {}\ntasks {}\ncopies {copies}\ncollections {}\nreturns {}",
         team.width(),
         team.taken(),
-        vm.collections()
+        vm.collections(),
+        vm.returns()
     ));
 }

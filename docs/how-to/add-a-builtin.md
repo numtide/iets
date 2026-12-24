@@ -5,7 +5,7 @@ under its Nix name, and add a test that compares it with Nix.
 
 ## The function
 
-Here's `concatMap` from `src/builtins/lists.rs`. It shows most of what a
+Here's `concatMap` from `crates/core/src/builtins/lists.rs`. It shows most of what a
 builtin does:
 
 ```rust
@@ -57,11 +57,11 @@ evaluating the first argument passed to builtins.foo", so your traces match
 Nix's.
 
 If your builtin reads a store path, get the bytes through
-`src/builtins/store_hooks.rs`. Its module comment explains how.
+`crates/core/src/builtins/store_hooks.rs`. Its module comment explains how.
 
 ## Registration
 
-Builtins live in `src/builtins/<family>.rs`. Each file has one `register`
+Builtins live in `crates/core/src/builtins/<family>.rs`. Each file has one `register`
 function:
 
 ```rust
@@ -76,7 +76,7 @@ prefixed name is a global and the plain name is in `builtins`. Without the
 prefix, the name is both. A value that isn't a function, such as
 `__langVersion`, goes in `install` with `r.constant(name, word)`.
 
-For a new family file, declare it in `src/builtins/mod.rs` and call its
+For a new family file, declare it in `crates/core/src/builtins/mod.rs` and call its
 `register` from `install`.
 
 ## Tests

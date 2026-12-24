@@ -10,6 +10,7 @@ use crate::collect::Collector;
 use crate::ctx::Ctxs;
 use crate::depth::Depth;
 use crate::drv::{Drafts, Drvs};
+use crate::early::Early;
 use crate::error::Errors;
 use crate::files::Files;
 use crate::flake::Flakes;
@@ -141,6 +142,7 @@ pub struct Vm {
     pub(crate) aliases: Shared<Aliases>,
     pub(crate) depth: Depth,
     pub(crate) heights: Heights,
+    pub(crate) early: Early,
     pub drvs: Shared<Drvs>,
     pub(crate) drafts: Drafts,
     pub flakes: Flakes,
@@ -201,6 +203,7 @@ impl Vm {
             aliases: Shared::new(Aliases::default()),
             depth: Depth::default(),
             heights: Heights::default(),
+            early: Early::new(),
             drvs: Shared::new(Drvs::new()),
             drafts: Drafts::default(),
             flakes: Flakes::default(),
@@ -241,6 +244,7 @@ impl Vm {
             aliases: self.aliases.again(helper),
             depth: Depth::default(),
             heights: Heights::default(),
+            early: self.early.again(helper),
             drvs: self.drvs.again(helper),
             drafts: Drafts::default(),
             flakes: Flakes::default(),

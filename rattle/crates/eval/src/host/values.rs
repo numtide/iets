@@ -26,7 +26,9 @@ pub(crate) struct HostFunction {
     /// The formals and whether each has a default, if it has a set pattern.
     pub formals: Option<Vec<(Sym, bool)>>,
     pub has_ellipsis: bool,
-    at: Option<Pos>,
+    pub at: Option<Pos>,
+    /// The origin of `functionArgs`.
+    args: OriginId,
 }
 
 /// An answer of the host that this evaluator cannot have.
@@ -66,6 +68,7 @@ impl Vm {
         let number = self.heap.int(from.id as i64);
         let word = self.heap.app(self.host.value_word, &[number]);
         self.host.cells.insert(from.id, word);
+        self.host.numbers.insert(word, from.id);
         word
     }
 
@@ -75,7 +78,8 @@ impl Vm {
             return self.word_of(from);
         }
         let value = asking::force(from.id, 0, 0).ok();
-        let is_small = |value: &Value| !matches!(value.kind, kind::LIST | kind::SET);
+        // Two functions are equal if they are the same cell.
+        let is_small = |value: &Value| !matches!(value.kind, kind::LIST | kind::SET | kind::FUNCTION | kind::BUILTIN);
         match value.filter(is_small).map(|value| self.value_of_host(&value)) {
             Some(Ok(value)) => value,
             _ => self.word_of(from),
@@ -111,8 +115,13 @@ impl Vm {
             return Ok(done);
         }
         let word = self.copy_of_value(value)?;
-        if value.own.id != 0 && known.is_none() {
-            self.host.cells.insert(value.own.id, word);
+        if value.own.id != 0 {
+            if known.is_none() {
+                self.host.cells.insert(value.own.id, word);
+            }
+            if matches!(value.kind, kind::LIST | kind::SET) {
+                self.host.numbers.insert(word, value.own.id);
+            }
         }
         Ok(word)
     }
@@ -190,30 +199,38 @@ impl Vm {
         for (attr, value) in attrs.iter().zip(values) {
             let name = self.name_of_host(attr.name);
             entries.push((name, value));
-            if attr.pos & layout::HOST_POS != 0 {
-                places.insert(name, attr.pos as u32);
-            }
+            places.insert(name, attr.pos);
         }
-        let origin = if places.is_empty() {
-            0
-        } else {
-            let index = {
-                let _lock = self.host.known.lock();
-                self.host.known.places.push(places);
-                self.host.known.places.len() as u32 - 1
-            };
-            self.origin(OriginEntry::Host(index))
-        };
+        let origin = self.origin_in_host(places);
         self.set_of(&mut entries, origin)
+    }
+
+    /// The origin of a set whose names have these places.
+    fn origin_in_host(&mut self, places: HashMap<Sym, u64>) -> OriginId {
+        let is_of_host = |place: &u64| place & layout::HOST_POS != 0;
+        let places: HashMap<Sym, u32> =
+            places.into_iter().filter(|(_, place)| is_of_host(place)).map(|(name, place)| (name, place as u32)).collect();
+        if places.is_empty() {
+            return 0;
+        }
+        let index = {
+            let _lock = self.host.known.lock();
+            self.host.known.places.push(places);
+            self.host.known.places.len() as u32 - 1
+        };
+        self.origin(OriginEntry::Host(index))
     }
 
     fn keep_function(&mut self, value: &Value, function: &Function, formals: &[layout::Formal]) {
         let mut name_of = |name: u32| (name != 0).then(|| self.name_of_host(name));
         let (name, argument) = (name_of(function.name), name_of(function.argument));
+        let places = formals.iter().map(|formal| (self.name_of_host(formal.name), formal.pos)).collect();
+        let args = self.origin_in_host(places);
         let formals = (function.has_formals != 0)
             .then(|| formals.iter().map(|formal| (self.name_of_host(formal.name), formal.has_default != 0)).collect());
         let (has_ellipsis, at) = (function.has_ellipsis != 0, place_of_number(value.pos));
-        self.know_function(value.own.id, HostFunction { name, is_builtin: false, argument, formals, has_ellipsis, at });
+        let function = HostFunction { name, is_builtin: false, argument, formals, has_ellipsis, at, args };
+        self.know_function(value.own.id, function);
     }
 
     fn know_function(&mut self, id: u64, function: HostFunction) {
@@ -232,10 +249,12 @@ impl Vm {
         self.host.known.functions.get(&id).cloned()
     }
 
-    /// For `functionArgs`. None: it is no function of the host.
-    pub(crate) fn formals_of_host(&self, function: Word) -> Option<Vec<(Sym, bool)>> {
+    /// `functionArgs`. None: it is no function of the host.
+    pub(crate) fn args_of_host_function(&mut self, function: Word) -> Option<Word> {
         let function = self.any_function_of_host(function)?;
-        Some(function.formals.unwrap_or_default())
+        let formals = function.formals.unwrap_or_default().into_iter();
+        let mut entries: Vec<(Sym, Word)> = formals.map(|(name, default)| (name, bool_word(default))).collect();
+        Some(self.set_of(&mut entries, function.args))
     }
 
     /// The place of a name in a set of the host.

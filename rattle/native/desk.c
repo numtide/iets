@@ -43,6 +43,7 @@ typedef struct {
   void (*error)(uint64_t number, ec_error *out);
   void (*source)(uint32_t file, ec_text *path, size_t *size);
   uint64_t (*count)(uint32_t what);
+  void (*names)(const ec_text *names, size_t count);
 } functions;
 
 enum { HOST, CORE };
@@ -65,6 +66,7 @@ static struct {
 } desk;
 
 static const ec_host *host;
+static atomic_flag is_used = ATOMIC_FLAG_INIT; /* from the start of `native_open` to the end of `close_desk` */
 static functions core;
 static void (*join)(void); /* waits for the end of the main thread of the evaluator */
 static uint64_t asked, crossed, nested;
@@ -235,6 +237,7 @@ uint64_t native_host_references(ec_text path, uint32_t *is_valid, void *to, ec_p
   return ANY_THREAD(host->references(host->self, path, is_valid, to, put));
 }
 void native_host_add(const ec_object *object) { enter(); host->add(host->self, object); leave(); }
+void native_host_need(ec_text path) { enter(); host->need(host->self, path); leave(); }
 
 /* Runs a function on the asking thread. It can ask questions, and this thread answers them. */
 void native_on_host(void (*run)(void *), void *arg) {
@@ -395,6 +398,13 @@ static void f_source(void *s, uint32_t file, ec_text *path, size_t *size) {
   if (!atomic_load(&desk.is_broken)) on_this_thread(run_source, &(source_call){file, path, size});
 }
 
+typedef struct { const ec_text *names; size_t count; } names_call;
+static void run_names(void *p) { names_call *c = p; core.names(c->names, c->count); }
+static void f_names(void *s, const ec_text *names, size_t count) {
+  (void)s;
+  if (!atomic_load(&desk.dead)) on_this_thread(run_names, &(names_call){names, count});
+}
+
 typedef struct { uint32_t what; uint64_t count; } count_call;
 static void run_count(void *p) { count_call *c = p; c->count = core.count(c->what); }
 static void f_statistics(void *s, void *to, void (*put)(void *, ec_text, uint64_t)) {
@@ -422,6 +432,7 @@ static void close_desk(void) {
   native_uncatch();
   host = NULL;
   for (int i = 0; i < MOST_THREADS; i++) atomic_store(&limits[i], NULL);
+  atomic_flag_clear(&is_used);
 }
 
 static void f_end(void *s) {
@@ -441,13 +452,12 @@ static void f_end(void *s) {
 static const ec_core own = {
   .version = EC_VERSION, .size = sizeof(ec_core),
   .values = {f_force, f_call, f_look, f_name, f_error},
-  .file = f_file, .source = f_source, .forget_files = f_forget, .set_flags = f_flags, .statistics = f_statistics,
+  .file = f_file, .names = f_names, .source = f_source, .forget_files = f_forget, .set_flags = f_flags, .statistics = f_statistics,
   .stop = f_stop, .end = f_end,
 };
 
 static const char *refusal(const ec_host *the_host, const ec_options *options) {
   if (atomic_load(&desk.is_broken)) return "the core of this process has ended with an error";
-  if (host) return "there is a core already";
   if (the_host->version != EC_VERSION || the_host->size != sizeof(ec_host)) return "the host has another version or size";
   if (options->version != EC_VERSION || options->size != sizeof(ec_options)) return "the options have another version or size";
   if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("bmi2") || !__builtin_cpu_supports("fma"))
@@ -464,6 +474,10 @@ const ec_core *native_open(const ec_host *the_host, const ec_options *options, c
   const char *no = refusal(the_host, options);
   if (no) {
     snprintf(why, room, "%s", no);
+    return NULL;
+  }
+  if (atomic_flag_test_and_set(&is_used)) {
+    snprintf(why, room, "another evaluation of this process has the core");
     return NULL;
   }
   if (!knows_copies) knows_copies = !pthread_atfork(NULL, NULL, on_fork);

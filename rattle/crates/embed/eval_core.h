@@ -26,7 +26,7 @@ extern "C" {
 
 /* It changes with each change of this file. Each side compares `version` and `size` of the tables of the other side for
  * equality. If one is different, there is no core. */
-#define EC_VERSION 2
+#define EC_VERSION 3
 
 typedef struct ec_text {
   const char *data;
@@ -235,6 +235,8 @@ typedef struct ec_object {
   const ec_text *references;
   size_t kept_count;     /* if is_filtered: what stays of the tree, as "/a" and "/a/b" */
   const ec_text *kept;
+  uint32_t is_early;     /* the core works ahead, and perhaps nothing needs this object. The host writes it after `need` */
+  uint32_t zero;
 } ec_object;
 
 typedef struct ec_host {
@@ -264,6 +266,9 @@ typedef struct ec_host {
    * the texts of derivations, because a derivation of Nix can need them. The core gives an object one time, and before it
    * gives any other object, value or question that has its path. */
   void (*add)(void *self, const ec_object *object);
+  /* The evaluation needs an early object, and with it all of its references. The core says so before it gives a value or a
+   * question that has the path, and in the end for each object that Nix would have written, but for no other one. */
+  void (*need)(void *self, ec_text path);
 
   /* ---- The asking thread, while it waits for the core, in the order of a sequential evaluation. ---- */
 
@@ -348,6 +353,9 @@ struct ec_core {
   /* The file of a place: its path as `file` got it or as the core imported it, and its size in bytes. A name without "/" at
    * its start is a text of `file` or "derivation-internal.nix" of the core. The host maps it to its own text. */
   void (*source)(void *self, uint32_t file, ec_text *path, size_t *size);
+  /* Nix has made these names since the last call, in this order. It calls this before `file`. Nix keeps the attributes of a
+   * set in the order of their names, so the order decides which error comes first. */
+  void (*names)(void *self, const ec_text *names, size_t count);
   /* Files can have changed. The next import reads them again. Values that exist stay as they are. */
   void (*forget_files)(void *self);
   /* `:te` in the repl changes EC_SHOW_TRACE. All other flags stay. */
@@ -378,10 +386,9 @@ struct ec_core {
 };
 
 /* Starts the core, or returns NULL and writes a reason: another version, an old processor, no room in the address space
- * (`ulimit -v`), an unknown feature. It never waits for ever. `host` and what `options` points to stay until `end`.
- * A process has at most `eval_core_most()` cores at one time. */
+ * (`ulimit -v`), an unknown feature, or as many cores in this process as there can be. It never waits for ever. `host` and
+ * what `options` points to stay until `end`. Any thread. */
 const ec_core *eval_core_open(const ec_host *host, const ec_options *options, char *why, size_t room);
-uint32_t eval_core_most(void);
 
 #ifdef __cplusplus
 }

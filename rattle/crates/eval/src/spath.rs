@@ -19,7 +19,7 @@ const HASH_BYTES: usize = 20;
 const USUAL_DIR: &[u8] = b"/nix/store";
 
 /// How the bytes of a store object become one hash. `ContentAddressMethod` in Nix.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Method {
     Flat,
     Nar,

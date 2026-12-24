@@ -124,6 +124,9 @@ struct Bridge
 
     std::mutex addLock;
     std::set<std::string> added;
+    /// What the core gave ahead and did not need yet, with its references. This bridge writes it at once.
+    std::map<std::string, std::set<std::string>> early;
+    size_t knownSymbols = 0;
     /// Read-only: no store has these.
     std::map<StorePath, std::string> unwritten;
     bool parses = state.store->config.getHumanReadableURI().starts_with("dummy");
@@ -219,6 +222,11 @@ struct Bridge
                 });
             },
             .add = [](void * self, const ec_object * o) { of(self).add(*o); },
+            .need = [](void * self, ec_text path) {
+                auto & c = of(self);
+                std::lock_guard l(c.addLock);
+                c.need(std::string(view(path)));
+            },
             .message = [](void * self, const ec_message * m) { of(self).say(*m); },
             .builtin = [](void * self, ec_text name, ec_pos pos, const ec_ref * args, size_t n, uint32_t depth, ec_value * out) {
                 auto & c = of(self);
@@ -535,6 +543,10 @@ struct Bridge
         std::lock_guard l(addLock);
         std::string name(view(o.path));
         if (!added.insert(name).second) writeFull(2, fmt("BRIDGE: '%s' came two times\n", name));
+        if (o.is_early) {
+            auto & references = early[name];
+            for (size_t i = 0; i < o.reference_count; i++) references.emplace(view(o.references[i]));
+        }
         auto & store = *state.store;
         auto path = store.parseStorePath(name);
         StorePathSet references;
@@ -565,6 +577,21 @@ struct Bridge
             got = store.addToStore(path.name(), {state.rootFS, CanonPath(source)}, method, HashAlgorithm::SHA256, references, filter);
         }
         if (got != path) writeFull(2, fmt("BRIDGE: '%s' is '%s' in the store\n", name, store.printStorePath(*got)));
+    }
+
+    void need(const std::string & path)
+    {
+        if (!added.contains(path)) writeFull(2, fmt("BRIDGE: nobody made '%s'\n", path));
+        if (auto object = early.extract(path))
+            for (auto & reference : object.mapped())
+                if (early.contains(reference)) need(reference);
+    }
+
+    void checkNeeded(std::string_view context)
+    {
+        std::lock_guard l(addLock);
+        if (early.contains(state.store->storeDir + "/" + std::string(context.substr(context.find_last_of("=!") + 1))))
+            writeFull(2, fmt("BRIDGE: '%s' came before \"need\"\n", context));
     }
 
     /// For a derivation that Nix makes in read-only mode.
@@ -661,6 +688,10 @@ struct Bridge
 
     void fromCore(const ec_value & in, Value & v)
     {
+        if (in.self.side == EC_HOST) {
+            v = *(Value *) in.self.id;
+            return;
+        }
         switch (in.kind) {
         case EC_NULL: v.mkNull(); break;
         case EC_BOOL: v.mkBool(in.number); break;
@@ -668,7 +699,10 @@ struct Bridge
         case EC_FLOAT: v.mkFloat(in.real); break;
         case EC_STRING: {
             NixStringContext context;
-            for (size_t n = 0; n < in.count; n++) context.insert(NixStringContextElem::parse(view(in.contexts[n])));
+            for (size_t n = 0; n < in.count; n++) {
+                checkNeeded(view(in.contexts[n]));
+                context.insert(NixStringContextElem::parse(view(in.contexts[n])));
+            }
             v.mkString(view(in.text), context, state.mem);
             break;
         }
@@ -806,11 +840,19 @@ struct Bridge
 
     /* ---- What Nix asks ---- */
 
+    void giveNames()
+    {
+        std::vector<ec_text> names;
+        while (knownSymbols < state.symbols.size()) names.push_back(text(state.symbols[std::bit_cast<Symbol>(uint32_t(++knownSymbols))]));
+        if (!names.empty()) core->names(core->self, names.data(), names.size());
+    }
+
     /// False: this file is for the evaluator of Nix.
     bool file(const SourcePath & path, Value & v)
     {
         ec_value out;
         ec_failure number;
+        giveNames();
         if (path.accessor == state.rootFS) {
             auto name = path.path.abs();
             number = core->file(core->self, text(name), nullptr, depthOf(state), &out);

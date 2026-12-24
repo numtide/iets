@@ -234,7 +234,7 @@ impl Vm {
     /// `at` is the attribute that has the value.
     #[inline(always)]
     fn write_json(&mut self, cell: Word, copy: bool, at: Place, to: &mut Writer) -> Result<(), Failed> {
-        if let Some(v) = self.heap.done(cell)
+        if let Some(v) = self.heap.settled(cell)
             && let Some((text, context)) = self.heap.str(&self.syms, v)
             && self.has_room_for_call()
         {

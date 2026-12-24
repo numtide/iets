@@ -7,6 +7,8 @@
 //! A low height is the number of records in the control stack, and each of them stands for as many calls as a record can. That
 //! is too much for a long chain of thunks. So a high one is a number of calls: those of the thunk that needed most, and the
 //! records in front of it are counted.
+//!
+//! An evaluation that made something for the store has the number of its span in place of the height. See `early.rs`.
 
 use crate::depth::MOST_ALONE;
 use crate::heap::{FIRST_OBJECT, at, read_shared, state};
@@ -22,6 +24,8 @@ const HIGH: u32 = 1024 * UNIT;
 const _: () = assert!(size_of::<Record>() == UNIT as usize);
 /// So many calls are too many for everybody. The state of a thunk may not look like the word of an object: see `old.rs`.
 const MOST: u32 = (FIRST_OBJECT - HIGH) / UNIT - 1;
+/// The first number of a span. Only with a host, which has no collector.
+const SPAN: u32 = FIRST_OBJECT.next_multiple_of(UNIT);
 
 /// The fields of `Vm` for this module, in a helper. Both are for the thunk that runs now.
 #[derive(Default)]
@@ -44,11 +48,13 @@ impl Vm {
     pub(crate) unsafe fn open_height(&mut self, record: *mut Record, sp: *mut u32) -> *mut u32 {
         let own = Heights { top: self.level(record), calls: 0 };
         let outer = std::mem::replace(&mut self.heights, own);
+        self.early.last = self.early.size;
         // SAFETY: a free place of the operand stack. The evaluation of the thunk starts above it.
         unsafe {
             *sp = outer.top;
             *sp.add(1) = outer.calls;
-            sp.add(2)
+            *sp.add(2) = self.early.size;
+            sp.add(3)
         }
     }
 
@@ -56,14 +62,38 @@ impl Vm {
     #[inline(always)]
     pub(crate) unsafe fn close_height(&mut self, record: *mut Record) -> u32 {
         // SAFETY: `open_height` wrote it.
-        let outer = unsafe { Heights { top: *(*record).stack(), calls: *(*record).stack().add(1) } };
+        let (outer, start) = unsafe {
+            let saved = (*record).stack();
+            (Heights { top: *saved, calls: *saved.add(1) }, *saved.add(2))
+        };
         let Heights { top, calls } = std::mem::replace(&mut self.heights, outer);
-        let height = top - self.level(record);
+        let mut height = top - self.level(record);
         if height < HIGH && calls == 0 {
             self.heights.top = self.heights.top.max(top);
-            return height;
+        } else {
+            height = self.close_high(record, height, calls);
         }
-        self.close_high(record, height, calls)
+        if self.early.size == start { height } else { self.close_span(start, height) }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn close_span(&mut self, start: u32, height: u32) -> u32 {
+        self.early.last = self.early.size;
+        match self.end_span(start, height).and_then(|number| number.checked_mul(UNIT)?.checked_add(SPAN)) {
+            Some(number) => number,
+            None => {
+                self.stop();
+                height
+            }
+        }
+    }
+
+    /// The height in the state of a thunk, whose value this thread is about to use.
+    #[cold]
+    #[inline(never)]
+    fn height_of_span(&mut self, height: u32) -> u32 {
+        if height < SPAN { height } else { self.use_span((height - SPAN) / UNIT) }
     }
 
     #[cold]
@@ -83,10 +113,14 @@ impl Vm {
     /// The use of the value of a thunk with this state at the place `cs`.
     #[inline(always)]
     pub(crate) fn note_height(&mut self, state: u32, cs: *mut Record) {
-        let height = state & !(UNIT - 1);
+        let mut height = state & !(UNIT - 1);
         if height >= HIGH {
-            self.note_high(height, cs);
-        } else if height != 0 {
+            height = self.height_of_span(height);
+            if height >= HIGH {
+                return self.note_high(height, cs);
+            }
+        }
+        if height != 0 {
             self.heights.top = self.heights.top.max(self.level(cs) + height);
         }
     }
@@ -141,8 +175,11 @@ impl Vm {
     pub(crate) fn use_early(&mut self, thunk: *mut u32, state: u32, cs: *mut Record) -> bool {
         // SAFETY: the state of a thunk that is done. Another thread can read it now.
         unsafe { par::publish(thunk, state & (state::EARLY - 1)) };
-        let height = state & !(UNIT - 1);
-        let is_low = height < HIGH && cs.wrapping_add((height / UNIT) as usize) < self.machine.limit;
+        let mut height = state & !(UNIT - 1);
+        if height >= HIGH {
+            height = self.height_of_span(height);
+        }
+        let is_low = height < HIGH && cs.wrapping_add((height / UNIT) as usize) < self.machine.limit.get();
         // After a stop, the limit is wrong, and the next call ends the evaluation.
         is_low || self.has_calls_for(cs, height) || native::host::was_stopped() || self.need_order().is_ok()
     }

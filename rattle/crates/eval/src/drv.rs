@@ -242,6 +242,7 @@ impl Vm {
         name_key.add(self.text_of(name));
         let content = if self.is_name_known(name_key.value()) { self.content_key(attrs) } else { None };
         if let Some(made) = content.and_then(|key| self.made_before(key)) {
+            self.use_made(made);
             self.tell_made(name, made);
             return Ok(self.copy_of_result(made));
         }
@@ -507,6 +508,17 @@ impl Vm {
     fn copy_of_result(&mut self, made: Word) -> Word {
         let (slots, shape) = (self.slots(made).to_vec(), self.shape_of(made));
         self.new_set(shape, 0, |copy| copy.copy_from_slice(&slots))
+    }
+
+    /// See `use_object`.
+    fn use_made(&mut self, made: Word) {
+        if native::host::is_there()
+            && let Some(path) = self.get(made, sym::DRV_PATH)
+        {
+            let path = self.force(path);
+            let drv = self.syms.intern(&self.text_of(path).to_vec());
+            self.use_object(drv);
+        }
     }
 
     fn tell_made(&mut self, name: Word, made: Word) {

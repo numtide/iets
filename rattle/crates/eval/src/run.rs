@@ -8,6 +8,8 @@
 //! For a short time, two copies can exist: a strict last argument runs with the `fp` of its caller, and the control record
 //! below it still has the old address. This is safe, because a slot is filled once, and the old copy stays below `sp`.
 
+use std::sync::atomic::{AtomicPtr, Ordering};
+
 use crate::builtins::{BUILTINS, Last};
 use crate::code::{self, Body, Code, desc, op};
 use crate::error::Step;
@@ -105,6 +107,21 @@ pub(crate) enum Next {
 #[derive(Clone, Copy)]
 pub struct Args(pub(crate) u32);
 
+/// A host writes it from another thread: see `native/desk.c`.
+pub(crate) struct Limit(AtomicPtr<Record>);
+
+impl Limit {
+    #[inline(always)]
+    pub fn get(&self) -> *mut Record {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    pub fn set(&self, limit: *mut Record) {
+        self.0.store(limit, Ordering::Relaxed);
+    }
+}
+
 /// The fields of `Vm` for this module.
 pub(crate) struct Machine {
     /// The ends of both stacks while no `run` is active, or while one waits for a native function.
@@ -114,7 +131,7 @@ pub(crate) struct Machine {
     /// `max-call-depth` of Nix.
     pub max_calls: usize,
     /// At this height of the control stack, the calls are counted. See `depth.rs`. Each level of `nested` makes it one lower.
-    pub limit: *mut Record,
+    pub limit: Limit,
     /// How many `run` and other recursive native functions are active.
     pub native_depth: u32,
     pub most_native: u32,
@@ -149,7 +166,7 @@ impl Machine {
             cs: records,
             first_record: records,
             max_calls: MAX_CALLS as usize,
-            limit: records,
+            limit: Limit(AtomicPtr::new(records)),
             native_depth: 0,
             most_native: MAX_NATIVE_DEPTH,
             operand_limit: stacks.operands + stacks.operand_bytes / 4 * 3,
@@ -168,6 +185,13 @@ impl Vm {
             None if par::is_on() => self.force_early(cell),
             None => unsafe { self.run::<false, false>(cell, 0, Next::Force) },
         }
+    }
+
+    /// The value of a cell if using it now needs no evaluation and is no error.
+    #[inline(always)]
+    pub(crate) fn known_now(&mut self, cell: Word) -> Option<Word> {
+        let cs = self.machine.cs;
+        if self.is_helper() { self.known::<true>(cell, cs) } else { self.known::<false>(cell, cs) }
     }
 
     #[inline(never)]
@@ -199,7 +223,7 @@ impl Vm {
 
     /// The value of `f` applied to `args`, or `ERR`. `f` can be a cell.
     pub fn call(&mut self, f: Word, args: &[Word]) -> Word {
-        if self.machine.cs >= self.machine.limit && !self.may_nest() {
+        if self.machine.cs >= self.machine.limit.get() && !self.may_nest() {
             return self.fail_native_call();
         }
         unsafe {
@@ -441,7 +465,7 @@ impl Vm {
             // What comes after the start of a function: its code, but a heap with much garbage comes first.
             macro_rules! started {
                 () => {
-                    if cs >= self.machine.limit { Next::Collect } else { Next::Run }
+                    if cs >= self.machine.limit.get() { Next::Collect } else { Next::Run }
                 };
             }
 
@@ -528,7 +552,7 @@ impl Vm {
                                 acc = second;
                                 count = par::argument_count(state);
                                 let arguments = thunk.add(SLOTS);
-                                if cs >= self.machine.limit && !self.check_depth(cs) {
+                                if cs >= self.machine.limit.get() && !self.check_depth(cs) {
                                     pc = code::at(Code::RETURN);
                                     next = Next::Fail;
                                 } else if !enter!(acc, arguments, copy_arguments::<MANY>) {
@@ -613,7 +637,7 @@ impl Vm {
                     macro_rules! push_return {
                         ($then:expr, $sp:expr) => {
                             push_record!(record::RETURN, ($then).addr() as u32, word_of(fp), $sp);
-                            if cs >= self.machine.limit && !self.check_depth(cs) {
+                            if cs >= self.machine.limit.get() && !self.check_depth(cs) {
                                 leave_to!(Next::Fail);
                             }
                         };
@@ -621,7 +645,7 @@ impl Vm {
                     // An operator that Nix counts as a call.
                     macro_rules! check_operator {
                         () => {
-                            if cs >= self.machine.limit && !self.check_operator(cs, pc.addr() as u32) {
+                            if cs >= self.machine.limit.get() && !self.check_operator(cs, pc.addr() as u32) {
                                 leave_to!(Next::Fail);
                             }
                         };
@@ -719,7 +743,7 @@ impl Vm {
                             }
                             fp = frame;
                             pc = self.code_of::<MANY>(*at($function) >> 8);
-                            if cs >= self.machine.limit {
+                            if cs >= self.machine.limit.get() {
                                 leave_to!(Next::Collect);
                             }
                         };
@@ -1187,7 +1211,7 @@ impl Vm {
                             let number = acc - FIRST_BUILTIN;
                             let builtin = BUILTINS.get_unchecked(number as usize);
                             // Near the limit of the calls, the other way has a record that is counted.
-                            let is_far = cs < self.machine.limit;
+                            let is_far = cs < self.machine.limit.get();
                             if builtin.arity as u32 == a && matches!(builtin.last, Last::Cell | Last::Value) && is_far {
                                 let args = sp;
                                 let last = (a as usize).wrapping_sub(1);

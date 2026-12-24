@@ -1,7 +1,7 @@
 //! The evaluator as a library: it answers the questions of `crates/embed/eval_core.h`. See `native/desk.c`.
 //!
 //! The asking thread of the host and the main thread of the evaluator never run at the same time. So the asking thread can use
-//! the evaluator of the main thread, in `there` and in the functions `quick`, `look`, `name`, `error`, `source` and `count`.
+//! the evaluator of the main thread, in `there` and in all functions of `Functions` but `serve`.
 //! It must not evaluate anything: its stack is that of the host.
 
 mod answers;
@@ -49,6 +49,8 @@ pub struct HostState {
     known: Shared<Known>,
     /// The cell for each value of the host, by its number.
     cells: HashMap<u64, Word>,
+    /// The numbers of its cells, lists and sets. The host gets them back as they are, because Nix knows them by their addresses.
+    numbers: HashMap<Word, u64>,
     names: HashMap<u32, Sym>,
     /// What the names of builtins mean, with the internal ones. They have no `__`.
     builtins: HashMap<Vec<u8>, Word>,
@@ -93,6 +95,7 @@ impl HostState {
             function_word: internal_builtin("hostFunction"),
             known,
             cells: HashMap::new(),
+            numbers: HashMap::new(),
             names: HashMap::new(),
             builtins: HashMap::new(),
             nested: 0,
@@ -148,7 +151,7 @@ pub fn serve(options: Options, home: Vec<u8>) {
     };
     vm.watch_limit();
     MAIN.store(&mut *vm, Ordering::Release);
-    host::serve(&Functions { serve: answer, quick, look, name, error, source, count });
+    host::serve(&Functions { serve: answer, quick, look, name, error, source, count, names });
     MAIN.store(std::ptr::null_mut(), Ordering::Release);
     drop(vm);
     crate::sys::give_all_back();
@@ -161,7 +164,7 @@ extern "C" fn answer(question: &Question, is_nested: u32) -> u64 {
 
 extern "C" fn quick(question: &Question) -> i32 {
     let vm = main_vm();
-    let Some(value) = vm.heap.done(question.id as Word) else { return 0 };
+    let Some(value) = vm.heap.settled(question.id as Word) else { return 0 };
     question.answer(vm.view(value));
     1
 }
@@ -182,6 +185,16 @@ extern "C" fn source(file: u32, path: &mut Text, size: &mut usize) {
     let files = &main_vm().files;
     *path = Text::new(files.file(file - 1).shown);
     *size = files.text(file - 1).len();
+}
+
+/// The host has made these names since the last call.
+extern "C" fn names(first: *const Text, count: usize) {
+    let vm = main_vm();
+    // SAFETY: the array and the texts of the host stay until the return.
+    for text in unsafe { std::slice::from_raw_parts(first, count) } {
+        let name = vm.syms.intern(unsafe { text.bytes() });
+        vm.ranks.note(name);
+    }
 }
 
 /// In the order of `f_statistics` in `native/desk.c`.
@@ -223,7 +236,7 @@ impl Vm {
         // The text of an error can evaluate names again, so helpers can start then.
         let mut number = if has_failed && self.has_second_pass() { 0 } else { self.finished(question, result) };
         if has_failed && self.has_second_pass() {
-            number = self.answer_alone(question);
+            number = self.answer_alone(question).unwrap_or(0);
         }
         self.host.calls.clear();
         self.need_other_for_order();
@@ -244,9 +257,19 @@ impl Vm {
         self.host.nested += 1;
         self.count_calls_outside(more, true);
         let result = self.answer(question);
+        // Nix keeps the error as it is now, so its details cannot wait for the second pass of the outer question.
+        let number = if result.is_err() && self.has_second_pass() && !self.is_caught() {
+            self.answer_alone(question)
+        } else {
+            Some(self.finished(question, result))
+        };
         self.count_calls_outside(more, false);
         self.host.nested -= 1;
-        self.finished(question, result)
+        number.unwrap_or_else(|| {
+            self.need_other_for_order();
+            self.stop();
+            self.keep_error()
+        })
     }
 
     /// Whether it is about a text that needs its folder, which only the host knows.
@@ -254,13 +277,15 @@ impl Vm {
         question.what == what::FILE && question.text().is_some_and(|text| has_relative_path(&text))
     }
 
-    /// The second pass of several threads, which finds the error of Nix.
-    fn answer_alone(&mut self, question: &Question) -> u64 {
+    /// The second pass of several threads, which finds the error of Nix. `None` if it cannot.
+    fn answer_alone(&mut self, question: &Question) -> Option<u64> {
         let settings = self.options.threads;
         if !self.go_alone() {
-            return 0;
+            return None;
         }
-        self.set_calls_before(question.depth - (question.what == what::CALL) as u32);
+        if self.host.nested == 0 {
+            self.set_calls_before(question.depth - (question.what == what::CALL) as u32);
+        }
         self.host.passes += 1;
         let result = if host::was_stopped() {
             Err(self.failed(Class::Interrupted, INTERRUPTED))
@@ -271,7 +296,7 @@ impl Vm {
         let number = self.finished(question, result);
         self.need_other_for_order();
         self.go_together(settings);
-        number
+        Some(number)
     }
 
     fn need_other_for_order(&mut self) {
@@ -282,7 +307,12 @@ impl Vm {
 
     /// From now on, helpers can run again. The thunks that failed keep their errors.
     fn go_together(&mut self, settings: Settings) {
-        self.par = Par::new(settings);
+        let second = std::mem::replace(&mut self.par, Par::new(settings));
+        if self.host.nested != 0 {
+            self.par.go_on_after(&second);
+        }
+        // The end of its team switches the threads off.
+        drop(second);
         if par::is_on() {
             self.heap.share();
         }
@@ -340,7 +370,7 @@ impl Vm {
 
     /// Whether Nix has a value for a cell now.
     fn state_for_host(&mut self, cell: Word) -> i32 {
-        if self.heap.done(cell).is_some() {
+        if self.heap.settled(cell).is_some() {
             state::DONE
         } else if self.runs(cell) {
             state::RUNNING

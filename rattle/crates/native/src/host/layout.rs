@@ -275,6 +275,8 @@ pub struct Object {
     pub references: *const Text,
     pub kept_count: usize,
     pub kept: *const Text,
+    pub is_early: u32,
+    pub zero: u32,
 }
 
 /// `ec_flag`
@@ -392,6 +394,7 @@ pub struct Functions {
     pub error: extern "C" fn(u64, &mut Failure),
     pub source: extern "C" fn(u32, &mut Text, &mut usize),
     pub count: extern "C" fn(u32) -> u64,
+    pub names: extern "C" fn(*const Text, usize),
 }
 
 #[cfg(test)]

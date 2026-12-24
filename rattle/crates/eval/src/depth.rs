@@ -86,14 +86,14 @@ impl Vm {
         self.depth.marks.clear();
         self.depth.limit = self.limit_after(0, self.depth.before, 0);
         // `stop` of the host can have changed it.
-        self.machine.limit = self.machine.first_record.wrapping_add(self.depth.limit);
+        self.machine.limit.set(self.machine.first_record.wrapping_add(self.depth.limit));
     }
 
     /// The host has made so many calls around the next work of this thread, or they end.
     pub(crate) fn count_calls_outside(&mut self, calls: u32, start: bool) {
-        let limit = self.machine.limit;
+        let limit = self.machine.limit.get();
         let calls = calls as usize;
-        self.machine.limit = if start { limit.wrapping_sub(calls) } else { limit.wrapping_add(calls) };
+        self.machine.limit.set(if start { limit.wrapping_sub(calls) } else { limit.wrapping_add(calls) });
     }
 
     /// The calls that are active now.
@@ -158,7 +158,7 @@ impl Vm {
         let nested = self.native_calls();
         self.depth.limit = limit;
         let is_pulled = std::mem::take(&mut self.machine.is_pulled);
-        self.machine.limit = self.machine.first_record.wrapping_add(limit).wrapping_sub(nested);
+        self.machine.limit.set(self.machine.first_record.wrapping_add(limit).wrapping_sub(nested));
         self.set_pulled(is_pulled);
     }
 
@@ -248,14 +248,14 @@ impl Vm {
 
     /// `Machine::limit` without the effect of `set_pulled`.
     fn true_limit(&self) -> *mut Record {
-        self.machine.limit.wrapping_add(if self.machine.is_pulled { PULLED } else { 0 })
+        self.machine.limit.get().wrapping_add(if self.machine.is_pulled { PULLED } else { 0 })
     }
 
     /// While this is on, each place that compares a height with `Machine::limit` finds the height too large. So the run loop
     /// needs no other test to find out that it is time for `collect.rs`.
     pub(crate) fn set_pulled(&mut self, is_pulled: bool) {
         let limit = self.true_limit();
-        self.machine.limit = limit.wrapping_sub(if is_pulled { PULLED } else { 0 });
+        self.machine.limit.set(limit.wrapping_sub(if is_pulled { PULLED } else { 0 }));
         self.machine.is_pulled = is_pulled;
     }
 

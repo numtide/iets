@@ -5,7 +5,7 @@ use native::host::layout::{Failure, Text, Trace, class};
 
 use super::{ASKER_FILE, Vm, number_of_place, place_of_number};
 use crate::builtins::basics::ABORTED_BY_WARNING;
-use crate::error::{Class, Failed, Msg, Place, TOO_MANY_CALLS};
+use crate::error::{Class, EvalError, Failed, Msg, Place, TOO_MANY_CALLS};
 
 /// The errors of `native/desk.c` have the numbers below this one.
 const FIRST_NUMBER: u64 = 2;
@@ -82,9 +82,7 @@ impl Vm {
         let raised = self.error.keep();
         let lines = self.error_lines(self.options.show_trace);
         let error = self.error.current.clone();
-        let is_of_host = matches!(error.class, Class::Host | Class::HostCaught | Class::HostPassing);
-        let number = |msg: &Msg| std::str::from_utf8(msg.as_bytes()).ok()?.parse().ok();
-        let origin = if is_of_host { number(&error.msg).unwrap_or(0) } else { 0 };
+        let origin = self.host_number_of(&error).unwrap_or(0);
 
         let mut texts: Vec<Vec<u8>> = Vec::new();
         let mut keep = |text: Vec<u8>| {
@@ -128,6 +126,21 @@ impl Vm {
             _distances: distances,
         });
         self.host.errors.len() as u64 - 1 + FIRST_NUMBER
+    }
+
+    /// The text of the current error. Of one of the host, `Errors` has only the number.
+    pub(crate) fn text_of_error(&mut self) -> Vec<u8> {
+        let error = &self.error.current;
+        match self.host_number_of(error) {
+            // SAFETY: a text of an error stays until the end.
+            Some(number) => native::host::there(|| unsafe { asking::error(number).text.bytes().to_vec() }),
+            None => error.msg.as_bytes().to_vec(),
+        }
+    }
+
+    fn host_number_of(&self, error: &EvalError) -> Option<u64> {
+        let is_of_host = matches!(error.class, Class::Host | Class::HostCaught | Class::HostPassing);
+        std::str::from_utf8(error.msg.as_bytes()).ok().filter(|_| is_of_host)?.parse().ok()
     }
 
     pub(super) fn kept_error(&self, number: u64) -> Failure {

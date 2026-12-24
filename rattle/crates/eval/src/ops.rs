@@ -185,17 +185,17 @@ impl Vm {
     /// Whether `start_call` is sure to say yes.
     #[inline(always)]
     pub(crate) fn has_room_for_call(&self) -> bool {
-        self.machine.cs < self.machine.limit && self.machine.native_depth < self.machine.most_native
+        self.machine.cs < self.machine.limit.get() && self.machine.native_depth < self.machine.most_native
     }
 
     /// The start of a native call. After it, there must be an `end_call`.
     #[inline(always)]
     pub(crate) fn start_call(&mut self, at: Place) -> Result<(), Failed> {
-        let is_near = self.machine.cs >= self.machine.limit;
+        let is_near = self.machine.cs >= self.machine.limit.get();
         if is_near && !self.may_nest() || self.machine.native_depth >= self.machine.most_native {
             return Err(self.too_deep(at));
         }
-        self.machine.limit = self.machine.limit.wrapping_sub(1);
+        self.machine.limit.set(self.machine.limit.get().wrapping_sub(1));
         self.machine.native_depth += 1;
         Ok(())
     }
@@ -203,7 +203,7 @@ impl Vm {
     #[inline(always)]
     pub(crate) fn end_call(&mut self) {
         self.machine.native_depth -= 1;
-        self.machine.limit = self.machine.limit.wrapping_add(1);
+        self.machine.limit.set(self.machine.limit.get().wrapping_add(1));
     }
 
     /// Always `ERR`: there is one call too many, or the host wants the end.
@@ -552,7 +552,7 @@ impl Vm {
 
     /// The value of a cell, if it is there or if it surely needs no other value: `[ x ]`, `{ a = x; }` or `x: y`.
     fn sure_value(&mut self, cell: Word) -> Option<Word> {
-        match self.heap.done(cell) {
+        match self.known_now(cell) {
             None => self.value_of_literal(cell),
             value => value,
         }
@@ -870,7 +870,9 @@ impl Vm {
     /// The path of a path and some strings.
     pub(crate) fn join_path(&mut self, parts: &[Word]) -> Word {
         if parts.iter().any(|&part| self.heap.context(part) != 0) {
-            return self.fail_here(Class::Eval, "a string that refers to a store path cannot be appended to a path");
+            self.fail(Class::Eval, "a string that refers to a store path cannot be appended to a path");
+            self.error.set_place(Place::Operand);
+            return ERR;
         }
         let mut bytes = plain_path(self.text_of(parts[0])).to_vec();
         parts[1..].iter().for_each(|&part| bytes.extend_from_slice(self.text_of(part)));

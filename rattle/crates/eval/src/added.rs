@@ -73,8 +73,11 @@ pub struct Added {
     store: Mutex<Store>,
     /// Folders without the links in them.
     folders: HashMap<Vec<u8>, Vec<u8>>,
-    /// The objects that the host has.
-    given: HashSet<Sym>,
+    /// The copies of whole files and folders that the host has, by path, method and name. Nix keeps the first one of each until
+    /// the end of the process, also if the source changes.
+    sources: HashMap<(Vec<u8>, Method, Vec<u8>), Sym>,
+    /// The objects that the host has, and whether it only keeps one until `need_object`.
+    given: HashMap<Sym, bool>,
 }
 
 /// Where the bytes of a file are.
@@ -118,7 +121,8 @@ impl Added {
             stored: HashMap::default(),
             store: Mutex::default(),
             folders: HashMap::default(),
-            given: HashSet::default(),
+            sources: HashMap::default(),
+            given: HashMap::default(),
         }
     }
 
@@ -239,7 +243,7 @@ impl Vm {
             return Ok(internal::names_in(path).map_or(Located::Nothing, Located::Names));
         }
         if path.ends_with(b".drv") {
-            self.add_made_derivation(path)?;
+            self.prepare_derivation(path)?;
         }
         // A host follows no links.
         if !self.options.pure && !native::host::is_there() {
@@ -269,7 +273,16 @@ impl Vm {
         self.trace(Msg::new("while realising the context of path '").bytes(path).text("'"), None);
     }
 
-    /// Nix writes each derivation to its store, so an expression can read it.
+    /// Nix writes each derivation to its store, so an expression can read it. A host has them all, and only it knows who may
+    /// read one, but it does not show one that a helper made too early.
+    fn prepare_derivation(&mut self, path: &[u8]) -> Result<(), Failed> {
+        if !native::host::is_there() {
+            return self.add_made_derivation(path);
+        }
+        let drv = self.syms.intern(path);
+        if self.is_helper() && self.is_kept_by_host(drv) { self.need_main() } else { Ok(()) }
+    }
+
     fn add_made_derivation(&mut self, path: &[u8]) -> Result<(), Failed> {
         let drv = self.syms.intern(path);
         if self.options.read_only || self.is_added(drv) {
@@ -412,14 +425,25 @@ impl Vm {
 
     pub fn file_text(&mut self, path: &[u8]) -> Result<Cow<'static, [u8]>, Failed> {
         match self.access_to_read(path)? {
-            Located::Disk(real) => match sys::read_source(&real) {
-                Ok(text) => Ok(text.into()),
-                Err(error) => Err(self.fail_read("opening", path, error)),
-            },
+            Located::Disk(real) => {
+                self.leave_pipe_to_main(&real)?;
+                match sys::read_source(&real) {
+                    Ok(text) => Ok(text.into()),
+                    Err(error) => Err(self.fail_read("opening", path, error)),
+                }
+            }
             Located::Text(text) => Ok(text.into()),
             Located::Names(_) => Err(self.fail_in_memory(path, "is not a regular file")),
             Located::Nothing => Err(self.fail_absent(path)),
         }
+    }
+
+    /// Before a read. A pipe can wait for ever for its writer, and Nix perhaps does not read it.
+    pub(crate) fn leave_pipe_to_main(&mut self, path: &[u8]) -> Result<(), Failed> {
+        if native::host::is_there() && self.is_helper() && matches!(sys::lstat(path), Ok(FileKind::Other)) {
+            self.need_main()?;
+        }
+        Ok(())
     }
 
     /// The names in a folder with their kinds, in no order.
@@ -509,7 +533,7 @@ impl Vm {
     fn is_only_named(&mut self, path: Sym) -> Result<bool, Failed> {
         let is_given = {
             let _lock = self.files.lock();
-            self.options.read_only && self.files.added.given.contains(&path)
+            self.options.read_only && self.files.added.given.contains_key(&path)
         };
         Ok(is_given && !self.host_has_object(path)?)
     }
@@ -522,6 +546,24 @@ impl Vm {
 
     /// Computes the store path of a file or a folder, and remembers where its bytes are.
     pub fn add_tree(&mut self, path: &[u8], adding: Adding) -> Result<Sym, Failed> {
+        if !native::host::is_there() || adding.filter != NONE || adding.references != 0 {
+            return self.add_new_tree(path, adding);
+        }
+        let key = (path.to_vec(), adding.method, adding.name.to_vec());
+        let known = {
+            let _lock = self.files.lock();
+            self.files.added.sources.get(&key).copied()
+        };
+        if let Some(item) = known {
+            self.use_object(item);
+            return Ok(item);
+        }
+        let item = self.add_new_tree(path, adding)?;
+        let _lock = self.files.lock();
+        Ok(*self.files.added.sources.entry(key).or_insert(item))
+    }
+
+    fn add_new_tree(&mut self, path: &[u8], adding: Adding) -> Result<Sym, Failed> {
         let source = match self.access(path, false)? {
             Located::Disk(real) => real,
             Located::Text(text) => {
@@ -543,6 +585,7 @@ impl Vm {
             kept = new_kept;
             tree
         } else {
+            self.leave_pipe_to_main(&source)?;
             match sys::read_source(&source) {
                 Ok(text) => hash(Algo::Sha256, &text),
                 Err(error) => return Err(self.fail_read("opening", path, error)),
@@ -633,10 +676,33 @@ impl Vm {
 
     /// Gives a new object to the host, one time. No other thread sees the path before the host has the object.
     pub(crate) fn give_to_host(&mut self, path: Sym, references: &[Sym], source: Source) {
+        for &reference in references {
+            self.expect_used(reference);
+        }
+        {
+            let _lock = self.files.lock();
+            let is_early = self.is_helper();
+            if !self.files.added.given.contains_key(&path) {
+                self.files.added.given.insert(path, is_early);
+                let references: Vec<&[u8]> = references.iter().map(|&path| self.syms.text(path)).collect();
+                native::host::add(self.syms.text(path), &references, source, is_early);
+            }
+        }
+        self.use_object(path);
+    }
+
+    /// Whether the host has this object, but does not know if the evaluation needs it.
+    pub(crate) fn is_kept_by_host(&self, path: Sym) -> bool {
         let _lock = self.files.lock();
-        if self.files.added.given.insert(path) {
-            let references: Vec<&[u8]> = references.iter().map(|&path| self.syms.text(path)).collect();
-            native::host::add(self.syms.text(path), &references, source);
+        self.files.added.given.get(&path) == Some(&true)
+    }
+
+    /// Says to the host that the evaluation needs an object that `is_kept_by_host`.
+    pub(crate) fn need_object(&mut self, path: Sym) {
+        let _lock = self.files.lock();
+        if let Some(is_early @ true) = self.files.added.given.get_mut(&path) {
+            *is_early = false;
+            native::host::need(self.syms.text(path));
         }
     }
 
@@ -682,13 +748,13 @@ impl Vm {
     pub fn add_text(&mut self, name: &[u8], text: &[u8], references: CtxId) -> Result<Sym, Failed> {
         let path = self.fixed_path(name, Method::Text, &hash(Algo::Sha256, text), references)?;
         let item = self.syms.intern(&path);
+        if native::host::is_there() {
+            let references: Vec<Sym> = self.ctxs.elems(references).iter().map(|elem| elem.item).collect();
+            self.give_to_host(item, &references, Source::Text(text));
+        }
         let _lock = self.files.lock();
         if !self.files.added.objects.contains_key(&path) {
             let text = self.files.keep_text(text);
-            if native::host::is_there() {
-                let references: Vec<Sym> = self.ctxs.elems(references).iter().map(|elem| elem.item).collect();
-                self.give_to_host(item, &references, Source::Text(text));
-            }
             self.keep_object(&path, Object::Text { text, references });
         }
         Ok(item)

@@ -40,6 +40,7 @@ unsafe extern "C" {
     fn native_host_locate(path: Text, to: *mut u8, put: Put) -> u64;
     fn native_host_references(path: Text, is_valid: *mut u32, to: *mut u8, put: Put) -> u64;
     fn native_host_add(object: *const Object);
+    fn native_host_need(path: Text);
 }
 
 static HAS_HOST: AtomicBool = AtomicBool::new(false);
@@ -219,6 +220,8 @@ pub fn forget_places() {
     }
 }
 
+/// A regular file, and one of which only `kind` says if it is executable.
+const REGULAR: i32 = 1;
 const UNKNOWN: i32 = 6;
 
 /// An `ec_file_type`.
@@ -243,14 +246,11 @@ pub fn read(path: &[u8], to: &mut [u8]) -> Result<usize> {
     Ok(text.len())
 }
 
+/// The names in a folder with an `ec_file_type`. It asks for no file, because one can be away already.
 pub fn list(path: &[u8]) -> Result<Vec<(Vec<u8>, i32)>> {
     let mut names: Vec<(Vec<u8>, i32)> = Vec::new();
     checked(unsafe { native_host_list(Text::new(path), address(&mut names), put_entry) })?;
-    for (name, kind) in &mut names {
-        if *kind == UNKNOWN {
-            *kind = self::kind(&[path, b"/", name].concat())?;
-        }
-    }
+    names.iter_mut().filter(|(_, kind)| *kind == UNKNOWN).for_each(|(_, kind)| *kind = REGULAR);
     Ok(names)
 }
 
@@ -270,8 +270,8 @@ pub enum Source<'s> {
     Flat(&'s [u8]),
 }
 
-/// Gives a new store object to the host.
-pub fn add(path: &[u8], references: &[&[u8]], source: Source) {
+/// Gives a new store object to the host. With `is_early`, the evaluation perhaps does not need it: see `need`.
+pub fn add(path: &[u8], references: &[&[u8]], source: Source, is_early: bool) {
     let texts = |texts: &[&[u8]]| -> Vec<Text> { texts.iter().map(|text| Text::new(text)).collect() };
     let (kind, text, source, kept) = match source {
         Source::Derivation(text) => (1, text, &b""[..], None),
@@ -290,8 +290,15 @@ pub fn add(path: &[u8], references: &[&[u8]], source: Source) {
         references: references.as_ptr(),
         kept_count: names.len(),
         kept: names.as_ptr(),
+        is_early: is_early as u32,
+        zero: 0,
     };
     unsafe { native_host_add(&object) }
+}
+
+/// Says that the evaluation needs an object that was early.
+pub fn need(path: &[u8]) {
+    unsafe { native_host_need(Text::new(path)) }
 }
 
 /// No `dyn`: Rattle prepares each type behind one when the program starts.

@@ -131,8 +131,8 @@ struct Joined {
 
 impl Joined {
     /// Adds the value of a cell if it is known and is such a string.
-    fn add_long(&mut self, vm: &Vm, cell: Word, contexts: &mut Union) -> bool {
-        let Some(new) = vm.heap.done(cell).filter(|&value| vm.heap.is_string(value)) else { return false };
+    fn add_long(&mut self, vm: &mut Vm, cell: Word, contexts: &mut Union) -> bool {
+        let Some(new) = vm.known_now(cell).filter(|&value| vm.heap.is_string(value)) else { return false };
         let size = vm.text_of(new).len();
         if size < LONG {
             return false;

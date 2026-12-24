@@ -17,6 +17,7 @@ mod details;
 mod disasm;
 pub mod drv;
 mod dynamic_function;
+mod early;
 pub mod error;
 mod escape;
 pub mod exact;

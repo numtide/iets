@@ -45,7 +45,7 @@ impl Vm {
     /// The error, then its trace from the inside out.
     pub(crate) fn error_lines(&mut self, full: bool) -> Vec<Line> {
         let mut lines =
-            Lines { full, lines: vec![], waiting: vec![], named: vec![], definitions: vec![], names: vec![] };
+            Lines { full, lines: vec![], waiting: vec![], named: vec![], definitions: vec![], names: vec![], function: None };
         let error = self.error.current.clone();
         lines.add(self, error.msg.as_bytes(), error.at);
         for step in self.error.steps() {
@@ -203,6 +203,8 @@ struct Lines {
     definitions: Vec<(u32, u32)>,
     /// From `Step::Name`, for the next operation.
     names: Vec<(u32, Msg)>,
+    /// The first line of the last `add_function`.
+    function: Option<usize>,
 }
 
 fn position_of(vm: &mut Vm, at: Place) -> Option<Pos> {
@@ -284,10 +286,10 @@ impl Lines {
         find_definition(vm, index, path)
     }
 
-    /// Removes the two lines of `add_function`.
+    /// Removes the two lines of `add_function` if they are the last ones.
     fn drop_call(&mut self) {
-        if self.lines.last().is_some_and(|line| line.text == CALL_SITE.as_bytes()) {
-            self.lines.truncate(self.lines.len() - 2);
+        if let Some(first) = self.function.filter(|first| first + 2 == self.lines.len()) {
+            self.lines.truncate(first);
             self.waiting.pop();
         }
     }
@@ -344,6 +346,7 @@ impl Lines {
         let Some(body) = vm.code.body_of(pc) else { return };
         if self.full && vm.code.body(body).arity != 0 {
             let text = Msg::new("while calling ").bytes(&vm.function_text(body));
+            self.function = Some(self.lines.len());
             self.add(vm, text.as_bytes(), Place::Function(body));
             self.add(vm, CALL_SITE.as_bytes(), Place::PlacedCaller);
         }

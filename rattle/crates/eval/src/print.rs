@@ -189,6 +189,9 @@ impl Vm {
 
     /// `Value::determinePos` of Nix for a value.
     pub fn place_of_value(&mut self, v: Word) -> Place {
+        if let Some(function) = self.function_of_host(v) {
+            return function.at.map_or(Place::Unknown, Place::Source);
+        }
         let (inner, held) = self.innermost(v);
         match self.heap.lambda(inner) {
             Some((body, _)) => Place::Argument(body, held),

@@ -39,7 +39,8 @@ fn name_number(name: Option<Sym>) -> u32 {
 impl Vm {
     /// The number of a cell or of a value.
     pub(super) fn ref_of(&self, word: Word) -> Ref {
-        match self.host_function(word).or_else(|| self.waiting_host_value(word)) {
+        let known = self.host.numbers.get(&word).copied();
+        match known.or_else(|| self.host_function(word)).or_else(|| self.waiting_host_value(word)) {
             Some(id) => Ref { id, side: HOST, zero: 0 },
             None => own_ref(word),
         }
@@ -47,6 +48,9 @@ impl Vm {
 
     pub(super) fn view(&mut self, value: Word) -> Value {
         let mut out = Value { own: self.ref_of(value), ..Value::default() };
+        if out.own.side == HOST {
+            return out;
+        }
         if let Some(number) = self.heap.as_int(value) {
             (out.kind, out.number) = (kind::INT, number);
         } else if let Some(real) = self.heap.as_float(value) {
@@ -184,6 +188,7 @@ impl Vm {
 
     pub(super) fn context_texts(&mut self, context: CtxId) -> Vec<Vec<u8>> {
         let elems = self.ctxs.elems(context).to_vec();
+        elems.iter().for_each(|elem| self.expect_used(elem.item));
         elems.into_iter().map(|elem| self.encoded_elem(elem)).collect()
     }
 

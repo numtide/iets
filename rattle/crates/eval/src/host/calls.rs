@@ -8,18 +8,20 @@ use native::host::{self, there};
 
 use super::errors::HostError;
 use super::{Vm, number_of_place};
-use crate::builtins::messages::Message;
-use crate::code::Code;
+use crate::builtins::messages::{Message, is_muted};
+use crate::code::{Code, op};
 use crate::ctx::{Elem, tag};
-use crate::error::{Class, Failed, INTERRUPTED};
+use crate::error::{CALL_SITE, Class, Failed, INTERRUPTED, Place};
 use crate::run::{IN_BUILTIN, Record, record};
 use crate::word::*;
 
-/// What the host did in the first pass of a question. The second pass must not do it again: a build that failed, a download,
-/// a message.
+/// What the host did for a question. The second pass must not do it again, and neither must an evaluation for the text of an
+/// error: a build that failed, a download, a message.
 #[derive(Default)]
 pub(super) struct Log {
     calls: Vec<Call>,
+    /// The place after the last answer that was used again. The second pass has the order of the first one.
+    next: usize,
     realised: HashMap<Vec<Vec<u8>>, Result<Vec<u8>, u64>>,
 }
 
@@ -34,6 +36,7 @@ struct Call {
 impl Log {
     pub(super) fn clear(&mut self) {
         self.calls.clear();
+        self.next = 0;
         self.realised.clear();
     }
 }
@@ -46,9 +49,11 @@ const HARMLESS: [&str; 6] =
 const MOST_PARTS: u32 = 100_000;
 
 /// The address of the code that waits for a record, if it has one.
-fn place_of_record(of: &Record) -> Option<u32> {
-    let has_code = is_thunk(of.kind) || matches!(of.kind & 0xFF, record::RETURN | record::BUILTIN | record::NATIVE);
-    Some(of.pc).filter(|&pc| has_code && pc & !IN_BUILTIN != Code::RETURN)
+/// Where the code of a record goes on, and whether it waits for a thunk.
+fn place_of_record(of: &Record) -> Option<(u32, bool)> {
+    let is_thunk = is_thunk(of.kind);
+    let has_code = is_thunk || matches!(of.kind & 0xFF, record::RETURN | record::BUILTIN | record::NATIVE);
+    Some((of.pc, is_thunk)).filter(|&(pc, _)| has_code && pc & !IN_BUILTIN != Code::RETURN)
 }
 
 impl Vm {
@@ -64,17 +69,19 @@ impl Vm {
         answer.map(|value| self.value_or_strange(value).unwrap_or(ERR))
     }
 
-    /// The place of the operation that needs the host. If the question itself does, this is the place that came with it.
+    /// The place of the operation that needs the host. If the question itself does, this is the place that came with it. A
+    /// builtin of Nix gives no place when it calls a function or forces a value, also if the value is its result.
     fn place_that_asks(&mut self) -> u64 {
-        let mut pc = self.native_place();
-        let is_call = pc & IN_BUILTIN != 0;
-        if !is_call {
-            pc = self.records().iter().rev().find_map(place_of_record).unwrap_or(0);
-        }
-        let operation = match pc & !IN_BUILTIN {
-            0 => return self.host.asker,
-            call if is_call => Some(call),
-            waiting => crate::details::operation_before(&self.code, waiting),
+        let native = self.native_place();
+        let operation = if native & IN_BUILTIN != 0 {
+            Some(native & !IN_BUILTIN)
+        } else {
+            match self.records().iter().rev().find_map(place_of_record) {
+                None | Some((0, _)) => return self.host.asker,
+                Some((pc, _)) if pc & IN_BUILTIN != 0 => None,
+                Some((pc, is_thunk)) => crate::details::operation_before(&self.code, pc)
+                    .filter(|&pc| !is_thunk || self.code.word(pc) & 0xFF != op::CALL),
+            }
         };
         number_of_place(operation.and_then(|pc| self.code_pos(pc)))
     }
@@ -108,7 +115,11 @@ impl Vm {
 
     pub(crate) fn call_host(&mut self, function: u64, argument: Word) -> Result<Word, Failed> {
         let number = self.heap.int(function as i64);
-        self.ask_one_time("", &[number, argument])
+        self.ask_one_time("", &[number, argument]).inspect_err(|_| {
+            if self.options.show_trace && self.place_that_asks() == 0 {
+                self.trace_at(CALL_SITE, Place::PlacedCaller);
+            }
+        })
     }
 
     /// Runs a builtin of Nix. `name` has no `__`.
@@ -163,7 +174,7 @@ impl Vm {
 
     fn ask_one_time(&mut self, name: &str, arguments: &[Word]) -> Result<Word, Failed> {
         let depth = self.depth_to_ask(!HARMLESS.contains(&name))?;
-        if self.is_second_pass()
+        if self.asks_again()
             && let Some(answer) = self.known_answer(name, arguments)?
         {
             return match answer {
@@ -188,16 +199,21 @@ impl Vm {
             Ok(value) => Some(Ok(*value)),
             Err(error) => error.number_if_of_host().map(Err),
         };
-        // One thread has no second pass.
-        if let Some(answer) = known.filter(|_| crate::par::is_on()) {
+        if let Some(answer) = known {
             self.host.calls.calls.push(Call { name: name.to_string(), arguments: arguments.to_vec(), answer });
         }
         self.answer_or_fail(answer)
     }
 
-    /// The answer from the first pass.
+    /// Whether this evaluation is the second one of something.
+    fn asks_again(&self) -> bool {
+        is_muted() && !self.par.has_new_texts
+    }
+
+    /// The answer of the first time.
     fn known_answer(&mut self, name: &str, arguments: &[Word]) -> Result<Option<Result<Word, u64>>, Failed> {
-        for i in 0..self.host.calls.calls.len() {
+        let (next, count) = (self.host.calls.next, self.host.calls.calls.len());
+        for i in (next..count).chain(0..next) {
             let call = &self.host.calls.calls[i];
             if call.name != name || call.arguments.len() != arguments.len() {
                 continue;
@@ -209,6 +225,7 @@ impl Vm {
                 is_same = is_same && self.is_same(old, new, &mut parts)?;
             }
             if is_same {
+                self.host.calls.next = i + 1;
                 return Ok(Some(answer));
             }
         }
@@ -273,8 +290,8 @@ impl Vm {
         self.depth_to_ask(true)?;
         let contexts = self.context_texts(context);
         let key: Vec<Vec<u8>> = std::iter::once(text.to_vec()).chain(contexts.iter().cloned()).collect();
-        // Nix asks for each use. Only the second pass must not.
-        let known = self.host.calls.realised.get(&key).filter(|_| self.is_second_pass()).cloned();
+        // Nix asks for each use.
+        let known = self.host.calls.realised.get(&key).filter(|_| self.asks_again()).cloned();
         let answer = match known {
             Some(answer) => answer,
             None => {

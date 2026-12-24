@@ -254,7 +254,7 @@ impl Vm {
                 regs.count = 1;
             }
             self.push_record(regs, record::FUNCTOR, set, 0, regs.sp);
-            if regs.cs >= self.machine.limit && !self.check_depth(regs.cs) {
+            if regs.cs >= self.machine.limit.get() && !self.check_depth(regs.cs) {
                 return Next::Fail;
             }
             let args = regs.sp.sub(regs.count as usize);
@@ -681,7 +681,7 @@ impl Vm {
             Ok(()) => (Msg::from(bytes), Place::Unknown),
             Err(Failed) => {
                 let at = self.place_of_error().map_or(Place::Unknown, Place::Source);
-                (Msg::new(BAD_CONTEXT).plain(self.error.current.msg.as_bytes()), at)
+                (Msg::new(BAD_CONTEXT).plain(&self.text_of_error()), at)
             }
         };
         self.par.is_caught_context = was_caught;

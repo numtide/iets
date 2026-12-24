@@ -127,9 +127,8 @@ fn function_args(vm: &mut Vm, a: Args) -> Answer {
     if !vm.heap.is_function(function) {
         return Err(vm.failed(Class::Type, "'functionArgs' requires a function"));
     }
-    if let Some(formals) = vm.formals_of_host(function) {
-        let mut entries: Vec<(Sym, Word)> = formals.iter().map(|&(name, default)| (name, bool_word(default))).collect();
-        return Ok(vm.set_of(&mut entries, 0));
+    if let Some(args) = vm.args_of_host_function(function) {
+        return Ok(args);
     }
     let Some((body, _)) = vm.heap.lambda(function) else { return Ok(EMPTY_SET) };
     let form = vm.code.body(body).form;

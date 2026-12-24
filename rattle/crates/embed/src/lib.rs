@@ -12,7 +12,8 @@ use nixeval::settings::unknown_feature;
 use nixeval::store::Reference;
 use nixeval::vm::{Lint, Options};
 
-const STACK: usize = 1 << 30;
+/// A system with 1 GB of memory refuses the first one. The end of a smaller one is the end of the evaluator, and not of the host.
+const STACKS: [usize; 2] = [1 << 30, 1 << 28];
 
 #[cfg(not(feature = "rattle"))]
 mod memory;
@@ -24,11 +25,6 @@ static HEAP: memory::Memory = memory::Memory;
 #[cfg(feature = "rattle")]
 #[global_allocator]
 static HEAP: std::alloc::Heap = std::alloc::Heap;
-
-#[unsafe(no_mangle)]
-pub extern "C" fn eval_core_most() -> u32 {
-    1
-}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn eval_core_open(host: *const u8, options: *const u8, why: *mut u8, room: usize) -> *const u8 {
@@ -48,11 +44,14 @@ fn start(from: &layout::Options) -> Result<JoinHandle<()>, String> {
     }
     let options = options(from);
     let [_, home] = from.folders();
-    let body = move || {
-        native::fault::use_signal_stack();
-        nixeval::host::serve(options, home);
+    let start = |stack| {
+        let (options, home) = (options.clone(), home.clone());
+        Builder::new().stack_size(stack).spawn(move || {
+            native::fault::use_signal_stack();
+            nixeval::host::serve(options, home);
+        })
     };
-    Builder::new().stack_size(STACK).spawn(body).map_err(|error| error.to_string())
+    start(STACKS[0]).or_else(|_| start(STACKS[1])).map_err(|error| error.to_string())
 }
 
 fn options(from: &layout::Options) -> Options {

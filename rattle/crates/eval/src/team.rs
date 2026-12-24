@@ -40,7 +40,7 @@ pub struct Par {
     /// See `Vm::note_mixed`.
     has_mixed: bool,
     /// The first pass did not come to the texts of what runs now, or not to all those before them.
-    has_new_texts: bool,
+    pub(crate) has_new_texts: bool,
     /// The text of an `addErrorContext` runs whose error a `tryEval` catches. So an error in it has no second pass.
     pub(crate) is_caught_context: bool,
     caught: u32,
@@ -106,6 +106,17 @@ pub(crate) enum Claim {
 impl Par {
     pub fn new(settings: Settings) -> Par {
         Par::with(Team::new(settings), 0)
+    }
+
+    /// For the evaluation that has the second pass inside.
+    pub(crate) fn go_on_after(&mut self, second: &Par) {
+        self.needs_order = second.needs_order;
+        self.has_mixed = second.has_mixed;
+        self.has_new_texts = second.has_new_texts;
+        self.is_caught_context = second.is_caught_context;
+        self.unordered = second.unordered;
+        self.is_in_doubt = second.is_in_doubt;
+        self.doubts = second.doubts;
     }
 
     pub fn again(&self, helper: u32) -> Par {

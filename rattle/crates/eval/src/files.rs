@@ -9,6 +9,7 @@ use crate::check::CheckMode;
 use crate::ctx::{Elem, Union, tag};
 use crate::error::{Class, Failed, Msg, Place};
 use crate::heap::Heap;
+use crate::host::HOST_FILE;
 use crate::internal::{self, plain_path};
 use crate::maps::HashMap;
 use crate::nar::Known;
@@ -77,7 +78,7 @@ struct Import {
 impl Files {
     /// Nix has no line for a definition in `derivation-internal.nix`.
     pub(crate) fn is_derivation_file(&self, f: FileId) -> bool {
-        self.file(f).shown == internal::find(internal::DERIVATION).expect("a file").shown
+        f != HOST_FILE && self.file(f).shown == internal::find(internal::DERIVATION).expect("a file").shown
     }
 
     pub fn new() -> IoResult<Files> {
@@ -418,6 +419,7 @@ impl Vm {
         let text = match self.access(path, true)? {
             Located::Disk(real) => {
                 let in_store = spath::split(&self.options.store_dir, &real).is_some();
+                self.leave_pipe_to_main(&real)?;
                 match self.read_text(&real, in_store, true) {
                     Ok(text) => text,
                     Err(error) => {
@@ -590,6 +592,7 @@ impl Vm {
             self.files.copied.get(path).copied()
         };
         if let Some(copied) = known {
+            self.use_object(copied.0);
             return Ok(copied);
         }
         if path.ends_with(b".drv") {

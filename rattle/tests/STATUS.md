@@ -53,7 +53,7 @@ The file `known` has them. Each other difference makes `quick.sh` and `gate.sh` 
 | semantics `trace-caught-then-thrown`, ways `error-of-caught-value`, `random/items` | place | An error that `tryEval` caught, and that is thrown again, has the traces of its first evaluation in Nix. Here it has only a part |
 | semantics `ctx-errors-path` | place | `path + string` with a context: the position |
 | semantics `rec-eq-deep-over` | place | `==` of lists that are nested 10,100 deep: there is no position |
-| ways `cycle-of-items`, `depth-of-a-chain` | place | The position of "max-call-depth exceeded": Nix counts `elemAt` and `+` in another way |
+| ways `depth-of-a-chain` | place | The position of "max-call-depth exceeded" |
 | ways `unneeded-endless-memory`, only with `SLOW=1` | memory | Helpers work on a value that nobody needs in the end: 3.4 GB instead of 2.5 GB |
 | ways `one-warning` | again | See below |
 | iets `eval-fail-regex-backtracking` | unknown | Nix does not end in 20 s, so there is nothing to compare. We give a value |

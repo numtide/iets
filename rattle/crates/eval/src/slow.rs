@@ -134,7 +134,9 @@ impl Vm {
         unsafe { (*cs).pc = Code::RETURN };
         let top = self.records().len() - 1;
         let top = self.kind_at(top);
-        if !is_thunk(top) || !self.is_extra_step(top, pc) {
+        // Nix gives only this error the place where it needs the value again.
+        let has_place = self.error.current.class != Class::Recursion;
+        if has_place || !is_thunk(top) || !self.is_extra_step(top, pc) {
             self.add_waiting(pc, fp, None);
         }
     }

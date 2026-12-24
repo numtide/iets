@@ -13,7 +13,7 @@ use crate::code::{self, Body, Code, desc, op};
 use crate::error::Step;
 use crate::heap::{SLOTS, at, copy_arguments, copy_words, header, read_pair, read_shared, state, word_of, write_pair};
 use crate::par;
-use crate::sys::{CODE_START, Stacks, pointer};
+use crate::sys::{CODE_START, Stacks, opaque, pointer};
 use crate::team::Claim;
 use crate::vm::Vm;
 use crate::word::*;
@@ -1337,7 +1337,8 @@ pub(crate) fn args_at(sp: *mut u32) -> Args {
 pub(crate) unsafe fn outer_frame(mut frame: *mut u32, mut depth: u32) -> *mut u32 {
     while depth != 0 {
         frame = at(unsafe { *frame.add(1) });
-        depth -= 1;
+        // Most depths are 1 to 3, and LLVM would unroll a loop with a known count.
+        depth = opaque(depth) - 1;
     }
     frame
 }

@@ -471,6 +471,20 @@ pub(crate) fn pointer(address: usize) -> *mut u8 {
     return address as *mut u8;
 }
 
+/// The same number, but the optimizer does not know that. It costs no instruction.
+#[inline(always)]
+pub(crate) fn opaque(number: u32) -> u32 {
+    #[cfg(not(miri))]
+    // SAFETY: it does nothing.
+    unsafe {
+        let same;
+        std::arch::asm!("/* {0:e} */", inlateout(reg) number => same, options(pure, nomem, nostack, preserves_flags));
+        same
+    }
+    #[cfg(miri)]
+    number
+}
+
 /// Ends the process, because a table with a fixed size is full. No `tryEval` can catch this.
 #[cold]
 pub fn exit_full(what: &str) -> ! {

@@ -2,8 +2,7 @@
 //! and the edges of a run: a full stdout and a bad iets.toml.
 #![cfg(unix)]
 
-mod e2e;
-mod hermetic;
+use iets_e2e::{e2e, store};
 
 use std::env;
 use std::fs;
@@ -19,7 +18,7 @@ use e2e::classic::{Both, Checks, Farm, NAMES, show};
 use e2e::{Store, ok, resolved, stderr, stdout};
 use sha2::{Digest, Sha256};
 
-/// `UPDATE_NIX_SETTINGS=1` writes `src/config/nix.rs`, on Linux. The Nix on
+/// `UPDATE_NIX_SETTINGS=1` writes `crates/core/src/config/nix.rs`, on Linux. The Nix on
 /// `PATH` is the pinned one in the flake check only, so this runs there.
 #[test]
 fn the_settings_are_those_of_nix() {
@@ -56,7 +55,7 @@ fn the_settings_are_those_of_nix() {
         let aliases = aliases.join(", ");
         rows.push(format!("    (\"{name}\", Kind::{kind}, &[{aliases}]),\n"));
     }
-    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/config/nix.rs");
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/core/src/config/nix.rs");
     if cfg!(target_os = "macos") {
         // Nix has no setting of the Linux sandbox here
         let have = fs::read_to_string(&file).unwrap();
@@ -91,6 +90,180 @@ fn the_settings_are_those_of_nix() {
         let ours = iets::config::flag(&format!("--{name}")).map(|(_, v)| u64::from(v.is_none()));
         assert_eq!(ours, f["arity"].as_u64(), "--{name}");
     }
+
+    // a feature of a newer Nix needs a place in one of the two lists
+    let xp = nix(&["__dump-xp-features"]);
+    let mut theirs: Vec<&str> = xp.as_object().unwrap().keys().map(String::as_str).collect();
+    theirs.sort();
+    let (on, left) = (
+        iets::config::EXPERIMENTAL_FEATURES,
+        iets::config::EXPERIMENTAL_FEATURES_LEFT_TO_NIX,
+    );
+    let mut ours: Vec<&str> = on.iter().chain(left).copied().collect();
+    ours.sort();
+    assert_eq!(
+        ours, theirs,
+        "the experimental features are not those of nix"
+    );
+}
+
+#[test]
+fn impure_fallback_keeps_each_selected_value_once() {
+    // In read-write mode the daemon also has to accept the impure .drv.
+    let s = store!((
+        "extra-experimental-features",
+        "ca-derivations impure-derivations"
+    ));
+    let f = Farm::new(&s);
+    let expr = r#"{ a = 42; b = (derivation {
+        name = "x"; system = "x"; builder = "x"; __impure = true;
+    }).drvPath; }"#;
+    let mut c = Checks::default();
+    for mode in ["--readonly-mode", "--read-write-mode"] {
+        let b = f.both(
+            "nix-instantiate",
+            &["--eval", mode, "-E", expr, "-A", "a", "-A", "b"],
+        );
+        assert!(
+            stderr(&b.ours).contains("falling back to nix-instantiate: impure derivations"),
+            "{mode}: {}",
+            stderr(&b.ours)
+        );
+        assert!(
+            b.real.status.success() && b.real.stdout.starts_with(b"42\n"),
+            "{mode}: {}",
+            stderr(&b.real)
+        );
+        c.same(mode, &b);
+    }
+}
+
+#[test]
+fn classic_commands_delegate_store_installables() {
+    let s = store!();
+    let f = Farm::new(&s);
+    let drv = stdout(&ok(f
+        .real("nix-instantiate")
+        .arg(s.pkgs().join("shell.nix"))));
+    symlink(&drv, s.dir().join("shell.drv")).unwrap();
+    symlink(&drv, s.dir().join("nixpkgs")).unwrap();
+    symlink("shell.drv", s.dir().join("shell:link")).unwrap();
+    // Both spellings resolve to the derivation on disk. Only `path:` is a URL scheme.
+    for name in [".shell:dir", "path:."] {
+        let dir = s.dir().join(name);
+        fs::create_dir(&dir).unwrap();
+        symlink(&drv, dir.join("shell.drv")).unwrap();
+    }
+    let args = |sub, what| {
+        [
+            "--option",
+            "experimental-features",
+            "nix-command flakes",
+            sub,
+            what,
+        ]
+    };
+    for sub in ["print-dev-env", "develop", "eval", "build"] {
+        let why = f.reason("nix", &args(sub, "nixpkgs"));
+        assert!(
+            why.contains("flake registry references (nixpkgs#…)"),
+            "{sub}: {why}"
+        );
+        for (what, reason) in [
+            (drv.as_str(), "is a store path"),
+            ("./nixpkgs", "is a store path"),
+            ("./shell.drv", "is a store path"),
+            ("./shell:link", "is a store path"),
+            (".shell:dir/shell.drv", "is a store path"),
+            (".#shell^out", "selects outputs"),
+        ] {
+            let why = f.reason("nix", &args(sub, what));
+            assert!(
+                why.contains(&format!("the installable '{what}' {reason}")),
+                "{sub}: {why}"
+            );
+        }
+    }
+    for link in ["./nixpkgs", "./shell.drv", ".shell:dir/shell.drv"] {
+        let b = f.both("nix", &args("print-dev-env", link));
+        assert!(b.real.status.success(), "{link}: {}", stderr(&b.real));
+        Checks::default().same(link, &b);
+    }
+    for link in ["shell.drv", "path:./shell.drv"] {
+        let why = f.reason("nix", &args("print-dev-env", link));
+        assert!(
+            why.contains("not a flake") && !why.contains("falling back"),
+            "{link}: {why}"
+        );
+    }
+}
+
+#[test]
+fn dev_shells_use_the_overridden_features_and_fall_back_on_demand() {
+    let s = store!();
+    let f = Farm::new(&s);
+    s.write(
+        "shell/flake.nix",
+        r#"{ outputs = { self }: {
+          devShells.@SYSTEM@.default = derivation {
+            name = "impure"; system = "@SYSTEM@"; builder = "@SHELL@"; __impure = true;
+          };
+          devShells.@SYSTEM@.broken = throw "broken shell";
+        }; }"#,
+    );
+    let shell = format!("path:{}/shell", s.dir().display());
+    let xp = "nix-command flakes ca-derivations impure-derivations";
+    let conf = "experimental-features = git-hashing";
+    let mut c = Checks::default();
+    for sub in ["develop", "print-dev-env"] {
+        let run = |input: &str| {
+            f.ours("nix")
+                .env("NIX_CONFIG", conf)
+                .env("IETS_NIX_FALLBACK", "never")
+                .args(["--experimental-features", xp, sub, input])
+                .output()
+                .unwrap()
+        };
+        let err = stderr(&run(&shell));
+        c.check(
+            &format!("{sub} falls back on __impure"),
+            err.contains("falling back to nix: impure derivations"),
+            &err,
+        );
+        c.check(
+            &format!("{sub} respects the replacement feature list"),
+            !err.contains("git-hashing"),
+            &err,
+        );
+        let err = stderr(&run(&format!("{shell}#broken")));
+        c.check(
+            &format!("{sub} reports ordinary failures directly"),
+            err.contains("broken shell") && !err.contains("falling back"),
+            &err,
+        );
+    }
+    let native = s
+        .iets()
+        .env("NIX_CONFIG", conf)
+        .args([
+            "print-dev-env",
+            "--option",
+            "experimental-features",
+            xp,
+            &shell,
+        ])
+        .output()
+        .unwrap();
+    let err = stderr(&native);
+    c.check(
+        "native print-dev-env keeps the evaluation trace and feature override",
+        !native.status.success()
+            && err.contains("impure derivations")
+            && err.contains("flake.nix")
+            && !err.contains("git-hashing")
+            && !err.contains("falling back"),
+        &err,
+    );
 }
 
 #[test]
@@ -223,7 +396,7 @@ fn fallbacks() {
     let lp = s.dir().join("loop");
     fs::create_dir(&lp).unwrap();
     for n in NAMES {
-        symlink(env!("CARGO_BIN_EXE_iets"), lp.join(n)).unwrap();
+        symlink(iets_e2e::iets_bin(), lp.join(n)).unwrap();
     }
     let looped = timeout(
         f.ours("nix-instantiate")
@@ -295,6 +468,29 @@ fn fallbacks() {
         stderr(&o),
     );
 
+    // `impure-derivations` is accepted because iets falls back where it
+    // meets `__impure`, so the real nix answers with or without the feature
+    let impure =
+        r#"(derivation { name = "x"; system = "x"; builder = "x"; __impure = true; }).drvPath"#;
+    for xp in ["nix-command", "ca-derivations impure-derivations"] {
+        let line = [
+            "--option",
+            "experimental-features",
+            xp,
+            "--eval",
+            "-E",
+            impure,
+        ];
+        let b = f.both("nix-instantiate", &line);
+        c.check(
+            &format!("__impure with '{xp}' is left to the real nix"),
+            b.ours.stdout == b.real.stdout
+                && b.ours.status.code() == b.real.status.code()
+                && stderr(&b.ours).contains("impure derivations are not supported"),
+            show(&b),
+        );
+    }
+
     // priced with IETS_NIX_FALLBACK=never, so the real run never happens
     let script = s.write(
         "script.sh",
@@ -302,6 +498,26 @@ fn fallbacks() {
     );
     for (name, args, want) in [
         ("nix", &["fmt", "--json"][..], "'--json' is not implemented"),
+        (
+            "nix",
+            &["run", "--debugger", ".#a"],
+            "'--debugger' is not implemented",
+        ),
+        (
+            "nix",
+            &["run", ".#a", "--version"],
+            "'--version' is not implemented",
+        ),
+        (
+            "nix",
+            &["run", "-k", "HOME", ".#a"],
+            "--keep-env-var does not make sense without --ignore-env",
+        ),
+        (
+            "nix",
+            &["run", "--store", "unix:///elsewhere", ".#a"],
+            "'--store' names a store that is not the local one",
+        ),
         (
             "nix-shell",
             &["-p", "hello", "--run", "true"],
@@ -332,6 +548,32 @@ fn fallbacks() {
             "nix",
             &["flake", "metadata", "."],
             "falling back to nix: subcommand 'flake'",
+        ),
+        (
+            "nix",
+            &[
+                "--extra-experimental-features",
+                "git-hashing",
+                "print-dev-env",
+            ],
+            "the experimental feature 'git-hashing' is not implemented",
+        ),
+        (
+            "nix",
+            &["eval", "--expr", "1", "--experimental-features", "no-such"],
+            "the experimental feature 'no-such' is not implemented",
+        ),
+        (
+            "nix-instantiate",
+            &[
+                "--option",
+                "extra-experimental-features",
+                "parse-toml-timestamps",
+                "--eval",
+                "-E",
+                "1",
+            ],
+            "the experimental feature 'parse-toml-timestamps' is not implemented",
         ),
     ] {
         let why = f.reason(name, args);

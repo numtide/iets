@@ -159,14 +159,27 @@ pub fn complete(words: &[String]) -> (Candidates, u8) {
     }
 
     let table = help::flag_table(cmd);
-    if let Some((f, n)) = pending(&table, before) {
+    // Read left to right. A flag value can itself look like a flag or `--`.
+    let mut words = rest;
+    while let Some((word, tail)) = words.split_first() {
+        words = tail;
+        if cmd == "run" && word == "--" {
+            return (vec![], DEFAULT);
+        }
+        let Some(f) = table.iter().find(|f| f.name == word) else {
+            continue;
+        };
+        if words.len() >= f.values.len() {
+            words = &words[f.values.len()..];
+            continue;
+        }
         if matches!(f.name, "-A" | "--attr") {
             return match root_input(&table, before) {
                 Some(input) => (pairs_of(attrs::attr_path(input, cur)), NO_SPACE | NO_FILES),
                 None => (vec![], NO_FILES),
             };
         }
-        return match kind(f.values[n]) {
+        return match kind(f.values[words.len()]) {
             Kind::Path => (vec![], DEFAULT),
             Kind::Words(ws) => (pairs(cur, ws.into_iter().map(|w| (w, ""))), NO_FILES),
             Kind::Other => (vec![], NO_FILES),
@@ -223,21 +236,9 @@ fn fragment_prefixes(cmd: &str) -> Option<Prefixes> {
         "build" | "eval" => Some(Prefixes::Package),
         "print-dev-env" => Some(Prefixes::DevShell),
         "search" => Some(Prefixes::PackageSet),
+        "run" => Some(Prefixes::App),
         _ => None,
     }
-}
-
-/// The flag that still wants values among the `before` the cursor, and the
-/// index of the value under the cursor.
-fn pending<'a>(table: &'a [Flag], before: &[String]) -> Option<(&'a Flag, usize)> {
-    let max = table.iter().map(|f| f.values.len()).max().unwrap_or(0);
-    for back in 1..=max.min(before.len()) {
-        let word = &before[before.len() - back];
-        if let Some(f) = table.iter().find(|f| f.name == word) {
-            return (f.values.len() >= back).then_some((f, back - 1));
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -304,6 +305,15 @@ mod tests {
         assert_eq!(run(&["eval", ""]), (vec![], DEFAULT));
         assert_eq!(run(&["nix-build", ""]), (vec![], DEFAULT));
         assert_eq!(run(&["bogus", ""]), (vec![], NO_FILES));
+    }
+
+    #[test]
+    fn run_completes_its_flags_and_leaves_the_programs_alone() {
+        assert_eq!(run(&["run", "--ignore"]).0, ["--ignore-env"]);
+        assert_eq!(run(&["run", "-s", "NAME", ""]), (vec![], NO_FILES));
+        assert_eq!(run(&["run", "-s", "NAME", "--", "--he"]).0, ["--help"]);
+        assert_eq!(run(&["run", "-s", "NAME", "-s", "--he"]).0, ["--help"]);
+        assert_eq!(run(&["run", ".#a", "--", "--he"]), (vec![], DEFAULT));
     }
 
     #[test]

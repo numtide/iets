@@ -177,6 +177,11 @@ fn append_context(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the first argument passed to builtins.appendContext";
     let text = vm.need(Vm::need_string, vm.arg(a, 0), why)?;
     let more = vm.set_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.appendContext")?;
+    for (path, _) in vm.entries(more) {
+        if spath::is_store_path(&vm.options.store_dir, vm.syms.text(path)) && vm.is_missing_object(path)? {
+            return vm.host_builtin("appendContext", &[text, more]);
+        }
+    }
     let mut elems = vm.ctxs.elems(vm.heap.context(text)).to_vec();
     vm.name_of(b"allOutputs");
     vm.see_in_order(more, |vm, path, info| {

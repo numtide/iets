@@ -421,6 +421,9 @@ fn store_path(vm: &mut Vm, a: Args) -> Answer {
     }
     let object = spath::object_of(&dir, &path).map_err(|error| vm.fail_name(error))?;
     let item = vm.syms.intern(object);
+    if vm.is_missing_object(item)? {
+        return vm.host_builtin("storePath", &[vm.arg(a, 0)]);
+    }
     let own = vm.ctxs.one(Elem { item, tag: tag::PATH });
     let context = vm.ctxs.join(context, own);
     Ok(vm.heap.string(&path, context))

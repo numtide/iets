@@ -427,6 +427,11 @@ impl Vm {
         Ok(is_new || self.is_stored(path)?)
     }
 
+    /// Whether only the host can make the object valid, which Nix does in `ensurePath`: it gets it from another store.
+    pub(crate) fn is_missing_object(&mut self, path: Sym) -> Result<bool, Failed> {
+        Ok(native::host::is_there() && !self.options.read_only && !self.is_valid(path)?)
+    }
+
     /// Whether the store had the object before this evaluation.
     pub(crate) fn is_stored(&mut self, path: Sym) -> Result<bool, Failed> {
         let text = self.syms.text(path).to_vec();

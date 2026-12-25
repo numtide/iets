@@ -51,7 +51,7 @@ use crate::store::path::{StorePath, split_store_path, store_dir};
 use crate::store::source::{SourceOrigin, SrcPath};
 use crate::syntax::ast::{Ast, FileId};
 use crate::syntax::symbol::{FxHashMap, FxHashSet, Interner, Sym};
-use crate::trace::{self, Trace, store};
+use crate::trace::{Trace, store};
 use crate::{argv, config, parallel, syntax};
 
 #[cfg(not(target_os = "wasi"))]
@@ -1054,6 +1054,13 @@ impl Evaluator {
         self.root_of(path).is_some()
     }
 
+    /// Whether an allowed root or a store path of this evaluation lies at or
+    /// below `path`.
+    pub fn above_allowed(&self, path: &[u8]) -> bool {
+        self.roots.iter().any(|root| under(&root.path, path))
+            || !self.known.is_empty() && under(&self.store_dir, path)
+    }
+
     /// Whether the kernel shows that `path`, in a root by its text, resolves
     /// inside it too (`sys::beneath`).
     pub fn beneath_root(&self, path: &[u8], follow: bool) -> bool {
@@ -1482,16 +1489,23 @@ impl Evaluator {
                 true => compile::canon_path(path),
                 false => path.clone(),
             };
-            store_hooks::open(self, path.clone(), store_hooks::Follow::Full, pos)?;
+            // eval.cc:resolveLookupPathPath ignores an entry that leads nowhere
+            if store_hooks::probe(self, path.clone(), pos)?.1 != Some(true) {
+                if !store_hooks::allowed(self, &path) {
+                    return Err(store_hooks::forbidden(self, &path, pos));
+                }
+                continue;
+            }
             let mut candidate = path.clone();
             if !suffix.is_empty() {
                 candidate.push(b'/');
                 candidate.extend_from_slice(suffix);
             }
-            let cp = compile::canon_path(&candidate);
-            let kind = store_hooks::stat(self, &cp, true);
-            if kind != trace::Kind::Missing {
-                return Ok(cp);
+            let candidate = compile::canon_path(&candidate);
+            match store_hooks::probe(self, candidate, pos)? {
+                (found, Some(true)) => return Ok(found),
+                (_, Some(false)) => {}
+                (found, None) => return Err(store_hooks::forbidden(self, &found, pos)),
             }
         }
         if let Some(rest) = name.strip_prefix(b"nix/".as_slice())

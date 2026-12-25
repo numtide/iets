@@ -288,7 +288,17 @@ fn linked() -> TempDir {
 #[case::below_a_link("builtins.readFile ./up/outside.txt")]
 #[case::read_dir("builtins.readDir ./up")]
 #[case::file_type("builtins.readFileType ./up/outside.txt")]
+#[case::file_type_in_a_tree(
+    r#"builtins.readFileType (builtins.path { path = ./.; } + "/top/outside.txt")"#
+)]
 #[case::hash_file(r#"builtins.hashFile "sha256" ./out.txt"#)]
+#[case::find_file(r#"toString (builtins.findFile [{ prefix = "p"; path = ./.; }] "p/out.txt")"#)]
+#[case::find_file_below_a_link(
+    r#"toString (builtins.findFile [{ prefix = "p"; path = ./.; }] "p/up/outside.txt")"#
+)]
+#[case::find_file_in_a_tree(
+    r#"toString (builtins.findFile [{ prefix = "p"; path = builtins.path { path = ./.; }; }] "p/top/two.nix")"#
+)]
 #[case::import("import ./two.nix")]
 #[case::import_below_a_link("import ./up/two.nix")]
 #[case::import_dir("import ./out-dir")]
@@ -336,6 +346,61 @@ fn a_link_inside_the_project_is_followed(bin: Iets, #[case] expr: &str, #[case] 
     let o = run(&bin, &repo, &["eval", "--json", "-f", "e.nix"]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     assert_eq!(stdout(&o), want);
+}
+
+/// A lookup may end at a directory above the project, as in Nix. The project
+/// names that directory already, and a read of it is still refused.
+#[cfg(unix)]
+#[rstest]
+#[case::entry("./up", "p")]
+#[case::below_an_entry("./.", "p/up")]
+fn a_lookup_may_end_above_the_project(bin: Iets, #[case] path: &str, #[case] name: &str) {
+    let d = linked();
+    let repo = d.path().join("repo");
+    let find = format!(r#"builtins.findFile [{{ prefix = "p"; path = {path}; }}] "{name}""#);
+    let eval = |expr: String| {
+        fs::write(repo.join("e.nix"), expr).unwrap();
+        run(&bin, &repo, &["eval", "--json", "-f", "e.nix"])
+    };
+    let o = eval(format!("toString ({find}) == dirOf (toString ./.)"));
+    assert_eq!(stdout(&o), "true", "{}", stderr(&o));
+    for expr in [
+        format!("builtins.readDir ({find})"),
+        format!("builtins.readFile ({find} + \"/outside.txt\")"),
+        format!("import ({find} + \"/two.nix\")"),
+        format!("\"${{{find}}}\""),
+    ] {
+        let o = eval(expr);
+        assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+        assert!(stderr(&o).contains(FORBIDDEN), "{}", stderr(&o));
+    }
+}
+
+/// The answer for a path outside does not tell whether something is there.
+#[cfg(unix)]
+#[rstest]
+#[case::find_file(
+    r#"toString (builtins.findFile [{ prefix = "p"; path = @ROOT@; }] "p/top/@NAME@")"#
+)]
+#[case::file_type(r#"builtins.readFileType (@ROOT@ + "/top/@NAME@")"#)]
+#[case::import(r#"import (@ROOT@ + "/top/@NAME@")"#)]
+fn a_path_outside_the_project_gives_one_answer(
+    bin: Iets,
+    #[case] expr: &str,
+    #[values("./.", "(builtins.path { path = ./.; })")] root: &str,
+) {
+    let d = linked();
+    let repo = d.path().join("repo");
+    let ask = |name: &str| {
+        let expr = expr.replace("@ROOT@", root).replace("@NAME@", name);
+        fs::write(repo.join("e.nix"), expr).unwrap();
+        let o = run(&bin, &repo, &["eval", "-f", "e.nix"]);
+        assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+        let e = stderr(&o);
+        assert!(e.contains(FORBIDDEN), "{e}");
+        e.replace(name, "NAME")
+    };
+    assert_eq!(ask("two.nix"), ask("nil.nix"));
 }
 
 /// A fetch from the local file system is a read: a hash says what the bytes
@@ -690,23 +755,32 @@ in builtins.seq dep ({expr})"#
 #[case::read_file(
     "builtins.fromJSON (builtins.readFile ./sub/value)",
     "sub/value",
-    false
+    Some(FORBIDDEN)
 )]
-#[case::ancestor("builtins.fromJSON (builtins.readFile ./sub/value)", "sub", false)]
-#[case::import("import ./sub/value", "sub/value", false)]
-#[case::import_ancestor("import ./sub/value", "sub", false)]
-#[case::read_dir("builtins.readDir ./sub ? value", "sub", false)]
-#[case::path_exists("builtins.pathExists ./sub/value", "sub", true)]
+#[case::ancestor(
+    "builtins.fromJSON (builtins.readFile ./sub/value)",
+    "sub",
+    Some(FORBIDDEN)
+)]
+#[case::import("import ./sub/value", "sub/value", Some(FORBIDDEN))]
+#[case::import_ancestor("import ./sub/value", "sub", Some(FORBIDDEN))]
+#[case::read_dir("builtins.readDir ./sub ? value", "sub", Some(FORBIDDEN))]
+#[case::path_exists("builtins.pathExists ./sub/value", "sub", None)]
 #[case::find_file(
     r#"(toString (builtins.findFile [{ prefix = "p"; path = ./sub; }] "p/value")) != """#,
     "sub",
-    false
+    Some("cannot look up '<p/value>'")
+)]
+#[case::find_file_below_a_link(
+    r#"(toString (builtins.findFile [{ prefix = "p"; path = ./.; }] "p/sub/value")) != """#,
+    "sub",
+    Some(FORBIDDEN)
 )]
 fn a_cached_pure_read_still_checks_confinement(
     bin: Iets,
     #[case] expr: &str,
     #[case] component: &str,
-    #[case] exists: bool,
+    #[case] refused: Option<&str>,
 ) {
     let d = tempdir().unwrap();
     let root = resolved(d.path());
@@ -746,12 +820,12 @@ fn a_cached_pure_read_still_checks_confinement(
             assert!(notice.starts_with("re-evaluating: "), "{notice}");
             assert_eq!(notice.lines().count(), 1);
         }
-        if exists {
+        if let Some(why) = refused {
+            assert_eq!(managed.status.code(), Some(1));
+            assert!(stderr(&managed).contains(why), "{}", stderr(&managed));
+        } else {
             assert!(managed.status.success(), "{}", stderr(&managed));
             assert_eq!(stdout(&managed), "false");
-        } else {
-            assert_eq!(managed.status.code(), Some(1));
-            assert!(stderr(&managed).contains(FORBIDDEN), "{}", stderr(&managed));
         }
     };
     inside();
@@ -941,6 +1015,15 @@ fn restrict_eval_confines_paths_and_uris(bin: Iets) {
         &eval(&["--impure", "-I", &dotted, "--raw", "-E", lookup]),
         "hello",
     );
+    // an entry that is a chain of links is not allowed as a whole, and a
+    // lookup goes on to the next one
+    symlink("link", dir.path().join("chain")).unwrap();
+    let chain = format!("x={}", at("chain"));
+    let o = eval(&["--impure", "-I", &chain, "--raw", "-E", "toString <x>"]);
+    let e = stderr(&o);
+    assert!(e.contains("file 'x' was not found in the"), "{e}");
+    let args = ["--impure", "-I", &chain, "-I", &dotted, "--raw", "-E"];
+    prints(&eval(&[args.as_slice(), &[lookup]].concat()), "hello");
     // retargeting a symlinked search path entry invalidates the cache
     let (a, b, root) = (dir.path().join("a"), dir.path().join("b"), at("root"));
     fs::create_dir_all(&a).unwrap();

@@ -2044,6 +2044,10 @@ fn symlinks_in_a_working_tree() {
     newdir = import ./newdir;
     todir = import ./okdir;
     copy = builtins.readFile "${./okdir/t.txt}";
+    find = toString (builtins.findFile [ { prefix = "p"; path = ./.; } ] "p/okdir/t.txt");
+    findentry = toString (builtins.findFile [ { prefix = "p"; path = ./okdir/t.txt; } ] "p");
+    findesc = toString (builtins.findFile [ { prefix = "p"; path = ./.; } ] "p/esc");
+    findup = toString (builtins.findFile [ { prefix = "p"; path = ./.; } ] "p/up");
   };
 }
 "#,
@@ -2068,6 +2072,7 @@ fn symlinks_in_a_working_tree() {
     }
     write(&sym.join("untracked.txt"), "untracked\n");
     symlink("../outside.txt", sym.join("esc")).unwrap();
+    symlink("..", sym.join("up")).unwrap();
     symlink("/nonexistent/iets-symlink-test", sym.join("abs")).unwrap();
     symlink("untracked.txt", sym.join("unt")).unwrap();
     symlink("d", sym.join("okdir")).unwrap();
@@ -2080,6 +2085,7 @@ fn symlinks_in_a_working_tree() {
             "flake.lock",
             "d",
             "esc",
+            "up",
             "abs",
             "unt",
             "okdir",
@@ -2109,6 +2115,25 @@ fn symlinks_in_a_working_tree() {
     f.check_error(
         "sym: a default.nix that is a link to an untracked file",
         &format!("{s}#untdir"),
+    );
+    f.check_error(
+        "sym: a lookup of a link out of the tree is refused",
+        &format!("{s}#findesc"),
+    );
+    f.check(
+        "sym: a lookup gives the path a link leads to",
+        &format!("{s}#find"),
+        &[],
+    );
+    f.check(
+        "sym: a lookup of the directory above the tree",
+        &format!("{s}#findup"),
+        &[],
+    );
+    f.check(
+        "sym: a search path entry below a link",
+        &format!("{s}#findentry"),
+        &[],
     );
     f.check(
         "sym: a default.nix that is a tracked link",

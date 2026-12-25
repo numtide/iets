@@ -368,7 +368,7 @@ pub(crate) fn mode_name(ev: &Evaluator) -> &'static str {
     }
 }
 
-fn forbidden(ev: &Evaluator, path: &[u8], pos: Pos) -> Box<Error> {
+pub fn forbidden(ev: &Evaluator, path: &[u8], pos: Pos) -> Box<Error> {
     let mode = mode_name(ev);
     let path = String::from_utf8_lossy(path);
     Error::boxed(
@@ -437,6 +437,18 @@ pub fn open_child(ev: &Evaluator, dir: Vec<u8>, name: &[u8], pos: Pos) -> EvalRe
         check(ev, at, &path, Follow::Full, pos)?;
     }
     Ok(path)
+}
+
+/// Where `path` leads and whether something is there, `None` when the
+/// evaluation may not ask. It may ask for a directory above an allowed path,
+/// as in Nix, but not read it.
+pub fn probe(ev: &Evaluator, path: Vec<u8>, pos: Pos) -> EvalResult<(Vec<u8>, Option<bool>)> {
+    let (path, at) = located(ev, path, Follow::Full, pos)?;
+    if !admits(ev, at.as_ref(), &path, Follow::Full, pos)? && !ev.above_allowed(&path) {
+        return Ok((path, None));
+    }
+    let at = at.unwrap_or_else(|| fs_path(&path));
+    Ok((path, Some(at.stat(ev, true).is_ok())))
 }
 
 /// git.cc:makeNotAllowedError, in Nix's words: a path on disk that a

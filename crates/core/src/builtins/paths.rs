@@ -536,25 +536,16 @@ fn static_output(
 }
 
 /// What a realised path reads, the path its messages name (the file on
-/// disk, else the path itself), and the path after `follow`. An entry a copied tree's filter left out is `path '...' does not
-/// exist`. `follow` is the resolution primops.cc asks `realisePath` for;
-/// `readFileType` asks for none.
+/// disk, else the path itself), and the path after `follow`. An entry a copied
+/// tree's filter left out is `path '...' does not exist`.
 fn realise_existing(
     ev: &mut Evaluator,
     w: Word,
-    follow: Option<Follow>,
+    follow: Follow,
     pos: Pos,
 ) -> EvalResult<(SrcPath, Vec<u8>, Vec<u8>)> {
     let p = realise_path(ev, w, pos)?;
-    let (p, at) = match follow {
-        Some(m) => store_hooks::located(ev, p, m, pos)?,
-        None => match store_hooks::locate(ev, &p) {
-            // the kernel would follow a link above the entry out of the project
-            None => store_hooks::located(ev, p, Follow::Ancestors, pos)?,
-            at => (p, at),
-        },
-    };
-    let at = store_hooks::check(ev, at, &p, follow.unwrap_or(Follow::Ancestors), pos)?;
+    let (p, at) = store_hooks::open(ev, p, follow, pos)?;
     if at.hidden() {
         return Err(io_error(errno::not_found(), "getting status of", &p, pos));
     }
@@ -568,7 +559,7 @@ fn realise_existing(
 /// Reads `st_size` bytes like `PosixSourceAccessor::readFile`, so a procfs
 /// file reads as empty.
 fn read_file(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
-    let (at, p, named) = realise_existing(ev, args[0], Some(Follow::Full), pos)?;
+    let (at, p, named) = realise_existing(ev, args[0], Follow::Full, pos)?;
     let bytes = at.read(ev, true).map_err(|e| read_error(e, &p, pos))?;
     if bytes.contains(&0) {
         bail!(
@@ -658,7 +649,7 @@ fn scan_references(bytes: &[u8], refs: BTreeSet<StorePath>) -> BTreeSet<StorePat
 }
 
 fn read_dir(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
-    let (at, p, _) = realise_existing(ev, args[0], Some(Follow::Full), pos)?;
+    let (at, p, _) = realise_existing(ev, args[0], Follow::Full, pos)?;
     let listing = at.read_dir(ev).map_err(|(verb, e)| {
         if errno::is_not_directory(&e) {
             Error::boxed(
@@ -707,7 +698,7 @@ fn read_dir_interns_names_in_lexical_order() {
 }
 
 fn read_file_type(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
-    let (at, p, _) = realise_existing(ev, args[0], None, pos)?;
+    let (at, p, _) = realise_existing(ev, args[0], Follow::Ancestors, pos)?;
     let kind = at
         .stat(ev, false)
         .map_err(|e| io_error(e, "getting status of", &p, pos))?;

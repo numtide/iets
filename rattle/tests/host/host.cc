@@ -10,6 +10,7 @@
 //   host unwritten           pure and read-only: only what an earlier evaluation wrote is in the store
 //   host changes             a source that changes all the time, in a program that cannot begin again
 //   host open                starts that cannot work
+//   host processor           says whether the evaluator starts on this processor
 #include "bridge.hh"
 #include "nix/cmd/common-eval-args.hh"
 #include "nix/expr/attr-path.hh"
@@ -390,6 +391,13 @@ static void unwritten()
     }
 }
 
+static void processor()
+{
+    EvalState state(LookupPath{}, openStore(), fetchSettings, evalSettings);
+    std::string why;
+    std::cout << (Bridge(state).open(why) ? "good" : why) << "\n";
+}
+
 static void starts()
 {
     Session session;
@@ -536,6 +544,7 @@ int main(int argc, char ** argv)
         else if (mode == "unwritten") unwritten();
         else if (mode == "changes") changes();
         else if (mode == "open") starts();
+        else if (mode == "processor") processor();
         else throw UsageError("unknown mode '%s'", mode);
     });
     return status ? status : problems != 0;

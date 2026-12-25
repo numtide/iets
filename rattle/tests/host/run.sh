@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # run.sh LIBRARY [PART..]    the evaluator behind eval_core.h, in a small program with the libraries of Nix 2.36.0
 # LIBRARY is libnixcore.a (cargo build --release -p embed).
-# The parts: open again stop dead fork questions memory unwritten changes (modes of host.cc), and `language` and `workloads` of quick.sh.
+# The parts: open again stop dead fork questions memory unwritten changes (modes of host.cc), `processors`: which ones of qemu are new
+# enough, and `language` and `workloads` of quick.sh.
 # HOST=FOLDER (default $OUT/host) gets the program and the output of each part. ONE_PROCESSOR=yes gives each process only one.
 set -u
 . "$(dirname "$0")/../lib.sh"
@@ -10,7 +11,7 @@ OUT=${OUT:-$tests/../.build}
 HOST=${HOST:-$OUT/host}
 mkdir -p "$HOST"
 HOST=$(readlink -f "$HOST")
-[ $# -gt 0 ] || set -- open again stop dead fork questions memory unwritten changes language workloads
+[ $# -gt 0 ] || set -- open processors again stop dead fork questions memory unwritten changes language workloads
 clean_env
 export HOME=$SCRATCH/home SLOWER RATTLE_HOME
 mkdir -p "$HOME"
@@ -52,11 +53,27 @@ suites() {
   [ "$found" -ge "$least" ] && return $code
 }
 
+# The evaluator says no before it runs an instruction that is not there.
+processors() {
+  local qemu cpu want got code=0
+  qemu=$("$(dirname "$NIX_ORACLE")/nix-build" "$(nixpkgs_path)" -A qemu-user --no-out-link)/bin/qemu-x86_64 || return
+  # Without BMI1 or LZCNT, the C library fails first.
+  for cpu in Haswell Nehalem SandyBridge Haswell,-{avx2,bmi2,f16c,fma,movbe}; do
+    case $cpu in Haswell) want='good' ;; *) want='this processor is too old: *' ;; esac
+    got=$(NIX_REMOTE=$(scratch) timeout -s KILL $((60 * SLOWER)) "$qemu" -cpu "$cpu" "$HOST/host" processor 2>&1 |
+      grep -v "^$(basename "$qemu"): warning: TCG")
+    [[ $got = $want ]] || code=1
+    echo "$cpu: $got"
+  done
+  return $code
+}
+
 bad=0
 for part; do
   case $part in
     language) suites 650 lang-nix semantics ;;
     workloads) suites 11 workloads ;;
+    processors) processors ;;
     again | fork) mode "$part" "$HOST/file.nix" ;;
     *) mode "$part" ;;
   esac >"$HOST/$part.txt"; code=$?

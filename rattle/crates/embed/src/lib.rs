@@ -4,6 +4,7 @@ use std::thread::{Builder, JoinHandle};
 
 use native::host;
 use native::host::layout::{self, flag};
+use native::host::processor;
 use nixeval::builtins::messages::{self, Level};
 use nixeval::check::CheckMode;
 use nixeval::host::HostBuiltin;
@@ -28,19 +29,37 @@ pub unsafe extern "C" fn eval_core_open(
     why: *mut u8,
     room: usize,
 ) -> *const layout::Core {
+    // Nothing else can be in this function: the compiler uses the new instructions in each one.
+    if !processor::is_new_enough() {
+        return unsafe { refuse(processor::TOO_OLD, why, room) };
+    }
+    unsafe { open(host, options, why, room) }
+}
+
+#[inline(never)]
+unsafe fn open(
+    host: *const layout::Host,
+    options: *const layout::Options,
+    why: *mut u8,
+    room: usize,
+) -> *const layout::Core {
     match host::open(unsafe { &*host }, unsafe { &*options }, start) {
         Ok(core) => core,
-        Err(reason) => {
-            if let Some(most) = room.checked_sub(1) {
-                let size = reason.len().min(most);
-                unsafe {
-                    std::ptr::copy_nonoverlapping(reason.as_ptr(), why, size);
-                    why.add(size).write(0);
-                }
-            }
-            std::ptr::null()
+        Err(reason) => unsafe { refuse(&reason, why, room) },
+    }
+}
+
+/// Runs on an old processor, too. `tests/host/run.sh` proves it.
+#[inline(never)]
+unsafe fn refuse(reason: &str, why: *mut u8, room: usize) -> *const layout::Core {
+    if let Some(most) = room.checked_sub(1) {
+        let size = reason.len().min(most);
+        unsafe {
+            std::ptr::copy_nonoverlapping(reason.as_ptr(), why, size);
+            why.add(size).write(0);
         }
     }
+    std::ptr::null()
 }
 
 /// Starts the thread of the evaluator.

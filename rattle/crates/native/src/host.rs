@@ -4,7 +4,7 @@
 
 mod desk;
 pub mod layout;
-mod processor;
+pub mod processor;
 mod way_out;
 
 use std::borrow::Cow;

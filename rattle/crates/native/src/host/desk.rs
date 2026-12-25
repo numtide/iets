@@ -566,8 +566,6 @@ fn refusal(host: &Host, options: &Options) -> Option<&'static str> {
         Some("the host has another version or size")
     } else if (options.version, options.size) != (EC_VERSION, own_options) {
         Some("the options have another version or size")
-    } else if !super::processor::is_new_enough() {
-        Some("this processor has no AVX2, BMI2 or FMA")
     } else {
         None
     }

@@ -108,6 +108,17 @@ pub fn area(bytes: usize) -> *mut u8 {
 /// # Safety
 /// `at` is from `area` or from this function, and has `old` bytes.
 pub unsafe fn resize_area(at: *mut u8, old: usize, bytes: usize) -> *mut u8 {
+    if cfg!(feature = "sanitize") {
+        // ThreadSanitizer does not see `mremap`, and then reports the last user of the new addresses.
+        let copy = area(bytes);
+        if !copy.is_null() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(at, copy, old.min(bytes));
+                end_area(at, old);
+            }
+        }
+        return copy;
+    }
     let got = unsafe { libc::mremap(at.cast(), old, bytes, libc::MREMAP_MAYMOVE) };
     if got == MAP_FAILED { null_mut() } else { got.cast() }
 }
@@ -140,6 +151,19 @@ mod tests {
             discard(page, 4096).unwrap();
             assert_eq!(page.read(), 0);
         }
+    }
+
+    #[test]
+    fn an_area_keeps_its_bytes() {
+        let sizes = [LEAST_PAGE, 40 * LEAST_PAGE, 3 * LEAST_PAGE, 2 * HUGE_PAGE];
+        let mut at = area(sizes[0]);
+        unsafe { at.write_bytes(7, sizes[0]) };
+        for size in sizes.windows(2) {
+            at = unsafe { resize_area(at, size[0], size[1]) };
+            assert!(!at.is_null());
+            assert_eq!(unsafe { (at.read(), at.add(sizes[0] - 1).read(), at.add(size[1] - 1).read()) }, (7, 7, 0));
+        }
+        unsafe { end_area(at, 2 * HUGE_PAGE) };
     }
 
     /// `nh` in `/proc/self/smaps`, also on a system that gives huge pages to everybody.

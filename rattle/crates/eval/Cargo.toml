@@ -17,7 +17,7 @@ doc = false
 
 [features]
 # For ThreadSanitizer, which `tests/sanitize.sh` uses: no reads of words that nobody needs.
-sanitize = []
+sanitize = ["native/sanitize"]
 # Counts operations and objects. `nixeval --stats` prints them.
 stats = []
 

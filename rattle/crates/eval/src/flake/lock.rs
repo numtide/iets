@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 
-use super::reference::{Attr, Attrs, Refused, fixed_git_url, text_attr, without_dir_parameter};
+use super::reference::{Attr, Attrs, Refused, fixed_git_url, text_attr, to_text, without_dir_parameter};
 use super::schema::Input;
 use crate::error::{Class, Failed, Msg};
 use crate::sym;
@@ -158,9 +158,10 @@ impl Vm {
                 return Err(self.fail_lock(&format!("it has no node '{name}'")));
             };
             if key != lock.root && !self.is_locked_node(node)? {
-                return Err(self.fail_lock(&format!("node '{name}' has no 'narHash'")));
+                return Err(self.fail_lock(&format!("node '{name}' has no 'narHash' or no 'parent'")));
             }
-            for (_, input) in self.inputs_of_node(node) {
+            // Nix checks a node, then its inputs. The first problem is the message.
+            for (_, input) in self.inputs_of_node(node).into_iter().rev() {
                 open.push(self.target(lock, input, 0)?);
             }
         }
@@ -178,13 +179,18 @@ impl Vm {
         let Some(locked) = self.member_named(node, "locked").filter(|&locked| self.is_set(locked)) else {
             return Ok(false);
         };
-        let Ok(locked) = self.attrs_of(locked, Values::NoPaths)? else { return Ok(false) };
+        let Ok(mut locked) = self.attrs_of(locked, Values::NoPaths)? else { return Ok(false) };
+        self.check_input(&mut locked)?;
         let is_relative = text_attr(&locked, "path").is_some_and(|path| !path.starts_with('/'));
-        Ok(match text_attr(&locked, "type") {
-            Some("path") if is_relative => true,
+        let is_locked = match text_attr(&locked, "type") {
+            Some("path") if is_relative => self.member_named(node, "parent").is_some(),
             Some(_) => text_attr(&locked, "narHash").is_some(),
             None => false,
-        })
+        };
+        if is_locked {
+            to_text(locked).map_err(|why| self.fail_reference(why))?;
+        }
+        Ok(is_locked)
     }
 
     /// The node for an input: its key, or a path of `follows` from the root.

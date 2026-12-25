@@ -30,7 +30,7 @@ struct Reader<'t> {
 
 impl<'t> Reader<'t> {
     fn expect(&mut self, part: &[u8]) -> Option<()> {
-        self.text[self.at..].starts_with(part).then(|| self.at += part.len())
+        self.text.get(self.at..)?.starts_with(part).then(|| self.at += part.len())
     }
 
     /// A string as it is in the text, with its escapes.
@@ -156,6 +156,7 @@ impl Vm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::Random;
 
     #[test]
     fn reads_all_parts() {
@@ -169,5 +170,26 @@ mod tests {
         );
         assert!(Read::new(b"Derive([").is_none());
         assert!(Read::new(b"DrvWithVersion(\"xp-dyn-drv\",[])").is_none());
+    }
+
+    #[test]
+    fn a_damaged_text_never_ends_the_program() {
+        let good = br#"Derive([("dev","/a","",""),("out","/b","r:sha256","00")],[("/c.drv",["dev","out"])],["/d"],"x","/bin/sh",["-c","\"b\" \\"],[("name","a\"b\n"),("x","")])"#;
+        assert_eq!(Read::new(good).unwrap().name, b"a\"b\n");
+        let mut random = Random::new(1);
+        for _ in 0..if cfg!(miri) { 200 } else { 100_000 } {
+            let mut text = good.to_vec();
+            for _ in 0..=random.below(3) {
+                let at = random.below(text.len() as u32) as usize;
+                match random.below(3) {
+                    0 => text.truncate(at + 1),
+                    1 => text[at] = b"\\\"(),[]D\0"[random.below(9) as usize],
+                    _ => text.insert(at, b'\\'),
+                }
+            }
+            if let Some(read) = Read::new(&text) {
+                assert!(text.get(read.inputs).is_some());
+            }
+        }
     }
 }

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # scaling.sh BIN [WORKLOAD..]    how the time of BIN and of iets changes with the number of threads
-# scaling.sh compare OLD NEW     two commits of the history, side by side
+# scaling.sh compare OLD NEW     two commits of the history, side by side. `rattle` there is this evaluator, built by another compiler
 # scaling.sh commits             the commits of the history
 #
 # Each round runs all programs with all numbers of threads, one after the other, and each second round has the reverse order. No
 # cache is used. All runs of a workload must give one result. The first run of each program is not counted, because it can wait
 # for the disk. The programs:
-#   rattle    BIN with N threads. MORE='NAME=BIN2;..' adds other builds, and a NAME that starts with iets is a build of iets
+#   nixeval   BIN with N threads. MORE='NAME=BIN2;..' adds other builds, and a NAME that starts with iets is a build of iets
 #   copies    BIN with one thread and N copies of the process, only for `systems`, and only if BIN can make copies
 #   iets      iets with --workers N
 # The workloads: nixpkgs-hello nixos-minimal nixos-server nixos-plasma systems (16 NixOS hosts in one set) nixpkgs (all of it).
@@ -21,7 +21,7 @@
 #   shares the first L3 cache, then those of the next L3 cache, then the second hardware threads.
 # CPUS=8-15: only these processors, in both placements. CPUS=0-7,16-23 PLACE=packed CURVE='8 16' shows what the second hardware
 #   threads of one L3 cache give.
-# ONLY='rattle;copies': only these programs. RAW=FILE keeps a line for each run, and ADD=yes goes on with the lines of an earlier
+# ONLY='nixeval;copies': only these programs. RAW=FILE keeps a line for each run, and ADD=yes goes on with the lines of an earlier
 #   call with the same programs and the same placement. ROUNDS=0 then only makes the tables again. The columns:
 #   workload program threads round instructions cycles ms cpu-ms rss-KiB all-KiB foreign-% hash user-ms sys-ms tasks starts
 #
@@ -85,7 +85,7 @@ curve='
     numbers[i + 1] = n
   }
   # One copy of the process is the same as one thread.
-  function start_of(key) {if (key ~ /(^|,)copies$/) sub(/copies$/, "rattle", key); return key}'
+  function start_of(key) {if (key ~ /(^|,)copies$/) sub(/copies$/, "nixeval", key); return key}'
 
 if [ "${1:-}" = commits ]; then
   awk -F, 'NR > 1 {key = $1 "  " $2 "  " $3; if (!(key in seen)) order[++n] = key; if (!seen[key, $4]++) seen[key] = seen[key] " " $4}
@@ -101,6 +101,7 @@ if [ "${1:-}" = compare ]; then
   awk -F, -v old="$2" -v new="$3" "$curve"'
     NR == 1 || ($1 != old && $1 != new) {next}
     {
+      if ($5 == "rattle") $5 = "nixeval"
       key = $3 "," $4 "," $6 "," $5
       if (!(key in seen)) {seen[key]; keys[++rows] = key}
       add_number($7)
@@ -172,7 +173,7 @@ fi
 [ "${RECORD:-}" != yes ] || [[ $COMMIT =~ ^[0-9a-f]{7,40}[+]?$ ]] || wrong "$COMMIT is not the name of a commit"
 [ "${RECORD:-}" != yes ] || [ -z "$is_part" ] || wrong "the history has only rows that could use all processors"
 
-programs=("rattle=$bin")
+programs=("nixeval=$bin")
 IFS=';' read -ra more <<<"${MORE:-}"
 [ "${#more[@]}" = 0 ] || programs+=("${more[@]}")
 programs+=("iets=$iets" "copies=$bin")
@@ -204,11 +205,10 @@ place() { CPUS=$all_cpus; [ "$PLACE" = free ] || CPUS=$(head -"$1" <<<"$packed" 
 
 # command_of PROGRAM N FILE    sets `words`
 command_of() {
-  # shellcheck disable=SC2046 # the settings are words
   case $1 in
     iets*) words=("${1#*=}" eval --impure --json --no-cache --workers "$2" "$3"); return ;;
-    copies=*) words=(env $(threads_setting 1) NIXEVAL_COPIES="$2") ;;
-    *) words=(env $(threads_setting "$2") NIXEVAL_COPIES=0) ;;
+    copies=*) words=(env NIXEVAL_WORKERS=1 NIXEVAL_COPIES="$2") ;;
+    *) words=(env NIXEVAL_WORKERS="$2" NIXEVAL_COPIES=0) ;;
   esac
   words+=(NIXEVAL_STARTS="$work/starts" NIXEVAL_COUNTS="$work/events")
   words+=("${1#*=}" --eval --readonly-mode --strict --json --check helpers "$3")
@@ -444,7 +444,7 @@ record() {
   [ -s "$history" ] || echo "$header" >"$history"
   awk -F, -v out="$work/good-rows" '
     BEGIN {printf "" >out}
-    $5 !~ /^(rattle|iets|copies)$/ {next}
+    $5 !~ /^(nixeval|iets|copies)$/ {next}
     $20 < 2 {print $5 " with " $7 " threads is not added: less than two undisturbed runs"; next}
     {print >out}' "$work/rows"
   mv "$work/good-rows" "$work/rows"

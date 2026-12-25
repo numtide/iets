@@ -15,6 +15,12 @@ panic = "abort"
 [profile.release]
 codegen-units = 1
 lto = "fat"
-# As in Rattle, whose optimized builds check too.
+# A wrong number must not become a wrong address.
 overflow-checks = true
 panic = "abort"
+
+# For tests of many changes: a build after a change takes 15 s and not 54 s, and the program needs 5 to 9 % more instructions.
+[profile.quick]
+inherits = "release"
+codegen-units = 16
+lto = false

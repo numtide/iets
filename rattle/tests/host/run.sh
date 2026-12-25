@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # run.sh LIBRARY [PART..]    the evaluator behind eval_core.h, in a small program with the libraries of Nix 2.36.0
-# LIBRARY is libnixcore.a of rustc, or embed.so of tools/build.sh.
+# LIBRARY is libnixcore.a (cargo build --release -p embed).
 # The parts: open again stop dead fork questions memory unwritten changes (modes of host.cc), and `language` and `workloads` of quick.sh.
-# HOST=FOLDER (default $OUT/host) gets the program and the output of each part.
+# HOST=FOLDER (default $OUT/host) gets the program and the output of each part. ONE_PROCESSOR=yes gives each process only one.
 set -u
 . "$(dirname "$0")/../lib.sh"
 library=$(readlink -f "$1"); shift
@@ -16,9 +16,16 @@ export HOME=$SCRATCH/home SLOWER RATTLE_HOME
 mkdir -p "$HOME"
 
 "$tests/host/build.sh" "$library" "$HOST/host" >"$HOST/build.txt" 2>&1 || { grep -E 'error|undefined' "$HOST/build.txt" | head -20; exit 2; }
+# On one processor, the evaluator checks each file before it goes on, and its threads and those of Nix never run together.
+processors=
+[ -z "${ONE_PROCESSOR:-}" ] || processors=$(taskset -cp $$ | sed 's/.*: //' | tr , '\n' |
+  while IFS=- read -r first last; do seq "$first" "${last:-$first}"; done | paste -sd' ')
+take_one() { local all=($*); [ $# = 0 ] || taskset -cp "${all[RANDOM % $#]}" $BASHPID >/dev/null; }
 cat >"$HOST/nix-instantiate" <<END
 #!/usr/bin/env bash
 export _NIX_EVAL_CORE_LOG="$HOST/log"
+$(declare -f take_one)
+take_one $processors
 exec -a nix-instantiate "$HOST/host" eval "\$@"
 END
 chmod +x "$HOST/nix-instantiate"
@@ -32,7 +39,7 @@ END
 
 mode() {
   # Nix looks at a signal only at some places, so it needs a hard end.
-  NIX_REMOTE=$(scratch) timeout -s KILL $((300 * SLOWER)) "$HOST/host" "$@" 2>&1
+  (take_one $processors; NIX_REMOTE=$(scratch) exec timeout -s KILL $((300 * SLOWER)) "$HOST/host" "$@" 2>&1)
 }
 
 # suites LEAST PART..    parts of quick.sh, and a proof that the evaluator did the work: LEAST of its reports are in the log

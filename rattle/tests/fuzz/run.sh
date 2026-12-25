@@ -10,10 +10,10 @@ set -euo pipefail
 root=$(dirname "$tests")
 export OUT=${OUT:-$root/.build} CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$root/target} THREADS=${THREADS:-5} JOBS=${JOBS:-5}
 work=$OUT/fuzz
-export ORACLE=$work/oracle BATCH=${BATCH:-$OUT/batch.o3} DEPTH=${DEPTH:-1000}
+export ORACLE=$work/oracle BATCH=${BATCH:-$CARGO_TARGET_DIR/release/batch} DEPTH=${DEPTH:-1000}
 mkdir -p "$work"
 if [ "${BUILD:-1}" = 1 ]; then
-  (cd "$root" && nix develop "$root/.." -c cargo build -q -j "$THREADS" -p fuzz && tools/build.sh o3 batch) >"$work/build.txt" 2>&1 ||
+  (cd "$root" && nix develop "$root/.." -c bash -c "cargo build -q -j $THREADS -p fuzz --bin fuzz && cargo build -q -j $THREADS -p fuzz --bin batch --release") >"$work/build.txt" 2>&1 ||
     { cat "$work/build.txt"; exit 1; }
   [ "$ORACLE" -nt "$tests/fuzz/oracle.cc" ] || "$tests/fuzz/oracle.sh" "$ORACLE"
 fi

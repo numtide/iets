@@ -9,6 +9,9 @@ Each expected result comes from Nix 2.36.0, or from its test suite. The scripts 
     bench.sh BIN            time, instructions and memory of BIN and of iets, with one worker and with the default, cold and warm
     scaling.sh BIN          the same against the number of threads, 1 to 32. QUICK=yes needs about one minute
     status.sh FILE.states.. the cases that fail, by team and state
+    code.sh OLD.a NEW.a     whether two builds of the library have the same machine code
+
+`gate.sh instructions` compares with the numbers in `instructions.txt`, so a new rustc that makes the evaluator slower shows, too.
 
 `gate.sh` and `quick.sh` are good if each case is `ok` or has the state that the file `known` has for it. The file `starts` has the
 cases that may have the state `again`, and `random/TOOL/WAY` for the random tools. A part that could not run is `not run`,
@@ -31,16 +34,17 @@ copies of the process, if it can make them.
   `scaling.sh compare OLD NEW` shows two side by side. Look at the rows of iets first: they show how equal the conditions were.
 - `!` means less than two undisturbed runs. Do not use such a row; `RECORD=yes` leaves it out. `RAW=FILE ADD=yes` adds more
   runs to those of an earlier call.
-- `MORE='before=BIN2' ONLY='rattle;before'` compares two builds in one alternation. That is better than the history for a small
+- `MORE='before=BIN2' ONLY='nixeval;before'` compares two builds in one alternation. That is better than the history for a small
   difference, because other programs disturb both in the same way.
 
 ## The library in Nix
 
 `host/run.sh LIBRARY` tests `eval_core.h`. `host/host.cc` is a small `nix-instantiate --eval` with the libraries of Nix 2.36.0 and the
 bridge `host/bridge.hh`. The bridge of the product is in the tree of Nix; this one is only as fast and as complete as the tests
-need. LIBRARY is `target/release/libnixcore.a` (`cargo build --release -p embed`) or `embed.so` (`tools/build.sh lib embed`).
+need. LIBRARY is `target/release/libnixcore.a` (`cargo build --release -p embed`).
 
 - `language` and `workloads` are suites of `quick.sh`. They are good only if the log says that the evaluator did the work.
+- `ONE_PROCESSOR=yes host/run.sh` gives each process one processor. Then the evaluator has one thread and checks each file first.
 - The other parts are for what only a library has: a stop in each kind of loop, a copy of the process, many starts and ends in one
   process, a full heap, the price of a small question.
 - `host/known` has the differences that only the library has.
@@ -79,7 +83,7 @@ need. LIBRARY is `target/release/libnixcore.a` (`cargo build --release -p embed`
 | `random/faults.py SEED COUNT` | nothing: it puts faults into the source, and the suites have to find them |
 | `fuzz/run.sh hunt SEED COUNT` | random programs in one process. See `fuzz/README.md` |
 | `sanitize.sh thread` | `quick.sh` with ThreadSanitizer and 8 threads: the races by place, in 5 minutes |
-| `sanitize.sh miri [TEST..]` | unit tests under Miri |
+| `sanitize.sh miri` | the unit tests in the file `miri` under Miri. `sanitize.sh miri-all` tries all of them |
 
 `random/items.py reduce SEED WAY BIN` makes the program of a difference small. AddressSanitizer uses the address of the heap for
 itself, so it needs a copy with another `BASE` in `word.rs`, and with a full address for each `pc` and `sp` of 32 bits.

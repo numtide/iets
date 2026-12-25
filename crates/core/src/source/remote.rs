@@ -78,21 +78,22 @@ fn is_allowed_uri(uri: &str, allowed_uris: &[String]) -> bool {
 }
 
 /// Whether `path` has a `..`, plain or escaped.
-fn climbs(path: &str) -> bool {
+pub(crate) fn climbs(path: &str) -> bool {
     percent_decode(path).split('/').any(|c| c == "..")
 }
 
 /// eval.cc:EvalState::checkURI. Under `restrict-eval`, `allowed-uris` must
-/// permit `uri`, or `uri` must be a local path the evaluation may read.
+/// permit `uri`, or `uri` must be a local path the evaluation may read. A Git
+/// input has the scheme `git+file:`, which is no path: git reads more than
+/// the directory that the URL names.
 pub(crate) fn check_uri(ev: &Evaluator, uri: &str, pos: Pos) -> EvalResult<()> {
     if !ev.restrict_eval() || is_allowed_uri(uri, ev.allowed_uris()) {
         return Ok(());
     }
-    let plain = uri.strip_prefix("git+").unwrap_or(uri);
     // the fetcher resolves a relative `file:` path against its working
     // directory, so it cannot be checked against the allowed roots
-    let local = (plain.starts_with('/').then(|| plain.to_owned()))
-        .or_else(|| http::local_path(plain))
+    let local = (uri.starts_with('/').then(|| uri.to_owned()))
+        .or_else(|| http::local_path(uri))
         .filter(|p| p.starts_with('/'));
     if let Some(path) = local {
         return store_hooks::local_source(ev, path.as_bytes(), pos).map(drop);
@@ -868,19 +869,16 @@ fn download(
 /// passes the allow list before a cache or a fetcher answers for it: the file
 /// of a `file:` URL, the repository of a `git` input.
 fn check_local(ev: &Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<()> {
-    if !ev.confined() || allowed_uris_permits(ev, &input_uri(attrs)) {
+    if !ev.confined() {
         return Ok(());
     }
     let Some(url) = str_attr(attrs, "url") else {
         return Ok(());
     };
-    if str_attr(attrs, "type") == Some("git") {
-        if let Some(dir) = fetch_git::local_git_path(url) {
-            store_hooks::local_dir(ev, dir.as_bytes(), pos)?;
-        }
-        return Ok(());
+    match str_attr(attrs, "type") {
+        Some("git") => fetch_git::local_repository(ev, attrs, url, pos).map(drop),
+        _ => local_file(ev, url, pos).map(drop),
     }
-    local_file(ev, url, pos).map(drop)
 }
 
 /// [`adopt`] for a flat file, which is addressed by the hash of its bytes and

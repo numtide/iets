@@ -11,7 +11,7 @@ mod tests;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::str::from_utf8;
 use std::sync::{Arc, OnceLock};
@@ -451,10 +451,11 @@ pub struct Known {
     pub flake: Option<String>,
     /// Copied from a local path by this evaluation (`read-through-copy`).
     pub copy: bool,
-    /// The tree of the flake on the command line. A fetch from the local
-    /// file system reads below its directory through this copy
-    /// (`builtins::store_hooks::local_source`).
-    pub root: bool,
+    /// The local directory of the flake on the command line, when this is its
+    /// tree. A fetch from the local file system reads below the directory
+    /// through this copy (`builtins::store_hooks::local_source`). `origin` does
+    /// not always name it: a fetch of the same tree replaces that one.
+    pub root: Option<PathBuf>,
     /// From `builtins.fetchClosure`: a build sends it to a store that lacks it.
     pub fetched: Option<Arc<Fetched>>,
     /// A realised output read from the outputs cache. Not an origin: the
@@ -533,18 +534,17 @@ impl SharedMap<StorePath, Known> {
         }
     }
 
-    pub fn mark_root(&self, p: &StorePath) {
+    pub fn mark_root(&self, p: &StorePath, dir: Option<&Path>) {
         if let Some(k) = self.lock().get_mut(p) {
-            k.root = true;
+            k.root = dir.map(Path::to_path_buf);
         }
     }
 
     /// The root tree and the local directory it stands for.
     pub fn root_tree(&self) -> Option<(StorePath, PathBuf)> {
         let t = self.lock();
-        let (p, k) = t.iter().find(|(_, k)| k.root)?;
-        let dir = k.origin.as_ref()?.at.local()?;
-        Some((p.clone(), dir))
+        t.iter()
+            .find_map(|(p, k)| Some((p.clone(), k.root.clone()?)))
     }
 
     /// The locked trees no local directory stands for, by lock node name.
@@ -1042,6 +1042,10 @@ impl Evaluator {
     #[inline]
     pub fn allowed_uris(&self) -> &[String] {
         &self.allowed_uris
+    }
+
+    pub fn is_allowed_root(&self, path: &[u8]) -> bool {
+        self.roots.iter().any(|root| root.path == path)
     }
 
     fn root_of(&self, path: &[u8]) -> Option<&Root> {

@@ -428,7 +428,7 @@ fn load_flake_tree(
     let source_info = fetch::emit_tree_attrs(ev, &root, Some("self"), pos)?;
     ev.known.name_flake(&root.path, lock.root.clone());
     if top {
-        ev.known.mark_root(&root.path);
+        ev.known.mark_root(&root.path, fr.source.local());
     }
     check_declared_inputs(ev, attrs, inputs, &lock, pos)?;
     if top && attrs.get(ev.sym(b"nixConfig")).is_some() {
@@ -491,14 +491,16 @@ pub fn get_flake(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word
             let tree = fetch_git::unhashed(ev, p.input.clone(), false, pos)?;
             return fetched_flake(ev, p.input, tree, p.dir);
         }
-        let root = scm_root(&p, scm, &s).map_err(|e| eval_error(e, pos))?;
-        let root = store_hooks::local_dir(ev, &sys::path_to_internal(&root), pos)
+        let named = scm_root(&p, scm, &s).map_err(|e| eval_error(e, pos))?;
+        let url = source::str_attr(&p.input, "url").unwrap_or("");
+        let root = fetch_git::local_repository(ev, &p.input, url, pos)
             // Nix can fetch a locked source outside the native allow list.
             // Classic mode must delegate that case rather than reject it.
             .map_err(|mut e| {
                 e.kind = ErrorKind::Unsupported;
                 e
-            })?;
+            })?
+            .unwrap_or(named);
         if !p.input.contains_key("rev") && ev.trace().is_on() {
             ev.trace()
                 .stat_now(&sys::path_to_internal(&scm.root_marker(&root)), true);

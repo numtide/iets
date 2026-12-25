@@ -125,7 +125,9 @@ Each scheme keeps the query parameters Nix keeps for it. As in Nix,
   `tarball-ttl`. Such a run is not cached. Pure evaluation needs the `rev`.
 - A `git` reference with a `ref` and no `rev`, or to a repository that is
   not a local directory, is fetched as `fetchTree` fetches it. A local
-  repository with neither is read in place, local edits included.
+  repository with neither is read in place, local edits included. Pure
+  evaluation opens the repository of its own root alone, and `restrict-eval`
+  one that `allowed-uris` permits.
 - A tarball URL is downloaded on each impure evaluation. Pure evaluation
   needs its `narHash`. With a `narHash`, the flake has no `lastModified`;
   Nix has one.

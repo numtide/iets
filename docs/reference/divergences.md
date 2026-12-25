@@ -754,6 +754,10 @@ Only the repository of the root itself is open to `fetchGit`, a `git` input
 and `getFlake`. A repository in a directory of the root is forbidden, because
 `git` follows what the repository names out of the root.
 
+`.?submodules=1` fails for a submodule whose Git directory is not in that of
+the root, and for a `.gitmodules` that is a symlink. `git submodule
+absorbgitdirs` moves the Git directory of an older submodule.
+
 ## Daemon protocol versions
 
 Nix 2.36.0's client talks to a daemon of protocol 1.18 or newer

@@ -371,12 +371,108 @@ fn the_repository_of_the_root_is_opened_again(bin: Iets, #[case] root: &str) {
     assert_eq!(stdout(&o), "minemine", "{}", stderr(&o));
 }
 
+const WITH_SUBMODULES: &str = ".?submodules=1#v";
+
 /// `main`, a flake that reads `s/f`, with the repository `leaf` at `s`.
 fn with_submodule(w: &Work) {
     write(&w.at("leaf/f"), "leaf");
     commit(&w.at("leaf"));
     flake(&w.at("main"), "v = builtins.readFile ./s/f;");
     commit(&w.at("main"));
+}
+
+#[rstest]
+fn a_submodule_of_the_root_is_read(bin: Iets) {
+    let w = Work::new();
+    with_submodule(&w);
+    let leaf = w.text("@D@/leaf");
+    let main = w.at("main");
+    let file = ["-c", "protocol.file.allow=always"];
+    git(
+        &main,
+        &[&file[..], &["submodule", "add", "-q", &leaf, "s"]].concat(),
+    );
+    commit(&main);
+    let own = w.text("@D@/own");
+    git(&main, &["worktree", "add", "-q", &own]);
+    let init = ["submodule", "update", "-q", "--init"];
+    git(&w.at("own"), &[&file[..], &init].concat());
+    for root in ["main", "own"] {
+        let o = w.eval(&bin, root, &[WITH_SUBMODULES]);
+        assert_eq!(stdout(&o), "leaf", "{root}: {}", stderr(&o));
+    }
+}
+
+/// `git add` takes a directory with a `.git` file as a submodule and puts the
+/// file in no commit, but an archive holds it.
+#[rstest]
+fn a_submodule_with_another_git_directory_is_not_opened(bin: Iets) {
+    let w = Work::new();
+    with_submodule(&w);
+    let main = w.at("main");
+    write(&main.join("s/f"), "leaf");
+    write(&main.join("s/.git"), &w.text("gitdir: @D@/leaf/.git\n"));
+    let modules = "[submodule \"s\"]\npath = s\nurl = ../leaf\n";
+    write(&main.join(".gitmodules"), modules);
+    commit(&main);
+    let o = w.eval(&bin, "main", &["--impure", WITH_SUBMODULES]);
+    assert_eq!(stdout(&o), "leaf", "the case is wrong: {}", stderr(&o));
+    let o = w.eval(&bin, "main", &[WITH_SUBMODULES]);
+    assert!(
+        stderr(&o).contains("is not in the one of"),
+        "{}",
+        stderr(&o)
+    );
+
+    fs::remove_file(main.join("s/.git")).unwrap();
+    fs::rename(w.at("leaf/.git"), main.join("s/.git")).unwrap();
+    let o = w.eval(&bin, "main", &[WITH_SUBMODULES]);
+    assert!(stderr(&o).contains("absorbgitdirs"), "{}", stderr(&o));
+    git(&main, &["submodule", "absorbgitdirs"]);
+    let o = w.eval(&bin, "main", &[WITH_SUBMODULES]);
+    assert_eq!(stdout(&o), "leaf", "{}", stderr(&o));
+
+    fs::rename(main.join(".gitmodules"), w.at("modules")).unwrap();
+    w.link("modules", "main/.gitmodules");
+    let o = w.eval(&bin, "main", &[WITH_SUBMODULES]);
+    assert!(stderr(&o).contains("is a symlink"), "{}", stderr(&o));
+}
+
+/// `git submodule` made `s`, but not what the tree has below it.
+#[rstest]
+fn a_submodule_of_a_submodule_is_not_opened(bin: Iets) {
+    let w = Work::new();
+    with_submodule(&w);
+    let (main, sub) = (w.at("main"), w.at("main/s"));
+    let leaf = w.text("@D@/leaf");
+    let add = [
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        &leaf,
+        "s",
+    ];
+    git(&main, &add);
+    write(&sub.join("e/secret"), SECRET);
+    write(&sub.join("e/.git"), &w.text("gitdir: @D@/outside/.git\n"));
+    write(
+        &sub.join(".gitmodules"),
+        "[submodule \"e\"]\npath = e\nurl = ./e\n",
+    );
+    for repo in [&sub, &main] {
+        git(repo, &["add", "-A"]);
+        git(repo, &["commit", "-qm", "c"]);
+    }
+    let o = w.eval(&bin, "main", &["--impure", WITH_SUBMODULES]);
+    assert_eq!(stdout(&o), "leaf", "the case is wrong: {}", stderr(&o));
+    let o = w.eval(&bin, "main", &[WITH_SUBMODULES]);
+    assert!(
+        stderr(&o).contains("is not in the one of"),
+        "{}",
+        stderr(&o)
+    );
 }
 
 /// `git status` opens the repository of each submodule, also with

@@ -284,7 +284,21 @@ fn git_dir(root: &Path) -> Option<PathBuf> {
         return Some(dot);
     }
     let text = fs::read_to_string(&dot).ok()?;
-    Some(root.join(text.strip_prefix("gitdir: ")?.trim_end()))
+    let name = text.strip_prefix("gitdir: ")?;
+    // what setup.c:read_gitfile_gently cuts off
+    Some(root.join(name.trim_end_matches(['\n', '\r'])))
+}
+
+/// Whether the Git directory of the submodule at `sub` is below that of the
+/// repository at `root`. `git submodule` puts it there, and git writes no
+/// entry of a tree there.
+pub(crate) fn is_absorbed(trace: &Trace, root: &Path, sub: &Path) -> bool {
+    observe(trace, &sub.join(".git"));
+    let real = |d: Option<PathBuf>| canonicalize(&d?).ok();
+    match (real(git_dir(sub)), real(common_dir(root))) {
+        (Some(sub), Some(own)) => sub.starts_with(own),
+        _ => false,
+    }
 }
 
 /// The tag, the mode, the stage and the path of each entry in the answer to

@@ -109,6 +109,9 @@ repository is therefore about who made it:
 - A pure evaluation opens the repository of the root, and no other one on
   this machine. You chose the root, so you chose its `.git`: a linked
   worktree, a clone with alternates and a `.git` that is a link all work.
+- `.?submodules=1` reads a submodule of the root when its Git directory is
+  in the Git directory of the root. `git submodule` puts it there.
+  `git submodule absorbgitdirs` moves an older one.
 - `git` does not search the directories above the root.
 - A URL of another machine can also end on this one: the `insteadOf` of your
   git config names a mirror. You chose the mirror, so iets reads it. A `..`

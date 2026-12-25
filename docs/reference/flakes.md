@@ -40,7 +40,9 @@ prints.
   use the files in the checkout. Fetching a committed submodule from a local
   filesystem URL requires impure evaluation.
 - **Submodules of a local Git working tree**: `.?submodules=1#attr`
-  includes the checked-out submodules, nested ones too.
+  includes the checked-out submodules, nested ones too. In pure evaluation
+  the Git directory of each must be in that of the working tree, where `git
+  submodule` puts it. `git submodule absorbgitdirs` moves an older one.
 - iets does not take these, so classic mode falls back to Nix on them:
   - registry references (`nixpkgs#hello`, and `x#y` even where `./x`
     exists, as in Nix);

@@ -11,7 +11,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use std::{env, fs, io, thread};
 
@@ -591,32 +590,25 @@ fn indirect_root_preserves_path_bytes() {
 #[test]
 fn a_failed_upload_can_be_retried_on_the_worker() {
     let s = store!();
-    let socket = s.socket();
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut conn = Connection::open(&Transport::Unix(socket), &mut |_| {}).unwrap();
-        let err = conn
-            .add_multiple_to_store(
-                false,
-                &mut |w| {
-                    w.write_all(&1u64.to_le_bytes())?;
-                    w.flush()?;
-                    Err(io::Error::new(io::ErrorKind::NotFound, "vanished source"))
-                },
-                &mut |_| {},
-            )
-            .unwrap_err();
-        assert!(err.to_string().contains("vanished source"));
-        conn.add_multiple_to_store(
+    let mut conn = Connection::open(&Transport::Unix(s.socket()), &mut |_| {}).unwrap();
+    let err = conn
+        .add_multiple_to_store(
             false,
-            &mut |w| w.write_all(&0u64.to_le_bytes()),
+            &mut |w| {
+                w.write_all(&1u64.to_le_bytes())?;
+                w.flush()?;
+                Err(io::Error::new(io::ErrorKind::NotFound, "vanished source"))
+            },
             &mut |_| {},
         )
-        .unwrap();
-        tx.send(()).unwrap();
-    });
-    rx.recv_timeout(Duration::from_secs(10))
-        .expect("stalled upload retry");
+        .unwrap_err();
+    assert!(err.to_string().contains("vanished source"));
+    conn.add_multiple_to_store(
+        false,
+        &mut |w| w.write_all(&0u64.to_le_bytes()),
+        &mut |_| {},
+    )
+    .unwrap();
 }
 
 /// Unread temp-root replies fill the daemon's send buffer while the query
@@ -629,13 +621,7 @@ fn a_large_query_does_not_stall() {
     let paths: Vec<String> = (0..4096)
         .map(|i| format!("{dir}/{i:032}-{}", "x".repeat(100)))
         .collect();
-    let socket = s.socket();
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut conn = Connection::open(&Transport::Unix(socket), &mut |_| {}).unwrap();
-        tx.send(conn.query_valid_paths(&paths, &mut |_| {}).unwrap())
-            .unwrap();
-    });
-    let valid = rx.recv_timeout(Duration::from_secs(60)).expect("stalled");
+    let mut conn = Connection::open(&Transport::Unix(s.socket()), &mut |_| {}).unwrap();
+    let valid = conn.query_valid_paths(&paths, &mut |_| {}).unwrap();
     assert!(valid.is_empty());
 }

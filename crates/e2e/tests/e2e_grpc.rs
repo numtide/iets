@@ -17,6 +17,7 @@ use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Output};
 use std::time::Duration;
+use std::{io, thread};
 
 use e2e::{Builder, Store, checks_flake, ok, stderr, stdout};
 use serde_json::Value;
@@ -104,9 +105,7 @@ fn start_farm(
     let addr = listener.local_addr().unwrap();
     let ready_path = s.dir().join("ready");
     let ready = UnixDatagram::bind(&ready_path).unwrap();
-    ready
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .unwrap();
+    ready.set_nonblocking(true).unwrap();
     let log = s.dir().join("grpc.log");
     let f = fs::File::create(&log).unwrap();
     // The daemon accepts a bound listener on fd 3 using systemd socket activation.
@@ -130,17 +129,31 @@ fn start_farm(
         .stderr(f)
         .process_group(0);
     let daemon = c.spawn().unwrap();
-    let g = Grpc {
+    let mut g = Grpc {
         url: format!("grpc://{addr}?insecure=1"),
         s,
         b,
         log,
         daemon,
     };
+    // no deadline: the daemon either reports ready or exits
     let mut message = [0; 32];
-    let n = ready
-        .recv(&mut message)
-        .unwrap_or_else(|e| panic!("{e}: {}", g.log()));
+    let n = loop {
+        // before recv, so a daemon that reports ready and then exits is ready
+        let exited = g.daemon.try_wait().unwrap();
+        match ready.recv(&mut message) {
+            Ok(n) => break n,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => panic!("{e}: {}", g.log()),
+        }
+        if let Some(status) = exited {
+            panic!(
+                "nix-grpc-daemon exited ({status}) before it was ready: {}",
+                g.log()
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
     assert_eq!(&message[..n], b"READY=1");
     Some(g)
 }

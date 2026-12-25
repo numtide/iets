@@ -4,7 +4,7 @@
 //!
 //! 1. No failure of a helper is visible, also not that of a full table. The helper gives its thunks back, and the main thread
 //!    evaluates them again if it needs them.
-//! 2. All helpers together may only be some bytes ahead of the main thread: see `Allowed`. At this limit, they rest. A helper
+//! 2. All helpers together may only be some bytes ahead of the main thread: see `has_share`. At this limit, they rest. A helper
 //!    goes on if the main thread waits for it.
 //! 3. A native operation whose cost has no small limit asks if it has to end, at least one time in 1 ms: a loop has a `Pace`.
 //!    Before a large result or buffer, it calls `Vm::ask_room`. A call asks for itself, but the force of a cell that is done does
@@ -30,10 +30,12 @@ use crate::sys;
 use crate::vm::Vm;
 use crate::word::*;
 
-/// How many bytes one cell of a task, and all tasks together, can need more than what the main thread has used. The main thread
-/// has the same share of what the program makes as each helper.
-const CELL_AHEAD: usize = 64 << 20;
-const ALL_AHEAD: usize = 128 << 20;
+/// How many bytes one cell of a task can need more than what the main thread has used.
+const CELL_AHEAD: usize = 32 << 20;
+/// The same for all tasks together, and twice what the main thread has used. For the same work, Nix needs two to three times the
+/// memory. With these limits, no helper rests in a NixOS system, in 16 systems or in all of nixpkgs, with up to 16 threads.
+const ALL_AHEAD: usize = 64 << 20;
+const MOST_AHEAD: usize = 1 << 30;
 /// A helper makes no larger text, list or buffer. The main thread does that.
 pub(crate) const MOST_AT_ONCE: usize = 4 << 20;
 /// Most of a large file for `import` is a set whose values the parser skips.
@@ -102,11 +104,11 @@ fn count_used() {
     note_used(used);
 }
 
-/// Whether a helper can take more, if its cell has needed so many bytes and `width` threads run.
-fn has_share(cell: usize, more: usize, width: usize) -> bool {
+/// Whether a helper can take more, if its cell has needed so many bytes.
+fn has_share(cell: usize, more: usize) -> bool {
     let is_fine = || {
         let used = USED.load(Ordering::Relaxed);
-        cell + more <= CELL_AHEAD + used && MADE.load(Ordering::Relaxed) + more <= ALL_AHEAD + used * (width - 1)
+        cell + more <= CELL_AHEAD + used && MADE.load(Ordering::Relaxed) + more <= (ALL_AHEAD + 2 * used).min(MOST_AHEAD)
     };
     is_fine() || {
         count_used();
@@ -337,8 +339,7 @@ impl Vm {
             if self.par.stopped || must_end() || !self.par.team.has_room() {
                 return false;
             }
-            let width = self.par.team.width() as usize;
-            if has_share(self.heap.cell_bytes(), more, width) || self.par.team.has_waiting_main() {
+            if has_share(self.heap.cell_bytes(), more) || self.par.team.has_waiting_main() {
                 return true;
             }
             debug_assert!(par::holds_no_lock());

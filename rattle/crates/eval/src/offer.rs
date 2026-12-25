@@ -78,7 +78,18 @@ impl Vm {
     #[inline(never)]
     fn waiting_slots(&mut self, set: Word, how: How) -> Option<Task> {
         let size = self.set_size(set);
-        self.waiting(set, size, how, |vm, i| vm.slot(set, i))
+        self.waiting(set, size, how, |vm, i| vm.slot_of(set, i, how))
+    }
+
+    /// The cells of a set come in the order in which the main thread needs them, if that is cheap to know. Then it soon uses what
+    /// a helper has made.
+    #[inline(always)]
+    fn slot_of(&mut self, set: Word, i: u32, how: How) -> Word {
+        if how == How::Json {
+            let shape = self.shape_of(set);
+            return self.nth_by_name(set, shape, i).1;
+        }
+        self.slot(set, i)
     }
 
     /// The cells from the second one with work to the last one. The caller takes the first one.
@@ -325,7 +336,7 @@ impl Vm {
 
     fn cell_of(&mut self, task: &Task, i: u32) -> Word {
         match self.is_set(task.source) {
-            true => self.slot(task.source, i),
+            true => self.slot_of(task.source, i, task.how),
             false => self.heap.item(task.source, i as usize),
         }
     }

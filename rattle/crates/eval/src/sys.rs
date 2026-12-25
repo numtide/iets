@@ -1041,12 +1041,14 @@ pub fn size_to_read(path: &[u8]) -> Result<Option<usize>> {
 /// A file as Nix reads its sources: the size in its status counts. This is 0 for a file in `/proc`. A file that is not regular
 /// gives the error of a folder.
 pub fn read_source(path: &[u8]) -> Result<Vec<u8>> {
-    let Some(path) = own_path(path) else { return host::read_all(path) };
-    // The host opens the file again for its error. If it is a pipe, the writer goes on after the first open, and the second one waits
-    // for ever.
-    if host::is_there() && std::fs::metadata(path_of(&path)).is_ok_and(|about| !about.is_file()) {
-        return Err(Error::from_raw_os_error(EISDIR));
-    }
+    let Some(path) = own_path(path) else {
+        // The builtin runs again in the host for its error. If this is a pipe, its writer ends after the first open, and the second
+        // one waits for ever.
+        if kind_of_host(host::kind(path)?) == FileKind::Other {
+            return Err(Error::from_raw_os_error(EISDIR));
+        }
+        return host::read_all(path);
+    };
     // The open of a pipe must not wait for a writer.
     let file = std::fs::File::options().read(true).custom_flags(O_NONBLOCK).open(path_of(&path))?;
     let about = file.metadata()?;

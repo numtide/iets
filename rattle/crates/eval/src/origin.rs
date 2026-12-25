@@ -130,6 +130,7 @@ impl Origins {
     }
 
     pub(crate) fn len(&self) -> usize {
+        let _lock = self.all.lock();
         self.all.entries.len() as usize
     }
 

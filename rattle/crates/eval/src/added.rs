@@ -494,6 +494,9 @@ impl Vm {
             return Failed;
         };
         if let Some(number) = native::host::number_of(&error) {
+            if !self.is_helper() {
+                self.note_unread(&path, number);
+            }
             return self.fail_host_file(number);
         }
         let msg = match error.raw_os_error() {
@@ -697,6 +700,22 @@ impl Vm {
         }
         self.use_object(path);
         Ok(path)
+    }
+
+    /// The host lets the evaluation read a source that the store has already, and then does not look at `path`.
+    pub(crate) fn show_stored_source(
+        &mut self,
+        item: Sym,
+        path: &[u8],
+        method: Method,
+        references: CtxId,
+    ) -> Result<(), Failed> {
+        if native::host::is_there() {
+            let references: Vec<Sym> = self.ctxs.elems(references).iter().map(|elem| elem.item).collect();
+            let source = if method == Method::Flat { Source::Flat(path) } else { Source::Tree(path, None) };
+            self.give_to_host(item, &references, source)?;
+        }
+        Ok(())
     }
 
     /// Whether the host has this object, but does not know if the evaluation needs it.

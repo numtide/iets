@@ -5,7 +5,7 @@ use std::thread::Builder;
 
 /// Calls `f` on a new thread with a stack of `bytes`, or of the largest half, quarter and so on that the system gives.
 ///
-/// Rattle sets the first thread's stack before `main`, from `ulimit -s`. If that is `unlimited`, an endless recursion there
+/// The system gives the first thread a stack from `ulimit -s`. If that is `unlimited`, an endless recursion there
 /// takes all memory of the machine. So an evaluator has to run on a thread like this one.
 pub fn with_stack<T: Send + 'static>(mut bytes: usize, f: impl FnOnce() -> T + Send + 'static) -> T {
     // A refused thread drops its closure, so `f` stays here until one runs.

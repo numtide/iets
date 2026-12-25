@@ -12,9 +12,6 @@ exec 9>"${XDG_RUNTIME_DIR:-/tmp}/nixeval-bench.lock"
 wait_for_turn() { flock -n 9 || { echo "another benchmark runs" >&2; flock 9; }; }
 end_turn() { flock -u 9; }
 
-# threads_setting N    the first name is for older builds. scaling.sh proves that one of them works.
-threads_setting() { echo "NIXEVAL_THREADS=$1 NIXEVAL_WORKERS=$1"; }
-
 # What each host of the workload `systems` has more than its base.
 additions=(services.fail2ban services.chrony programs.zsh programs.mosh services.tailscale virtualisation.podman programs.fish
   services.syncthing services.avahi programs.wireshark services.fwupd services.smartd programs.tmux services.vnstat

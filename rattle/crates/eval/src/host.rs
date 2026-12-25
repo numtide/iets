@@ -1,4 +1,4 @@
-//! The evaluator as a library: it answers the questions of `crates/embed/eval_core.h`. See `native/desk.c`.
+//! The evaluator as a library: it answers the questions of `crates/embed/eval_core.h`. See `native::host`.
 //!
 //! The asking thread of the host and the main thread of the evaluator never run at the same time. So the asking thread can use
 //! the evaluator of the main thread, in `there` and in all functions of `Functions` but `serve`.
@@ -158,47 +158,46 @@ pub fn serve(options: Options, home: Vec<u8>) {
     host::last_answer("");
 }
 
-extern "C" fn answer(question: &Question, is_nested: u32) -> u64 {
-    if is_nested != 0 { main_vm().answer_inside(question) } else { main_vm().answer_first(question) }
+fn answer(question: &Question, is_nested: bool) -> u64 {
+    if is_nested { main_vm().answer_inside(question) } else { main_vm().answer_first(question) }
 }
 
-extern "C" fn quick(question: &Question) -> i32 {
+fn quick(question: &Question) -> bool {
     let vm = main_vm();
-    let Some(value) = vm.heap.settled(question.id as Word) else { return 0 };
+    let Some(value) = vm.heap.settled(question.id as Word) else { return false };
     question.answer(vm.view(value));
-    1
+    true
 }
 
-extern "C" fn look(value: u64) -> i32 {
+fn look(value: u64) -> i32 {
     main_vm().state_for_host(value as Word)
 }
 
-extern "C" fn name(name: u32, out: &mut Text) {
-    *out = Text::new(main_vm().syms.text(name - 1));
+fn name(name: u32) -> Text {
+    Text::new(main_vm().syms.text(name - 1))
 }
 
-extern "C" fn error(number: u64, out: &mut Failure) {
-    *out = main_vm().kept_error(number);
+fn error(number: u64) -> Failure {
+    main_vm().kept_error(number)
 }
 
-extern "C" fn source(file: u32, path: &mut Text, size: &mut usize) {
+fn source(file: u32) -> (Text, usize) {
     let files = &main_vm().files;
-    *path = Text::new(files.file(file - 1).shown);
-    *size = files.text(file - 1).len();
+    (Text::new(files.file(file - 1).shown), files.text(file - 1).len())
 }
 
 /// The host has made these names since the last call.
-extern "C" fn names(first: *const Text, count: usize) {
+fn names(names: &[Text]) {
     let vm = main_vm();
-    // SAFETY: the array and the texts of the host stay until the return.
-    for text in unsafe { std::slice::from_raw_parts(first, count) } {
+    for text in names {
+        // SAFETY: the texts of the host stay until the return.
         let name = vm.syms.intern(unsafe { text.bytes() });
         vm.ranks.note(name);
     }
 }
 
-/// In the order of `f_statistics` in `native/desk.c`.
-extern "C" fn count(what: u32) -> u64 {
+/// In the order of `statistics` in `native::host::desk`.
+fn count(what: u32) -> u64 {
     let vm = main_vm();
     match what {
         0 => vm.heap.bytes() as u64,

@@ -239,25 +239,13 @@ impl Pace {
 pub mod pace {
     use std::cell::Cell;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-
-    unsafe extern "C" {
-        fn clock_gettime(clock: i32, time: *mut [i64; 2]) -> i32;
-    }
-
-    /// Of this thread, in ns.
-    fn now() -> i64 {
-        const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
-        let mut time = [0; 2];
-        // SAFETY: a `timespec` is two `long` on Linux with 64 bits.
-        unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut time) };
-        time[0] * 1_000_000_000 + time[1]
-    }
+    use std::time::Duration;
 
     static IS_MEASURED: AtomicBool = AtomicBool::new(false);
     static LONGEST: AtomicU64 = AtomicU64::new(0);
 
     thread_local! {
-        static LAST: Cell<Option<i64>> = const { Cell::new(None) };
+        static LAST: Cell<Option<Duration>> = const { Cell::new(None) };
     }
 
     pub fn measure() {
@@ -272,9 +260,9 @@ pub mod pace {
     /// Between two calls with true, the time counts.
     pub(crate) fn note(is_working: bool) {
         if IS_MEASURED.load(Ordering::Relaxed) {
-            let now = now();
+            let now = native::program::thread_time();
             if let Some(last) = LAST.replace(is_working.then_some(now)) {
-                LONGEST.fetch_max((now - last) as u64 / 1000, Ordering::Relaxed);
+                LONGEST.fetch_max((now - last).as_micros() as u64, Ordering::Relaxed);
             }
         }
     }
@@ -342,6 +330,7 @@ impl Vm {
 
     /// Before a read of a file, with links in the path. A pipe can wait for ever for its writer, and a helper reads no large file.
     pub(crate) fn ask_to_read(&mut self, path: &[u8], most: usize) -> Result<(), Failed> {
+        self.check_unread(path)?;
         if !self.is_helper() {
             return Ok(());
         }

@@ -1,0 +1,152 @@
+//! The C compiler proves that `eval_core.h` has the same structs and numbers.
+
+use std::io::Write;
+use std::mem::offset_of;
+use std::process::{Command, Stdio};
+
+use super::*;
+
+/// The assertions for one struct: its size, and the place and the size of each field.
+macro_rules! same {
+    ($own:ident = $other:literal {$($field:ident = $name:literal),* $(,)?}) => {{
+        fn size_of_field<T, F>(_: fn(&T) -> &F) -> usize {
+            size_of::<F>()
+        }
+        let mut lines = vec![format!("SAME(sizeof({}), {});", $other, size_of::<$own>())];
+        $(
+            lines.push(format!("SAME(offsetof({}, {}), {});", $other, $name, offset_of!($own, $field)));
+            let size = size_of_field(|whole: &$own| &whole.$field);
+            lines.push(format!("SAME(sizeof((({} *)0)->{}), {size});", $other, $name));
+        )*
+        // A field that this test forgot, or that only the header has, leaves a hole.
+        let sizes = [$(size_of_field(|whole: &$own| &whole.$field)),*];
+        assert_eq!(sizes.iter().sum::<usize>(), size_of::<$own>(), "the fields of {}", $other);
+        lines
+    }};
+}
+
+fn structs() -> Vec<String> {
+    [
+        same!(Text = "ec_text" {at = "data", size = "size"}),
+        same!(Ref = "ec_ref" {id = "id", side = "side", zero = "zero"}),
+        same!(Attr = "ec_attr" {name = "name", zero = "zero", pos = "pos", value = "value"}),
+        same!(Formal = "ec_formal" {name = "name", has_default = "has_default", pos = "pos"}),
+        same!(Function = "ec_function" {
+            code = "code", name = "name", argument = "argument", has_formals = "has_formals", has_ellipsis = "has_ellipsis",
+            formal_count = "formal_count", formals = "formals", doc_begin = "doc_begin", doc_end = "doc_end",
+        }),
+        same!(Value = "ec_value" {
+            kind = "kind", tree = "tree", own = "self", pos = "pos", number = "number", real = "real", text = "text",
+            count = "count", contexts = "contexts", items = "items", attrs = "attrs", function = "function",
+        }),
+        same!(Trace = "ec_trace" {text = "text", pos = "pos", always = "always", zero = "zero"}),
+        same!(Failure = "ec_error" {
+            class = "error_class", status = "status", is_from_expression = "is_from_expression", zero = "zero",
+            origin = "origin", text = "text", pos = "pos", trace_count = "trace_count", traces = "traces",
+            suggestion_count = "suggestion_count", suggestions = "suggestions", distances = "distances",
+        }),
+        same!(Message = "ec_message" {
+            kind = "kind", zero = "zero", text = "text", pos = "pos", trace_count = "trace_count", traces = "traces",
+        }),
+        same!(Values = "ec_values" {force = "force", call = "call", look = "look", name = "name", error = "error"}),
+        same!(Object = "ec_object" {
+            kind = "kind", is_filtered = "is_filtered", path = "path", text = "text", source = "source",
+            reference_count = "reference_count", references = "references", kept_count = "kept_count", kept = "kept",
+            is_early = "is_early", zero = "zero",
+        }),
+        same!(Host = "ec_host" {
+            version = "version", size = "size", own = "self", values = "values", kind = "type", read = "read", list = "list",
+            locate = "locate", references = "references", add = "add", need = "need", message = "message",
+            builtin = "builtin", realise = "realise", place = "place", file = "file",
+        }),
+        same!(Builtin = "ec_builtin" {
+            name = "name", arity = "arity", is_internal = "is_internal", is_global = "is_global",
+            is_external = "is_external", value = "value",
+        }),
+        same!(Options = "ec_options" {
+            version = "version", size = "size", flags = "flags", threads = "threads", max_call_depth = "max_call_depth",
+            lint_urls = "lint_url_literals", lint_short_paths = "lint_short_paths",
+            lint_absolute_paths = "lint_absolute_paths", now = "now", max_bytes = "max_bytes",
+            store_folder = "store_folder", home = "home", feature_count = "feature_count", features = "features",
+            builtin_count = "builtin_count", builtins = "builtins",
+        }),
+        same!(Core = "ec_core" {
+            version = "version", size = "size", own = "self", values = "values", file = "file", source = "source",
+            names = "names", forget_files = "forget_files", set_flags = "set_flags", statistics = "statistics", stop = "stop", end = "end",
+            expect = "expect", release = "release", text = "text",
+        }),
+    ]
+    .concat()
+}
+
+fn numbers() -> Vec<String> {
+    let numbers: &[(&str, u64)] = &[
+        ("EC_VERSION", EC_VERSION.into()),
+        ("EC_CORE", CORE.into()),
+        ("EC_HOST", HOST.into()),
+        ("EC_NOT_MINE", NOT_MINE),
+        ("EC_ASKER", ASKER),
+        ("EC_HOST_POS", HOST_POS),
+        ("EC_NULL", kind::NULL.into()),
+        ("EC_BOOL", kind::BOOL.into()),
+        ("EC_INT", kind::INT.into()),
+        ("EC_FLOAT", kind::FLOAT.into()),
+        ("EC_STRING", kind::STRING.into()),
+        ("EC_PATH", kind::PATH.into()),
+        ("EC_LIST", kind::LIST.into()),
+        ("EC_SET", kind::SET.into()),
+        ("EC_FUNCTION", kind::FUNCTION.into()),
+        ("EC_BUILTIN", kind::BUILTIN.into()),
+        ("EC_WAITING", state::WAITING as u64),
+        ("EC_DONE", state::DONE as u64),
+        ("EC_RUNNING", state::RUNNING as u64),
+        ("EC_ERROR", class::ERROR.into()),
+        ("EC_EVAL_BASE", class::EVAL_BASE.into()),
+        ("EC_EVAL", class::EVAL.into()),
+        ("EC_ASSERTION", class::ASSERTION.into()),
+        ("EC_THROWN", class::THROWN.into()),
+        ("EC_ABORT", class::ABORT.into()),
+        ("EC_TYPE", class::TYPE.into()),
+        ("EC_UNDEFINED_VARIABLE", class::UNDEFINED_VARIABLE.into()),
+        ("EC_MISSING_ARGUMENT", class::MISSING_ARGUMENT.into()),
+        ("EC_INFINITE_RECURSION", class::INFINITE_RECURSION.into()),
+        ("EC_STACK_OVERFLOW", class::STACK_OVERFLOW.into()),
+        ("EC_RECOVERABLE", class::RECOVERABLE.into()),
+        ("EC_PARSE", class::PARSE.into()),
+        ("EC_RESTRICTED_PATH", class::RESTRICTED_PATH.into()),
+        ("EC_INTERRUPTED", class::INTERRUPTED.into()),
+        ("EC_USAGE", class::USAGE.into()),
+        ("EC_CAREFUL", crate::host::Other::InOrder as u64),
+        ("EC_DEAD", crate::host::Other::Host as u64),
+        ("EC_DEAD", class::DEAD.into()),
+        ("EC_TRACE", MessageKind::Trace as u64),
+        ("EC_WARNING", MessageKind::Warning as u64),
+        ("EC_EVALUATION_WARNING", MessageKind::EvaluationWarning as u64),
+        ("EC_PURE", flag::PURE.into()),
+        ("EC_READ_ONLY", flag::READ_ONLY.into()),
+        ("EC_SHOW_TRACE", flag::SHOW_TRACE.into()),
+        ("EC_TRACE_VERBOSE", flag::TRACE_VERBOSE.into()),
+        ("EC_ABORT_ON_WARN", flag::ABORT_ON_WARN.into()),
+        ("EC_WARNINGS_ARE_SHOWN", flag::WARNINGS_ARE_SHOWN.into()),
+        ("EC_IN_ORDER", flag::IN_ORDER.into()),
+        ("EC_UNKNOWN", crate::host::UNKNOWN as u64),
+    ];
+    numbers.iter().map(|(name, number)| format!("SAME({name}, {number}u);")).collect()
+}
+
+#[test]
+fn the_header_has_the_same_structs_and_numbers() {
+    let head = "#include \"eval_core.h\"\n#define SAME(a, b) _Static_assert((a) == (b), #a)\n";
+    let text = [head, &structs().join("\n"), "\n", &numbers().join("\n"), "\n"].concat();
+    let header = concat!(env!("CARGO_MANIFEST_DIR"), "/../embed");
+    // Rust needs this program, too: it links with it.
+    let mut compiler = Command::new("cc")
+        .args(["-std=c11", "-fsyntax-only", "-x", "c", "-I", header, "-"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("there is a C compiler");
+    compiler.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+    let output = compiler.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}

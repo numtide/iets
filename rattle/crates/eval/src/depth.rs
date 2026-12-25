@@ -102,7 +102,7 @@ impl Vm {
         (self.calls_of(height) + self.native_calls() + self.calls_of_native()) as u32
     }
 
-    /// Lets the host end the work of this thread. See `native/desk.c`.
+    /// Lets the host end the work of this thread. See `native::host`.
     pub(crate) fn watch_limit(&mut self) {
         native::host::watch(self.par.me, std::ptr::from_mut(&mut self.machine.limit).cast());
     }

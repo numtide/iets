@@ -130,7 +130,7 @@ impl Vm {
             }
         }
         let name = self.function_name(body);
-        let doc = pos.map_or([0; 2], |pos| self.doc_of_function(pos));
+        let [doc_begin, doc_end] = pos.map_or([0; 2], |pos| self.doc_of_function(pos));
         let answers = &mut self.host.answers;
         answers.formals = formals;
         let function = answers.function.insert(Function {
@@ -141,7 +141,8 @@ impl Vm {
             has_ellipsis: form.is_some_and(|form| form.ellipsis) as u32,
             formal_count: answers.formals.len(),
             formals: answers.formals.as_ptr(),
-            doc,
+            doc_begin,
+            doc_end,
         });
         (out.kind, out.pos, out.function) = (kind::FUNCTION, number_of_place(pos), function);
     }

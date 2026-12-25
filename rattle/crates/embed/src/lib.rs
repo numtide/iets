@@ -1,9 +1,10 @@
-//! The start of the evaluator for a host. `eval_core.h` is the interface, and `native/desk.c` has the functions of `ec_core`.
+//! The start of the evaluator for a host. `eval_core.h` is the interface, and `native::host` has the functions of `ec_core`.
 
 use std::thread::{Builder, JoinHandle};
 
 use native::host;
 use native::host::layout::{self, flag};
+use native::host::processor;
 use nixeval::builtins::messages::{self, Level};
 use nixeval::check::CheckMode;
 use nixeval::host::HostBuiltin;
@@ -15,20 +16,50 @@ use nixeval::vm::{Lint, Options};
 /// A system with 1 GB of memory refuses the first one. The end of a smaller one is the end of the evaluator, and not of the host.
 const STACKS: [usize; 2] = [1 << 30, 1 << 28];
 
-#[cfg(not(feature = "rattle"))]
 mod memory;
-#[cfg(not(feature = "rattle"))]
 #[global_allocator]
 static HEAP: memory::Memory = memory::Memory;
 
-// A shared library of Rattle has no `main` that brings one.
-#[cfg(feature = "rattle")]
-#[global_allocator]
-static HEAP: std::alloc::Heap = std::alloc::Heap;
-
+/// # Safety
+/// As `eval_core.h` says: `host` and what `options` points to stay until `end`, and `why` has `room` bytes.
 #[unsafe(no_mangle)]
-pub extern "C" fn eval_core_open(host: *const u8, options: *const u8, why: *mut u8, room: usize) -> *const u8 {
-    host::open(host, options, why, room, start)
+pub unsafe extern "C" fn eval_core_open(
+    host: *const layout::Host,
+    options: *const layout::Options,
+    why: *mut u8,
+    room: usize,
+) -> *const layout::Core {
+    // Nothing else can be in this function: the compiler uses the new instructions in each one.
+    if !processor::is_new_enough() {
+        return unsafe { refuse(processor::TOO_OLD, why, room) };
+    }
+    unsafe { open(host, options, why, room) }
+}
+
+#[inline(never)]
+unsafe fn open(
+    host: *const layout::Host,
+    options: *const layout::Options,
+    why: *mut u8,
+    room: usize,
+) -> *const layout::Core {
+    match host::open(unsafe { &*host }, unsafe { &*options }, start) {
+        Ok(core) => core,
+        Err(reason) => unsafe { refuse(&reason, why, room) },
+    }
+}
+
+/// Runs on an old processor, too. `tests/host/run.sh` proves it.
+#[inline(never)]
+unsafe fn refuse(reason: &str, why: *mut u8, room: usize) -> *const layout::Core {
+    if let Some(most) = room.checked_sub(1) {
+        let size = reason.len().min(most);
+        unsafe {
+            std::ptr::copy_nonoverlapping(reason.as_ptr(), why, size);
+            why.add(size).write(0);
+        }
+    }
+    std::ptr::null()
 }
 
 /// Starts the thread of the evaluator.
@@ -36,7 +67,7 @@ fn start(from: &layout::Options) -> Result<JoinHandle<()>, String> {
     if let Some(feature) = unknown_feature(&from.features()) {
         return Err(format!("the experimental feature '{feature}' is not known"));
     }
-    std::panic::set_hook(Box::new(|info| host::end(&info.to_string())));
+    std::panic::set_hook(Box::new(|info| host::end_by_fault(&info.to_string())));
     let is_shown = from.flags & flag::WARNINGS_ARE_SHOWN != 0;
     messages::set_level(if is_shown { Level::Info } else { Level::Error });
     if from.max_bytes != 0 {
@@ -56,7 +87,6 @@ fn start(from: &layout::Options) -> Result<JoinHandle<()>, String> {
 
 fn options(from: &layout::Options) -> Options {
     let has = |flag: u32| from.flags & flag != 0;
-    let [urls, short_paths, absolute_paths] = from.lints.map(lint);
     let threads = threads(from);
     let [store_dir, _] = from.folders();
     Options {
@@ -67,9 +97,9 @@ fn options(from: &layout::Options) -> Options {
         show_trace: has(flag::SHOW_TRACE),
         abort_on_warn: has(flag::ABORT_ON_WARN),
         max_call_depth: from.max_call_depth,
-        lint_urls: urls,
-        lint_short_paths: short_paths,
-        lint_absolute_paths: absolute_paths,
+        lint_urls: lint(from.lint_urls),
+        lint_short_paths: lint(from.lint_short_paths),
+        lint_absolute_paths: lint(from.lint_absolute_paths),
         features: from.features(),
         store_dir,
         store: Reference::Dummy,

@@ -1,51 +1,63 @@
 //! Threads that sleep until another thread gives them a signal.
 
-use std::ffi::c_long;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
-
-unsafe extern "C" {
-    fn syscall(number: c_long, ...) -> c_long;
-    fn native_sleep(word: *const AtomicU32, value: u32);
-    fn native_wake(word: *const AtomicU32);
-}
 
 /// One thread sleeps here. A signal that comes before the sleep is not lost.
 #[repr(align(64))]
-pub struct Parker(AtomicU32);
+pub struct Parker {
+    has_signal: Mutex<bool>,
+    changed: Condvar,
+}
 
 impl Parker {
     pub const fn new() -> Parker {
-        Parker(AtomicU32::new(0))
+        Parker { has_signal: Mutex::new(false), changed: Condvar::new() }
     }
 
     /// Returns after one call of `wake`.
     pub fn sleep(&self) {
-        while self.0.swap(0, Ordering::SeqCst) == 0 {
-            unsafe { native_sleep(&self.0, 0) }
-        }
+        let has_signal = self.has_signal.lock().expect("no panic");
+        *self.changed.wait_while(has_signal, |has_signal| !*has_signal).expect("no panic") = false;
     }
 
-    /// As `sleep`, but at most for so long. True after a call of `wake`. It can return early.
+    /// As `sleep`, but at most for so long. True after a call of `wake`.
     pub fn sleep_for(&self, limit: Duration) -> bool {
-        const FUTEX: c_long = if cfg!(target_arch = "aarch64") { 98 } else { 202 };
-        const WAIT_PRIVATE: c_long = 128;
-        if self.0.swap(0, Ordering::SeqCst) != 0 {
-            return true;
-        }
-        let time = [limit.as_secs() as c_long, limit.subsec_nanos() as c_long];
-        // SAFETY: the kernel only reads both places during the call.
-        unsafe { syscall(FUTEX, self.0.as_ptr(), WAIT_PRIVATE, 0 as c_long, time.as_ptr(), 0 as c_long, 0 as c_long) };
-        self.0.swap(0, Ordering::SeqCst) != 0
+        let has_signal = self.has_signal.lock().expect("no panic");
+        let (mut has_signal, _) =
+            self.changed.wait_timeout_while(has_signal, limit, |has_signal| !*has_signal).expect("no panic");
+        std::mem::replace(&mut has_signal, false)
     }
 
     /// Forgets a signal that nobody waited for.
     pub fn clear(&self) {
-        self.0.store(0, Ordering::SeqCst);
+        *self.has_signal.lock().expect("no panic") = false;
     }
 
     pub fn wake(&self) {
-        self.0.store(1, Ordering::SeqCst);
-        unsafe { native_wake(&self.0) }
+        *self.has_signal.lock().expect("no panic") = true;
+        self.changed.notify_one();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_signal_is_lost() {
+        let (here, there) = (Parker::new(), Parker::new());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..1000 {
+                    there.sleep();
+                    here.wake();
+                }
+            });
+            for _ in 0..1000 {
+                there.wake();
+                here.sleep();
+            }
+        });
     }
 }

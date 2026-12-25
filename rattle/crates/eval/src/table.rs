@@ -70,7 +70,7 @@ impl<T: Copy> Slots<T> {
         Layout::from_size_align(Slots::<T>::HEAD + count * size_of::<T>(), Slots::<T>::HEAD).expect("a layout")
     }
 
-    /// The heap of Rattle keeps freed blocks with their pages, so the memory goes back to the system first.
+    /// An allocator can keep freed blocks with their pages, so the memory goes back to the system first.
     fn free(start: *mut T) {
         // SAFETY: `filled` made it.
         unsafe {
@@ -322,7 +322,7 @@ fn populate<T>(entries: &Vec<T>, from: usize, to: usize) {
     crate::sys::populate(entries.as_ptr().wrapping_add(from) as *const u8, (to - from) * size_of::<T>());
 }
 
-/// Drops a list. The heap of Rattle keeps freed blocks with their pages, so the memory goes back to the system first.
+/// Drops a list. An allocator can keep freed blocks with their pages, so the memory goes back to the system first.
 pub(crate) fn give_back<T>(mut entries: Vec<T>) {
     entries.clear();
     crate::sys::give_back(entries.spare_capacity_mut());

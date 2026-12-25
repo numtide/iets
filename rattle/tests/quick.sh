@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # quick.sh [BIN]     all quick tests, in less than a minute
-# Without BIN, it builds the program with rattle, and also runs the unit tests with both compilers.
+# Without BIN, it builds the program, and also runs the unit tests.
 # QUICK=FOLDER (default $OUT/quick) gets NAME.txt with the output of each part and NAME.states with the state of each case.
 # A part is good if each case is `ok` or has the state that is in the file `known`. The file `starts` has the cases that may
 # have the state `again`.
@@ -38,30 +38,22 @@ finish() { local bad=0 job; for job in $(jobs -p); do wait "$job" || bad=1; done
 
 in_shell() { (cd "$root" && nix develop "$root/.." -c "$@"); }
 
-# These read their own output again, to add it up.
-rust_tests() {
+# It reads its own output again, to add it up.
+unit_tests() {
   local code
   in_shell cargo test -j "$THREADS"; code=$?
-  awk '/^test result/ {good += $4; bad += $6} END {print good + 0 " passed, " bad + 0 " failed"}' "$QUICK/rust.txt"
+  awk '/^test result/ {good += $4; bad += $6} END {print good + 0 " passed, " bad + 0 " failed"}' "$QUICK/units.txt"
   return $code
 }
-
-rattle_tests() {
-  local crate code=0
-  for crate in native nixeval nixeval_cli; do (cd "$root" && tools/build.sh test "$crate") || code=1; done
-  awk '/^[0-9]+ passed/ {good += $1; bad += $3} END {print good + 0 " passed, " bad + 0 " failed"}' "$QUICK/rattle.txt"
-  return $code
-}
-export -f in_shell rust_tests rattle_tests
+export -f in_shell unit_tests
 export root QUICK
 
 known=$SCRATCH/known
 { grep -hv '^#' "$tests/known" ${KNOWN:-}; sed '/^#/d; s/^/again /' "$tests/starts"; } | LC_ALL=C sort >"$known"
 if [ $# = 0 ]; then
-  (cd "$root" && nice -n 15 tools/build.sh o3 nixeval_cli) >"$QUICK/build.txt" 2>&1 || { grep -v ^note "$QUICK/build.txt"; exit 1; }
-  bin=$OUT/nixeval_cli.o3
-  part rust bash -c rust_tests
-  part rattle bash -c rattle_tests
+  in_shell nice -n 15 cargo build --release -j "$THREADS" -p nixeval >"$QUICK/build.txt" 2>&1 || { cat "$QUICK/build.txt"; exit 1; }
+  bin=$CARGO_TARGET_DIR/release/nixeval
+  part units bash -c unit_tests
 else
   bin=$(full_path "$1")
 fi

@@ -1,20 +1,13 @@
-//! Other programs. Rattle's library has no `std::process::Command`.
+//! Other programs, with files for their input and output, and the processor time of a thread.
 
-use std::io::{Error, Result};
-
-unsafe extern "C" {
-    fn native_run(
-        argv: *const *const u8,
-        hidden: *const u8,
-        extra: *const *const u8,
-        input: *const u8,
-        output: *const u8,
-    ) -> i32;
-}
-
-fn with_zero(text: &[u8]) -> Result<Vec<u8>> {
-    if text.contains(&0) { Err(Error::from_raw_os_error(22)) } else { Ok([text, b"\0"].concat()) }
-}
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io::Result;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::process::ExitStatusExt;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 /// The environment of a program.
 pub struct Environment<'a> {
@@ -24,31 +17,33 @@ pub struct Environment<'a> {
     pub extra: &'a [&'a [u8]],
 }
 
-/// Texts for C, and the list of their addresses with a null at its end.
-struct List {
-    _texts: Vec<Vec<u8>>,
-    addresses: Vec<*const u8>,
-}
-
-impl List {
-    fn new(texts: &[&[u8]]) -> Result<List> {
-        let texts = texts.iter().map(|text| with_zero(text)).collect::<Result<Vec<_>>>()?;
-        let addresses = texts.iter().map(|text| text.as_ptr()).chain([std::ptr::null()]).collect();
-        Ok(List { _texts: texts, addresses })
-    }
-}
-
 /// Runs a program and gives its exit status. The first of `args` is its name. `input` and `output` are the paths of files.
 /// The messages of the program go nowhere.
 pub fn run(args: &[&[u8]], environment: Environment, input: Option<&[u8]>, output: &[u8]) -> Result<i32> {
-    let (args, extra, hidden) = (List::new(args)?, List::new(environment.extra)?, with_zero(environment.hidden)?);
-    let input = with_zero(input.unwrap_or(b"/dev/null"))?;
-    let output = with_zero(output)?;
-    let (argv, extra) = (args.addresses.as_ptr(), extra.addresses.as_ptr());
-    match unsafe { native_run(argv, hidden.as_ptr(), extra, input.as_ptr(), output.as_ptr()) } {
-        error if error < 0 => Err(Error::from_raw_os_error(-error)),
-        status => Ok(status),
+    let [name, args @ ..] = args else { return Err(std::io::ErrorKind::InvalidInput.into()) };
+    let input = input.map_or(Ok(Stdio::null()), |path| File::open(OsStr::from_bytes(path)).map(Stdio::from))?;
+    let output = File::options().write(true).create(true).truncate(true).mode(0o600).open(OsStr::from_bytes(output))?;
+    let mut command = Command::new(OsStr::from_bytes(name));
+    command.args(args.iter().map(|arg| OsStr::from_bytes(arg))).stdin(input).stdout(output).stderr(Stdio::null());
+    for (name, _) in std::env::vars_os().filter(|(name, _)| name.as_bytes().starts_with(environment.hidden)) {
+        command.env_remove(name);
     }
+    for variable in environment.extra {
+        let end = variable.iter().position(|&c| c == b'=').unwrap_or(variable.len());
+        let value = variable.get(end + 1..).unwrap_or_default();
+        command.env(OsStr::from_bytes(&variable[..end]), OsStr::from_bytes(value));
+    }
+    let status = command.status()?;
+    // As a shell does it for a program that a signal ended.
+    Ok(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
+}
+
+/// The processor time that this thread has used.
+pub fn thread_time() -> Duration {
+    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: it writes only this place.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
 }
 
 #[cfg(test)]

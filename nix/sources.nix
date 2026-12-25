@@ -50,6 +50,16 @@ in
       ../fuzz/fuzz_targets
     ]
   );
+  core = fs.toSource {
+    root = ../rattle;
+    fileset = fs.unions [
+      ../rattle/Cargo.toml
+      ../rattle/Cargo.lock
+      ../rattle/.cargo
+      ../rattle/crates
+      ../rattle/tests/fuzz
+    ];
+  };
   astGrep = sourceOf [
     ../sgconfig.yml
     ./ast-grep

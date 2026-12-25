@@ -1,0 +1,214 @@
+"""Faults on purpose for run.py: a name, the test that finds it, and (file in crates, text, other text) for each change.
+
+A test is one of these. `ways*8` runs up to 8 times, for a fault that only some runs show.
+  ways NAME..        programs of ../ways, in all ways
+  checked NAME..     the same in a build that looks at each word of the heap after a collection
+  garbage NAME..     programs of ../garbage
+  quick PART..       parts of ../quick.sh
+  stress PART..      the same with a collection at each safe point
+  threads PART..     the same with 8 threads, small tasks, and a collection at each third safe point
+  random TOOL COUNT  a tool of ../random
+  unit PACKAGE ..    unit tests: the arguments of `cargo test -p`
+  none               no test finds it. The comment has the reason
+A fault whose text is not in the source any more is BAD: write it again for the new source, or take it out with the code that it was in.
+"""
+import collections
+
+Fault = collections.namedtuple("Fault", "test edits")
+FAULTS = {}
+
+
+def fault(name, test, *edits):
+    FAULTS[name] = Fault(test, edits)
+
+
+fault("sep-unnamed", "ways separator-of-computed-texts",
+      ("eval/src/builtins/strings.rs", "[list, separator], [text.long]",
+       "[list], [text.long]"))
+fault("long-unnamed", "ways separator-of-computed-texts",
+      ("eval/src/builtins/strings.rs", "[list, separator], [text.long]",
+       "[list, separator], []"))
+fault("catattrs-unnamed", "ways error-at-the-end forgotten-trace forgotten-function",
+      ("eval/src/builtins/sets.rs", "[list], [found]",
+       "[list], []"))
+fault("closure-keys-unnamed", "stress builtins",
+      ("eval/src/builtins/lists.rs", "[f], [waiting, found, keys]",
+       "[f], [waiting, found]"))
+fault("seen-unnamed", "stress semantics",
+      ("eval/src/ops.rs", "[], [self.open, self.seen]",
+       "[], [self.open]"))
+fault("aliases-old", "ways alias-of-an-alias",
+      ("eval/src/collect/tables.rs", "        aliases.move_words(renew);\n",
+       ""))
+fault("team-old", "threads builtins lang-iets",
+      ("eval/src/collect/tables.rs", "        par.team.move_words(renew);\n",
+       ""))
+fault("removals-old", "ways results-with-new-tables searches-after-garbage",
+      ("eval/src/collect/tables.rs", "        shapes.forget_lists();\n",
+       ""))
+fault("origins-old", "stress semantics",
+      ("eval/src/collect/tables.rs", "        origins.move_lists(renew);\n",
+       ""))
+# The thunk always lies before the fence, because only a native call runs while an error is on its way.
+fault("cycle-old", "none",
+      ("eval/src/collect/tables.rs", "        error.cycle = renew(error.cycle).unwrap_or(NONE);\n",
+       ""))
+fault("failures-old", "unit nixeval --lib a_failed_thunk_gets_its_recipe_back",
+      ("eval/src/collect/tables.rs", "        par.failed.retain_mut(|failure| renew(failure.thunk).map(|thunk| failure.thunk = thunk).is_some());\n",
+       ""))
+fault("texts-old", "stress builtins",
+      ("eval/src/by_word.rs", "            *text = renew(*text).unwrap_or(0);\n",
+       "            let _ = renew(*text);\n"))
+fault("searches-old", "ways searches-after-garbage",
+      ("eval/src/by_word.rs", "        searches.iter_mut().for_each(|found| found.overlay = 0);\n",
+       "        let _ = searches;\n"))
+fault("hashes-old", "ways hashes-after-garbage",
+      ("eval/src/by_word.rs", "        hashes.clear();\n",
+       "        let _ = hashes;\n"))
+fault("stack-dirty", "checked old-words-on-the-stack",
+      ("eval/src/collect.rs", "            clean_stack(&slide, segment, machine.sp, &roots);\n",
+       "            let _ = (segment, clean_stack as unsafe fn(_, _, _, _));\n"))
+fault("owner-free", "unit nixeval --lib an_old_view_keeps_a_new_owner",
+      ("eval/src/collect/old.rs", "            if let Some(owner) = owner_of_view(object) {\n                self.root(owner);",
+       "            if false && let Some(owner) = owner_of_view(object) {\n                self.root(owner);"))
+fault("view-edge", "ways growing-with-garbage",
+      ("eval/src/heap/views.rs", "if before != 0 && start as usize != first || after != 0 && end as usize != first + view.len {",
+       "if before != 0 && start as usize != first {"))
+fault("view-race", "ways two-ends-at-once",
+      ("eval/src/heap/views.rs", "} else if !par::change_both(buffer.add(USED), both(start, end), used) {\n                return Growth::Copy(1);\n            }",
+       "} else {\n                (buffer.add(USED) as *mut u64).write(used);\n            }"))
+fault("literals-stay", "stress review",
+      ("eval/src/ops.rs", "        for (cell, recipe) in self.ops.evaluated.drain(..) {\n            self.heap.set_recipe(cell, recipe);\n        }",
+       "        self.ops.evaluated.clear();"))
+# Only `sanitize.sh thread` finds it: the processors of this kind never change the order of two writes.
+fault("relaxed", "none",
+      ("eval/src/par.rs", "store(word, Ordering::Release)",
+       "store(word, Ordering::Relaxed)"))
+# It costs only time.
+fault("tasks-stay", "none",
+      ("eval/src/slow.rs", "                        self.par.team.drop_tasks(top.fp);\n",
+       ""))
+fault("depth-guess", "ways*8 depth-of-many-items",
+      ("eval/src/height.rs", "is_low || self.has_calls_for",
+       "is_low || true || self.has_calls_for"))
+# A helper never uses its old errors.
+fault("helper-keeps", "none",
+      ("eval/src/collect/pause.rs", "            self.error = Errors::new();\n",
+       "            let _ = Errors::new;\n"))
+fault("back-tables", "checked results-with-new-tables",
+      ("eval/src/collect/results.rs", "        self.move_tables(&|word| copy.old_word(word));\n",
+       "        let _ = Copy::old_word;\n"))
+fault("back-messages", "ways message-after-many-results",
+      ("eval/src/collect/results.rs", "            && messages::count() == copy.messages\n",
+       "            && copy.messages < usize::MAX\n"))
+fault("back-cells", "checked results-with-new-tables",
+      ("eval/src/collect/results.rs", "        self.files.renew_cells(&mut self.heap, |word| copy.has(word));\n",
+       ""))
+fault("failed-swap", "unit nixeval --lib a_failed_thunk_gets_its_recipe_back",
+      ("eval/src/collect/pause.rs", "        for failure in &mut self.par.failed {\n            unsafe {",
+       "        for failure in self.par.failed.iter_mut().take(0) {\n            unsafe {"))
+fault("identity-lost", "stress builtins",
+      ("eval/src/heap.rs", "1 << Kind::Path as u32 | 1 << Kind::Big as u32;",
+       "1 << Kind::Path as u32 | 1 << Kind::Big as u32 | 1 << Kind::Lambda as u32;"))
+fault("try-unmarked", "ways caught-after-garbage",
+      ("eval/src/collect.rs", "record::TRY | record::CONTEXT | record::FUNCTOR => {",
+       "record::TRY => false,\n                record::CONTEXT | record::FUNCTOR => {"))
+fault("handles-free", "stress builtins",
+      ("eval/src/collect.rs", ".chain(collector.handles.words())",
+       ""))
+fault("origin-unkept", "ways origin-of-a-shown-set origin-of-a-text",
+      ("eval/src/collect.rs", "            collector.origins.iter().for_each(|&origin| {\n                marker.origin(origin);\n            });\n",
+       ""))
+fault("copy-stale", "checked results-with-an-inner-loop",
+      ("eval/src/collect.rs", "        self.drop_copy_after(fence);\n",
+       ""))
+fault("scoped-helper", "unit nixeval --lib a_helper_gives_scoped_import_back",
+      ("eval/src/files.rs", "        if self.is_helper() {\n            // The names",
+       "        if false {\n            // The names"))
+fault("elem-once", "unit nixeval --lib builtins::lists",
+      ("eval/src/builtins/lists.rs", "        is_known = word != Some(HOLE) || was_done && vm.collections() == collections;",
+       "        is_known = word != Some(HOLE) || was_done && vm.collections() == collections || true;"))
+fault("elem-forced", "unit nixeval --lib builtins::lists",
+      ("eval/src/builtins/lists.rs", "        is_known = word != Some(HOLE) || was_done && vm.collections() == collections;",
+       "        is_known = word != Some(HOLE) || vm.collections() == collections;"))
+# It counts only if another thread makes the symbol between two instructions.
+fault("elem-collected", "none",
+      ("eval/src/builtins/lists.rs", "        is_known = word != Some(HOLE) || was_done && vm.collections() == collections;",
+       "        is_known = word != Some(HOLE) || was_done || collections == u64::MAX;"))
+fault("floor-only-main", "ways alias-of-an-alias caught-after-garbage",
+      ("eval/src/collect.rs", "        self.collector.floor = self.heap.new_border();\n",
+       ""))
+fault("hull-end", "ways growing-with-garbage error-at-the-end",
+      ("eval/src/collect/cut.rs", "*shown = shown.start.min(units.start)..shown.end.max(units.end);",
+       "*shown = shown.start.min(units.start)..units.end;"))
+fault("cut-live", "garbage text-first-line text-part-of-match",
+      ("eval/src/collect/cut.rs", "if objects.has(owner) {",
+       "if objects.has(owner) && false {"))
+fault("list-units", "ways growing-with-garbage error-at-the-end",
+      ("eval/src/collect/slide.rs", "{ 8 } else { 2 };",
+       "{ 8 } else { 1 };"))
+# It can only keep more: `clean_stack` removes the old words.
+fault("join-uses", "none",
+      ("eval/src/collect/uses.rs", "*slot &= other",
+       "*slot |= other"))
+# The code of the condition reads the same names, so the body has their uses already.
+fault("assert-names", "none",
+      ("eval/src/collect/uses.rs", "self.scope(code, assert.scope, assert.level, open, found);",
+       "let _ = (assert.scope, assert.level);"))
+fault("wide-slots", "unit nixeval --lib a_slot_with_a_large_number_counts",
+      ("eval/src/collect/uses.rs", "if code.word(pc) & 0xFF == op::WIDE {",
+       "if false && code.word(pc) & 0xFF == op::WIDE {"))
+# It counts only for a mapped set in the old part whose parts several threads made. No program was found.
+fault("old-source", "none",
+      ("eval/src/collect/old.rs", "self.old_source(object.add(words - 2));",
+       ""))
+# No program was found, also not in a build with checks.
+fault("frame-words", "none",
+      ("eval/src/collect/old.rs", "if is_mixed && kind == Kind::Frame as u8 {",
+       "if false && is_mixed && kind == Kind::Frame as u8 {"))
+fault("crossings", "ways*8 error-at-the-end forgotten-function",
+      ("eval/src/collect/old.rs", "let crossing = pieces.into_iter().filter(|piece| piece.crosses.load(Ordering::Relaxed));",
+       "let crossing = pieces.into_iter().filter(|piece| piece.crosses.load(Ordering::Relaxed) && !piece.is_mixed);"))
+fault("late-fences", "ways*4 forgotten-function error-at-the-end",
+      ("eval/src/collect/old.rs", "self.0.retain(|known| known.fence.objects <= fence.objects && known.fence.thunks <= fence.thunks);",
+       "let _ = fence;"))
+fault("reader-unmarked", "ways origin-in-a-reader",
+      ("eval/src/collect/mark.rs", "if self.ground.readers.contains(&Self::read(words)) {",
+       "if false && self.ground.readers.contains(&Self::read(words)) {"))
+# No program was found, also not with `scopedImport` in each of 60 results.
+fault("floor-ignored", "none",
+      ("eval/src/collect/results.rs", "&& (floor.objects <= copy.ends.objects && floor.thunks <= copy.ends.thunks)",
+       "&& (floor.objects <= copy.ends.objects && floor.thunks <= copy.ends.thunks || true)"))
+fault("open-words", "ways derivations-again equal-derivations",
+      ("eval/src/collect/results.rs", "&& open.iter().chain(self.collector.handles.words().map(|word| &*word)).all(|&word| copy.has(word))",
+       "&& (open.iter().chain(self.collector.handles.words().map(|word| &*word)).all(|&word| copy.has(word)) || true)"))
+fault("aliases-once", "ways alias-of-an-alias",
+      ("eval/src/collect.rs", "while marker.aliases(aliases) {",
+       "if marker.aliases(aliases) {"))
+fault("no-wait", "ways two-ends-at-once error-at-the-end",
+      ("eval/src/collect/slide.rs", "par::wait_until(|| done.is_done(needed));",
+       "let _ = needed;"))
+fault("levels-stay", "ways sets-with-a-cycle",
+      ("eval/src/ops.rs", "return self.known_lists_eq(a, b, levels.checked_sub(1)?);",
+       "return self.known_lists_eq(a, b, levels);"))
+fault("rest-empty", "unit nixeval --lib each_rest_of_a_part_is_an_object",
+      ("eval/src/heap.rs", "2 => write_pair(object, header(Kind::List, 1), EMPTY_LIST),",
+       "2 => {}"))
+fault("borders-stay", "garbage list-live",
+      ("eval/src/collect.rs", "collector.borders.retain(|border| border.objects <= fence.objects);",
+       ""))
+fault("queue-open", "garbage list-live",
+      ("eval/src/par/schedule.rs", "self.queue.is_closed = self.is_pausing();\n        self.queue.show(&self.signs);\n    }\n\n    /// Lets the helpers work",
+       "self.queue.is_closed = false;\n        self.queue.show(&self.signs);\n    }\n\n    /// Lets the helpers work"))
+fault("handlers-stay", "unit native",
+      ("native/src/fault.rs", "if now.sa_sigaction == on_fault as Handler as usize {",
+       "if true || now.sa_sigaction == on_fault as Handler as usize {"))
+fault("signal-inside", "unit native",
+      ("native/src/fault.rs", "unsafe { (*info).si_code <= 0 &&",
+       "unsafe { false && (*info).si_code <= 0 &&"))
+fault("stack-unguarded", "unit native",
+      ("native/src/fault.rs", "if area.is_null() || unsafe { vm::protect(area, vm::PAGE) }.is_err() {",
+       "if area.is_null() {"))
+fault("two-evaluations", "unit native",
+      ("native/src/host/desk.rs", "if IS_USED.swap(true, SeqCst) {",
+       "if IS_USED.swap(true, SeqCst) && false {"))

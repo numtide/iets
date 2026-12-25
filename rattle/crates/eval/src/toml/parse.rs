@@ -775,13 +775,14 @@ impl<'v, 't> Parser<'v, 't> {
 
     fn skip_array(&mut self) {
         self.advance();
+        let mut returned = Vec::new();
         while !self.is_end() {
             match self.current() {
                 b'"' | b'\'' => self.skip_string(),
                 b'#' => self.skip_comments(),
-                b'{' => self.skip_inner(Self::skip_inline_table),
+                b'{' => self.skip_inner(Self::skip_inline_table, &mut returned),
                 b'[' if self.is_table_name() => return,
-                b'[' => self.skip_inner(Self::skip_array),
+                b'[' => self.skip_inner(Self::skip_array, &mut returned),
                 b'=' => {
                     let line = self.source.text[..self.at].iter().rposition(|&c| c == b'\n');
                     self.at = line.map_or(0, |i| i + 1);
@@ -795,29 +796,33 @@ impl<'v, 't> Parser<'v, 't> {
 
     fn skip_inline_table(&mut self) {
         self.advance();
+        let mut returned = Vec::new();
         while !self.is_end() {
             match self.current() {
                 b'"' | b'\'' => self.skip_string(),
                 b'#' => return self.skip_comments(),
                 b'[' if self.is_table_name() => return,
-                b'[' => self.skip_inner(Self::skip_array),
-                b'{' => self.skip_inner(Self::skip_inline_table),
+                b'[' => self.skip_inner(Self::skip_array, &mut returned),
+                b'{' => self.skip_inner(Self::skip_inline_table, &mut returned),
                 b'}' | b'\n' => return,
                 _ => self.at += 1,
             }
         }
     }
 
-    /// The original has no end if the inner part goes back to the start of the line.
-    fn skip_inner(&mut self, skip: fn(&mut Self)) {
+    /// The inner part can go back to the start of the line. The original has no end if the outer part, which `returned` belongs to,
+    /// then comes to the same inner part again.
+    fn skip_inner(&mut self, skip: fn(&mut Self), returned: &mut Vec<usize>) {
         let start = self.at;
-        if self.depth < MAX_NATIVE_DEPTH {
-            self.depth += 1;
-            skip(self);
-            self.depth -= 1;
-        }
-        if self.at <= start {
+        if self.depth >= MAX_NATIVE_DEPTH || returned.contains(&start) {
             self.at = self.source.text.len();
+            return;
+        }
+        self.depth += 1;
+        skip(self);
+        self.depth -= 1;
+        if self.at <= start {
+            returned.push(start);
         }
     }
 

@@ -64,7 +64,7 @@ fn hash_file(vm: &mut Vm, a: Args) -> Answer {
     let algo = vm.need(Vm::need_plain_text, vm.arg(a, 0), why)?;
     let algo = vm.need_algo(&algo)?;
     let path = vm.need_file_path(vm.arg(a, 1))?;
-    let text = vm.file_text(&path).map_err(|_| vm.fail_read_by_host("hashFile", &[vm.arg(a, 0), vm.arg(a, 1)]))?;
+    let text = vm.file_text(&path).map_err(|_| vm.fail_text_by_host(&path, "hashFile", &[vm.arg(a, 0), vm.arg(a, 1)]))?;
     let digest = hash::hash(algo, &text);
     Ok(vm.heap.string(digest.base16().as_bytes(), 0))
 }

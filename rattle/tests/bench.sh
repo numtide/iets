@@ -2,8 +2,8 @@
 # bench.sh BIN [WORKLOAD..]    time, instructions and memory of BIN and of iets, as users run them
 #
 # Each round runs all programs one after the other, and each second round has the reverse order. The programs:
-#   rattle 1   BIN with one thread         iets 1   iets with --workers 1
-#   rattle     BIN as it is                iets     iets as it is: at most 4 workers
+#   nixeval 1  BIN with one thread         iets 1   iets with --workers 1
+#   nixeval    BIN as it is                iets     iets as it is: at most 4 workers
 #   MORE='NAME=VARIABLE=x BIN --option;NAME2=..' adds others, such as an earlier build.
 # The caches (MODES='none cold warm edit'):
 #   none   no cache is read or written        warm   the same question again
@@ -11,9 +11,9 @@
 # The workloads: start (1 + 1), nixpkgs-hello, nixos-minimal, nixos-server, nixos-plasma, nixpkgs (all of it, as JSON), cross (a
 # package in 54 package sets), systems (16 NixOS hosts). Default: start nixpkgs-hello nixos-server nixpkgs.
 #
-# ROUNDS=10, but 3 for nixpkgs, cross and systems. CPUS=0-31: the processors. ONLY='rattle 1;iets 1': only these programs.
+# ROUNDS=10, but 3 for nixpkgs, cross and systems. CPUS=0-31: the processors. ONLY='nixeval 1;iets 1': only these programs.
 # Other programs disturb the time and the cycles. So these two come only from runs in which others used at most FOREIGN=25 % of the cores of
-# CPUS, if there are such runs. For a claim about cycles, use one processor: CPUS=2 FOREIGN=5 ROUNDS=20 ONLY='rattle 1;iets 1'.
+# CPUS, if there are such runs. For a claim about cycles, use one processor: CPUS=2 FOREIGN=5 ROUNDS=20 ONLY='nixeval 1;iets 1'.
 # Compare instructions first. The place of the code alone changes the cycles of a build by 4 to 5 %.
 #
 # RSS is the largest process, and "all" is the memory of all processes, with that of the system for them.
@@ -32,7 +32,7 @@ raw=${RAW:-$work/raw}
 wait_for_turn
 
 IFS=';' read -ra programs <<<"${MORE:-}"
-programs+=("rattle 1=$(threads_setting 1) $bin" "rattle=$bin" "iets 1=$iets" "iets=$iets")
+programs+=("nixeval 1=NIXEVAL_WORKERS=1 $bin" "nixeval=$bin" "iets 1=$iets" "iets=$iets")
 is_wanted() { [ -z "${ONLY:-}" ] || [[ ";$ONLY;" = *";$1;"* ]]; }
 
 has_edit() { [[ $1 = nixos-* ]]; }

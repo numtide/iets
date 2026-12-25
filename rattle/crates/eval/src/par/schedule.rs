@@ -97,7 +97,8 @@ pub enum Waited {
 
 /// Who runs. It is behind its lock.
 struct Turns {
-    width: u32,
+    /// The threads of the collector read it without the lock.
+    width: AtomicU32,
     /// How many more threads may run. It is less than zero after the main thread has come back from `Team::ask`.
     free: i32,
     /// The thunk that a thread waits for, or 0.
@@ -338,7 +339,7 @@ impl Turns {
 impl Team {
     pub fn new(settings: Settings) -> Team {
         let turns = Turns {
-            width: settings.width,
+            width: AtomicU32::new(settings.width),
             free: settings.width as i32 - 1,
             waits: [0; MAX_THREADS],
             ready: VecDeque::new(),
@@ -652,11 +653,12 @@ impl Team {
         let is_asking = self.signs.is_asking.load(Ordering::SeqCst);
         let has_nobody = turns.idle.is_empty() && turns.ready.is_empty();
         let has_tasks = self.signs.queued.load(Ordering::Relaxed) != 0;
+        let width = turns.width.load(Ordering::Relaxed);
         let (is_needed, spare) = match is_asking {
             true => (has_nobody && turns.free > 0, self.settings.spare * 2),
-            false => (helpers + 1 < turns.width || has_nobody && has_tasks, self.settings.spare),
+            false => (helpers + 1 < width || has_nobody && has_tasks, self.settings.spare),
         };
-        if !is_needed || helpers + 1 >= (turns.width + spare).min(MAX_THREADS as u32) {
+        if !is_needed || helpers + 1 >= (width + spare).min(MAX_THREADS as u32) {
             return None;
         }
         turns.helpers.push(None);
@@ -673,15 +675,14 @@ impl Team {
     pub fn widen(&mut self) {
         let most = self.settings.most;
         self.arrange(|turns, signs| {
-            turns.free += (most - turns.width) as i32;
-            turns.width = most;
+            turns.free += (most - turns.width.swap(most, Ordering::Relaxed)) as i32;
             turns.use_free(signs);
         });
     }
 
     /// How many threads can run at the same time now.
     pub fn width(&self) -> u32 {
-        self.turns.width
+        self.turns.width.load(Ordering::Relaxed)
     }
 
     pub fn taken(&self) -> u64 {
@@ -1050,7 +1051,7 @@ impl Team {
     pub(crate) fn is_idle(&self) -> bool {
         let _lock = self.turns.lock();
         let turns = &*self.turns;
-        turns.free == turns.width as i32 - 1
+        turns.free == turns.width.load(Ordering::Relaxed) as i32 - 1
             && turns.ready.is_empty()
             && turns.resting == 0
             && turns.waits.iter().all(|&thunk| thunk == 0)

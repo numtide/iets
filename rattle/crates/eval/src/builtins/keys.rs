@@ -3,10 +3,9 @@
 //! Nix has them in a `std::map` and compares with `<`. If two keys have types that `<` does not take, or are not in one order,
 //! the shape of its tree decides the message and the result. So such keys go to a tree with the same shape.
 
-use std::collections::HashSet;
-
 use crate::collect::Held;
 use crate::error::Failed;
+use crate::maps::HashSet;
 use crate::vm::Vm;
 use crate::word::*;
 

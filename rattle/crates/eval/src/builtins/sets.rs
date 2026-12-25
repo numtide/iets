@@ -123,7 +123,8 @@ fn remove_attrs(vm: &mut Vm, a: Args) -> Answer {
     let mut removed = vm.ops.words.take();
     for i in 0..vm.length(names) {
         let why = "while evaluating the values of the second argument passed to builtins.removeAttrs";
-        let name = vm.need(Vm::need_symbol, vm.heap.item(names, i), why)?;
+        let name = vm.need_symbol(vm.heap.item(names, i));
+        let name = vm.explain(name, why)?;
         match vm.shapes.find(shape, name) {
             Some(slot) => removed.push(slot),
             None => vm.ranks.note(name),

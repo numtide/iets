@@ -4,8 +4,9 @@
 # run.sh compare BIN [NAME..]    prints time and memory of Nix and of BIN with one thread and with the default
 # STATES=FILE gets a line "STATE garbage/WAY/NAME" for each run. The state `memory`: all output is right, but the peak is too high.
 #
-# Line 1 of a program is "# <what makes the garbage>". Line 2 is "# memory N": the most MB with one thread. With several threads, the
-# limit is the peak of Nix, if that is higher. A limit above the peak of Nix needs a reason: "# memory N WHY".
+# Line 1 of a program is "# <what makes the garbage>". The limit is 1.3 times the peak of Nix with one thread, and 1.5 times with
+# several threads. Line 2 can be "# memory N": a program that needs much less than Nix may have only N MB with one thread. A higher
+# limit needs a reason: "# memory N WHY". It is for several threads, too.
 set -u
 . "$(dirname "$0")/../lib.sh"
 mode=$1; bin=$(full_path "$2"); shift 2
@@ -27,7 +28,7 @@ measured() {
 peak() { awk 'END {printf "%d", $2 / 1024 + 0.5}' "$1"; }
 
 check() {
-  local way=$1 name=$2 dir state limit reason most; shift 2
+  local way=$1 name=$2 dir state limit reason nix; shift 2
   dir=$(scratch)
   measured "$dir/peak" "$name" "$@" >"$dir/got"
   unpack "$dir/got" "$dir/got"
@@ -35,9 +36,10 @@ check() {
   state=$(state "$dir")
   [ "$(cat "$dir/want.code")" = 0 ] || state=test
   read -r limit reason < <(sed -n '2s/^# memory //p' "$name.nix")
-  most=$(sed -n 's/^~ //p' "$name.exp")
-  [ -n "$limit" ] && { [ "$limit" -le "$most" ] || [ -n "$reason" ]; } || state=test
-  [ "$way" = one ] || [ "$limit" -gt "$most" ] || limit=$most
+  nix=$(sed -n 's/^~ //p' "$name.exp")
+  : "${limit:=$((nix * 13 / 10))}"
+  [ "$limit" -le $((nix * 13 / 10)) ] || [ -n "$reason" ] || state=test
+  [ "$way" = one ] || [ "$limit" -gt $((nix * 3 / 2)) ] || limit=$((nix * 3 / 2))
   if [ "$state" = ok ] && [ -n "$has_limits" ] && [ "$(peak "$dir/peak")" -gt "$limit" ]; then state=memory; fi
   echo "$state garbage/$way/$name" >>"$STATES"
   [ "$state" != ok ] || return

@@ -1511,6 +1511,7 @@ impl Evaluator {
                 (_, Some(false)) => {}
                 (found, None) => return Err(store_hooks::forbidden(self, &found, pos)),
             }
+            store_hooks::require_demand_on_miss(self, &cp)?;
         }
         if let Some(rest) = name.strip_prefix(b"nix/".as_slice())
             && builtins::corepkgs(rest).is_some()

@@ -1,0 +1,26 @@
+! error:
+!        … while evaluating list element at index 3
+! 
+!        … from call site
+!          at /pwd/error-in-a-comparison.nix:9:23:
+!             8| in [ (try (l 30 (throw "a") == l 39 1)) (try (l 30 (throw "a") < l 39 1)) (try (builtins.sort (a: b: a < b) [ (l 3 2) (l 3 (throw "q")) (l 3 1) ]))
+!             9|   (l 38 (throw "end") == l 38 1) ]
+!              |                       ^
+!            10|
+! 
+!        … while calling anonymous lambda
+!          at /pwd/error-in-a-comparison.nix:6:31:
+!             5|   g = k: builtins.length (builtins.genList (x: { a = x; }) (300 + k));
+!             6|   l = n: f: builtins.genList (i: if i == n then f else [ (g i) i ]) 40;
+!              |                               ^
+!             7|   try = x: builtins.tryEval x;
+! 
+!        … while calling the 'throw' builtin
+!          at /pwd/error-in-a-comparison.nix:9:10:
+!             8| in [ (try (l 30 (throw "a") == l 39 1)) (try (l 30 (throw "a") < l 39 1)) (try (builtins.sort (a: b: a < b) [ (l 3 2) (l 3 (throw "q")) (l 3 1) ]))
+!             9|   (l 38 (throw "end") == l 38 1) ]
+!              |          ^
+!            10|
+! 
+!        error: end
+= 1

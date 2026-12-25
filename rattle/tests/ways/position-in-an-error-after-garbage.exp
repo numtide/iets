@@ -1,0 +1,35 @@
+! error:
+!        … while calling the 'toString' builtin
+!          at /pwd/position-in-an-error-after-garbage.nix:10:4:
+!             9|     ({ name = "c"; } // { value = 1; }) ];
+!            10| in toString (s (s (throw "x")))
+!              |    ^
+!            11|
+! 
+!        … while using the result of the `__toString` attribute
+!          at /pwd/position-in-an-error-after-garbage.nix:8:28:
+!             7|   s = x: builtins.listToAttrs [
+!             8|     { name = "__toString"; value = self: [ (many 1) (many 2) x ]; }
+!              |                            ^
+!             9|     ({ name = "c"; } // { value = 1; }) ];
+! 
+!        … while evaluating the first argument passed to builtins.toString
+! 
+!        … while using the result of the `__toString` attribute
+!          at /pwd/position-in-an-error-after-garbage.nix:8:28:
+!             7|   s = x: builtins.listToAttrs [
+!             8|     { name = "__toString"; value = self: [ (many 1) (many 2) x ]; }
+!              |                            ^
+!             9|     ({ name = "c"; } // { value = 1; }) ];
+! 
+!        … while evaluating one element of the list
+! 
+!        … while calling the 'throw' builtin
+!          at /pwd/position-in-an-error-after-garbage.nix:10:20:
+!             9|     ({ name = "c"; } // { value = 1; }) ];
+!            10| in toString (s (s (throw "x")))
+!              |                    ^
+!            11|
+! 
+!        error: x
+= 1

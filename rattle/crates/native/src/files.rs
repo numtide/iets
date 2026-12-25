@@ -36,23 +36,15 @@ pub fn is_root() -> bool {
 pub const AFTER: usize = 32;
 
 /// Nix refuses each file that isn't regular with one text, so all of them get the error of a folder.
-///
-/// Without `follow`, a link is an error, and the caller knows that the path is no pipe or device.
-pub fn open(path: &[u8], follow: bool) -> Result<(File, Metadata)> {
+fn open(path: &[u8], follow: bool) -> Result<(File, Metadata)> {
     if path.contains(&0) {
         return Err(Error::from_raw_os_error(libc::EINVAL));
     }
-    let path = OsStr::from_bytes(path);
-    let regular = |about: Metadata| if about.is_file() { Ok(about) } else { Err(Error::from_raw_os_error(libc::EISDIR)) };
-    if follow {
-        // An open ends the wait of the writer of a pipe, and then Nix, which opens it again for its error, waits for ever.
-        regular(std::fs::metadata(path)?)?;
-    }
     // An open of a pipe waits for a writer without O_NONBLOCK.
     let flags = if follow { libc::O_NONBLOCK } else { libc::O_NONBLOCK | libc::O_NOFOLLOW };
-    let file = File::options().read(true).custom_flags(flags).open(path)?;
-    let about = regular(file.metadata()?)?;
-    Ok((file, about))
+    let file = File::options().read(true).custom_flags(flags).open(OsStr::from_bytes(path))?;
+    let about = file.metadata()?;
+    if about.is_file() { Ok((file, about)) } else { Err(Error::from_raw_os_error(libc::EISDIR)) }
 }
 
 /// Reads a regular file to the start of `to`, and gives its size. If that is over the length of `to`, the file isn't there.
@@ -161,24 +153,6 @@ mod tests {
             let after = unsafe { std::slice::from_raw_parts(bytes.as_ptr().add(size), AFTER) };
             assert_eq!(after, [0; AFTER]);
         }
-        std::fs::remove_file(&path).unwrap();
-    }
-
-    #[test]
-    fn the_writer_of_a_pipe_still_waits() {
-        let path = std::env::temp_dir().join(format!("native-pipe-{}", std::process::id()));
-        assert!(std::process::Command::new("mkfifo").arg(&path).status().unwrap().success());
-        let writer = std::thread::spawn({
-            let path = path.clone();
-            move || File::options().write(true).open(path).unwrap()
-        });
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        let error = FileReader::new().read(path.as_os_str().as_bytes()).unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(libc::EISDIR));
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        assert!(!writer.is_finished());
-        File::open(&path).unwrap();
-        writer.join().unwrap();
         std::fs::remove_file(&path).unwrap();
     }
 

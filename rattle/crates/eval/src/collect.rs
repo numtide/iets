@@ -142,6 +142,8 @@ pub(crate) struct Collector {
     /// The safe points after the last collection, and all of them, for `Options::collect_stress`.
     points: usize,
     all_points: usize,
+    /// The bytes after the fence, in all collections of a test.
+    tested: usize,
     handles: Handles,
     /// Not in a helper.
     uses: Option<Uses>,
@@ -195,6 +197,7 @@ impl Collector {
             origins: Vec::new(),
             points: 0,
             all_points: 0,
+            tested: 0,
             handles: Handles::default(),
             uses: None,
         }
@@ -275,9 +278,10 @@ impl Vm {
         }
     }
 
-    /// A test with very many safe points would take hours if it looked at each of them.
+    /// A test with very many safe points or a large heap would take hours if it looked at each of them.
     fn has_many_tests(&self) -> bool {
-        self.collector.all_points >= 200_000 || self.collector.count >= 10_000
+        const MOST_BYTES: usize = 1 << 32;
+        self.collector.all_points >= 200_000 || self.collector.count >= 10_000 || self.collector.tested >= MOST_BYTES
     }
 
     /// How often this evaluation has freed something.
@@ -454,6 +458,7 @@ impl Vm {
         let is_due = self.collector.points >= if old < all { needed } else { needed * LONGER };
         if is_due {
             self.collector.points = 0;
+            self.collector.tested += all.saturating_sub(old);
         }
         (true, is_due)
     }

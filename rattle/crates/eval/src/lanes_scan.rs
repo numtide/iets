@@ -1,4 +1,4 @@
-//! The compares of `scan.rs`, 32 bytes at a time. `lanes_scan.rt` is the same for Rattle.
+//! The compares of `scan.rs`, 32 bytes at a time.
 
 use std::arch::x86_64::*;
 

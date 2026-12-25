@@ -1,4 +1,4 @@
-//! 32-byte compares for the skip scan and for shapes. `lanes.rt` is the same for Rattle.
+//! 32-byte compares for the skip scan and for shapes.
 
 use std::arch::x86_64::*;
 
@@ -39,7 +39,7 @@ pub fn digits16(bytes: &[u8; 16]) -> [u8; 32] {
     std::array::from_fn(|i| b"0123456789abcdef"[(bytes[i / 2] >> if i % 2 == 0 { 4 } else { 0 } & 15) as usize])
 }
 
-/// See `lanes.rt`.
+/// A bit for each byte below 32, each `"` and each `\\`, and a bit for each byte above 127.
 #[inline(always)]
 pub fn quoted(bytes: &[u8; 32]) -> (u32, u32) {
     unsafe { quoted_in(_mm256_loadu_si256(bytes.as_ptr() as *const __m256i)) }
@@ -57,7 +57,7 @@ pub fn half_of_words(words: [u64; 2]) -> Half {
     unsafe { _mm_loadu_si128(words.as_ptr() as *const __m128i) }
 }
 
-/// See `lanes.rt`.
+/// `quoted` for two halves.
 #[inline(always)]
 pub fn quoted_halves(low: Half, high: Half) -> (u32, u32) {
     unsafe { quoted_in(_mm256_set_m128i(high, low)) }
@@ -74,7 +74,7 @@ fn quoted_in(lane: __m256i) -> (u32, u32) {
     }
 }
 
-/// See `lanes.rt`.
+/// Copies 32 bytes.
 #[inline(always)]
 pub unsafe fn copy_lane(from: *const u8, to: *mut u8) {
     unsafe { _mm256_storeu_si256(to as *mut __m256i, _mm256_loadu_si256(from as *const __m256i)) }

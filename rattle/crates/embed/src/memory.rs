@@ -1,4 +1,4 @@
-//! The memory of the evaluator in the process of Nix, if rustc makes the library. The allocator of Nix is mimalloc, which asks for
+//! The memory of the evaluator in the process of Nix. The allocator of Nix is mimalloc, which asks for
 //! huge pages: a table of which a thread uses only the first bytes then has 2 MiB. So large areas come from the system, in small
 //! pages. With 8 threads, this is a third of the memory of a NixOS system.
 

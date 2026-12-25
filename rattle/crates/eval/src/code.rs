@@ -715,14 +715,7 @@ impl Code {
     }
 }
 
-#[cfg(feature = "rattle")]
-#[inline(always)]
-pub(crate) fn at(pc: u32) -> *const u32 {
-    std::ptr::without_provenance(pc as usize)
-}
-
 /// See `heap::at`.
-#[cfg(not(feature = "rattle"))]
 #[inline(always)]
 pub(crate) fn at(pc: u32) -> *const u32 {
     pc as usize as *const u32

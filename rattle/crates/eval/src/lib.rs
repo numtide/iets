@@ -1,4 +1,4 @@
-//! A Nix evaluator, written for rustc and for Rattle.
+//! A Nix evaluator.
 //!
 //! `INTERFACES.md` in this folder tells which module does what.
 
@@ -37,15 +37,7 @@ pub mod host;
 mod height;
 pub mod internal;
 pub mod json;
-#[cfg(feature = "rattle")]
 mod lanes;
-#[cfg(not(feature = "rattle"))]
-#[path = "lanes_rustc.rs"]
-mod lanes;
-#[cfg(feature = "rattle")]
-mod lanes_scan;
-#[cfg(not(feature = "rattle"))]
-#[path = "lanes_scan_rustc.rs"]
 mod lanes_scan;
 mod lanes_text;
 pub mod lex;

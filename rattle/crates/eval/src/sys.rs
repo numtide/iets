@@ -18,8 +18,8 @@ use crate::par::MAX_THREADS;
 use crate::sym::MOST;
 use crate::word::{BASE, Sym};
 
-/// The tables of `code.rs` that the run loop reads, at addresses of 31 bits below all other areas. The data of the program ends
-/// at about `0x1070_0000`, because the allocator of Rattle has a table of 256 MB there.
+/// The tables of `code.rs` that the run loop reads, at addresses of 31 bits below all other areas. A program with a fixed place
+/// lies at `0x40_0000`, so the space below is for its data.
 const TABLES: usize = 0x1800_0000;
 /// The other tables of `code.rs`, after the thunks.
 const MORE_TABLES: usize = BASE + THUNK_START + THUNKS.bytes;
@@ -619,14 +619,11 @@ mod memory {
     pub unsafe fn release(_at: usize, _bytes: usize) {}
 }
 
-/// A pointer to an address of a region. All numbers become pointers here: Rattle cannot see through a cast from a number, and
-/// rustc needs one, because it knows nothing of the region.
+/// A pointer to an address of a region. All numbers become pointers here, and in `code::at`. It is a cast, because the
+/// compiler knows nothing of the region.
 #[inline(always)]
 pub(crate) fn pointer(address: usize) -> *mut u8 {
-    #[cfg(feature = "rattle")]
-    return std::ptr::without_provenance_mut(address);
-    #[cfg(not(feature = "rattle"))]
-    return address as *mut u8;
+    address as *mut u8
 }
 
 /// Ends the process, because a table with a fixed size is full. No `tryEval` can catch this.

@@ -1,4 +1,4 @@
-# Its own workspace: rustc builds the sources that tools/build.sh gives to rattle.
+# Its own workspace, apart from the one of iets.
 [workspace]
 members = ["crates/*", "tests/fuzz"]
 resolver = "3"

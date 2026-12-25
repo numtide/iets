@@ -16,8 +16,6 @@ path = "src/main.rs"
 doc = false
 
 [features]
-# build.sh sets it, and Cargo never does.
-rattle = []
 # For ThreadSanitizer, which `tests/sanitize.sh` uses: no reads of words that nobody needs.
 sanitize = []
 # Counts operations and objects. `nixeval --stats` prints them.

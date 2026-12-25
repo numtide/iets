@@ -15,16 +15,9 @@ use nixeval::vm::{Lint, Options};
 /// A system with 1 GB of memory refuses the first one. The end of a smaller one is the end of the evaluator, and not of the host.
 const STACKS: [usize; 2] = [1 << 30, 1 << 28];
 
-#[cfg(not(feature = "rattle"))]
 mod memory;
-#[cfg(not(feature = "rattle"))]
 #[global_allocator]
 static HEAP: memory::Memory = memory::Memory;
-
-// A shared library of Rattle has no `main` that brings one.
-#[cfg(feature = "rattle")]
-#[global_allocator]
-static HEAP: std::alloc::Heap = std::alloc::Heap;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn eval_core_open(host: *const u8, options: *const u8, why: *mut u8, room: usize) -> *const u8 {

@@ -10,9 +10,6 @@ name = "nixcore"
 path = "src/lib.rs"
 crate-type = ["staticlib", "cdylib"]
 
-[features]
-rattle = []
-
 [dependencies]
 native = { path = "../native" }
 nixeval = { path = "../eval" }

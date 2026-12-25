@@ -336,7 +336,8 @@ and `host/*` translates values, calls and errors. `native::host::is_there()` tel
 - `ec_options.builtins` says which builtins there are. A builtin that is not in `BUILTINS`, or is in `OF_NIX` in
   `builtins/host.rs`, runs in Nix with `host_builtin`. So does one whose work this evaluator cannot do for these arguments, before
   it has an effect: see `is_missing_object` and `is_nested`.
-- The answers and failures of `builtin`, `call` and `realise` stay for the second pass, so nothing runs twice.
+- The answers and failures of `builtin`, `call` and `realise`, and the failures of `read`, stay for the second pass, so nothing runs
+  twice. Nix opens a pipe one time: another open can wait for ever, so `fail_text_by_host` takes the error of the first one.
 - `leave_to_host` is for what only Nix can do and no builtin can: Nix begins again without this evaluator. `unsupported` does the
   same with a host. Use it only if there is no other way.
 - `need_order` is for what only one thread does right: Nix begins again with `EC_IN_ORDER`. With this flag it must never fail.

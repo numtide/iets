@@ -626,6 +626,11 @@ mod tests {
         assert_eq!(eval_with_threads(4, shared), "true");
         let function = "let b = a; a = x: x; in [ (builtins.elem a [ b ]) ]";
         assert_eq!(eval_with_threads(4, function), eval(function));
+        // The main thread knows the order until there are helpers.
+        for body in ["builtins.elem a [ b ]", "[ a ] == [ b ]", "{ x = a; } == { x = b; }"] {
+            let function = format!("let {WORK} b = a; a = x: x; in builtins.seq (map work [ 1 2 3 4 ] == [ 1 ]) ({body})");
+            assert_eq!(eval_with_threads(4, &function), eval(&function), "{body}");
+        }
     }
 
     #[test]

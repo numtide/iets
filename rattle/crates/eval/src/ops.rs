@@ -284,7 +284,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    fn objects_eq(&mut self, a: Word, b: Word) -> Result<bool, Failed> {
+    pub(crate) fn objects_eq(&mut self, a: Word, b: Word) -> Result<bool, Failed> {
         if self.heap.is_list(a) && self.heap.is_list(b) {
             return self.lists_eq(a, b);
         }
@@ -348,10 +348,20 @@ impl Vm {
 
     /// Whether a value is equal to itself, as far as the main thread can know this without the order of Nix.
     fn is_equal_ahead(&mut self, value: Word) -> bool {
-        if let Some(is_equal) = self.peek_eq(value, value) {
+        self.ops.peeks = true;
+        // Not `known_eq`: for that, the same word is the same cell, and then also a function is equal to itself.
+        let known = if self.heap.is_list(value) {
+            self.known_lists_eq(value, value, MOST_LEVELS)
+        } else if self.is_set(value) {
+            self.known_sets_eq(value, value, MOST_LEVELS)
+        } else {
+            Some(self.objects_eq_simply(value, value))
+        };
+        self.ops.peeks = false;
+        if let Some(is_equal) = known {
             return is_equal;
         }
-        let equal = self.thunk_ahead("aheadIsEqual", &[value, value]);
+        let equal = self.thunk_ahead("aheadIsLikeItself", &[value]);
         // Nix perhaps does not need it, as if there was a cell that is `false`.
         self.settle(&[equal, FALSE]);
         self.heap.done(equal) == Some(TRUE)

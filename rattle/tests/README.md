@@ -120,6 +120,7 @@ a slow regular expression, a pipe, a secret file). In the cases `never`, Nix doe
   `STORE=yes` gives each program a new store, for the small host.
 - `calls BIN [BUILTIN..]` gives large values to each builtin and operator. A helper has to ask often if it must end.
 - `pace BIN [CASE..]` shows the longest time between two questions, for each poison.
+- `ahead/cells.py BIN` asks in 2016 ways if a value is equal to itself. Only the order of Nix tells which names have one cell.
 - `show CASE` prints a program, and `record NIX [CASE..]` writes the results of Nix.
 
 A new builtin needs an entry in `../crates/eval/src/builtins/limits.rs`. A new way to give work to helpers needs a construct in the table.

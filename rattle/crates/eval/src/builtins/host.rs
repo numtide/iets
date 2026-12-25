@@ -20,6 +20,7 @@ builtins! {
     "hostBuiltin7" 8 Cell run::<7>;
     "hostBuiltin8" 9 Cell run::<8>;
     "aheadIsEqual" 2 Cell is_equal_ahead;
+    "aheadIsLikeItself" 1 Cell is_like_itself_ahead;
     "aheadIsDeep" 1 Cell is_deep_ahead;
 }
 
@@ -69,6 +70,12 @@ pub(crate) fn is_nameless(builtin: &str) -> bool {
 /// For `Vm::settle`: `==` for two cells.
 fn is_equal_ahead(vm: &mut Vm, a: Args) -> Answer {
     let is_equal = vm.cell_eq(vm.arg(a, 0), vm.arg(a, 1))?;
+    Ok(if is_equal { TRUE } else { FALSE })
+}
+
+/// For `Vm::settle`: `==` for two cells with this value, which is there.
+fn is_like_itself_ahead(vm: &mut Vm, a: Args) -> Answer {
+    let is_equal = vm.objects_eq(vm.arg(a, 0), vm.arg(a, 0))?;
     Ok(if is_equal { TRUE } else { FALSE })
 }
 

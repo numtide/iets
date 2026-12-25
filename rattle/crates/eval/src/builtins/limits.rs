@@ -18,14 +18,14 @@ const ONE_PASS: &str = "attrNames attrValues intersectAttrs mapAttrs removeAttrs
 /// A loop with a question for each item, or with a `Pace`.
 const LOOP: &str = "all any catAttrs concatLists concatMap concatStringsSep deepSeq derivationStrict elem filter foldl' fromJSON \
     fromTOML genericClosure groupBy hashString lessThan listToAttrs match partition replaceStrings sort split toJSON toXML \
-    zipAttrsWith findFile";
+    zipAttrsWith findFile aheadIsEqual aheadIsLikeItself aheadIsDeep";
 
 /// `ask_to_read`: only ordinary files, up to a limit, and the read and the hash have a `Pace`. The main thread does the rest.
 const FILE: &str = "hashFile import scopedImport path filterSource readFile readDir toFile";
 
 /// A helper leaves these to the main thread, because they print, wait or have an effect outside.
 const MAIN: &str = "trace traceVerbose warn hostValue hostFunction hostBuiltin1 hostBuiltin2 hostBuiltin3 hostBuiltin4 hostBuiltin5 \
-    hostBuiltin6 hostBuiltin7 hostBuiltin8 aheadIsEqual aheadIsDeep outputOf fetchurl fetchTarball fetchGit fetchTree \
+    hostBuiltin6 hostBuiltin7 hostBuiltin8 outputOf fetchurl fetchTarball fetchGit fetchTree \
     fetchFinalTree fetchMercurial fetchClosure unknownTreeAttribute countRevisions getFlake parseFlakeRef flakeRefToString";
 
 #[test]

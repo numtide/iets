@@ -200,7 +200,13 @@ part_tables() { python "$tests/random/tables.py" "$SEED" 1000 "$bin"; }
 part_packages() { python "$tests/random/packages.py" "$SEED" 200 "$bin"; }
 part_edits() { python "$tests/random/edits.py" "$SEED" 800 "$bin"; }
 part_systems() { python "$tests/random/edits.py" nixos "$SEED" 80 "$bin"; }
-part_ahead() { python "$tests/ahead/table.py" check "$bin" && python "$tests/ahead/table.py" calls "$bin"; }
+part_ahead() {
+  local code=0
+  python "$tests/ahead/table.py" check "$bin" || code=1
+  python "$tests/ahead/table.py" calls "$bin" || code=1
+  python "$tests/ahead/cells.py" "$bin" || code=1
+  return $code
+}
 part_fuzz() { "$tests/fuzz/run.sh" hunt "$SEED" 20000; }
 part_fuzz-state() { STATE=1 "$tests/fuzz/run.sh" hunt "$SEED" 20000; }
 # Damaged JSON, TOML, source and lock files, with the assertions of a debug build

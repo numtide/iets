@@ -1,5 +1,23 @@
 # Status
 
+## The branch `evaluator`
+
+This branch joins the library for Nix (`rattle-S`, 40702043) with the state that the rest of this file describes (`rattle-port`,
+798f5abf). Only rustc has to build it. MEASURED for the merge `efb6688e`, 2026-12-25, with rustc:
+
+- `quick.sh` with 1 and with 8 threads: 3,425 cases each, no case that is not in `known` or `starts`. `garbage` was good both times.
+- `gate.sh collections`: good, 6,850 cases. A debug build, which checks each word of the heap, ran 277 of the 284 cases of `semantics` and
+  all of `review` with a collection at each safe point and one thread, and all of both at each 100th one with 8 threads: good. Three
+  language tests about a stack overflow need more than their limit of time there, because of this check.
+- Unit tests: 254 passed, 0 failed.
+- `host/run.sh`: all 11 parts are good.
+- `gate.sh instructions` against the rustc build of `rattle-S`: from -0.09 % (hello) to -3.61 % (synthetic/calls), nothing is slower.
+- The package of Nix from this source: `same.sh -F -C` gives 137 of 138 equal rows. The other one is `terminal/error`: the progress line
+  is drawn one more time. This depends on the load: in 60 runs of this row under load, Nix differs from itself in 41, and this
+  package from Nix in 28.
+
+With a host, there is still no collection. INTERFACES.md, "The host", says what a collector with a host needs first.
+
 This is the state of 2026-12-25 for `31c8cd66`: the repair of the words that tables kept, and the collector on all threads, together.
 The parts about wide inputs are from 2026-12-23. The oracle is Nix 2.36.0. "Rattle" is
 `tools/build.sh o3`, and "rustc" is `cargo build --release`. `README.md` explains the suites and the states of a case.

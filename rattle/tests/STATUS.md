@@ -1,6 +1,6 @@
 # Status
 
-This is the state of 2026-12-24, after the merge of four packages: speed (Q), memory of texts and lists (M), threads (A2) and
+This is the state of 2026-12-25, after the merge of four packages: speed (Q), memory of texts and lists (M), threads (A2) and
 the collector (C). The parts about the caches and wide inputs are from 2026-12-23. The oracle is Nix 2.36.0. "Rattle" is
 `tools/build.sh o3`, and "rustc" is `cargo build --release`. `README.md` explains the suites and the states of a case.
 
@@ -42,8 +42,8 @@ task of its own.
   small tasks). The sample of nixpkgs, the workloads and the 37 private systems were also right with a collection at each 1st, 3rd, 7th,
   30th and 100th safe point, with 1 and with 8 threads.
 - ThreadSanitizer: no race in two runs of all quick suites with 8 threads and small tasks (a build with rustc). The
-  second run had a collection at each third safe point.
-- Unit tests: 237 passed with Rattle and 240 with rustc, 0 failed.
+  second run had a collection at each third safe point. The same again for `6b2bfcd2`, with one at each fifth safe point.
+- Unit tests: 250 passed with Rattle and 253 with rustc, 0 failed.
 - Random programs for the final commit: 20 minutes. 3,000 about scopes with both kinds of checks and 18,000 with
   collections; 7,000 with shared items, 5,000 with texts and lists that grow, and 400 with packages, in each way; 80,000 short
   ones with 1 and with 8 threads, most of them with collections; 800 edits of projects, 80 edits of systems, 1,000 TOML documents, and

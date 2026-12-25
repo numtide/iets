@@ -4,16 +4,15 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 
-use native::vm;
+use native::vm::{self, LEAST_PAGE};
 
-const PAGE: usize = 4096;
 /// An area costs some calls of the system, so small ones must stay in the allocator.
-const LARGE: usize = 4 * PAGE;
+const LARGE: usize = 4 * LEAST_PAGE;
 
 pub struct Memory;
 
 fn is_large(bytes: usize, align: usize) -> bool {
-    bytes >= LARGE && align <= PAGE
+    bytes >= LARGE && align <= LEAST_PAGE
 }
 
 unsafe impl GlobalAlloc for Memory {
@@ -74,5 +73,20 @@ mod tests {
             assert_eq!(numbers.last(), Some(&(count as u32 - 1)));
         }
         assert!(vec![0u8; 1 << 20].iter().all(|&byte| byte == 0));
+    }
+
+    /// The system gives an area no other alignment than that of a page, and nobody knows its size when this is compiled.
+    #[test]
+    fn a_large_alignment() {
+        use std::alloc::{Layout, alloc, dealloc};
+        for align in [16, 4096, 16 << 10, 64 << 10, 2 << 20] {
+            for bytes in [1 << 10, 20 << 10, 3 << 20] {
+                let layout = Layout::from_size_align(bytes, align).unwrap();
+                // SAFETY: the size is not 0. An area of the system alone can be right by accident, so there are some.
+                let all = [(); 5].map(|()| unsafe { alloc(layout) });
+                assert!(all.iter().all(|at| !at.is_null() && at.addr() % align == 0), "{layout:?}");
+                all.iter().for_each(|&at| unsafe { dealloc(at, layout) });
+            }
+        }
     }
 }

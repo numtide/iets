@@ -36,7 +36,14 @@ pub fn is_fast() -> bool {
     !IS_PORTABLE.load(Relaxed) && is_x86_feature_detected!("sha")
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+/// Tells whether the SHA instructions are in use.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub fn is_fast() -> bool {
+    !IS_PORTABLE.load(Relaxed) && std::arch::is_aarch64_feature_detected!("sha2")
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub fn is_fast() -> bool {
     false
 }
@@ -77,7 +84,7 @@ macro_rules! sixteen_times {
     };
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 unsafe fn with_sha<const LANES: usize>(_: &mut [State; LANES], _: [&[Block]; LANES]) {
     unreachable!("`is_fast` says no")
 }
@@ -140,7 +147,53 @@ fn with_sha<const LANES: usize>(states: &mut [State; LANES], messages: [&[Block]
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "sha2")]
+fn with_sha<const LANES: usize>(states: &mut [State; LANES], messages: [&[Block]; LANES]) {
+    use std::arch::aarch64::*;
+
+    let zero = vdupq_n_u32(0);
+    let (mut abcd, mut efgh, mut w) = ([zero; LANES], [zero; LANES], [[zero; 4]; LANES]);
+    for l in 0..LANES {
+        let [first, second] = halves::<u32>(&mut states[l]);
+        // SAFETY: each half has 16 bytes.
+        (abcd[l], efgh[l]) = unsafe { (vld1q_u32(first), vld1q_u32(second)) };
+    }
+    for at in 0..messages[0].len() {
+        let before = (abcd, efgh);
+        let blocks: [&Block; LANES] = messages.map(|blocks| &blocks[at]);
+        sixteen_times!(I => {
+            // SAFETY: `K` has 64 words.
+            let k = unsafe { vld1q_u32(K.0.as_ptr().add(4 * I)) };
+            for l in 0..LANES {
+                let w = &mut w[l];
+                w[I % 4] = if I < 4 {
+                    // SAFETY: a block has 4 times 16 bytes.
+                    vreinterpretq_u32_u8(vrev32q_u8(unsafe { vld1q_u8(blocks[l].as_ptr().add(16 * I)) }))
+                } else {
+                    vsha256su1q_u32(vsha256su0q_u32(w[I % 4], w[(I + 1) % 4]), w[(I + 2) % 4], w[(I + 3) % 4])
+                };
+                let (sum, old) = (vaddq_u32(w[I % 4], k), abcd[l]);
+                abcd[l] = vsha256hq_u32(old, efgh[l], sum);
+                efgh[l] = vsha256h2q_u32(efgh[l], old, sum);
+            }
+        });
+        for l in 0..LANES {
+            abcd[l] = vaddq_u32(abcd[l], before.0[l]);
+            efgh[l] = vaddq_u32(efgh[l], before.1[l]);
+        }
+    }
+    for l in 0..LANES {
+        let [first, second] = halves::<u32>(&mut states[l]);
+        // SAFETY: as above.
+        unsafe {
+            vst1q_u32(first, abcd[l]);
+            vst1q_u32(second, efgh[l]);
+        }
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn halves<T>(state: &mut State) -> [*mut T; 2] {
     let (first, second) = state.split_at_mut(4);
     [first.as_mut_ptr().cast(), second.as_mut_ptr().cast()]

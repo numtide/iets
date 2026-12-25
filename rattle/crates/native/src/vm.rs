@@ -8,7 +8,8 @@ use libc::{MAP_ANONYMOUS, MAP_FAILED, MAP_FIXED_NOREPLACE, MAP_NORESERVE, MAP_PR
 /// A multiple of the size of a page. On ARM, the kernel decides between 4, 16 and 64 KiB.
 pub const PAGE: usize = if cfg!(target_arch = "aarch64") { 64 << 10 } else { LEAST_PAGE };
 
-/// What the smallest page of a system has. A longer area can end with a page that is not there.
+/// The smallest page that a system can have. Nothing more is sure about the start of an area, or about the zeros after the end of a
+/// file.
 pub const LEAST_PAGE: usize = 4096;
 
 /// `reserve` without huge pages.

@@ -10,6 +10,8 @@ use std::ptr::null_mut;
 
 use libc::{MAP_ANONYMOUS, MAP_FAILED, MAP_FIXED, MAP_POPULATE, MAP_PRIVATE, PROT_READ};
 
+use crate::vm::LEAST_PAGE;
+
 /// What the status of a file says.
 #[derive(Clone, Copy, Default)]
 pub struct Facts {
@@ -32,8 +34,6 @@ pub fn is_root() -> bool {
 
 /// After each text, `FileReader` and `map` keep this many readable bytes, for code that reads whole lanes.
 pub const AFTER: usize = 32;
-
-const PAGE: usize = 4096;
 
 /// Nix refuses each file that isn't regular with one text, so all of them get the error of a folder.
 fn open(path: &[u8], follow: bool) -> Result<(File, Metadata)> {
@@ -79,13 +79,13 @@ impl FileReader {
 
     pub fn read(&mut self, path: &[u8]) -> Result<&[u8]> {
         loop {
-            let start = self.buffer.as_ptr().addr().wrapping_neg() % PAGE;
+            let start = self.buffer.as_ptr().addr().wrapping_neg() % LEAST_PAGE;
             let end = self.buffer.len() - AFTER;
             let size = read_into(path, &mut self.buffer[start..end])?;
             if size <= end - start {
                 return Ok(&self.buffer[start..start + size]);
             }
-            self.buffer = vec![0; size.max(2 * self.buffer.len()) + PAGE + AFTER];
+            self.buffer = vec![0; size.max(2 * self.buffer.len()) + LEAST_PAGE + AFTER];
         }
     }
 }
@@ -99,7 +99,7 @@ pub unsafe fn map(path: &[u8]) -> Result<&'static [u8]> {
     let (file, about) = open(path, true)?;
     let size = about.len() as usize;
     let (mut at, mut flags) = (null_mut(), MAP_PRIVATE | MAP_POPULATE);
-    if size.next_multiple_of(PAGE) - size < AFTER {
+    if size.next_multiple_of(LEAST_PAGE) - size < AFTER {
         // The last page has too few zeros, so another one follows it.
         at = area(null_mut(), size + AFTER, MAP_PRIVATE | MAP_ANONYMOUS, -1)?;
         flags |= MAP_FIXED;

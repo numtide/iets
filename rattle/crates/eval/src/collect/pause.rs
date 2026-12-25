@@ -33,6 +33,7 @@ impl Vm {
             return None;
         };
         self.heap.join(areas);
+        crate::ahead::forget();
         let needs_locks = par::need_locks(false);
         let result = work(self);
         par::need_locks(needs_locks);
@@ -48,6 +49,13 @@ impl Vm {
         let most = bytes.saturating_add(bytes / 16);
         self.par.team.set_room(if is_resting { 0 } else { most });
         crate::sys::set_heap_goal(bytes, self.par.team.width().max(1) as usize);
+    }
+
+    /// The same limit as before `Vm::settle`.
+    pub(crate) fn let_helpers_use_again(&mut self) {
+        if !self.collector.is_off {
+            self.let_helpers_use(self.collector.goal.bytes);
+        }
     }
 
     /// For a helper that wakes: a collection can have moved or freed all that it remembers.

@@ -489,6 +489,9 @@ impl<T> Table<T> {
         if len > self.entries.capacity() {
             self.make_room(len);
         }
+        if self.fixed.is_some() && len > self.entries.capacity() / 2 {
+            crate::ahead::note_short();
+        }
         let step = (STEP_BYTES / size_of::<T>()).max(len / 16);
         let ready = (len + step).min(self.entries.capacity());
         populate(&self.entries, self.ready, ready);

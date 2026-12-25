@@ -629,9 +629,10 @@ pub(crate) fn pointer(address: usize) -> *mut u8 {
     return address as *mut u8;
 }
 
-/// Ends the process, because a table with a fixed size is full. No `tryEval` can catch this.
+/// Ends the process, because a table with a fixed size is full. No `tryEval` can catch this. A helper only ends itself.
 #[cold]
 pub fn exit_full(what: &str) -> ! {
+    crate::ahead::leave_if_helper();
     host::end(&format!("error: evaluator {what} is full\n"))
 }
 

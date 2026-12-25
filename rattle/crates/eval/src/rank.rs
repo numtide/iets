@@ -58,6 +58,8 @@ pub struct Ranks {
     known: HashMap<Sym, Rank>,
     /// The bytes of all files up to the event `searched_to`, and how many bytes the searches read.
     size: usize,
+    /// How many events there were before the first helper.
+    sure: u32,
     searched_to: u32,
     searched: usize,
     /// By the hash of a name: the first event that has it, up to the event `indexed`. The event can also have another name
@@ -89,6 +91,7 @@ impl Ranks {
             noted: Vec::new(),
             known: HashMap::default(),
             size: 0,
+            sure: 0,
             searched_to: 0,
             searched: 0,
             first: NumberMap::new(1 << 10),
@@ -211,6 +214,45 @@ impl Vm {
         self.knows_order() && names.len() <= FEW && names.iter().all(|name| self.ranks.known.contains_key(name))
     }
 
+    /// The places of names, first those whose order is sure: Nix made these before the first helper worked, and all others later.
+    pub(crate) fn sure_order(&mut self, names: &[Sym]) -> (Vec<usize>, Vec<usize>) {
+        if names.len() < 2 || self.is_helper() {
+            let all = (0..names.len()).collect();
+            return if names.len() < 2 { (all, Vec::new()) } else { (Vec::new(), all) };
+        }
+        let end = self.ranks.sure;
+        let InOrder { known, unknown } = self.in_order_of_log(names.iter().copied());
+        let is_sure = |&(Reverse(rank), _): &(Reverse<Rank>, u32)| rank.0 <= end;
+        let (known, late): (Vec<_>, Vec<_>) = known.into_iter().partition(is_sure);
+        let mut order = InOrder { known, unknown };
+        let mut first = Vec::with_capacity(names.len());
+        loop {
+            let limit = order.known.last().map_or(end, |(Reverse(rank), _)| rank.0);
+            if !order.unknown.is_empty()
+                && let Some(event) = self.next_event(limit, &order.unknown)
+            {
+                self.search_event(event, &order.unknown);
+                self.move_known(&mut order);
+                continue;
+            }
+            let Some((_, i)) = order.known.pop() else { break };
+            first.push(i as usize);
+        }
+        let mut others: Vec<usize> =
+            order.unknown.iter().map(|entry| entry.1).chain(late.iter().map(|entry| entry.1)).map(|i| i as usize).collect();
+        if others.len() == 1 {
+            first.append(&mut others);
+        }
+        (first, others)
+    }
+
+    /// The first helper starts now.
+    pub(crate) fn note_first_helper_in_ranks(&mut self) {
+        if self.knows_order() {
+            self.ranks.sure = self.ranks.end();
+        }
+    }
+
     /// Takes the next name out of the list. It reads only as much of the log as it needs.
     pub(crate) fn next_made(&mut self, order: &mut InOrder) -> Option<u32> {
         if order.known.is_empty() && order.unknown.len() == 1 {
@@ -264,13 +306,31 @@ impl Vm {
         mut see: impl FnMut(&mut Vm, Sym, Word) -> Result<(), Failed>,
     ) -> Result<(), Failed> {
         let shape = self.shape_of(set);
-        let slots = self.slot_order(shape);
-        self.unordered(slots.len(), |vm| {
-            slots.into_iter().try_for_each(|slot| {
+        let mut see_all = |vm: &mut Vm, slots: &[u32]| {
+            slots.iter().try_for_each(|&slot| {
                 let (name, cell) = (vm.shapes.names(shape)[slot as usize], vm.slot(set, slot));
                 see(vm, name, cell)
             })
-        })
+        };
+        if self.knows_order() || self.shapes.size(shape) < 2 {
+            let slots = self.slot_order(shape);
+            return see_all(self, &slots);
+        }
+        let names = self.shapes.names(shape).to_vec();
+        let (first, others) = self.sure_order(&names);
+        let slots = |places: Vec<usize>| places.into_iter().map(|i| i as u32).collect::<Vec<_>>();
+        see_all(self, &slots(first))?;
+        if self.is_helper() {
+            return self.unordered(others.len(), |vm| see_all(vm, &slots(others)));
+        }
+        let cells: Vec<Word> = others.iter().map(|&i| self.slot(set, i as u32)).collect();
+        let open = self.settle(&cells).places;
+        if open.len() > 1 {
+            self.need_order()?;
+        }
+        let done = (0..others.len()).filter(|i| !open.contains(i)).map(|i| others[i]).collect();
+        self.unordered(others.len(), |vm| see_all(vm, &slots(done)))?;
+        see_all(self, &slots(open.into_iter().map(|i| others[i]).collect()))
     }
 
     /// The name that Nix made first.

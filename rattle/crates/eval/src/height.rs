@@ -184,6 +184,17 @@ impl Vm {
         is_low || self.has_calls_for(cs, height) || native::host::was_stopped() || self.need_order().is_ok()
     }
 
+    /// Whether the evaluation of a thunk that is done has surely not too many calls here.
+    pub(crate) fn fits_here(&mut self, cell: Word) -> bool {
+        if !is_thunk(cell) {
+            return true;
+        }
+        // SAFETY: the address of a thunk.
+        let height = unsafe { par::read(at(cell)) } & !(UNIT - 1);
+        let height = if height < SPAN { height } else { self.early_height((height - SPAN) / UNIT) };
+        height == 0 || self.has_calls_for(self.machine.cs, height)
+    }
+
     /// Whether an evaluation with this height has surely not too many calls at the place `cs`.
     #[cold]
     #[inline(never)]

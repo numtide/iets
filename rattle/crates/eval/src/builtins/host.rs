@@ -19,6 +19,8 @@ builtins! {
     "hostBuiltin6" 7 Cell run::<6>;
     "hostBuiltin7" 8 Cell run::<7>;
     "hostBuiltin8" 9 Cell run::<8>;
+    "aheadIsEqual" 2 Cell is_equal_ahead;
+    "aheadIsDeep" 1 Cell is_deep_ahead;
 }
 
 const NAMED: &str = "hostBuiltin";
@@ -61,7 +63,19 @@ fn run<const COUNT: usize>(vm: &mut Vm, a: Args) -> Answer {
 
 /// Whether no text shows this builtin itself.
 pub(crate) fn is_nameless(builtin: &str) -> bool {
-    builtin.starts_with("host")
+    builtin.starts_with("host") || builtin.starts_with("ahead")
+}
+
+/// For `Vm::settle`: `==` for two cells.
+fn is_equal_ahead(vm: &mut Vm, a: Args) -> Answer {
+    let is_equal = vm.cell_eq(vm.arg(a, 0), vm.arg(a, 1))?;
+    Ok(if is_equal { TRUE } else { FALSE })
+}
+
+/// For `Vm::settle`: `deepSeq`.
+fn is_deep_ahead(vm: &mut Vm, a: Args) -> Answer {
+    vm.deep(vm.arg(a, 0))?;
+    Ok(TRUE)
 }
 
 /// Whether this value is a builtin of the host that waits for its name.

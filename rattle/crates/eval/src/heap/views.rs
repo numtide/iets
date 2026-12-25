@@ -198,6 +198,18 @@ pub(super) fn used_bytes(buffer: *mut u32) -> (usize, usize) {
     (content + start as usize * unit, content + end as usize * unit)
 }
 
+const LARGE_PART: usize = 1 << 20;
+
+#[cold]
+unsafe fn copy_large(from: *const u8, to: *mut u8, bytes: usize) {
+    let mut start = 0;
+    while start < bytes && !ahead::must_end() {
+        let count = LARGE_PART.min(bytes - start);
+        unsafe { std::ptr::copy_nonoverlapping(from.add(start), to.add(start), count) };
+        start += count;
+    }
+}
+
 /// The sizes of the parts of a join.
 struct Sizes {
     /// Of all parts.
@@ -499,7 +511,8 @@ impl Heap {
         View { owner: word_of(object), first: U::FIRST + start, len }
     }
 
-    /// Writes the content of all parts to `to`, one after the other. Part `there` has its place already.
+    /// Writes the content of all parts to `to`, one after the other. Part `there` has its place already. If a helper has to end,
+    /// the rest stays empty: see `Vm::finish_as_helper`.
     #[inline(always)]
     fn copy_parts<U: Unit>(
         &self,
@@ -512,7 +525,11 @@ impl Heap {
             let (from, units) = content(self, part);
             unsafe {
                 if there != Some(i) {
-                    std::ptr::copy_nonoverlapping(from, to, units * U::BYTES);
+                    if units * U::BYTES <= LARGE_PART {
+                        std::ptr::copy_nonoverlapping(from, to, units * U::BYTES);
+                    } else {
+                        copy_large(from, to, units * U::BYTES);
+                    }
                 }
                 to = to.add(units * U::BYTES);
             }

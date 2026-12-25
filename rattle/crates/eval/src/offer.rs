@@ -4,6 +4,7 @@ use std::thread::Builder;
 
 use native::near::Processors;
 
+use crate::ahead;
 use crate::collect::Held;
 use crate::error::{Class, Failed};
 use crate::heap::{at, read_shared, state};
@@ -194,29 +195,36 @@ impl Vm {
     /// Without a new thread, the others do the work.
     #[cold]
     pub(crate) fn start_helpers(&mut self) {
-        while let Some(number) = self.par.team.needs_helper() {
-            if number == 1 {
-                let most = self.par.team.settings.most as usize;
-                self.par.near = Processors::near().filter(|near| near.count >= most);
-                self.note_first_helper();
-            }
-            let near = self.par.near;
-            self.code.share();
-            let Ok(vm) = self.for_helper(number) else { return };
-            let vm = Moved(Box::new(vm));
-            let body = move || {
-                let Moved(mut vm) = { vm };
-                native::fault::use_signal_stack();
-                vm.watch_limit();
-                if let Some(near) = near {
-                    near.stay();
-                }
-                vm.help();
-                native::host::unwatch(vm.par.me);
-            };
-            let Ok(thread) = Builder::new().stack_size(room_for(NATIVE_STACK)).spawn(body) else { return };
-            self.par.team.add_helper(number, thread);
+        while self.start_helper() {}
+    }
+
+    /// Starts one more helper if it is of use.
+    pub(crate) fn start_helper(&mut self) -> bool {
+        let Some(number) = self.par.team.needs_helper() else { return false };
+        if number == 1 {
+            let most = self.par.team.settings.most as usize;
+            self.par.near = Processors::near().filter(|near| near.count >= most);
+            self.note_first_helper();
+            self.note_first_helper_in_ranks();
         }
+        let near = self.par.near;
+        self.code.share();
+        let Ok(vm) = self.for_helper(number) else { return false };
+        let vm = Moved(Box::new(vm));
+        let body = move || {
+            let Moved(mut vm) = { vm };
+            native::fault::use_signal_stack();
+            vm.watch_limit();
+            vm.start_as_helper();
+            if let Some(near) = near {
+                near.stay();
+            }
+            vm.help();
+            native::host::unwatch(vm.par.me);
+        };
+        let Ok(thread) = Builder::new().stack_size(room_for(NATIVE_STACK)).spawn(body) else { return false };
+        self.par.team.add_helper(number, thread);
+        true
     }
 
     /// The life of a helper thread.
@@ -229,8 +237,13 @@ impl Vm {
                 if self.par.team.has_open_turn() {
                     self.start_helpers();
                 }
+                ahead::pace::note(true);
                 self.do_task(task);
-                if !self.par.team.has_ready() {
+                ahead::pace::note(false);
+                if self.par.team.is_over_width() {
+                    break;
+                }
+                if !self.par.team.has_ready() || self.par.team.is_asking() {
                     continue;
                 }
                 let area = self.take_area();
@@ -260,7 +273,7 @@ impl Vm {
     /// The cells of a task for this thread. The rest goes back to the queue, without the cells at both ends that need nobody.
     /// Most cells of a task are done when a helper comes to them, and this look at them needs no lock.
     fn part_of(&mut self, mut task: Task) -> Option<Task> {
-        if task.how == How::Work {
+        if task.how == How::Work || task.is_asked {
             return Some(task);
         }
         task.next = (task.next..task.end).find(|&i| self.needs_help(&task, i))?;
@@ -293,6 +306,9 @@ impl Vm {
         self.set_calls_before(task.calls);
         self.heap.start_task();
         let given = self.par.team.given();
+        if task.is_asked {
+            return self.do_asked(task, given);
+        }
         for i in task.next..task.end {
             if self.par.team.is_too_deep() {
                 break;
@@ -302,9 +318,9 @@ impl Vm {
                 break;
             }
             self.par.start_task();
-            self.heap.start_cell();
             let cell = self.cell_of(&task, i);
             if self.is_running(cell) || self.help_with(cell, task.how, 0).is_ok() {
+                self.heap.start_task();
                 continue;
             }
             if self.error.current.class == Class::Recursion {
@@ -317,9 +333,27 @@ impl Vm {
             }
         }
         if self.par.team.is_task_over() {
-            self.heap.give_up_task();
             self.par.team.drop_tasks(given);
         }
+    }
+
+    /// The one cell of a task of `Vm::settle`.
+    fn do_asked(&mut self, task: Task, given: u32) {
+        self.par.start_task();
+        let cell = self.heap.item(task.source, task.next as usize);
+        let (is_decided, is_thrown) = match self.forced(cell) {
+            Ok(value) => {
+                self.note_ahead(cell);
+                (value == FALSE, false)
+            }
+            // Only the main thread can do it.
+            Err(Failed) if self.par.stopped => (false, false),
+            Err(Failed) => (true, self.error.current.class.is_caught()),
+        };
+        if self.par.team.is_task_over() {
+            self.par.team.drop_tasks(given);
+        }
+        self.par.team.answer_asked(is_decided, is_thrown);
     }
 
     /// The task has to wait in the middle of its cell `i`.
@@ -342,6 +376,7 @@ impl Vm {
 
     fn help_with(&mut self, cell: Word, how: How, level: u32) -> Result<(), Failed> {
         let value = self.forced(cell)?;
+        self.note_ahead(cell);
         if how == How::Value || level > MAX_LEVELS {
             return Ok(());
         }

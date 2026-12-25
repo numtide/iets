@@ -1,0 +1,396 @@
+//! Work ahead: what a helper evaluates before the main thread needs it. Perhaps nobody ever needs it.
+//!
+//! # The rule for all code that a helper can run
+//!
+//! 1. No failure of a helper is visible, also not that of a full table. The helper gives its thunks back, and the main thread
+//!    evaluates them again if it needs them.
+//! 2. All helpers together may only be some bytes ahead of the main thread: see `Allowed`. At this limit, they rest. A helper
+//!    goes on if the main thread waits for it.
+//! 3. A native operation whose cost has no small limit asks if it has to end, at least one time in 1 ms: a loop has a `Pace`.
+//!    Before a large result or buffer, it calls `Vm::ask_room`. A call asks for itself, but the force of a cell that is done does
+//!    not.
+//! 4. A helper changes nothing outside and waits for nothing outside. It reads only ordinary files and folders.
+//! 5. The main thread forces nothing out of the order of Nix. If it does not know the order, `Vm::settle` lets the helpers
+//!    evaluate the cells, and the main thread only reads what is there. If this gives no answer, the program starts again with
+//!    one thread. A helper that does not know the order calls `Vm::guess`, and then the main thread does not wait for it.
+//!
+//! `tests/ahead` checks all this with a table of programs. With `NIXEVAL_COUNTS`, a helper also measures the longest time
+//! between two questions of rule 3.
+
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use crate::builtins::internal_builtin;
+use crate::error::Failed;
+use crate::heap::{Heap, at, state};
+use crate::par::{self, How, Task, Team};
+use crate::vm::Vm;
+use crate::word::*;
+
+/// How many bytes one cell of a task, and all tasks together, can need more than what the main thread has used. The main thread
+/// has the same share of what the program makes as each helper.
+const CELL_AHEAD: usize = 64 << 20;
+const ALL_AHEAD: usize = 128 << 20;
+/// A helper makes no larger text, list or buffer. The main thread does that.
+const MOST_AT_ONCE: usize = 32 << 20;
+/// Something smaller needs no question.
+const SMALL: usize = 64 << 10;
+
+/// The bytes of the parts of the heap that the helpers took, without those that the main thread has used.
+static MADE: AtomicUsize = AtomicUsize::new(0);
+/// The bytes that the main thread made or used.
+static USED: AtomicUsize = AtomicUsize::new(0);
+/// Cells that a helper has evaluated, and the parts that it took meanwhile. The main thread has used them when it has used the cell.
+static CELLS: Mutex<Vec<(Word, usize)>> = Mutex::new(Vec::new());
+
+/// A table with a fixed size is half full. The other half is for the main thread.
+static IS_SHORT: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// In a helper.
+    static HELPER: Cell<Option<Helper>> = const { Cell::new(None) };
+}
+
+#[derive(Clone, Copy)]
+struct Helper {
+    /// Whether it has to end its task.
+    stops: *const AtomicU32,
+    team: *mut Team,
+}
+
+fn cells() -> MutexGuard<'static, Vec<(Word, usize)>> {
+    CELLS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// For a new evaluator.
+pub(crate) fn start() {
+    USED.store(0, Ordering::Relaxed);
+    IS_SHORT.store(false, Ordering::Relaxed);
+    forget();
+}
+
+/// After a pause, the words of the cells are wrong, and the garbage is away.
+pub(crate) fn forget() {
+    cells().clear();
+    MADE.store(0, Ordering::Relaxed);
+}
+
+/// The main thread took a part of the heap.
+pub(crate) fn note_used(bytes: usize) {
+    USED.fetch_add(bytes, Ordering::Relaxed);
+}
+
+pub(crate) fn note_made(bytes: usize) {
+    MADE.fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// Takes what the main thread has used away from `MADE`.
+fn count_used() {
+    let mut used = 0;
+    cells().retain(|&(cell, bytes)| {
+        // SAFETY: the address of a thunk. After a pause, the list is empty.
+        let now = unsafe { par::read(at(cell)) };
+        let is_ahead = now & 3 != state::DONE || now & state::EARLY != 0;
+        used += if is_ahead { 0 } else { bytes };
+        is_ahead
+    });
+    // A pause can come between the two.
+    let _ = MADE.try_update(Ordering::Relaxed, Ordering::Relaxed, |made| Some(made.saturating_sub(used)));
+    note_used(used);
+}
+
+/// Whether a helper can take more, if its cell has needed so many bytes and `width` threads run.
+fn has_share(cell: usize, more: usize, width: usize) -> bool {
+    let is_fine = || {
+        let used = USED.load(Ordering::Relaxed);
+        cell + more <= CELL_AHEAD + used && MADE.load(Ordering::Relaxed) + more <= ALL_AHEAD + used * (width - 1)
+    };
+    is_fine() || {
+        count_used();
+        is_fine()
+    }
+}
+
+pub(crate) fn note_short() {
+    IS_SHORT.store(true, Ordering::Relaxed);
+}
+
+/// The last way out for something that has no room. A helper that cannot return sleeps until the end of the program: see
+/// `Team::leave`. Each such place is a fault, because the helper should have asked before.
+pub(crate) fn leave_if_helper() {
+    if let Some(Helper { team, .. }) = HELPER.get() {
+        par::leave_locks();
+        // SAFETY: the team lives as long as this thread, which does nothing else with it now.
+        unsafe { (*team).leave() }
+    }
+}
+
+/// Whether this helper has to end its task. After a yes, no thunk gets a value from it, so an operation can leave a new object empty.
+/// But it may not put a wrong entry into a table: then it returns an error.
+pub fn must_end() -> bool {
+    pace::note_question();
+    // SAFETY: the sign lives longer than the helper.
+    HELPER.get().is_some_and(|helper| unsafe { &*helper.stops }.load(Ordering::Relaxed) != 0)
+}
+
+/// Counts the work of a loop that calls nothing, so that it asks `must_end` often enough.
+#[derive(Default)]
+pub struct Pace(usize);
+
+impl Pace {
+    /// About 0.2 ms.
+    const STEP: usize = 200_000;
+
+    /// Before work of about so many ns. False: this has to end.
+    #[inline(always)]
+    pub fn go_on(&mut self, cost: usize) -> bool {
+        !self.is_time(cost) || !must_end()
+    }
+
+    #[inline(always)]
+    fn is_time(&mut self, cost: usize) -> bool {
+        self.0 += cost;
+        let is_time = self.0 >= Pace::STEP;
+        if is_time {
+            self.0 = 0;
+        }
+        is_time
+    }
+}
+
+/// The longest time between two questions of a helper, for the tests.
+pub mod pace {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::Instant;
+
+    static IS_MEASURED: AtomicBool = AtomicBool::new(false);
+    static LONGEST: AtomicU64 = AtomicU64::new(0);
+
+    thread_local! {
+        static LAST: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+
+    pub fn measure() {
+        IS_MEASURED.store(true, Ordering::Relaxed);
+    }
+
+    /// In microseconds.
+    pub fn longest() -> u64 {
+        LONGEST.load(Ordering::Relaxed)
+    }
+
+    /// Between two calls with true, the time counts.
+    pub(crate) fn note(is_working: bool) {
+        if IS_MEASURED.load(Ordering::Relaxed) {
+            let now = Instant::now();
+            if let Some(last) = LAST.replace(is_working.then_some(now)) {
+                LONGEST.fetch_max((now - last).as_micros() as u64, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn note_question() {
+        if IS_MEASURED.load(Ordering::Relaxed) && super::HELPER.get().is_some() {
+            note(true);
+        }
+    }
+}
+
+impl Vm {
+    /// This is the evaluator of a helper, which stays at its place.
+    pub(crate) fn start_as_helper(&mut self) {
+        let team: *mut Team = &mut self.par.team;
+        HELPER.set(Some(Helper { stops: self.par.team.own_stops(), team }));
+    }
+
+    /// For a loop that calls nothing, before work of about so many ns that makes a buffer or an object with so many bytes. `Err`:
+    /// this helper has to end.
+    #[inline(always)]
+    pub(crate) fn go_at(&mut self, pace: &mut Pace, cost: usize, bytes: usize) -> Result<(), Failed> {
+        if pace.is_time(cost) { self.ask(bytes) } else { Ok(()) }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ask(&mut self, bytes: usize) -> Result<(), Failed> {
+        if must_end() {
+            self.stop();
+            return Err(Failed);
+        }
+        self.ask_room(bytes)
+    }
+
+    /// Before a native operation makes something with so many bytes. `Err`: this thread may not do it.
+    #[inline(always)]
+    pub(crate) fn ask_room(&mut self, bytes: usize) -> Result<(), Failed> {
+        if bytes < SMALL || !self.is_helper() { Ok(()) } else { self.ask_room_ahead(bytes) }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ask_room_ahead(&mut self, bytes: usize) -> Result<(), Failed> {
+        if bytes <= MOST_AT_ONCE && self.waits_for_share(bytes) {
+            return Ok(());
+        }
+        self.stop();
+        Err(Failed)
+    }
+
+    /// `Heap::list_of` for a list of any length, with one new thunk or number for each item.
+    pub(crate) fn list_of(&mut self, count: usize, make: impl FnMut(&mut Heap, usize) -> Word) -> Result<Word, Failed> {
+        const BYTES: usize = size_of::<Word>() + 16;
+        self.ask_room(count.saturating_mul(BYTES))?;
+        Ok(self.heap.list_of(count, make))
+    }
+
+    /// Before a helper takes a new part of the heap. False: it has to give up what it does.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn take_parts_ahead(&mut self) -> bool {
+        if IS_SHORT.load(Ordering::Relaxed) {
+            self.par.team.need_no_help();
+            return false;
+        }
+        self.waits_for_share(0) && self.heap.take_parts(true)
+    }
+
+    /// Rests until this helper can have so many more bytes.
+    fn waits_for_share(&mut self, more: usize) -> bool {
+        loop {
+            if self.par.stopped || must_end() || !self.par.team.has_room() {
+                return false;
+            }
+            let width = self.par.team.width() as usize;
+            if has_share(self.heap.cell_bytes(), more, width) || self.par.team.has_waiting_main() {
+                return true;
+            }
+            debug_assert!(par::holds_no_lock());
+            pace::note(false);
+            let mut area = self.take_area();
+            self.par.team.rest(&mut area);
+            self.set_area(area);
+            pace::note(true);
+        }
+    }
+
+    /// A helper has evaluated this cell.
+    pub(crate) fn note_ahead(&mut self, cell: Word) {
+        let bytes = self.heap.start_cell();
+        if bytes != 0 && is_thunk(cell) {
+            cells().push((cell, bytes));
+        }
+    }
+}
+
+/// How long the main thread waits for cells that Nix perhaps does not evaluate, at least. In a longer evaluation, it waits as long
+/// as everything before took.
+const LEAST_WAIT: Duration = Duration::from_millis(200);
+/// If no helper has a new answer for so long, one more helper looks at the cells that nobody has taken.
+const NEXT_TURN: Duration = Duration::from_millis(50);
+
+/// The cells of `Vm::settle` that are not done, by their places.
+pub(crate) struct Open {
+    pub places: Vec<usize>,
+    /// Each of them has an error that `tryEval` catches.
+    pub throw: bool,
+}
+
+impl Vm {
+    /// Lets the helpers evaluate cells whose order the main thread does not know. A cell with the value `false` says that Nix
+    /// perhaps needs no other one.
+    ///
+    /// The main thread sleeps meanwhile. It does not wait without an end for a cell that Nix perhaps does not need, but as long as
+    /// no cell has failed or is `false`, Nix needs all of them.
+    pub(crate) fn settle(&mut self, cells: &[Word]) -> Open {
+        let open = |vm: &Vm| {
+            let is_open = |&i: &usize| is_thunk(cells[i]) && vm.heap.done(cells[i]).is_none();
+            (0..cells.len()).filter(is_open).collect::<Vec<_>>()
+        };
+        let mut places = open(self);
+        let is_decided = places.len() < cells.len() && cells.iter().any(|&cell| self.is_false(cell));
+        if places.is_empty() || places.len() == 1 && !is_decided || self.is_helper() || !par::is_on() {
+            return Open { places, throw: false };
+        }
+        let waiting: Vec<Word> = places.iter().map(|&i| cells[i]).collect();
+        let thrown = self.ask_helpers(&waiting, is_decided);
+        places = open(self);
+        Open { throw: thrown as usize == places.len(), places }
+    }
+
+    /// Whether a cell has this value, also if Nix perhaps does not have it now.
+    pub(crate) fn is_false(&self, cell: Word) -> bool {
+        self.heap.done(cell) == Some(FALSE)
+    }
+
+    /// The result is the number of the cells with an error that `tryEval` catches.
+    #[cold]
+    fn ask_helpers(&mut self, cells: &[Word], is_decided: bool) -> u32 {
+        self.par.asked += 1;
+        let list = self.heap.list(cells);
+        let calls = self.active_calls();
+        // Nobody can make a pause now.
+        self.par.team.set_room(usize::MAX);
+        let area = self.take_area();
+        self.par.team.ask(Task { calls, ..Task::new(How::Value, list, 0..cells.len() as u32) }, area);
+        let start = Instant::now();
+        let most = LEAST_WAIT.max(self.par.started.elapsed());
+        let mut decided = is_decided.then_some(start);
+        let (mut left, mut changed) = (cells.len() as u32, start);
+        let thrown = loop {
+            if self.par.team.is_asking() {
+                self.start_helper();
+            }
+            let asked = self.par.team.watch_asked();
+            let now = Instant::now();
+            if asked.running + asked.waiting < left {
+                (left, changed) = (asked.running + asked.waiting, now);
+            }
+            if asked.is_decided && decided.is_none() {
+                decided = Some(now);
+            }
+            if left == 0 || native::host::was_stopped() || decided.is_some_and(|decided| now - decided > most) {
+                break asked.thrown;
+            }
+            if decided.is_some() {
+                continue;
+            }
+            if asked.waiting == 0 {
+                self.par.team.need_asked();
+            } else if now - changed > NEXT_TURN && !self.par.team.lend_turn() {
+                if now - changed > most {
+                    break asked.thrown;
+                }
+            } else if now - changed > NEXT_TURN {
+                changed = now;
+            }
+        };
+        self.par.team.end_asked();
+        let area = self.par.team.take_turn_back();
+        self.set_area(area);
+        self.let_helpers_use_again();
+        thrown
+    }
+
+    /// Lets this helper evaluate something that Nix perhaps does not evaluate, or not yet.
+    pub(crate) fn guess<T>(&mut self, evaluate: impl FnOnce(&mut Vm) -> Result<T, Failed>) -> Result<T, Failed> {
+        let Some(is_new) = self.par.team.start_guess() else {
+            self.stop();
+            return Err(Failed);
+        };
+        let result = evaluate(self);
+        self.par.team.end_guess(is_new);
+        if result.is_err() {
+            self.stop();
+        }
+        result
+    }
+
+    /// The thunk of a builtin of this module.
+    pub(crate) fn thunk_ahead(&mut self, name: &str, arguments: &[Word]) -> Word {
+        self.heap.app(internal_builtin(name), arguments)
+    }
+}

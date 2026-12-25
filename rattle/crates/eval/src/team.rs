@@ -5,6 +5,7 @@
 //! calls `Vm::need_order`. Then the program starts again with one thread and a new heap.
 
 use std::mem::swap;
+use std::time::Instant;
 
 use crate::by_word::ByWord;
 use crate::drv::Drafts;
@@ -24,10 +25,6 @@ use crate::word::*;
 /// How often a `tryEval` of a helper can catch an error in one task. A helper gives a thunk that failed back, so the thunk runs
 /// again each time.
 const MOST_CAUGHT: u32 = 200;
-/// A helper makes no longer list from a number alone. Perhaps nobody needs it, and it would take the memory of the others.
-const MOST_ITEMS: usize = 1 << 22;
-/// See `Vm::count_doubt`.
-const MOST_DOUBTS: u32 = 10_000;
 
 /// The fields of `Vm` for this module.
 pub struct Par {
@@ -48,16 +45,15 @@ pub struct Par {
     pub(crate) failed: Vec<Failure>,
     /// How many walks through a set are active whose order is not that of Nix.
     unordered: u32,
-    /// Nix perhaps does not evaluate what this thread evaluates now, because it knows the result before.
-    pub(crate) is_in_doubt: bool,
-    /// How many comparisons there were since `is_in_doubt` is true.
-    doubts: u32,
     /// A helper did not evaluate the text of an `addErrorContext`, which can print something.
     pub(crate) has_skipped: bool,
     /// A copy of the process has evaluated a part of the result. So a cell can have no value here, and one in Nix.
     pub(crate) has_forgotten: bool,
     /// How many cells were given away before there were helpers.
     pub(crate) offered: u32,
+    pub(crate) started: Instant,
+    /// How often `Vm::settle` had to ask the helpers.
+    pub asked: u32,
     /// Where the helpers run that this thread starts, if that is not where it runs itself. Threads with one L3 cache need up to
     /// a third less time than threads with two. The main thread can go everywhere, because it is a thread of the caller, but
     /// the system keeps it near those that wake it.
@@ -110,8 +106,6 @@ impl Par {
         self.has_new_texts = second.has_new_texts;
         self.is_caught_context = second.is_caught_context;
         self.unordered = second.unordered;
-        self.is_in_doubt = second.is_in_doubt;
-        self.doubts = second.doubts;
     }
 
     pub fn again(&self, helper: u32) -> Par {
@@ -131,17 +125,17 @@ impl Par {
             caught: 0,
             failed: Vec::new(),
             unordered: 0,
-            is_in_doubt: false,
-            doubts: 0,
             has_skipped: false,
             has_forgotten: false,
             offered: 0,
+            started: Instant::now(),
+            asked: 0,
             near: None,
         }
     }
 
     pub(crate) fn start_task(&mut self) {
-        (self.stopped, self.is_in_doubt, self.has_skipped) = (false, false, false);
+        (self.stopped, self.has_skipped) = (false, false);
         (self.caught, self.unordered) = (0, 0);
     }
 }
@@ -172,7 +166,17 @@ impl Vm {
             self.pull();
         }
         let has_to_stop = self.par.stopped || HELPER && self.par.team.must_stop();
-        self.heap.keep_room(HELPER) && !has_to_stop
+        self.keep_room::<HELPER>() && !has_to_stop
+    }
+
+    /// Takes new parts of the heap if those of this thread are nearly full. This is the only place that looks at the limits of the
+    /// heap between two steps of an evaluation. False: this helper has to give up.
+    #[inline(always)]
+    fn keep_room<const HELPER: bool>(&mut self) -> bool {
+        if !self.heap.needs_parts() {
+            return true;
+        }
+        if HELPER { self.take_parts_ahead() } else { self.heap.take_parts(false) }
     }
 
     /// Marks a thunk with the state `busy`. `state` and `second` are what it had.
@@ -185,11 +189,10 @@ impl Vm {
         busy: u32,
         (sp, cs): (*mut u32, *mut Record),
     ) -> Claim {
-        let is_full = || cs.addr() > self.machine.control_limit || sp.addr() > self.machine.operand_limit;
-        if HELPER && (self.par.stopped || self.par.team.must_stop()) || !self.heap.keep_room(HELPER) {
+        if HELPER && (self.par.stopped || self.par.team.must_stop()) || !self.keep_room::<HELPER>() {
             return Claim::Stop;
         }
-        if HELPER && is_full() {
+        if HELPER && (cs.addr() > self.machine.control_limit || sp.addr() > self.machine.operand_limit) {
             self.par.team.note_too_deep();
             return Claim::Stop;
         }
@@ -224,7 +227,8 @@ impl Vm {
     unsafe fn finish_as_helper(&mut self, cell: Word, done: u32, value: Word) -> bool {
         loop {
             let (state, second) = unsafe { read_shared::<true>(at(cell)) };
-            if self.par.stopped || !self.is_own(state) {
+            // After a sign to stop, a long operation leaves its result empty.
+            if self.par.stopped || self.par.team.must_stop() || !self.is_own(state) {
                 self.stop();
                 self.release_own(cell);
                 return false;
@@ -443,7 +447,7 @@ impl Vm {
     }
 
     /// Calls a function that goes through so many cells of a set in any order. Its result does not depend on the order, but its
-    /// error does.
+    /// error does. The main thread may only do this with cells that are done: see `settle`.
     #[inline(always)]
     pub(crate) fn unordered<T>(
         &mut self,
@@ -452,6 +456,9 @@ impl Vm {
     ) -> Result<T, Failed> {
         if count < 2 || self.knows_order() {
             return walk(self);
+        }
+        if self.is_helper() {
+            return self.guess(walk);
         }
         self.par.unordered += 1;
         let result = walk(self);
@@ -477,28 +484,14 @@ impl Vm {
         self.par.unordered -= 1;
     }
 
-    /// See `Par::is_in_doubt`. The caller sets it back.
-    pub(crate) fn start_doubt(&mut self) {
-        if !self.par.is_in_doubt {
-            self.par.is_in_doubt = true;
-            self.par.doubts = 0;
-        }
-    }
-
-    /// A comparison of values that contain themselves has no end if nobody knows that Nix ends it.
-    pub(crate) fn count_doubt(&mut self) -> Result<(), Failed> {
-        self.par.doubts += self.par.is_in_doubt as u32;
-        if self.par.doubts > MOST_DOUBTS { self.need_order() } else { Ok(()) }
-    }
-
-    /// For a part of the evaluation that the host does. A walk in another order than that of Nix can have it, if Nix walks to
+    /// For a part of the evaluation that the host does. A walk in another order than that of Nix can have it, because Nix walks to
     /// its end, too. If it fails, `unordered` asks for the order.
-    pub(crate) fn need_main_for_host(&mut self, has_effects: bool) -> Result<(), Failed> {
+    pub(crate) fn need_main_for_host(&mut self) -> Result<(), Failed> {
         if self.is_helper() {
             self.stop();
             return Err(Failed);
         }
-        if has_effects && self.par.is_in_doubt { self.need_order() } else { Ok(()) }
+        Ok(())
     }
 
     /// For something that only the main thread does, because it reads other places or gives warnings from places that have no `Vm`.
@@ -509,15 +502,6 @@ impl Vm {
             return Err(Failed);
         }
         if self.par.unordered > 0 { self.need_order() } else { Ok(()) }
-    }
-
-    /// Whether this thread can make a new list of `n` items. If not, it is stopped.
-    pub(crate) fn may_make_items(&mut self, n: usize) -> bool {
-        if self.is_helper() && n > MOST_ITEMS {
-            self.stop();
-            return false;
-        }
-        true
     }
 
     /// Whether the evaluation can write a text to stderr now. All texts come through here. If this thread is stopped after a

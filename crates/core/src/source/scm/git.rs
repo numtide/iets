@@ -8,10 +8,10 @@
 use crate::sys::fs::{canonicalize, ctime_ns, file_id, is_executable, mtime_ns};
 use crate::sys::{self, OsStrExt};
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdout, Stdio};
+use std::process::{ChildStdout, Command, Stdio};
 use std::{fs, iter, str, thread};
 
 use super::{Commit, Entry, Scm, Snapshot};
@@ -287,13 +287,66 @@ fn git_dir(root: &Path) -> Option<PathBuf> {
     Some(root.join(text.strip_prefix("gitdir: ")?.trim_end()))
 }
 
+/// The tag, the mode, the stage and the path of each entry in the answer to
+/// `Query::GitLsFiles`.
+fn listed(ls: &[u8]) -> impl Iterator<Item = [&[u8]; 4]> {
+    ls.split(|&b| b == 0).filter_map(|entry| {
+        let tab = entry.iter().position(|&b| b == b'\t')?;
+        let mut fields = entry[..tab].split(|&b| b == b' ');
+        let [tag, mode, _, stage] = [(); 4].map(|()| fields.next().unwrap_or(b""));
+        Some([tag, mode, stage, &entry[tab + 1..]])
+    })
+}
+
+/// The gitlinks in the answer to `Query::GitLsFiles`.
+pub(crate) fn gitlinks(root: &Path, ls: &[u8]) -> Vec<PathBuf> {
+    listed(ls)
+        .filter(|[_, mode, stage, _]| *mode == b"160000" && *stage == b"0")
+        .map(|[.., path]| root.join(OsStr::from_bytes(path)))
+        .collect()
+}
+
 /// The answer to `Query::GitStatus`: what git prints, or nothing when libgit2
 /// calls each file in it unmodified. git compares whole seconds, so it reads a
 /// file of the second in which the index was written, and the content of a
 /// file with a filter driver is never its blob: a new checkout would be dirty.
 /// This is what the trace holds, so a cached dirty tree ends with a checkout.
-pub(crate) fn status(root: &Path, args: &[&str]) -> io::Result<(i32, Vec<u8>)> {
-    let (code, mut out) = git::output(git::status(root)?.args(args))?;
+/// `links` are all gitlinks of the index.
+pub(crate) fn status(root: &Path, args: &[&str], links: &[PathBuf]) -> io::Result<(i32, Vec<u8>)> {
+    // git opens the repository of each, also with `--ignore-submodules=all`,
+    // and fails when it cannot parse the config there
+    let links: Vec<&PathBuf> = (links.iter())
+        .filter(|l| fs::symlink_metadata(l.join(".git")).is_ok())
+        .collect();
+    let on = |mut c: Command, magic: &str| {
+        c.arg("--");
+        for path in &links {
+            let mut spec = OsString::from(format!(":({magic}top,literal)"));
+            spec.push(path.strip_prefix(root).unwrap_or(path));
+            c.arg(spec);
+        }
+        // each changes what the magic means
+        c.env_remove("GIT_LITERAL_PATHSPECS");
+        c.env_remove("GIT_ICASE_PATHSPECS");
+        git::output(&mut c)
+    };
+    let mut c = git::status(root)?;
+    c.args(args);
+    let (code, mut out) = on(c, "exclude,")?;
+    if code == 0 && !links.is_empty() {
+        // HEAD can have files where the index has the gitlink
+        let mut c = git::plumbing(root);
+        c.args(["diff", "--cached", "--name-status", "-z", "--no-renames"]);
+        c.arg("--ignore-submodules=all");
+        let (code, staged) = on(c, "")?;
+        if code != 0 {
+            return Ok((code, staged));
+        }
+        let staged: Vec<&[u8]> = staged.split(|&b| b == 0).collect();
+        for [change, path] in staged.as_chunks::<2>().0 {
+            out.extend([change, &b"  "[..], path, &b"\0"[..]].concat());
+        }
+    }
     let entries = out.split(|&b| b == 0).filter(|e| !e.is_empty());
     let modified: Option<Vec<&[u8]>> = entries.map(|e| e.strip_prefix(b" M ")).collect();
     if modified.is_some_and(|m| !m.is_empty() && same_stat(root, &m).unwrap_or(false)) {
@@ -664,15 +717,10 @@ impl Scm for Git {
         let mut files: HashSet<PathBuf> = HashSet::new();
         let mut gitlinks = Vec::new();
         let mut dirty = false;
-        for entry in ls.split(|&b| b == 0).filter(|e| !e.is_empty()) {
-            let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
-                continue;
-            };
-            let mut fields = entry[..tab].split(|&b| b == b' ');
-            let tag = fields.next().unwrap_or(b"");
-            let file = root.join(OsStr::from_bytes(&entry[tab + 1..]));
-            if fields.next().unwrap_or(b"") == b"160000" {
-                if fields.nth(1) == Some(b"0") {
+        for [tag, mode, stage, path] in listed(&ls) {
+            let file = root.join(OsStr::from_bytes(path));
+            if mode == b"160000" {
+                if stage == b"0" {
                     gitlinks.push(file);
                 }
                 continue;
@@ -683,15 +731,20 @@ impl Scm for Git {
             }
             files.insert(file);
         }
+        let asked = match gitlinks.is_empty() {
+            true => Query::GitStatus,
+            false => Query::GitStatusAlone,
+        };
+        let args = &asked.argv()[1..];
         let (status, head) = thread::scope(|s| {
-            let status = s.spawn(|| run_query(root, Query::GitStatus));
+            let status = s.spawn(|| status(root, args, &gitlinks));
             let head = head(root);
             (status.join().expect("git status"), head)
         });
         let (status, (rev_parse, head, last_modified)) = (status.map_err(no_git)?, head?);
-        trace.answer(root, Query::GitStatus, &status);
+        trace.answer(root, asked, &status);
         trace.answer(root, Query::GitHead, &rev_parse);
-        let status = succeeded(root, &Query::GitStatus.argv()[1..], status)?;
+        let status = succeeded(root, args, status)?;
         for entry in status.split(|&b| b == 0).filter(|e| e.len() > 3) {
             dirty = true;
             if entry[0] == b'D' || entry[1] == b'D' {

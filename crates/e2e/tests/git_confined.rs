@@ -371,6 +371,72 @@ fn the_repository_of_the_root_is_opened_again(bin: Iets, #[case] root: &str) {
     assert_eq!(stdout(&o), "minemine", "{}", stderr(&o));
 }
 
+/// `main`, a flake that reads `s/f`, with the repository `leaf` at `s`.
+fn with_submodule(w: &Work) {
+    write(&w.at("leaf/f"), "leaf");
+    commit(&w.at("leaf"));
+    flake(&w.at("main"), "v = builtins.readFile ./s/f;");
+    commit(&w.at("main"));
+}
+
+/// `git status` opens the repository of each submodule, also with
+/// `--ignore-submodules=all`.
+#[rstest]
+fn a_submodule_that_is_not_asked_for_is_not_opened(
+    bin: Iets,
+    #[values(None, Some("GIT_LITERAL_PATHSPECS"), Some("GIT_ICASE_PATHSPECS"))] env: Option<&str>,
+) {
+    let w = Work::new();
+    with_submodule(&w);
+    let main = w.at("main");
+    write(&main.join("*/f"), "x");
+    write(&main.join("*/.git"), &w.text("gitdir: @D@/leaf/.git\n"));
+    flake(&main, r#"v = self.dirtyRev or "clean";"#);
+    commit(&main);
+    let eval = || {
+        let mut c = bin.cmd();
+        c.args(["eval", "--raw", ".#v"]).current_dir(&main);
+        c.envs(env.map(|k| (k, "1"))).output().unwrap()
+    };
+    fs::write(w.at("leaf/.git/config"), "[broken").unwrap();
+    for _ in ["evaluated", "cached"] {
+        let o = eval();
+        assert_eq!((&*stdout(&o), &*stderr(&o)), ("clean", ""));
+    }
+    write(&main.join("flake.lock"), &format!("{LOCK}\n"));
+    let o = eval();
+    assert!(stdout(&o).ends_with("-dirty"), "{}", stderr(&o));
+}
+
+#[rstest]
+#[case::a_directory("s/f")]
+#[case::a_file("s")]
+fn a_submodule_in_place_of_a_file_is_a_change(bin: Iets, #[case] was: &str) {
+    let w = Work::new();
+    with_submodule(&w);
+    let main = w.at("main");
+    flake(&main, r#"v = self.dirtyRev or "clean";"#);
+    write(&main.join(was), "x");
+    let rev = commit(&main);
+    let eval = || {
+        let mut c = bin.cmd();
+        c.args(["eval", "--raw", ".#v"]).current_dir(&main);
+        c.output().unwrap()
+    };
+    git(&main, &["rm", "-rq", "s"]);
+    git(&main, &["clone", "-q", &w.text("@D@/leaf"), "s"]);
+    git(&main, &["add", "s"]);
+    let dirty = format!("{rev}-dirty");
+    let o = eval();
+    assert_eq!(stdout(&o), dirty, "{}", stderr(&o));
+    let o = eval();
+    assert_eq!((stdout(&o), stderr(&o)), (dirty, String::new()));
+
+    commit(&main);
+    let o = eval();
+    assert_eq!(stdout(&o), "clean", "{}", stderr(&o));
+}
+
 const HASHED: &str = r#"builtins.readFile "${builtins.fetchTree { type = "git"; url = "file://@D@/outside"; rev = "@REV@"; narHash = "@HASH@"; }}/secret""#;
 
 #[rstest]

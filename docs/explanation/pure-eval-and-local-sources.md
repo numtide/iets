@@ -210,6 +210,12 @@ The sandbox is the second boundary, not the only one.
   `.git`.
 - A mirror that `insteadOf` names is trusted, with all that is below its
   directory. Do not keep the checkout of a stranger there.
+- `git status` opens the repository of a submodule, so iets keeps the
+  submodules from it. The check of a cached result asks two questions at the
+  same time: which files are tracked, and which have changed. When the tree
+  got its first submodule after the cached run, `git` can read once which
+  commit is checked out there. iets does not use that answer, and evaluates
+  again.
 - A classic name follows the rule too. A boundary that held for
   `iets eval-jobs` and not for `nix-eval-jobs` would protect nobody who had
   not read this page. The exception is `getFlake`: when the rule refuses a

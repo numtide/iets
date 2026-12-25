@@ -163,8 +163,9 @@ fn collapse(p: &str) -> String {
     p
 }
 
+/// A full commit hash of a SHA-1 or SHA-256 repository.
 pub(crate) fn is_rev(s: &str) -> bool {
-    s.len() == 40 && s.bytes().all(|c| c.is_ascii_hexdigit())
+    matches!(s.len(), 40 | 64) && s.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
 fn st(s: &str) -> AttrVal {
@@ -185,9 +186,17 @@ fn attr(k: String, v: &str) -> Option<(String, AttrVal)> {
     }
 }
 
-/// fetchers.cc:Input::getRev, as 40 hex digits.
+/// fetchers.cc:Input::getRev, as hex digits.
 fn rev(a: &Attrs) -> R<Option<String>> {
-    let parse = |s| Hash::parse_any(s, None).or_else(|_| Hash::parse_any(s, Some(HashAlgo::Sha1)));
+    let parse = |s: &str| {
+        let algo = match s.len() {
+            64 => HashAlgo::Sha256,
+            _ => HashAlgo::Sha1,
+        };
+
+        Hash::parse_any(s, None).or_else(|_| Hash::parse_any(s, Some(algo)))
+    };
+
     Ok(str_attr(a, "rev")
         .map(parse)
         .transpose()?
@@ -552,6 +561,21 @@ mod tests {
     }
 
     const REV: &str = "0123456789012345678901234567890123456789";
+
+    #[test]
+    fn a_sha256_rev_is_kept() {
+        let rev = "0123456789abcdef".repeat(4);
+
+        for url in [
+            format!("github:a/b/{rev}"),
+            format!("flake:nixpkgs/{rev}"),
+            format!("git+https://x.org/a?rev={rev}"),
+        ] {
+            let p = parse_absolute(&url).unwrap();
+            assert_eq!(p.get("rev"), Some(&*rev), "{url}");
+            assert_eq!(shown(&url), url);
+        }
+    }
 
     #[test]
     fn parses_the_kept_schemes() {

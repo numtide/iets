@@ -17,7 +17,9 @@ pub fn dir(cache_dir: Option<&str>) -> Option<PathBuf> {
 
 /// The file's age is the answer's age, so a read never touches it.
 pub fn get(dir: &Path, url: &str, ttl: Duration) -> Option<String> {
-    let (_, md, bytes) = keyed::read(dir, &keyed::file_name(url), 64)?;
+    let limit = 64 + cachefs::SUM as u64;
+    let (_, md, bytes) = keyed::read(dir, &keyed::file_name(url), limit)?;
+
     if md.modified().ok()?.elapsed().ok()? >= ttl {
         return None;
     }
@@ -35,7 +37,8 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
-    const REV: &str = "264a6e8b00000000000000000000000000000000";
+    /// Of a SHA-256 repository, the longest there is.
+    const REV: &str = "264a6e8b00000000000000000000000000000000000000000000000000000000";
 
     #[test]
     fn an_answer_is_kept_for_the_ttl_only() {

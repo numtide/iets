@@ -2,25 +2,63 @@
 
 ## The branch `evaluator`
 
-This branch joins the library for Nix (`rattle-S`, 40702043) with the state that the rest of this file describes (`rattle-port`,
-798f5abf). Only rustc has to build it. MEASURED for the merge `efb6688e`, 2026-12-25, with rustc:
+One compiler (rustc), and no C. The branch joins `rattle-port` (798f5abf), `rattle-S` (40702043), `rust-R1` (75ea7e6b: the C files in
+Rust) and `rust-R2` (a751cd98: speed for rustc). Each number is MEASURED on 2026-12-25 against Nix 2.36.0.
 
-- `quick.sh` with 1 and with 8 threads: 3,425 cases each, no case that is not in `known` or `starts`. `garbage` was good both times.
-- `gate.sh collections`: good, 6,850 cases. A debug build, which checks each word of the heap, ran 277 of the 284 cases of `semantics` and
-  all of `review` with a collection at each safe point and one thread, and all of both at each 100th one with 8 threads: good. Three
-  language tests about a stack overflow need more than their limit of time there, because of this check.
-- Unit tests: 254 passed, 0 failed.
-- `host/run.sh`: all 11 parts are good.
-- `gate.sh instructions` against the rustc build of `rattle-S`: from -0.09 % (hello) to -3.61 % (synthetic/calls), nothing is slower.
-- The package of Nix from this source: `same.sh -F -C` gives 137 of 138 equal rows. The other one is `terminal/error`: the progress line
-  is drawn one more time. This depends on the load: in 60 runs of this row under load, Nix differs from itself in 41, and this
-  package from Nix in 28.
+Millions of instructions with one thread, and a cache of checked files:
+
+| After | hello | server | plasma | calls |
+|---|---|---|---|---|
+| step 1: one test program | 307.79 | 4,110.96 | 6,289.79 | 25.89 |
+| step 2: one compiler | 307.80 | 4,111.5 | 6,291.6 | 25.92 |
+| step 3: no C | 308.38 | 4,117.3 | 6,299.8 | 25.92 |
+| step 4: speed | 301.20 | 3,869.6 | 5,963.8 | 21.63 |
+
+The parts of `gate.sh`, some at a time on 5 to 10 processors beside much other work (`SLOWER=2`), so the times mean nothing. `one-thread`,
+`four-threads`, `eight-threads`, `slow`, `items`, `threads`, `packages`, `systems`, `old-processor`, `fuzz`, `fuzz-state`, `repeat-*`, `races`, `miri`,
+`nixpkgs` and `hosts` ran with `6677d437`, and all others with `56614c5c`. Between these two, only the text of two messages changed.
+
+- `quick`, `one-thread`, `four-threads`, `eight-threads`, `small-tasks` and `old-processor` have 3,459 to 3,462 cases each, `order` 3,038 and
+  `slow` 508. `collections` has 6,924. No case is bad that is not in `known` or `starts`. Under load, one case of `garbage` went over its
+  limit of memory in one run, and `eval-okay-fromjson-deep` over its time in one run of `collections`. Both were right in the next run.
+- `library` and `one-processor` (in a program with the libraries of Nix): all 13 parts are good. `pipes` is new.
+- `races`: ThreadSanitizer finds no race, with the code for AVX2 that we ship, in all quick suites with 8 threads and small tasks.
+- `miri`: the 96 tests of the file `miri` pass. `units`: 269 tests pass.
+- `faults`: 60 faults on purpose. The tests find the 50 that have an effect. The list says why the others have none.
+- `access`: 1,292 answers. 1,148 are equal, and 144 have another name of a file (see below). None gives more than Nix.
+- `files`: 20,000 damaged files in the gate, and 110,000 more by hand. The gate has no difference. One TOML file of the others gives another
+  message: Nix ends with a stack overflow there, because toml11 has a recursion without an end, and we give an error.
+- `scopes`, `growth`, `items`, `threads`, `tables`, `edits`, `systems`, `fuzz`, `fuzz-state`, `limits`, `nixpkgs`, `hosts`, `repeat-server` (100
+  of 100) and `repeat-nixpkgs` (10 of 10) are good.
+- **`packages` is `BAD`**, as in the base (`fafbbcc8`). Its 200 expressions are right, but the way `back` goes back 0 times there, and its line in
+  `ways` asks for more than 50. An expression would need hundreds of packages for that.
+- `scaling` has not run: other programs used the computer.
+
+The package of Nix with this source: 227 functional tests of Nix pass, 0 fail, and 7 do not run here. `same.sh -F -C` compares 138 rows with Nix:
+136 are equal, and 137 with `-c second`. The others were equal in other runs: `terminal/error` (the order of two writes to a terminal),
+`flake/eval-impure` (only Nix said "Broken pipe") and `core/what-a-program-inherits`. The last one lists the open files of a shell while the
+shell starts a pipeline: 35 of 3,000 runs of that line without any Nix show the pipe, too. `race.sh` finds no race in 12 commands.
+
+- The program for x86-64-v2 needs 5.9 % (hello), 5.4 % (server) and 8.4 % (plasma) more instructions than the one for x86-64-v3.
+- The checks of `heap.rs` and `set.rs` that only a debug build has cost 9.7 % (hello), 20.7 % (server) and 19.0 % (plasma) if a release
+  has them, too. So it does not have them.
+- Miri found one fault: `Heap` changed the item of a list through a reference that another one had made invalid. It is repaired.
+- `random/files.py` found a panic: the text of a damaged derivation that ends with a backslash. It is repaired. It also found two wrong messages:
+  a form feed at the end of a line, and TOML with an open array inside an array. Both are repaired.
+- `same.sh` found that Nix opened a pipe two times for `readFile` or `hashFile`, and then waited without an end. The base did it, too. Now the
+  core keeps the answer. If the core gives the whole evaluation back to Nix, Nix still opens the pipe again.
+- `access/run.sh` found that a pure or restricted evaluation could not read the object of `builtins.path { sha256 = ...; }` if the store
+  had it already. It is repaired. One difference is left, in `access/known`: an error in a flake in a Git repository shows the store path
+  of a file where Nix shows its place in the repository.
 
 With a host, there is still no collection. INTERFACES.md, "The host", says what a collector with a host needs first.
 
+## Before the branch `evaluator`
+
 This is the state of 2026-12-25 for `31c8cd66`: the repair of the words that tables kept, and the collector on all threads, together.
-The parts about wide inputs are from 2026-12-23. The oracle is Nix 2.36.0. "Rattle" is
-`tools/build.sh o3`, and "rustc" is `cargo build --release`. `README.md` explains the suites and the states of a case.
+The parts about wide inputs are from 2026-12-23. The oracle is Nix 2.36.0. "Rattle" is another
+compiler, which this source does not use any more, and "rustc" is `cargo build --release`. `README.md` explains the suites and the states of
+a case.
 
 ## Results
 

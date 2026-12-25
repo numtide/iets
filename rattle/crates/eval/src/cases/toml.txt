@@ -102,6 +102,43 @@
 !    |
 !  1 | a = [ 1,, 2 ]
 !    |         ^-- expected `]`, reached EOF
+> builtins.fromTOML "a = [ { b = 1[[, c = 2 } ]\nd = 1"
+! while parsing TOML: [error] toml::parse_inline_table: expected value-separator `,` or closing `}`
+!  --> fromTOML
+!    |
+!  1 | a = [ { b = 1[[, c = 2 } ]
+!    |              ^-- here
+! [error] bad format: unknown value appeared
+!  --> fromTOML
+!    |
+!  1 | a = [ { b = 1[[, c = 2 } ]
+!    | ^-- here
+! [error] bad format: unknown value appeared
+!  --> fromTOML
+!    |
+!  1 | a = [ { b = 1[[, c = 2 } ]
+!    |                ^-- here
+! [error] toml::parse_array: missing closing bracket `]`
+!  --> fromTOML
+!    |
+!  1 | a = [ { b = 1[[, c = 2 } ]
+!    |                ^-- expected `]`, reached EOF
+! [error] toml::parse_table: newline (LF / CRLF) or EOF is expected
+!  --> fromTOML
+!    |
+!  1 | a = [ { b = 1[[, c = 2 } ]
+!    |                        ^-- here
+> builtins.fromTOML "a = { b = 1[[, c = 2 }"
+! while parsing TOML: [error] toml::parse_inline_table: expected value-separator `,` or closing `}`
+!  --> fromTOML
+!    |
+!  1 | a = { b = 1[[, c = 2 }
+!    |            ^-- here
+! [error] toml::parse_table: newline (LF / CRLF) or EOF is expected
+!  --> fromTOML
+!    |
+!  1 | a = { b = 1[[, c = 2 }
+!    |                      ^-- here
 > builtins.fromTOML "a = { b = 1, }"
 ! while parsing TOML: [error] toml::parse_inline_table: trailing comma is not allowed in TOML-v1.0.0)
 !  --> fromTOML

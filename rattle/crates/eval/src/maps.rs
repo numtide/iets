@@ -1,14 +1,9 @@
-//! Hash maps for the parts that ask them often. The maps of Rattle have a cheap hash already. Rust has SipHash, which took 1.3 %
-//! of the instructions of a NixOS system. It protects against names that somebody chose to collide, but a Nix expression that
+//! Hash maps for the parts that ask them often. The hash of the standard library, SipHash, took 1.3 % of the instructions of a
+//! NixOS system. It protects against names that somebody chose to collide, but a Nix expression that
 //! wants to waste time can do that anyway.
 
-#[cfg(feature = "rattle")]
-pub use std::collections::{HashMap, HashSet};
-
-#[cfg(not(feature = "rattle"))]
 pub use folded::{HashMap, HashSet};
 
-#[cfg(not(feature = "rattle"))]
 mod folded {
     use std::hash::{BuildHasherDefault, Hasher};
 

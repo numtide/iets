@@ -14,7 +14,7 @@ disagree, Nix is right.
 | E | `builtins/*` without `paths` and `stores`, `regex` `escape` `json` `toml` `version`, and `cases/*` |
 | F | `ctx` `hash` `spath` `nar` `pipe` `drv` `drv/*` `files` `internal` `added` `store` `daemon` `sqlite` `git` `flake` `settings` `builtins/paths` `builtins/stores` `nix/*` |
 | G | `print` `print_xml` `cli` `main`, and `../../tests` |
-| Library | `host` `host/*` `builtins/host`, and `../embed` `../native/src/host*` `../../native/desk.c` `../../tests/host` |
+| Library | `host` `host/*` `builtins/host`, and `../embed` `../native/src/host*` `../../tests/host` |
 | Collector | `collect` `collect/*` `by_word` |
 | Threads | `par` `par/schedule` `team` `offer` `height` `cli/threads`, and `../native/src/{park,near}.rs` |
 
@@ -258,9 +258,7 @@ Take each expected value from Nix 2.36.0, not from this program.
 Set `OUT` and `CARGO_TARGET_DIR` to folders of your own.
 
     nix develop ../../.. -c cargo test                        debug build, with the verifier
-    ../../tools/build.sh test nixeval                         the same tests with rattle
-    nix develop ../../.. -c cargo build --release
-    ../../tools/build.sh o3 nixeval_cli                       the program: $OUT/nixeval_cli.o3
+    nix develop ../../.. -c cargo build --release             the program: $CARGO_TARGET_DIR/release/nixeval
     ./workloads.sh BIN                                        the four workloads and their instructions
     ../../tests/sanitize.sh thread                            all quick tests with 8 threads and ThreadSanitizer, 5 minutes
     ../../tests/semantics/run.sh check BIN                    278 cases from Nix
@@ -271,10 +269,9 @@ one thread):
 
 | Build | hello | minimal | server | plasma |
 |---|---|---|---|---|
-| Rattle | 296 M | 2991 M | 3884 M | 6026 M |
-| rustc | 305 M | 3129 M | 4066 M | 6235 M |
+| 2026-12-25 | 305 M | 3129 M | 4066 M | 6235 M |
 
-The C++ `nix` gets the build of rustc, so count both. Large searches for the order of names (`rank.rs`) read a file with the exact
+`../../tests/gate.sh instructions` counts in the default mode, against `../../tests/instructions.txt`. Large searches for the order of names (`rank.rs`) read a file with the exact
 parser: one read of hackage-packages.nix, 16.8 MB, costs 1000 M. `==` of sets with many names can need it.
 
 `../../tests/quick.sh` runs all other tests against Nix. `../../tests/STATUS.md` has the results.
@@ -333,7 +330,7 @@ dynamic names.
 ## The host
 
 The library `../embed` is this evaluator in the process of Nix. `../embed/eval_core.h` is the interface: Nix has the same file, so a
-change needs both sides and a new `EC_VERSION`. `native/desk.c` moves the work between the threads, `host.rs` answers questions,
+change needs both sides and a new `EC_VERSION`. `native::host::desk` moves the work between the threads, `host.rs` answers questions,
 and `host/*` translates values, calls and errors. `native::host::is_there()` tells whether there is a host.
 
 - **With a host, the evaluator has no other contact with the outside**: files, the store, warnings, builds and downloads go
@@ -341,7 +338,8 @@ and `host/*` translates values, calls and errors. `native::host::is_there()` tel
 - `ec_options.builtins` says which builtins there are. A builtin that is not in `BUILTINS`, or is in `OF_NIX` in
   `builtins/host.rs`, runs in Nix with `host_builtin`. So does one whose work this evaluator cannot do for these arguments, before
   it has an effect: see `is_missing_object` and `is_nested`.
-- The answers and failures of `builtin`, `call` and `realise` stay for the second pass, so nothing runs twice.
+- The answers and failures of `builtin`, `call` and `realise`, and the failures of `read`, stay for the second pass, so nothing runs
+  twice. Nix opens a pipe one time: another open can wait for ever, so `fail_text_by_host` takes the error of the first one.
 - `leave_to_host` is for what only Nix can do and no builtin can: Nix begins again without this evaluator. `unsupported` does the
   same with a host. Use it only if there is no other way.
 - `need_order` is for what only one thread does right: Nix begins again with `EC_IN_ORDER`. With this flag it must never fail.

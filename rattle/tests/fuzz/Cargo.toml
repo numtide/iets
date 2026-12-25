@@ -9,7 +9,6 @@ publish.workspace = true
 name = "fuzz"
 path = "src/main.rs"
 
-# tools/build.sh makes it, too, with Rattle.
 [[bin]]
 name = "batch"
 path = "batch/main.rs"

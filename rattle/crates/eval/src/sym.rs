@@ -254,8 +254,13 @@ impl Syms {
         String::from_utf8_lossy(self.text(s)).into_owned()
     }
 
-    #[inline]
     pub fn intern(&mut self, bytes: &[u8]) -> Sym {
+        self.intern_here(bytes)
+    }
+
+    /// As `intern`, for the few places that call it most.
+    #[inline(always)]
+    pub fn intern_here(&mut self, bytes: &[u8]) -> Sym {
         self.intern_by(bytes, |names, hash| Some(names.intern_hashed(bytes, hash))).expect("a symbol")
     }
 

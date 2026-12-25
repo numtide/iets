@@ -1003,8 +1003,8 @@ mod tests {
         }
     }
 
-    /// A debug build of rustc is slow.
-    const STEPS: u32 = match (cfg!(miri), cfg!(debug_assertions) && !cfg!(feature = "rattle")) {
+    /// A debug build is slow.
+    const STEPS: u32 = match (cfg!(miri), cfg!(debug_assertions)) {
         (true, _) => 40,
         (_, true) => 5_000,
         _ => 100_000,

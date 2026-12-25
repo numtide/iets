@@ -1,5 +1,27 @@
 {
   "nodes": {
+    "fenix": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ],
+        "rust-analyzer-src": []
+      },
+      "locked": {
+        "lastModified": 1797947096,
+        "narHash": "sha256-WL2OgzSqwHhEZ4HJlI2k4GCI8+ibVhZ8uygg5vvNmo0=",
+        "owner": "nix-community",
+        "repo": "fenix",
+        "rev": "757b2ac18143970ba45009f8d809ea76bcc59f10",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nix-community",
+        "repo": "fenix",
+        "rev": "757b2ac18143970ba45009f8d809ea76bcc59f10",
+        "type": "github"
+      }
+    },
     "flake-parts": {
       "inputs": {
         "nixpkgs-lib": [
@@ -109,6 +131,7 @@
     },
     "root": {
       "inputs": {
+        "fenix": "fenix",
         "hercules-ci-effects": "hercules-ci-effects",
         "nix-conformance": "nix-conformance",
         "nix-pbt": "nix-pbt",

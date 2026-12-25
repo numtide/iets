@@ -138,6 +138,19 @@ in
 # catches a missing per-arch cfg
 // lib.optionalAttrs (stdenv.hostPlatform.system == "x86_64-linux") {
   cross-riscv64 = ietsRiscv64;
+  # rattle/tests/gate.sh has the tests that need Nix, nixpkgs or a minute of time
+  core-test = craneLib.cargoTest (
+    dev
+    // {
+      pname = "evaluator-core";
+      src = sources.core;
+      cargoArtifacts = null;
+      nativeCheckInputs = [ git ];
+      cargoExtraArgs = "--locked --package nixeval --package native --package embed";
+      # the sandbox has no /sys
+      cargoTestExtraArgs = "-- --skip files::tests::a_short_file_is_an_error";
+    }
+  );
   # no directories, no environment and the stack of a browser: this size holds
   # as many Nix calls as a web worker of Chromium 156
   cross-wasi = runCommand "iets-wasi" { nativeBuildInputs = [ nodejs ]; } ''

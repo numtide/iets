@@ -4,7 +4,7 @@ faults.py again FILE [COMMAND..]   only the missed faults of an earlier output, 
 faults.py show SEED                prints one fault
 
 COMMAND is a test; BIN in it stands for the program with the fault. The default is ../quick.sh BIN, with its cheapest part first. FILES=PATTERN,.. chooses the
-source files, SOURCE=FOLDER another rattle folder, TIME=180 is the limit of a test, and JOBS=2 tests run at the same time.
+source files, SOURCE=FOLDER another folder of the workspace, TIME=180 is the limit of a test, and JOBS=2 tests run at the same time.
 `missed` faults are the result: read each one. Some of them change only the speed or the memory, and the others are holes in
 the tests.
 """
@@ -24,6 +24,7 @@ import tempfile
 
 TESTS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SOURCE = os.path.abspath(os.environ.get("SOURCE", os.path.dirname(TESTS)))
+FLAKE = os.path.dirname(os.path.dirname(TESTS))
 FILES = os.environ.get("FILES", "crates/eval/src/**/*.rs,crates/native/src/**/*.rs")
 # These are tools for unit tests.
 NOT_THE_PROGRAM = ("testing.rs", "fronttest.rs", "verify.rs")
@@ -111,13 +112,12 @@ def run(command, folder, seconds, **variables):
 
 def copy_source(folder):
     shutil.copytree(SOURCE, folder, symlinks=True, ignore=shutil.ignore_patterns(".build", "target"))
-    os.mkdir(f"{folder}/.build")
-    os.symlink(os.path.realpath(f"{SOURCE}/.build/cc"), f"{folder}/.build/cc")
 
 
 def build(folder):
     """(is good, output)"""
-    code, output = run(["tools/build.sh", "o3", "nixeval_cli"], folder, 300, OUT=f"{folder}.out")
+    cargo = ["cargo", "build", "--profile", "quick", "-p", "nixeval"]
+    code, output = run(["nix", "develop", FLAKE, "-c", *cargo], folder, 300, CARGO_TARGET_DIR=f"{folder}.out")
     return code == 0, output
 
 
@@ -139,7 +139,7 @@ def try_fault(seed, folder, tests):
         where = f"{path}:{number + 1}\n    - {old.strip()}\n    + {new.strip()}"
         if not build(folder)[0]:
             return "not-built", where, ""
-        binary = f"{folder}.out/nixeval_cli.o3"
+        binary = f"{folder}.out/quick/nixeval"
         limit = int(os.environ.get("TIME", "180"))
         for words, variables in tests:
             code, output = run([word.replace("BIN", binary) for word in words], TESTS, limit, OUT=f"{folder}.out", **variables)
@@ -175,7 +175,7 @@ def main(arguments):
         # Without a fault the test has to be good, or it finds everything.
         for words, variables in tests:
             code, output = run(
-                [word.replace("BIN", f"{root}/0.out/nixeval_cli.o3") for word in words],
+                [word.replace("BIN", f"{root}/0.out/quick/nixeval") for word in words],
                 TESTS,
                 600,
                 OUT=f"{root}/0.out",

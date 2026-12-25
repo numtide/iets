@@ -11,15 +11,16 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use native::files::{AFTER, Facts, HERE};
+use native::files::{AFTER, Facts};
 use native::host;
+use native::vm::PAGE;
 
 use crate::par::MAX_THREADS;
 use crate::sym::MOST;
 use crate::word::{BASE, Sym};
 
-/// The tables of `code.rs` that the run loop reads, at addresses of 31 bits below all other areas. The data of the program ends
-/// at about `0x1070_0000`, because the allocator of Rattle has a table of 256 MB there.
+/// The tables of `code.rs` that the run loop reads, at addresses of 31 bits below all other areas. A program with a fixed place
+/// lies at `0x40_0000`, so the space below is for its data.
 const TABLES: usize = 0x1800_0000;
 /// The other tables of `code.rs`, after the thunks.
 const MORE_TABLES: usize = BASE + THUNK_START + THUNKS.bytes;
@@ -66,6 +67,7 @@ pub const STACK_BYTES: usize = 64 << 20;
 const HELPER_STACK_BYTES: usize = 8 << 20;
 const ALL_STACK_BYTES: usize = STACK_BYTES + (MAX_THREADS - 1) * HELPER_STACK_BYTES;
 pub const CODE_START: usize = BASE + ALL_STACK_BYTES;
+const _: () = assert!(CODE_START < 1 << 31);
 pub const CODE_BYTES: usize = (1 << 30) - CONSTANT_BYTES;
 const CONSTANT_BYTES: usize = 1 << 28;
 /// The offset of the first object.
@@ -589,7 +591,7 @@ mod memory {
 /// Miri has no `mmap`. Its first addresses are low, so one large allocation has the fixed address of the heap inside.
 #[cfg(miri)]
 mod memory {
-    use super::{TABLE_AREAS, TABLE_COUNT, TABLES};
+    use super::{CONSTANT_OBJECTS, TABLE_AREAS, TABLES};
     use std::alloc::{Layout, alloc};
     use std::io::Result;
     use std::sync::Once;
@@ -619,14 +621,28 @@ mod memory {
     pub unsafe fn release(_at: usize, _bytes: usize) {}
 }
 
-/// A pointer to an address of a region. All numbers become pointers here: Rattle cannot see through a cast from a number, and
-/// rustc needs one, because it knows nothing of the region.
+/// A pointer to an address of a region. All numbers become pointers here, and in `code::at`. It is a cast, because the
+/// compiler knows nothing of the region.
 #[inline(always)]
 pub(crate) fn pointer(address: usize) -> *mut u8 {
-    #[cfg(feature = "rattle")]
-    return std::ptr::without_provenance_mut(address);
-    #[cfg(not(feature = "rattle"))]
-    return address as *mut u8;
+    address as *mut u8
+}
+
+/// The same number, but the optimizer does not know that. It costs no instruction.
+#[inline(always)]
+pub(crate) fn opaque(number: u32) -> u32 {
+    #[cfg(not(miri))]
+    // SAFETY: it does nothing.
+    unsafe {
+        let same;
+        #[cfg(target_arch = "x86_64")]
+        std::arch::asm!("/* {0:e} */", inlateout(reg) number => same, options(pure, nomem, nostack, preserves_flags));
+        #[cfg(target_arch = "aarch64")]
+        std::arch::asm!("/* {0:w} */", inlateout(reg) number => same, options(pure, nomem, nostack, preserves_flags));
+        same
+    }
+    #[cfg(miri)]
+    number
 }
 
 /// Ends the process, because a table with a fixed size is full. No `tryEval` can catch this.
@@ -652,8 +668,8 @@ pub fn start_small(part: usize) {
 /// Gives the whole pages of this part back to the system. They stay usable.
 pub fn give_back<T>(unused: &mut [MaybeUninit<T>]) {
     let (start, bytes) = (unused.as_ptr().addr(), unused.len() * size_of::<T>());
-    let first = start.next_multiple_of(4096);
-    let end = (start + bytes) / 4096 * 4096;
+    let first = start.next_multiple_of(PAGE);
+    let end = (start + bytes) / PAGE * PAGE;
     if first < end && bytes >= 64 << 10 {
         // Nothing reads what was there. If the system refuses, the pages stay.
         let _ = unsafe { memory::discard(first, end - first) };
@@ -665,7 +681,6 @@ pub fn give_back<T>(unused: &mut [MaybeUninit<T>]) {
 /// # Safety
 /// It lies in the region, and nobody needs what is there.
 pub unsafe fn clean(from: usize, to: usize) {
-    const PAGE: usize = 4096;
     let (first, last) = (from.next_multiple_of(PAGE), to / PAGE * PAGE);
     let zero = |from: usize, to: usize| unsafe { std::ptr::write_bytes(pointer(from), 0, to - from) };
     if last < first + 64 * PAGE || cfg!(miri) || unsafe { memory::discard(first, last - first) }.is_err() {
@@ -790,6 +805,12 @@ impl<T: Copy, const NUMBER: usize> FixedTable<T, NUMBER> {
         pointer(TABLE_AREAS[NUMBER].0) as *const T
     }
 
+    /// The address of an entry. It is a sum of numbers: from a pointer with a fixed address, LLVM makes one more constant.
+    #[inline(always)]
+    pub fn entry_at(&self, at: usize) -> *mut T {
+        pointer(TABLE_AREAS[NUMBER].0.wrapping_add(at.wrapping_mul(size_of::<T>()))) as *mut T
+    }
+
     #[inline(always)]
     pub fn get(&self, at: u32) -> T {
         // SAFETY: a number of an entry, which its writer wrote before the number.
@@ -799,7 +820,7 @@ impl<T: Copy, const NUMBER: usize> FixedTable<T, NUMBER> {
     #[inline(always)]
     pub fn place(&self, at: u32) -> *mut T {
         assert!(at < self.cursor.room);
-        unsafe { self.start().cast_mut().add(at as usize) }
+        self.entry_at(at as usize)
     }
 
     /// Entries that belong together.
@@ -910,7 +931,7 @@ impl Texts {
 
     fn advance(&mut self, bytes: usize) {
         self.next += (bytes + AFTER).next_multiple_of(TEXT_ALIGN);
-        self.ready = self.ready.max(self.next.next_multiple_of(4096));
+        self.ready = self.ready.max(self.next.next_multiple_of(PAGE));
     }
 
     /// Reads a file, or maps a large one. `in_store` says that the path is in the store folder.
@@ -921,7 +942,7 @@ impl Texts {
             let room = self.room(limit);
             let own = own_path(path);
             let (size, facts) = match &own {
-                Some(path) => native::files::read_with_facts(HERE, path, room, follow)?,
+                Some(path) => native::files::read_with_facts(path, room, follow)?,
                 None => (host::read(path, room)?, Facts::default()),
             };
             let (is_stored, executable) = (in_store && facts.changed == STORE_TIME, facts.mode & OWNER_RUNS != 0);
@@ -933,7 +954,7 @@ impl Texts {
                 return Err(ErrorKind::FileTooLarge.into());
             }
             if let Some(path) = own.filter(|_| is_stored) {
-                let text = unsafe { native::files::map(HERE, &path) }?;
+                let text = unsafe { native::files::map(&path) }?;
                 return Ok(SourceText { text, is_stored, executable, map: Some(FileMap(text)) });
             }
             limit = size;
@@ -1013,7 +1034,7 @@ pub fn change_time(path: &[u8]) -> Result<i64> {
 /// Reads a small file as `native::files::read_with_facts` does. A link is an error.
 pub(crate) fn read_with_facts(path: &[u8], to: &mut [u8]) -> Result<(usize, Facts)> {
     if let Some(path) = own_path(path) {
-        return native::files::read_with_facts(HERE, &path, to, false);
+        return native::files::read_with_facts(&path, to, false);
     }
     let runs = lstat(path)? == FileKind::Regular { executable: true };
     Ok((host::read(path, to)?, Facts { changed: 0, mode: if runs { OWNER_RUNS } else { 0 } }))

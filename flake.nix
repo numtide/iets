@@ -11,7 +11,7 @@
       # CI-only inputs live in a private flake with its own lock, so they stay
       # out of this flake.lock and out of the lock of anyone using iets.
       ci = (import ./nix/flake-compat.nix { src = ./nix/ci; }).defaultNix;
-      inherit (ci) nix-conformance nix-pbt hercules-ci-effects;
+      inherit (ci) nix-conformance nix-pbt hercules-ci-effects fenix;
       lib = nixpkgs.lib;
       # Cargo.toml must agree: checks.version fails when it does not
       version = lib.fileContents ./VERSION;
@@ -126,6 +126,13 @@
           };
         } { }
       );
+      # not a package or a dev shell, because `checks` has all of these
+      legacyPackages.x86_64-linux.rustNightly = fenix.packages.x86_64-linux.complete.withComponents [
+        "cargo"
+        "miri"
+        "rust-src"
+        "rustc"
+      ];
       nixosModules.default = import ./nix/module.nix self;
       lib.mkClassic =
         pkgs: iets: nix:

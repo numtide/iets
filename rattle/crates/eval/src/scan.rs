@@ -32,8 +32,7 @@ fn lane_at(text: &[u8], at: usize) -> Option<&[u8; 32]> {
     text.get(at..).and_then(|rest| rest.first_chunk::<32>())
 }
 
-// Each search looks at the first 32 bytes on its own, because most runs are short. The loop is a function of its own: in a
-// loop, Rattle loads the tables in pieces of 8 bytes.
+// Each search looks at the first 32 bytes on its own, because most runs are short.
 
 /// The next byte with one of the classes, or the end of the text.
 #[inline(always)]

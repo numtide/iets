@@ -210,6 +210,7 @@ fn last_bytes(text: &[u8], rest: &[u8]) -> u128 {
 
 impl Key {
     /// True if all bytes are ASCII.
+    #[inline(always)]
     fn add(&mut self, text: &[u8]) -> bool {
         self.0 ^= text.len() as u64;
         let mut all = 0;
@@ -718,6 +719,7 @@ fn write_entry_start(name: &[u8], env: &mut Vec<u8>) {
 }
 
 /// Ends the entry whose text starts at `start`.
+#[inline(always)]
 fn end_entry(name: Sym, start: usize, draft: &mut Draft) {
     escape_from(&mut draft.env, start);
     append(b"\")", &mut draft.env);

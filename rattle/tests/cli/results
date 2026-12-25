@@ -4795,3 +4795,24 @@ $ d=$(scratch); touch $d/{100..399}; chmod 0 $d/250; nix --eval -E "builtins.pat
 > 
 >        error: opening '/folder/250': Permission denied
 = 0
+$ nix --eval -E $'1 @\f '
+! error: syntax error, unexpected '@', expecting end of file
+!        at «string»:1:3:
+!             1| 1 @
+!              |   ^
+= 1
+$ nix --eval -E $'throw "a\f \n\f"'
+! error:
+!        … while calling the 'throw' builtin
+!          at «string»:1:1:
+!             1| throw "a
+!              | ^
+!             2| "
+! 
+!        error: a
+!        
+= 1
+$ nix --eval -E $'builtins.warn "a\v\f \n" 1'
+> 1
+! evaluation warning: a
+= 0

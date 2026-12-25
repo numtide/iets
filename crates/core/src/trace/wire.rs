@@ -272,6 +272,11 @@ fn put_obs(e: &mut Enc, o: &Obs) {
             e.u64(*size);
             e.digest(hash);
         }
+        Obs::StoreReferences { path, hash } => {
+            e.u8(11);
+            e.bytes(path.base_name().as_bytes());
+            e.digest(hash);
+        }
     }
 }
 
@@ -353,6 +358,10 @@ fn get_obs(d: &mut Dec<'_>) -> R<Obs> {
         9 => Obs::RevMapping {
             key: d.digest()?,
             size: d.u64()?,
+            hash: d.digest()?,
+        },
+        11 => Obs::StoreReferences {
+            path: store_path(d.bytes()?)?,
             hash: d.digest()?,
         },
         _ => return Err(()),
@@ -708,6 +717,10 @@ mod tests {
             Obs::Env {
                 name: b"HOME".to_vec(),
                 value: Some([9; 32]),
+            },
+            Obs::StoreReferences {
+                path: StorePath::from_base_name("00000000000000000000000000000000-input").unwrap(),
+                hash: [11; 32],
             },
         ];
         let b = encode_readset(&obs);

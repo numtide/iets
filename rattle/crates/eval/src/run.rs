@@ -161,6 +161,9 @@ pub(crate) const IN_BUILTIN: u32 = 1;
 impl Machine {
     pub fn new(stacks: Stacks) -> Machine {
         let records = pointer(stacks.control) as *mut Record;
+        // `mmap` gives zeros, and the replacement for Miri does not.
+        #[cfg(miri)]
+        unsafe { records.write_bytes(0, 1 << 12) };
         Machine {
             sp: pointer(stacks.operands) as *mut u32,
             cs: records,

@@ -589,7 +589,7 @@ mod memory {
 /// Miri has no `mmap`. Its first addresses are low, so one large allocation has the fixed address of the heap inside.
 #[cfg(miri)]
 mod memory {
-    use super::{TABLE_AREAS, TABLE_COUNT, TABLES};
+    use super::{CONSTANT_OBJECTS, TABLE_AREAS, TABLES};
     use std::alloc::{Layout, alloc};
     use std::io::Result;
     use std::sync::Once;

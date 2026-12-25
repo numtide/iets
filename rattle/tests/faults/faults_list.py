@@ -171,7 +171,7 @@ fault("frame-words", "none",
 fault("crossings", "ways*8 error-at-the-end forgotten-function",
       ("eval/src/collect/old.rs", "let crossing = pieces.into_iter().filter(|piece| piece.crosses.load(Ordering::Relaxed));",
        "let crossing = pieces.into_iter().filter(|piece| piece.crosses.load(Ordering::Relaxed) && !piece.is_mixed);"))
-fault("late-fences", "ways*4 forgotten-function error-at-the-end",
+fault("late-fences", "ways*12 forgotten-function error-at-the-end",
       ("eval/src/collect/old.rs", "self.0.retain(|known| known.fence.objects <= fence.objects && known.fence.thunks <= fence.thunks);",
        "let _ = fence;"))
 fault("reader-unmarked", "ways origin-in-a-reader",

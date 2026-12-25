@@ -144,6 +144,7 @@ pub(crate) struct Collector {
     all_points: usize,
     /// See `look_in_test`.
     waits_for_new: bool,
+    /// The bytes after the fence, in all collections of a test.
     tested: usize,
     handles: Handles,
     /// Not in a helper.
@@ -280,9 +281,10 @@ impl Vm {
         }
     }
 
-    /// A test with very many safe points would take hours if it looked at each of them.
+    /// A test with very many safe points or a large heap would take hours if it looked at each of them.
     fn has_many_tests(&self) -> bool {
-        self.collector.all_points >= 200_000 || self.collector.count >= 10_000
+        const MOST_BYTES: usize = 1 << 32;
+        self.collector.all_points >= 200_000 || self.collector.count >= 10_000 || self.collector.tested >= MOST_BYTES
     }
 
     /// How often this evaluation has freed something.
@@ -450,8 +452,6 @@ impl Vm {
     /// for a large heap. Most looks are in short calls of native code, where nothing is new. So the next look that has something new
     /// also wants one then.
     fn look_in_test(&mut self, all: usize, old: usize) -> (bool, bool) {
-        // Such a collection costs more than the others.
-        const MOST_BYTES: usize = 1 << 30;
         let stress = self.options.collect_stress as usize;
         if stress == 0 {
             return (false, false);
@@ -461,13 +461,14 @@ impl Vm {
         let (is_turn, new) = (collector.points >= stress * (1 + all / MIB), all.saturating_sub(old));
         if is_turn {
             collector.points = 0;
-            collector.waits_for_new = new == 0 && collector.tested < MOST_BYTES;
-        } else if collector.waits_for_new && new > 0 {
+            collector.waits_for_new = new == 0;
+        } else if !collector.waits_for_new || new == 0 {
+            return (true, false);
+        } else {
             collector.waits_for_new = false;
-            collector.tested += new;
-            return (true, true);
         }
-        (true, is_turn)
+        collector.tested += new;
+        (true, true)
     }
 
     /// The first record that belongs to the active `run`, the fence, and what else is older than this `run`.

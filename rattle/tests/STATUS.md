@@ -4,9 +4,9 @@
 
 `evaluator` (d2b90b96) and the work on the tables that never became smaller: see "Memory". MEASURED on 2026-12-25 against Nix 2.36.0:
 
-- `quick` with 1, 2 and 8 threads and with small tasks: 3,592 cases each, and all are good. The 82 programs of `garbage` stay below 1.3 times the
+- `quick` with 1, 2 and 8 threads and with small tasks: 3,610 cases each, and all are good. The 82 programs of `garbage` stay below 1.3 times the
   memory of Nix with one thread and 1.5 times with several, in each of these runs.
-- `collections`: 7,184 cases, good. `heap`: 3,000 programs in 5 ways, no difference. `checks`: the same with 300 programs and a debug build.
+- `collections`: 7,220 cases, good. `heap`: 3,000 programs in 5 ways, no difference. `checks`: the same with 300 programs and a debug build.
 - All of nixpkgs in one process and the 37 private systems are equal with 1 and 8 threads. `library`: all 13 parts are good. `units`: 251 tests pass.
 - `races` with a collection at each fifth safe point, in parts: it found one race, the count of origins. After the repair there is none.
 - Instructions with one thread against `evaluator`: hello -0.33 %, server -0.05 %, plasma -0.12 %, and the four small programs at most +0.20 %.
@@ -327,7 +327,7 @@ runs `random/heap.py`: 1,200 programs in 5 ways with a release build, and 200 wi
 The whole list was run again on `core-tables`: 74 faults, and the tests find the 61 that have an effect. At first they missed seven, because the
 better fences and the copies of short parts changed what the old programs did. `ways/results-that-move-the-copy` and
 `ways/list-that-its-items-need` are new for two of them. The others needed another test mode: a place with nothing new does not lose its turn.
-`pairs-unnamed` depends on the order of the threads, so its test runs up to 8 times.
+`pairs-unnamed` and `late-fences` depend on the order of the threads, so their tests run up to 8 and 12 times.
 
 ## Wide inputs
 

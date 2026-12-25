@@ -149,7 +149,7 @@ A line that starts with `#` is for people. Without these counts, a setting that 
 - `OPTIONS="--check all" quick.sh BIN` puts options in front of the arguments of each evaluation.
 - `NIXEVAL_COLLECT_STRESS=N` frees all that is possible at each `N`-th safe point, and fills it with a pattern. They come more rarely
   for a large heap. If nothing is new at such a place, the next one with something new gets a collection, too. After 200,000 safe
-  points or 10,000 collections, only the size of the heap counts. Cases with an error have the state `again` then.
+  points, 10,000 collections or 4 GiB of collected parts, only the size of the heap counts. Cases with an error have the state `again` then.
 - `NIXEVAL_WORKERS=8 quick.sh BIN` and other settings of the evaluator go to each evaluation.
 - `SLOWER=30` makes each limit of time longer, for a build with a sanitizer.
 - `SLOW=1 ways/run.sh` adds the programs that need much time. `WAYS=FILE` is another file of ways.

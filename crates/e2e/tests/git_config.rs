@@ -57,7 +57,8 @@ impl Work {
             file.display().to_string()
         };
         format!(
-            "[gpg \"ssh\"]\nprogram = {}\n[filter \"x\"]\nclean = {}\n",
+            "[core]\nsshCommand = {}\n[gpg \"ssh\"]\nprogram = {}\n[filter \"x\"]\nclean = {}\n",
+            program("ssh"),
             program("keygen"),
             program("clean"),
         )
@@ -94,6 +95,14 @@ fn a_working_tree_starts_no_filter(bin: Iets, #[case] env: &[(&str, &str)]) {
     let (ran, text) = w.ran(&bin, &expr, env);
     assert!(text.contains("-dirty"), "{text}");
     assert_eq!(ran, [""; 0], "{text}");
+}
+
+#[rstest]
+fn a_remote_is_reached_with_the_ssh_of_the_user(bin: Iets) {
+    let w = Work::new();
+    let expr = r#"(builtins.fetchGit "ssh://host.invalid/x").rev"#;
+    let (ran, text) = w.ran(&bin, expr, &[]);
+    assert_eq!(ran, ["user-ssh"], "{text}");
 }
 
 #[rstest]

@@ -128,7 +128,7 @@ fn default_ref(dir: &Path, want: &Want, ttl: Duration) -> String {
         return "HEAD".into();
     }
     let ls = ["ls-remote", "--symref", "--", url, "HEAD"];
-    let (ok, out) = run(transport(Path::new("."), &ls, want.local_ok));
+    let (ok, out) = run(transport(dir, &ls, want.local_ok));
     let remote = out.lines().next().filter(|_| ok).and_then(|l| {
         let (target, name) = l.split_once('\t')?;
         (name == "HEAD").then(|| target.strip_prefix("ref: ").unwrap_or(target).to_string())
@@ -338,7 +338,7 @@ fn history(dir: &Path, rev: &str) -> Result<PathBuf, String> {
         let _ = fs::remove_dir_all(&hist);
         let init = ["init", "--quiet", "--bare", &hist.to_string_lossy()];
         let filter = ["config", "remote.origin.partialclonefilter", "tree:0"];
-        let ok = git(Path::new("."), &init).0
+        let ok = git(dir, &init).0
             && git(&hist, &["config", "remote.origin.url", &url]).0
             && git(&hist, &["config", "remote.origin.promisor", "true"]).0
             && git(&hist, &filter).0

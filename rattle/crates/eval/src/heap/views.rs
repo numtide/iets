@@ -329,7 +329,9 @@ impl Heap {
         (!is_over.get()).then_some(word)
     }
 
-    /// A part of a string or a path, with a new context.
+    /// A part of a string or a path, with a new context. A small one is a copy: a view keeps all of its owner, and several views can
+    /// keep what lies between them. A loop that takes away one end after the other makes few copies, because each one is the owner
+    /// from then on.
     pub fn slice(&mut self, y: &Syms, w: Word, range: Range<usize>, context: CtxId) -> Word {
         let from = self.text_of(y, w)[range.clone()].as_ptr();
         if range.len() >= LEAST_BYTES && is_obj(w) {
@@ -337,7 +339,9 @@ impl Heap {
             if range.len() == text.len && self.is_plain(w, context) {
                 return w;
             }
-            return self.text_view(View { first: text.first + range.start, len: range.len(), ..text }, context);
+            if range.len() * 2 >= self.used_of_owner(&text) {
+                return self.text_view(View { first: text.first + range.start, len: range.len(), ..text }, context);
+            }
         }
         // SAFETY: a new text does not move this one.
         self.string(unsafe { std::slice::from_raw_parts(from, range.len()) }, context)
@@ -388,6 +392,17 @@ impl Heap {
                 View { owner: *object.add(3), first: *object.add(4) as usize, len }
             }
         }
+    }
+
+    /// The bytes that the owner of a view has.
+    fn used_of_owner(&self, view: &View) -> usize {
+        let owner = at(view.owner);
+        if self.is_kind(view.owner, Kind::Buffer) {
+            // SAFETY: another thread can claim room now.
+            let (start, end) = unsafe { read_shared::<true>(owner.add(USED)) };
+            return (end - start) as usize;
+        }
+        self.text_of_object(view.owner).len()
     }
 
     fn view_of_list(&self, list: Word) -> View {

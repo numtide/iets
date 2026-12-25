@@ -44,7 +44,10 @@ fn part_of(vm: &mut Vm, text: Word, range: Range<usize>) -> Word {
     let mut bytes = [0; SYMBOL_SIZE];
     let part = &mut bytes[..range.len()];
     part.copy_from_slice(&vm.text_of(text)[range]);
-    sym_word(vm.syms.intern(part))
+    match vm.syms.intern_part(part) {
+        Some(symbol) => sym_word(symbol),
+        None => vm.heap.string(part, 0),
+    }
 }
 
 fn to_string(vm: &mut Vm, a: Args) -> Answer {

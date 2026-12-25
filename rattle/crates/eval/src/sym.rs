@@ -181,6 +181,8 @@ pub(crate) fn nothing_recent() -> Recent {
 pub struct Syms {
     /// The last short names of this thread, by their hash. See `team::Caches`.
     pub(crate) recent: Recent,
+    /// How many symbols `intern_part` made in this thread.
+    parts: usize,
     all: Shared<Names>,
 }
 
@@ -216,7 +218,7 @@ impl Syms {
     }
 
     fn with(names: Names) -> Syms {
-        Syms { recent: nothing_recent(), all: Shared::new(names) }
+        Syms { recent: nothing_recent(), parts: 0, all: Shared::new(names) }
     }
 
     fn with_fixed(mut self) -> Syms {
@@ -228,7 +230,7 @@ impl Syms {
 
     /// The same symbols for a helper thread.
     pub fn again(&self, helper: u32) -> Syms {
-        Syms { recent: Vec::new(), all: self.all.again(helper) }
+        Syms { recent: Vec::new(), parts: 0, all: self.all.again(helper) }
     }
 
     pub fn len(&self) -> usize {
@@ -254,19 +256,43 @@ impl Syms {
 
     #[inline]
     pub fn intern(&mut self, bytes: &[u8]) -> Sym {
+        self.intern_by(bytes, |names, hash| Some(names.intern_hashed(bytes, hash))).expect("a symbol")
+    }
+
+    /// For a text that perhaps no name has. Nothing frees a symbol, so there are not many new ones for such texts.
+    #[inline]
+    pub(crate) fn intern_part(&mut self, bytes: &[u8]) -> Option<Sym> {
+        const MOST_PARTS: usize = 1 << 17;
+        self.intern_by(bytes, |names, hash| names.intern_new(bytes, hash, MOST_PARTS))
+    }
+
+    #[inline(always)]
+    fn intern_by(&mut self, bytes: &[u8], make: impl FnOnce(&mut Syms, u32) -> Option<Sym>) -> Option<Sym> {
         if bytes.len() > SHORT {
-            return self.intern_hashed(bytes, hash(bytes));
+            return make(self, hash(bytes));
         }
         let short = Short::new(bytes);
         let hash = short.hash();
         let place = hash as usize % RECENT;
         let (known, symbol) = self.recent[place];
         if known == short {
-            return symbol;
+            return Some(symbol);
         }
-        let symbol = self.intern_hashed(bytes, hash);
+        let symbol = make(self, hash)?;
         self.recent[place] = (short, symbol);
-        symbol
+        Some(symbol)
+    }
+
+    #[inline(never)]
+    fn intern_new(&mut self, bytes: &[u8], hash: u32, most: usize) -> Option<Sym> {
+        match self.look(bytes, hash) {
+            Ok(symbol) => Some(symbol),
+            Err(_) if self.parts == most => None,
+            Err(place) => {
+                self.parts += 1;
+                Some(self.add(bytes, hash, place))
+            }
+        }
     }
 
     #[inline(never)]

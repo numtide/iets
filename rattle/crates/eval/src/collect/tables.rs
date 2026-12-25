@@ -9,6 +9,7 @@
 //! | Native code                                | the fence; `safe_point`; `Vm::keeping` for an origin                |
 //! | `files.cells`, `drvs.words`                | roots; `renew_cells` and `forget_derivations` at the way back       |
 //! | The attributes of derivations              | the same, or `Drvs::move_attributes` if the text can be lost        |
+//! | The attributes in `Drvs::first`            | always `Drvs::move_attributes`; `forget_derivations`                |
 //! | `Collector::handles`                       | roots; `can_go_back` looks at them                                  |
 //! | `Collector::looks` and `floor`             | nothing before a fence moves; `can_go_back` looks at `floor`        |
 //! | `Collector::copy`                          | `collect` drops it if it moves something that the copy has          |
@@ -73,7 +74,8 @@ impl Vm {
         });
         let mut words = words.into_inner();
         let Vm { collector, drvs, files, ops, .. } = self;
-        words.extend(files.cells().chain(drvs.words(true)).chain(collector.handles.words()).map(|word| *word));
+        words.extend(files.cells().chain(collector.handles.words()).map(|word| *word));
+        words.extend(drvs.all_words());
         words.extend(ops.words_before_fence());
         words
     }

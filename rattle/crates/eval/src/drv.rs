@@ -142,6 +142,13 @@ impl Drvs {
         self.known.words(are_needed).chain(self.made.values_mut()).chain(first)
     }
 
+    /// The same with all attributes.
+    #[cfg(debug_assertions)]
+    pub(crate) fn all_words(&mut self) -> Vec<Word> {
+        let attributes: Vec<Word> = self.first.values().map(|(attrs, _)| *attrs).collect();
+        self.words(true).map(|word| *word).chain(attributes).collect()
+    }
+
     /// `renew` gives the new word of what is live. It is only for attributes that `words` did not give.
     pub(crate) fn move_attributes(&mut self, are_needed: bool, renew: impl Fn(Word) -> Option<Word>) {
         if !are_needed {

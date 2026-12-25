@@ -172,17 +172,18 @@ collections (`Goal::rest_helpers`).
 
 `collect/tables.rs` has the list of all that keeps words, and `Vm::move_tables` there gives them their new ones. It names each field of
 `Vm`, so a new field does not compile without an answer. A collection, the way back to an older heap and the check of a debug build
-use only this function. A new cache with words is a field of `ByWord`; a new table with words in `par::Team` belongs into
+use this function. A new cache with words is a field of `ByWord`; a new table with words in `par::Team` belongs into
 `Team::move_words`.
 
 A collection comes when the heap has more than `Collector::goal` bytes, or when one of the two areas has lost half of the room that
 it had after the last collection. The goal is what Nix would need for the live values, by their kinds and sizes: `collect/goal.rs`.
-It does not grow with the number of threads. The parts that threads take get smaller near the goal (`Part::usual_step`). The objects of constants are no part of the heap: `Code` has a table of its own for them
-(`table::OBJECTS`), and no collection looks at them.
+It does not grow with the number of threads. The parts that threads take get smaller near the goal (`Part::usual_step`). The objects
+of constants are no part of the heap: `Code` has a table of its own for them (`table::OBJECTS`), and no collection looks at them.
 
 A collection reads the old part of the heap from one object to the next, up to the place that `Heap::new_border` gave. So no object
-and no thunk may start before this place and end after it. The words after the end of the heap have to be 0 or `0xC0C0C0C0`: a frame
-can start with them.
+and no thunk may start before this place and end after it. The words after the last object and the last thunk in the part of a
+thread have to be 0 or `0xC0C0C0C0`: a frame can start with them. With several threads, the one that takes a part cleans it
+(`Part::note_old`), so what lies after all parts can still have old words.
 
 Prove a change with `tests/gate.sh collections`. There nearly each safe point frees all that it can
 (`NIXEVAL_COLLECT_STRESS`), freed words are `0xC0C0C0C0`, and each result goes back to an older heap. A debug build checks each

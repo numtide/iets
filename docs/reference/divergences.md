@@ -679,7 +679,9 @@ the working tree the entry file is in, else the nearest `flake.nix`
 directory, else the outermost `iets.toml` one, else the entry's own
 directory (`docs/explanation/flakes-and-sources.md`). Nix has no such root.
 Both Nix and iets support `restrict-eval` with `allowed-uris`, which confines
-reads to `-I` search paths and allowed store paths instead.
+reads to `-I` search paths and allowed store paths instead. In iets a `..`
+does not continue an entry of `allowed-uris`, so `git+file:///srv` does not
+permit `git+file:///srv/../home`.
 
 These differences follow, and `nix` needs `--impure` to be compared against
 any of them:

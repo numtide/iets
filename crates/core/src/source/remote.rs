@@ -26,7 +26,7 @@ use crate::fetch::spool;
 use crate::flake::flakeref;
 use crate::log;
 use crate::remote::event;
-use crate::remote::worker::{Connection, Transport};
+use crate::remote::worker::{Connection, Transport, percent_decode};
 use crate::session::Session;
 use crate::store::hash::{Hash, HashAlgo, HashFormat, Hasher};
 use crate::store::nar;
@@ -62,17 +62,24 @@ pub(crate) fn allowed_uris_permits(ev: &Evaluator, uri: &str) -> bool {
 }
 
 /// eval.cc:isAllowedURI. `uri` matches an entry when it equals it, continues
-/// it at a `/`, or the entry is only a scheme (`https:`).
+/// it at a `/`, or the entry is only a scheme (`https:`). In iets a `..` does
+/// not continue an entry: it leads out of the directory that the entry names.
 fn is_allowed_uri(uri: &str, allowed_uris: &[String]) -> bool {
     allowed_uris.iter().any(|prefix| {
-        uri == prefix
+        let Some(rest) = uri.strip_prefix(prefix.as_str()) else {
+            return false;
+        };
+        rest.is_empty()
             || (!prefix.is_empty()
-                && uri.len() > prefix.len()
-                && uri.starts_with(prefix.as_str())
-                && (prefix.ends_with('/')
-                    || uri.as_bytes()[prefix.len()] == b'/'
+                && ((prefix.ends_with('/') || rest.starts_with('/'))
+                    && !rest.split(['?', '#']).next().is_some_and(climbs)
                     || prefix.strip_suffix(':').is_some_and(flakeref::is_scheme)))
     })
+}
+
+/// Whether `path` has a `..`, plain or escaped.
+fn climbs(path: &str) -> bool {
+    percent_decode(path).split('/').any(|c| c == "..")
 }
 
 /// eval.cc:EvalState::checkURI. Under `restrict-eval`, `allowed-uris` must
@@ -1624,6 +1631,14 @@ mod tests {
     #[case::compound_scheme(&["git+https:"], "git+https://example.org/repo", true)]
     #[case::bad_scheme(&["1bad:"], "1bad:opaque", false)]
     #[case::port_is_no_scheme(&["https://example.org:"], "https://example.org:8443/a", false)]
+    #[case::equal_with_dots(&["file:///a/../b"], "file:///a/../b", true)]
+    #[case::scheme_with_dots(&["file:"], "file:///a/../b", true)]
+    #[case::dots(&["git+file:///a"], "git+file:///a/../b", false)]
+    #[case::dots_at_the_end(&["file:///a/"], "file:///a/b/..", false)]
+    #[case::escaped_dots(&["file:///a/"], "file:///a/%2e%2E/b", false)]
+    #[case::escaped_slash(&["file:///a/"], "file:///a/x%2F..%2f..%2fb", false)]
+    #[case::dots_in_a_name(&["file:///a"], "file:///a/..b/c..", true)]
+    #[case::dots_in_the_query(&["git+file:///a"], "git+file:///a/b?ref=x/../y", true)]
     fn is_allowed_uri_follows_nix_prefix_rules(
         #[case] prefixes: &[&str],
         #[case] uri: &str,

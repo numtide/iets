@@ -1,7 +1,7 @@
 # Status
 
-This is the state of 2026-12-25, after the merge of four packages: speed (Q), memory of texts and lists (M), threads (A2) and
-the collector (C). The parts about the caches and wide inputs are from 2026-12-23. The oracle is Nix 2.36.0. "Rattle" is
+This is the state of 2026-12-25 for `31c8cd66`: the repair of the words that tables kept, and the collector on all threads, together.
+The parts about wide inputs are from 2026-12-23. The oracle is Nix 2.36.0. "Rattle" is
 `tools/build.sh o3`, and "rustc" is `cargo build --release`. `README.md` explains the suites and the states of a case.
 
 ## Results
@@ -19,8 +19,8 @@ task of its own.
 | command line | 594 | 594 | 594 | 594 | 594 | 594 | 594 |
 | builtins, 17 files with 1,415 cases | 17 | 17 | 17 | 17 | 17 | 17 | 17 |
 | edits, 61 cases with 4 runs each | 244 | 242 | 242 | 242 | 242 | 242 | 242 |
-| garbage, 71 programs with 1 thread and with the default | 142 | | 141 | | | | 142 |
-| ways, 53 programs in 7 ways, and 10 of them in 2 more | 399 | 375 | 375 | 375 | 375 | | 375 |
+| garbage, 71 programs with 1 thread and with the default | 142 | 142 | 142 | 138 | 136 | | 141 |
+| ways, 59 programs in 7 ways, and 16 of them in 2 more | 453 | 429 | 429 | 429 | 429 | | 429 |
 | workloads | 11 | 11 | 11 | 11 | 11 | 11 | 11 |
 | nixpkgs, sample | 725 | 725 | 725 | 725 | 725 | 725 | 725 |
 | nixpkgs in one process, JSON and warnings | 1 | 1 | 1 | 1 | | | |
@@ -30,27 +30,29 @@ task of its own.
 - All of nixpkgs and the 37 private systems are right with 1, 2, 4, 8 and 16 threads. **The private systems need
   `NIXEVAL_SOURCES`**, folders with the source trees that the flakes lock (`hosts.sh` sets it), because this program downloads
   nothing. Without it, none of the 37 evaluates. Their names and results are not in this repository.
-- The suite `ways` runs 53 programs with 1 thread, with 8, with 16 and small tasks, with copies of the process, and with collections
-  at many places, with 1 and with 8 threads. 3 more programs are only in `gate.sh slow`. The programs that differ are below. Its
-  numbers are for the repair of the words that tables kept, and all others in the table are for `8f19af54`.
-- On the machine of the tests, `iets/eval-okay-virtual-copy` is `BAD` since 2026-12-24: the Nix store there has the object now that the
-  test expects to be missing. The program of the commit before fails in the same way.
+- The suite `ways` runs 59 programs with 1 thread, with 8, with 16 and small tasks, with copies of the process, and with collections
+  at many places, with 1 and with 8 threads. 3 more programs are only in `gate.sh slow`. The programs that differ are below.
 - The suite `garbage` runs 71 programs that make much garbage. The limit of 9 of them is 605 MB, and of `list-live` 1,505 MB: this is 1.3
-  times the memory of Nix. `loop-fold` and `loop-try` also need more than Nix.
-  With 8 threads, some are only 0 to 5 % below the limit, and more load on the machine can put them above it. In the last run with Rattle
-  this was `set-of-elements`.
+  times the memory of Nix. `loop-fold` and `loop-try` also need more than Nix. **This suite is `BAD` with 8 threads and with small
+  tasks.** All values are right, but some peaks are over the limit. The numbers in the table are from runs beside other suites:
+  - 8 threads, Rattle: `list-equal` 627, `set-of-elements` 613, `text-first-line` 617 and `text-part-of-split` 634 MB.
+  - Small tasks, Rattle: the same four with 606 to 635 MB, `text-part-of-match` 816 MB, and `loop-fold` 636 MB, whose limit is 520.
+  - rustc: `list-equal` 634 MB with the default, and `loop-fold` 591 MB with small tasks.
+  - Alone, with the default: rustc had only `set-of-elements` over the limit, with 606 MB in 2 of 6 runs. Rattle had it in 6 of 6
+    runs, with 609 to 629 MB, and in some also `list-equal` (653 MB) or `text-first-line` (612 MB).
+  - Alone, with small tasks: `loop-fold` was over the limit in each run, 582 to 636 MB.
 - With 16 threads, nixos-server was right in 100 of 100 runs, and all of nixpkgs in 10 of 10.
 - `gate.sh collections` runs all quick suites with a collection at each safe point (1 thread), and at each third one (8 threads and
-  small tasks). The sample of nixpkgs, the workloads and the 37 private systems were also right with a collection at each 1st, 3rd, 7th,
-  30th and 100th safe point, with 1 and with 8 threads.
+  small tasks). For `8f19af54`, the sample of nixpkgs, the workloads and the 37 private systems were also right with a collection at
+  each 1st, 3rd, 7th, 30th and 100th safe point, with 1 and with 8 threads.
 - ThreadSanitizer: no race in two runs of all quick suites with 8 threads and small tasks (a build with rustc). The
-  second run had a collection at each third safe point. The same again for `6b2bfcd2`, with one at each fifth safe point.
+  second run had a collection at each third safe point. The same again for `31c8cd66`, with one at each fifth safe point. There,
+  `garbage` ran in two parts: 21 of its programs in the suite and the other 50 after it.
 - Unit tests: 250 passed with Rattle and 253 with rustc, 0 failed.
-- Random programs for the final commit: 20 minutes. 3,000 about scopes with both kinds of checks and 18,000 with
-  collections; 7,000 with shared items, 5,000 with texts and lists that grow, and 400 with packages, in each way; 80,000 short
-  ones with 1 and with 8 threads, most of them with collections; 800 edits of projects, 80 edits of systems, 1,000 TOML documents, and
-  39,996 of the fuzz tool. The only difference is `random/items` below. The tools had found three faults of the merge, which are
-  repaired: see the commits `5ad98b0c`, `35b846c3` and `8f19af54`.
+- Random programs for `31c8cd66`: 3,000 about scopes, 1,000 with texts and lists that grow, 3,000 with shared items, 20,000 short ones
+  with several threads, 200 with packages, 800 edits of projects, 80 edits of systems, 1,000 TOML documents, and 39,996 of the fuzz
+  tool. The only difference is `random/items` below. For `043554b5`, with another seed, `gate.sh packages` was
+  `BAD` with one program: `random/packages` below. Earlier builds give the same trace.
 
 `quick.sh` has no case that is not in the files `known` or `starts`.
 
@@ -65,7 +67,7 @@ The file `known` has them. Each other difference makes `quick.sh` and `gate.sh` 
 | Case | State | Cause |
 |---|---|---|
 | edits `links-of-a-chain` | exit | A file behind more than 40 links. Nix follows 1,024, but the system follows 40 when the program opens the file |
-| semantics `trace-caught-then-thrown`, ways `error-of-caught-value`, `random/items` | place | An error that `tryEval` caught, and that is thrown again, has the traces of its first evaluation in Nix. Here it has only a part |
+| semantics `trace-caught-then-thrown`, ways `error-of-caught-value`, `random/items`, `random/packages` | place | An error that `tryEval` caught, and that is thrown again, has the traces of its first evaluation in Nix. Here it has only a part |
 | semantics `ctx-errors-path` | place | `path + string` with a context: the position |
 | semantics `rec-eq-deep-over` | place | `==` of lists that are nested 10,100 deep: there is no position |
 | ways `cycle-of-items`, `depth-of-a-chain` | place | The position of "max-call-depth exceeded": Nix counts `elemAt` and `+` in another way |
@@ -144,7 +146,7 @@ have very many tiny tasks. In `set-of-elements`, 85 % of the processor time are 
 without collections.
 
 Large evaluations in one process, medians of 3 rounds, load average 1 to 4. "Without" is the same program with no collection. The JSON is
-equal to the one of Nix, which needs 20.7 s and 1.34 to 1.60 GB for the systems, and 65 s and 9.2 GB for nixpkgs:
+equal to the one of Nix. This table is for `6b2bfcd2`; "Speed" has the numbers for `31c8cd66` and for Nix:
 
 | Program | Threads | without | with collections | time | instructions |
 |---|---|---|---|---|---|
@@ -160,9 +162,13 @@ With one thread, "without" uses copies of the process to free memory, and its nu
 - **With 4 and 8 threads, `systems` pays more than 10 % for its collections.** Of the 0.31 s with 8 threads, about 0.15 s are pauses.
   In the rest, the main thread often works alone, because it is too deep for a collection and the helpers have no more room.
 - **More than 1.3 times the memory of Nix:** a program where independent parts make garbage while much lives (1.0 to 1.5 times
-  with 8 threads), builtins that cut large texts in 8 threads (`split`, up to 1.5 times), `==` of two sets (3.4 times, 1,590 against
+  with 8 threads), builtins that cut large texts in 8 threads (`split`, up to 1.6 times), `==` of two sets (3.4 times, 1,590 against
   467 MB), and native code that starts when the heap is just below the goal: what was garbage before stays until this code
   ends (1.6 times).
+- **The first item of a list is slow and makes little, and helpers do the others: 2.6 times** (1,235 against 475 MB with 8 threads;
+  `8f19af54` needs 1,495 and `f6de4c38` 5,567 MB). The main thread notes what native code can have only at its next look, or when it
+  offers work (`Vm::look_before_offer`). Without either, 400 MB of the helpers can count as old. A note at each start of native code
+  would repair it, and costs a write for each call.
 - With one thread, the evaluator goes back to an older heap between two hosts: `collect/results.rs`. With more threads it
   cannot, because the helpers have parts of the next hosts. In all of nixpkgs there are messages in between, so it cannot either.
 - **A collection needs 0.4 to 0.8 s for each GB that lives**, with 4 or 8 threads together, and 2 to 3.4 s of processor time.
@@ -203,7 +209,18 @@ them. 37 faults, one at a time in a build with rustc:
 | A view in the old part of the heap with an owner in the new part | the unit test `an_old_view_keeps_a_new_owner` |
 | A `publish` without `Release` | `gate.sh races` only |
 
-Four have no effect that a test could see. `Errors::cycle` always lies before the fence, because only a native call runs while an error is on
+After the merge with the collector on all threads, 11 faults in its new code. At first, `ways` found three of them: garbage has to lie
+before a list or a set, or a collection does not move it. Two programs are stronger now, and four are new.
+
+| Fault | Found by |
+|---|---|
+| In `==` and `<` of lists: the words from before the safe point, and a fence that leaves out one operand | `ways` |
+| The old word of the attributes in `Drvs::first`; the place of a part that lives alone; a number of an origin that is free two times; an origin that nothing keeps | `ways` |
+| Memory that is not clean before a thread uses it | `garbage` |
+| The attributes of a dead derivation stay; those in `Drvs::known` keep their old word | only the check of a debug build |
+| An entry of a dead origin in the index; the word of a cut owner in a table | nothing, and both have no effect: the index and the texts are compared by content |
+
+Of the first 37, four have no effect that a test could see. `Errors::cycle` always lies before the fence, because only a native call runs while an error is on
 its way. A helper never uses its old errors. Tasks that stay after a caught error cost only time. `elem` also looks again after a
 collection at an item that has a value: this counts only if another thread makes the symbol at that moment.
 
@@ -312,7 +329,31 @@ The files of a store with another `root` are not found. A socket path with more 
 iets is `iets-rust-c3427aca`: "1" has `--workers 1`, and its default is 4 workers. The new program uses 8 threads. Both have no
 cache in the first table. The machine has 16 cores with 2 threads each, and other programs always ran there too.
 
-Time in ms against the number of threads, from `scaling.sh` for `8f19af54`: the median of up to 10 rounds, and 3 for the last two
+The state after the merge, from `scaling.sh`: medians of 10 rounds, 5 for the systems and 3 for nixpkgs. The load average was 1.8 to 3.8,
+and other programs used at most 1 % of the machine. Time in ms and memory in MB (10^6 bytes) with 1, 4 and 8 threads:
+
+| | nixos-server | nixos-plasma | 16 systems | all of nixpkgs |
+|---|---|---|---|---|
+| `31c8cd66`, rustc | 486 / 272 / 216 | 747 / 363 / 295 | 4,181 / 2,399 / 2,085 | 14,299 / 5,008 / 3,376 |
+| `31c8cd66`, Rattle | 482 / 265 / 215 | 752 / 343 / 296 | 4,245 / 2,403 / 2,106 | 14,570 / 4,953 / 3,184 |
+| `8f19af54`, Rattle | 479 / 264 / 221 | 741 / 346 / 303 | 5,292 / 3,021 / 2,185 | 17,852 / 6,740 / 4,114 |
+| `f6de4c38`, Rattle | 494 / 298 / 311 | 782 / 378 / 435 | 4,607 / 2,245 / 2,259 | 14,568 / 5,291 / 3,672 |
+| iets | 785 / 323 / 292 | 1,147 / 419 / 339 | 9,008 / 2,928 / 1,922 | 23,808 / 9,466 / 7,149 |
+| Nix, one thread | 2,020 | 3,060 | 20,110 | 60,230 |
+| Memory: `31c8cd66`, rustc | 261 / 331 / 354 | 371 / 438 / 462 | 880 / 989 / 1,146 | 4,363 / 4,312 / 4,400 |
+| `31c8cd66`, Rattle | 265 / 344 / 368 | 377 / 454 / 477 | 897 / 1,023 / 1,250 | 4,433 / 4,338 / 4,276 |
+| `8f19af54`, Rattle | 264 / 342 / 370 | 377 / 454 / 480 | 1,502 / 2,227 / 2,689 | 3,426 / 4,331 / 5,562 |
+| `f6de4c38`, Rattle | 265 / 342 / 327 | 379 / 508 / 438 | 1,483 / 3,037 / 3,063 | 3,956 / 5,659 / 5,754 |
+| iets | 675 / 755 / 847 | 779 / 954 / 1,058 | 5,683 / 5,937 / 6,086 | 10,054 / 10,700 / 10,817 |
+| Nix | 704 | 864 | 1,736 | 9,680 |
+
+- The memory of Nix is the median of 3 runs, of 4 for the systems (1,451 to 2,042 MB), and one run for nixpkgs.
+- **The systems with 4 threads:** `8f19af54` needs 2.2 GB. An older table here said 3.3 s and 1.68 GB, and this was wrong.
+- **What is worse than before:** the systems with 4 threads take 7 % more time than in `f6de4c38`, and nixpkgs with one thread takes
+  27 % more memory than in `8f19af54`.
+- **For 16 systems with 8 threads, iets is 8 % faster.** It takes 5 times the memory.
+
+The curve for more numbers of threads is older, for `8f19af54`: the median of up to 10 rounds, and 3 for the last two
 programs. Other programs used 5 to 17 % of the machine. `scaling.csv` has all numbers.
 
 | | 1 | 2 | 4 | 8 | 16 | gain with 8 | user time: 1 / 8 | memory: 1 / 8 |
@@ -330,34 +371,44 @@ programs. Other programs used 5 to 17 % of the machine. `scaling.csv` has all nu
 | all of nixpkgs | 19,135 | 11,614 | 7,091 | 3,413 | 2,842 | 5.6 | 17,883 / 18,917 ms | 3.4 / 5.6 GB |
 | iets | 25,403 | 16,155 | 10,621 | 7,971 | 7,151 | 3.2 | 22,223 / 35,688 ms | 10.1 / 10.8 GB |
 
-- **For 16 systems in one process, iets is faster with 4 threads or more**: 1.6 against 2.3 s at best. It takes 2 to 4 times the memory.
+- For 16 systems in one process, iets was faster than `8f19af54` with 4 threads or more: 1.6 against 2.3 s at best. `31c8cd66` was
+  not measured with 16 threads.
 - nixos-server gains 2.4 times from 8 threads. The aim was 2.5. nixpkgs-hello gains almost nothing.
 - The gain of nixpkgs with 8 threads is too high: with 1 to 6 threads there are more collections, so the work is not the same.
 
-With the caches, from `bench.sh` for `8f19af54`: the median of 10 rounds, and 3 for all of nixpkgs. **Other programs used 18 to 41 % of
-the machine**, most for nixos-plasma and nixpkgs. So the times are too long there, and only the instructions are exact. "Warm" is
+With the caches, from `bench.sh` for `31c8cd66` with rustc: the median of 8 rounds. Other programs used 1 to 3 % of the machine. The
+rows of nixpkgs are older, for `8f19af54` with 3 rounds on a machine with much other work, so their times are too long. "Warm" is
 the same question again, and "edit" is a new `networking.hostName`.
 
 | Workload | Cache | 1 thread | default | iets 1 | iets default | instructions: 1 / iets 1 |
 |---|---|---|---|---|---|---|
-| `1 + 1` | none | 2.9 ms, 11 MB | 3.4 ms, 12 MB | 3.8 ms, 26 MB | 4.9 ms, 51 MB | 0.72 |
-| nixpkgs-hello | none | 52 ms, 34 MB | 48 ms, 63 MB | 74 ms, 99 MB | 52 ms, 154 MB | 0.72 |
-| nixos-server | none | 530 ms, 265 MB | 222 ms, 373 MB | 881 ms, 660 MB | 353 ms, 753 MB | 0.59 |
-| | cold / warm | 529 / 539 ms | 224 / 221 ms | 1,132 / 16 ms | 630 / 18 ms | |
-| | edit | 541 ms | 218 ms | 763 ms | 321 ms | |
-| nixos-plasma | none | 852 ms, 377 MB | 298 ms, 477 MB | 1,272 ms, 791 MB | 459 ms, 946 MB | 0.60 |
-| | cold / warm | 851 / 983 ms | 324 / 374 ms | 1,603 / 18 ms | 798 / 19 ms | |
-| | edit | 837 ms | 391 ms | 1,531 ms | 658 ms | |
+| `1 + 1` | none | 3.9 ms, 13 MB | 4.3 ms, 13 MB | 4.4 ms, 26 MB | 5.2 ms, 51 MB | 0.73 |
+| nixpkgs-hello | none | 54 ms, 32 MB | 50 ms, 56 MB | 71 ms, 99 MB | 51 ms, 153 MB | 0.75 |
+| | cold / warm | 53 / 54 ms | 47 / 48 ms | 87 / 8 ms | 74 / 8 ms | |
+| nixos-server | none | 484 ms, 261 MB | 215 ms, 353 MB | 787 ms, 675 MB | 325 ms, 762 MB | 0.62 |
+| | cold / warm | 489 / 481 ms | 219 / 213 ms | 1,029 / 18 ms | 575 / 18 ms | |
+| | edit | 484 ms | 215 ms | 701 ms | 297 ms | |
+| nixos-plasma | none | 750 ms, 371 MB | 296 ms, 464 MB | 1,149 ms, 779 MB | 418 ms, 944 MB | 0.63 |
+| | cold / warm | 753 / 745 ms | 298 / 292 ms | 1,450 / 19 ms | 730 / 20 ms | |
+| | edit | 744 ms | 292 ms | 1,059 ms | 399 ms | |
 | all of nixpkgs | none | 28.6 s, 3.4 GB | 3.9 s, 5.6 GB | 28.4 s, 10.1 GB | 14.7 s, 10.7 GB | 0.87 |
 | | cold / warm | 31.1 / 23.0 s | 4.6 / 3.5 s | 41.3 / 0.04 s | 19.8 / 0.04 s | |
 
 - **The same question again takes 16 to 44 ms in iets**, because it keeps results. This program has nothing like that.
-- **`gate.sh instructions` is BAD for this merge.** With one thread and against `f6de4c38`, `synthetic/calls` needs 2.79 % more
-  instructions, and the limit is 0.5 %. The other six programs need between 8.7 % less and 0.1 % more.
+- **`gate.sh instructions` is `BAD` for this merge.** The limit is 0.5 % more, with one thread. Rattle against Rattle:
+
+| | hello | server | plasma | attrs | calls | derivations | strings |
+|---|---|---|---|---|---|---|---|
+| against `8f19af54` | +0.46 % | +0.92 % | +0.84 % | +2.43 % | +2.97 % | +2.58 % | +1.32 % |
+| against `f6de4c38` | -1.38 % | -0.70 % | -7.96 % | +1.86 % | +5.83 % | +2.67 % | -2.56 % |
+
+  The rustc build needs 0.13 to 3.63 % less than the rustc build of `51158178`. There is no rustc build of the other two commits.
 
 ## Next steps
 
 `design/PLAN2.md` and `design/DECISIONS.md` have the plan. These come from this merge:
 
 1. A safe point in `==` of sets, and fewer tiny tasks for the helpers.
-2. Downloads, submodules, and a lock file in memory. They are the largest part that is missing.
+2. Less memory over the goal with 8 threads and with small tasks, so that `garbage` is good.
+3. A note of what native code can have at each start of it, if the cost is small enough.
+4. Downloads, submodules, and a lock file in memory. They are the largest part that is missing.

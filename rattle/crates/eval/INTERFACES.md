@@ -8,13 +8,13 @@ disagree, Nix is right.
 | Team | Files in `src/` |
 |---|---|
 | A | `word` `sys` `lanes*` `maps` `heap` `heap/*` `sym` `shape` `set` `table` `testing` |
-| B | `lex` `strings` `scan` `lanes_scan` `skip` `parse` `exact` `grammar` `quick` `show` `check` `passed` `fronttest`, and `../grammar` `../front.sh` |
+| B | `lex` `strings` `scan` `lanes_scan` `skip` `parse` `exact` `grammar` `quick` `show` `check` `passed` `fronttest` `words` `tree_text`, and `../grammar` `../front.sh` |
 | C | `code` `room` `gen` `source` `verify` `disasm` `origin` `pos` |
 | D | `run` `slow` `ops` `equal` `error` `assert` `details` `report` `rank` `alias` `depth` `dynamic_function` |
 | E | `builtins/*` without `paths` and `stores`, `regex` `escape` `json` `toml` `version`, and `cases/*` |
-| F | `ctx` `hash` `spath` `nar` `drv` `files` `internal` `added` `store` `daemon` `sqlite` `git` `flake` `settings` `builtins/paths` `builtins/stores` `nix/*` |
+| F | `ctx` `hash` `spath` `nar` `pipe` `drv` `drv/*` `files` `internal` `added` `store` `daemon` `sqlite` `git` `flake` `settings` `builtins/paths` `builtins/stores` `nix/*` |
 | G | `print` `print_xml` `cli` `main`, and `../../tests` |
-| Collector | `collect` `collect/*` |
+| Collector | `collect` `collect/*` `by_word` |
 | Threads | `par` `par/schedule` `team` `offer` `height` `cli/threads`, and `../native/src/{park,near}.rs` |
 
 `vm.rs` and `lib.rs` have no owner. Do not add a field to `Vm`: each module has its own struct there (`SetState`, `Drvs`,
@@ -23,8 +23,8 @@ disagree, Nix is right.
 In the file of another team, do only this: add a line to a table (a symbol, an operation, a builtin), or repair a bug with
 a test. Say both in your report.
 
-`unsafe` is allowed in `heap` `heap/views` `shape` `set` `run` `slow` `code` `lanes*` `sys` `par` `par/schedule` `team` `offer`
-`height` `collect` `collect/*`, and in no other file.
+`unsafe` is allowed in `heap` `heap/views` `shape` `set` `sym` `ctx` `table` `run` `slow` `code` `depth` `lanes*` `sys` `par`
+`par/schedule` `team` `offer` `height` `collect` `collect/*`, and in no other file.
 
 ## What is fixed
 
@@ -138,7 +138,7 @@ Only the second pass makes traces (`needs_details`). Two things need care there:
 | `par::wait_idle(vm)` | All helpers sleep, no task waits, nobody has a lock, and no thunk belongs to a helper. The next task wakes them. The only way to stop threads, for the main thread when it runs no thunk. `vm.par.team.has_lost()`: a helper without room kept its thunks |
 | `Vm::go_alone() -> bool` | The start of the second pass. False: start again |
 | `Heap::keep_room(is_helper) -> bool` | The only place between two steps that looks at the limits of the heap. False: the helper gives up |
-| `sys::Part::step()` | What a thread takes of the heap at once: 16 MiB for objects, 8 MiB for thunks. If the main thread gets the part that comes directly after its own, the two become one |
+| `sys::Part::step()` | What a thread takes of the heap at once: 16 MiB for objects, 8 MiB for thunks. It is less for the first part of a helper and near the goal of the collector (`usual_step`), and at least 2 MiB. If the main thread gets the part that comes directly after its own, the two become one |
 | `Vm::border(done, all)` | Between two items of the outermost set or list of `--json`. No thunk runs. Copies go here |
 | `Vm::may_print() -> bool` | See above |
 | `par::has_helpers()` | False until the main thread starts the first helper. Before that, the order is that of Nix, also with `par::is_on()` |
@@ -169,6 +169,10 @@ With several threads, only the main thread frees memory (`collect/pause.rs`). It
 the next thunk and gives the rest back. So a helper keeps no word between two tasks. Then several threads mark and move together
 (`collect/team.rs`). A helper loses what it did for the cell where it stops. If that is most of its work, the helpers rest for some
 collections (`Goal::rest_helpers`).
+
+Native code that waits for a call can have everything that existed when the call began: the fence. The evaluator notes it late, at the
+next look of the main thread, or before this thread offers work (`Vm::look_before_offer`). What helpers make before that stays until
+the call ends. So offer the work of a long call at its start.
 
 `collect/tables.rs` has the list of all that keeps words, and `Vm::move_tables` there gives them their new ones. It names each field of
 `Vm`, so a new field does not compile without an answer. A collection, the way back to an older heap and the check of a debug build
@@ -263,8 +267,8 @@ one thread):
 
 | Build | hello | minimal | server | plasma |
 |---|---|---|---|---|
-| Rattle | 290 M | 2895 M | 3758 M | 5855 M |
-| rustc | 302 M | 3082 M | 4006 M | 6154 M |
+| Rattle | 296 M | 2991 M | 3884 M | 6026 M |
+| rustc | 305 M | 3129 M | 4066 M | 6235 M |
 
 The C++ `nix` gets the build of rustc, so count both. Large searches for the order of names (`rank.rs`) read a file with the exact
 parser: one read of hackage-packages.nix, 16.8 MB, costs 1000 M. `==` of sets with many names can need it.

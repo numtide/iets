@@ -51,8 +51,8 @@ fault("origins-old", "stress semantics",
        ""))
 # The thunk always lies before the fence, because only a native call runs while an error is on its way.
 fault("cycle-old", "none",
-      ("eval/src/collect/tables.rs", "        error.cycle = renew(error.cycle).unwrap_or(NONE);\n",
-       ""))
+      ("eval/src/collect/tables.rs", "        error.move_words(renew);\n",
+       "        let _ = Errors::move_words;\n"))
 fault("failures-old", "unit nixeval --lib a_failed_thunk_gets_its_recipe_back",
       ("eval/src/collect/tables.rs", "        par.failed.retain_mut(|failure| renew(failure.thunk).map(|thunk| failure.thunk = thunk).is_some());\n",
        ""))
@@ -136,7 +136,7 @@ fault("elem-collected", "none",
       ("eval/src/builtins/lists.rs", "        is_known = word != Some(HOLE) || was_done && vm.collections() == collections;",
        "        is_known = word != Some(HOLE) || was_done || collections == u64::MAX;"))
 fault("floor-only-main", "ways alias-of-an-alias caught-after-garbage",
-      ("eval/src/collect.rs", "        self.collector.floor = self.heap.new_border();\n",
+      ("eval/src/collect.rs", "        self.collector.floor = self.heap.ends_at_start::<true>().words();\n",
        ""))
 fault("hull-end", "ways growing-with-garbage error-at-the-end",
       ("eval/src/collect/cut.rs", "*shown = shown.start.min(units.start)..shown.end.max(units.end);",
@@ -185,6 +185,51 @@ fault("open-words", "ways derivations-again equal-derivations",
 fault("aliases-once", "ways alias-of-an-alias",
       ("eval/src/collect.rs", "while marker.aliases(aliases) {",
        "if marker.aliases(aliases) {"))
+fault("sides-old", "ways equal-with-garbage",
+      ("eval/src/equal.rs", "=> self.renewed_sides(caller, operands),",
+       "=> Sides { b: sides.b, ..self.renewed_sides(caller, operands) },"))
+fault("pairs-unnamed", "ways*2 equal-with-helpers",
+      ("eval/src/equal.rs", "[], [running, pairs]",
+       "[], [running]"))
+fault("comparisons-unnamed", "ways equal-with-garbage",
+      ("eval/src/equal.rs", "[], [running, pairs]",
+       "[], [pairs]"))
+fault("literal-names", "ways names-that-go-away",
+      ("eval/src/collect.rs", "                    .map(|literal| literal.shape)\n",
+       "                    .map(|_| crate::shape::EMPTY)\n"))
+fault("folder-names", "ways folder-that-goes-away",
+      ("eval/src/collect.rs", "                    .chain(ranks.shapes())\n",
+       "                    .chain(ranks.shapes().take(0))\n"))
+fault("old-names", "ways names-that-go-away",
+      ("eval/src/collect/old.rs", "                    self.ground.note_shape(shape);\n",
+       "                    let _ = shape;\n"))
+fault("old-readers", "ways positions-of-pairs",
+      ("eval/src/collect/old.rs", "} else if self.ground.frees_shapes() && self.ground.readers",
+       "} else if false && self.ground.readers"))
+fault("plans-stay", "ways names-that-go-away",
+      ("eval/src/shape.rs", "        self.forget_lists();\n        self.forget_plans();\n",
+       "        self.forget_lists();\n"))
+fault("helper-plans", "ways*4 names-that-go-away",
+      ("eval/src/collect/pause.rs", "            self.shapes.forget_plans();\n",
+       ""))
+fault("steps-old", "ways errors-that-wait error-that-waited",
+      ("eval/src/error.rs", "        lasts.extend(self.waiting.iter_mut().map(|waiting| &mut waiting.last));\n",
+       ""))
+fault("waiting-errors", "unit nixeval --lib a_collection_frees_the_errors_that_nobody_has",
+      ("eval/src/error.rs", " && !is_waiting()",
+       " && (true || is_waiting())"))
+# The thunk fails again, and the program makes the same error in a second pass. `ways error-asked-again` has the state `again` then.
+fault("failed-errors", "none",
+      ("eval/src/collect.rs", "failed.for_each(|failure| ground.note_failure(failure.second));",
+       "failed.for_each(|_| ());"))
+# No native code was found that has the shape of a dead object while a function runs.
+fault("native-names", "none",
+      ("eval/src/collect.rs", "shape < births.shapes || is_used(&of_shapes, shape)",
+       "is_used(&of_shapes, shape)"))
+# It costs only memory: no shape gets the number of a dead one.
+fault("pattern-plans", "none",
+      ("eval/src/collect.rs", "            self.slow.forget_plans();\n",
+       ""))
 fault("no-wait", "ways two-ends-at-once error-at-the-end",
       ("eval/src/collect/slide.rs", "par::wait_until(|| done.is_done(needed));",
        "let _ = needed;"))

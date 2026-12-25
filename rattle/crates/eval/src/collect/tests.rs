@@ -267,7 +267,7 @@ fn a_word_that_nobody_renewed_is_found() {
 #[test]
 fn a_failed_thunk_gets_its_recipe_back() {
     use crate::heap::{read_pair, state, write_pair};
-    let (_lock, mut vm) = vm_with(stress(1));
+    let (_lock, mut vm) = vm_with(Options::default());
     let expression = b"let garbage = builtins.genList (i: i) 300; numbers = map (i: i * builtins.length garbage) [ 1 2 3 ];
         in builtins.seq (builtins.deepSeq numbers garbage) [ (map (i: i + 1) numbers) ]";
     let cell = vm.eval_text(expression, b"/");
@@ -278,7 +278,9 @@ fn a_failed_thunk_gets_its_recipe_back() {
     let (state, second) = unsafe { read_pair(at(thunk)) };
     vm.par.failed.push(crate::team::Failure { thunk, state, second });
     unsafe { write_pair(at(thunk), state::FAILED, 0) };
+    vm.options.collect_stress = 1;
     for _ in 0..3 {
+        vm.heap.string(&[b'x'; 200], 0);
         vm.safe_point_now(Caller::Program, [], &mut []);
     }
     assert!(vm.collections() > 1);

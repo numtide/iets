@@ -1335,10 +1335,10 @@ impl Heap {
             && !is_obj(value)
             && !is_builtin(value)
         {
-            let items = self.items(list).expect("a list").as_ptr();
+            let place = std::ptr::from_ref(&self.items(list).expect("a list")[i]).addr();
             // SAFETY: `item` found an item at this place, and nobody holds a reference to the items here. A list that shares the
             // items has the same thunk there.
-            unsafe { *items.cast_mut().add(i) = value };
+            unsafe { *sys::pointer(place).cast::<Word>() = value };
         }
     }
 

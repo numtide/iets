@@ -533,6 +533,30 @@ fn a_submodule_in_place_of_a_file_is_a_change(bin: Iets, #[case] was: &str) {
     assert_eq!(stdout(&o), "clean", "{}", stderr(&o));
 }
 
+#[rstest]
+fn the_modules_of_a_commit_include_no_file(bin: Iets) {
+    let w = Work::new();
+    write(&w.at("leaf/f"), "leaf");
+    commit(&w.at("leaf"));
+    let modules = "[submodule \"s\"]\npath = s\nurl = file://@D@/leaf\n";
+    write(&w.at("modules"), &w.text(modules));
+    let main = w.at("main");
+    let include = w.text("[include]\npath = @D@/modules\n");
+    write(&main.join(".gitmodules"), &include);
+    fs::create_dir_all(&main).unwrap();
+    git(
+        &w.at("leaf"),
+        &["worktree", "add", "-q", &w.text("@D@/main/s")],
+    );
+    let rev = commit(&main);
+    let expr = format!(
+        r#"toString (builtins.attrNames (builtins.readDir "${{builtins.fetchGit {{ url = "file://@D@/main"; rev = "{rev}"; submodules = true; }}}}/s"))"#
+    );
+    let o = w.eval(&bin, "main", &["--impure", "-E", &expr]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "");
+}
+
 const HASHED: &str = r#"builtins.readFile "${builtins.fetchTree { type = "git"; url = "file://@D@/outside"; rev = "@REV@"; narHash = "@HASH@"; }}/secret""#;
 
 #[rstest]

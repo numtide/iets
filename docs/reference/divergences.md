@@ -491,6 +491,8 @@ ways:
   local too, and never in pure evaluation. Nix allows both.
 - Pure evaluation opens a local repository only when it is that of the root
   ("A fetch from the local file system in pure evaluation", below).
+- An `include.path` in the `.gitmodules` or the `.lfsconfig` of a commit has
+  no effect.
 - git can use only the `https`, `http`, `ssh` and `git` transports, plus
   `file` for local repositories, even if your git config allows more. In
   pure evaluation and under `restrict-eval`, a mirror that the `insteadOf` of

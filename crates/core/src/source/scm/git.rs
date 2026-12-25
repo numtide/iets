@@ -519,6 +519,8 @@ pub fn submodules_at(root: &Path, rev: &str) -> Result<Vec<Submodule>, String> {
     let args = [
         "config",
         "-z",
+        // git follows an `include.path` of a blob, but not one of a file
+        "--no-includes",
         "--blob",
         &blob,
         "--get-regexp",

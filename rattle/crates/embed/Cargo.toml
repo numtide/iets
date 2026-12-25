@@ -8,7 +8,7 @@ publish.workspace = true
 [lib]
 name = "nixcore"
 path = "src/lib.rs"
-crate-type = ["staticlib", "cdylib"]
+crate-type = ["staticlib"]
 
 [dependencies]
 native = { path = "../native" }

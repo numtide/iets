@@ -256,9 +256,7 @@ Take each expected value from Nix 2.36.0, not from this program.
 Set `OUT` and `CARGO_TARGET_DIR` to folders of your own.
 
     nix develop ../../.. -c cargo test                        debug build, with the verifier
-    ../../tools/build.sh test nixeval                         the same tests with rattle
-    nix develop ../../.. -c cargo build --release
-    ../../tools/build.sh o3 nixeval_cli                       the program: $OUT/nixeval_cli.o3
+    nix develop ../../.. -c cargo build --release             the program: $CARGO_TARGET_DIR/release/nixeval
     ./workloads.sh BIN                                        the four workloads and their instructions
     ../../tests/sanitize.sh thread                            all quick tests with 8 threads and ThreadSanitizer, 5 minutes
     ../../tests/semantics/run.sh check BIN                    278 cases from Nix
@@ -269,10 +267,9 @@ one thread):
 
 | Build | hello | minimal | server | plasma |
 |---|---|---|---|---|
-| Rattle | 296 M | 2991 M | 3884 M | 6026 M |
-| rustc | 305 M | 3129 M | 4066 M | 6235 M |
+| 2026-12-25 | 305 M | 3129 M | 4066 M | 6235 M |
 
-The C++ `nix` gets the build of rustc, so count both. Large searches for the order of names (`rank.rs`) read a file with the exact
+`../../tests/gate.sh instructions` counts in the default mode, against `../../tests/instructions.txt`. Large searches for the order of names (`rank.rs`) read a file with the exact
 parser: one read of hackage-packages.nix, 16.8 MB, costs 1000 M. `==` of sets with many names can need it.
 
 `../../tests/quick.sh` runs all other tests against Nix. `../../tests/STATUS.md` has the results.

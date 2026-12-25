@@ -1,4 +1,4 @@
-/// The C files of `native/`, compiled as `tools/build.sh` does it.
+/// The C files of `native/`.
 fn main() {
     let files =
         ["sha256", "vm", "fault", "files", "program", "copy", "park", "desk", "near"].map(|name| format!("../../native/{name}.c"));

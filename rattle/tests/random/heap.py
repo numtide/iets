@@ -131,15 +131,16 @@ RULES = {
 HOLE = re.compile(r"<([^<>]+)>")
 # The state of a loop: a field, its type, and what keeps it small.
 FIELDS = [
-    ("s", "S", "cut"), ("l", "LS", "cutl"), ("a", "AS", "cuta"), ("n", "I", "id"), ("d", "D", "id"), ("m", "AI", "cuta"), ("q", "LL", "cutt"),
+    ("s", "S", "cut"), ("l", "LS", "cutl"), ("a", "AS", "cuts"), ("n", "I", "id"), ("d", "D", "id"), ("m", "AI", "cuta"), ("q", "LL", "cutt"),
     ("b", "B", "id"),
 ]  # fmt: skip
 CUTS = """  gg = k: foldl' (a: i: a + g i - i) k (genList (i: i) %d);
   first = n: l: genList (builtins.elemAt l) n;
   cut = s: if builtins.stringLength s > 4000 then substring 1700 1500 s else s;
-  cutl = l: if length l > 90 then nt 40 (first 80 l) else l;
+  cutl = l: map cut (if length l > 90 then nt 40 (first 80 l) else l);
   cuta = a: if length (builtins.attrNames a) > 40 then removeAttrs a (nt 9 (builtins.attrNames a)) else a;
-  cutt = l: if length l > 30 then nt 20 (first 30 l) else l;
+  cuts = a: builtins.mapAttrs (_: cut) (cuta a);
+  cutt = l: map (map cut) (if length l > 30 then nt 20 (first 30 l) else l);
 """
 
 

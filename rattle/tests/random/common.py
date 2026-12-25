@@ -6,14 +6,19 @@ import os
 import random
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 NIX = os.environ.get("NIX_ORACLE", "/nix/store/2k0k60h2bzva1ic8smphmppq7d5fi5s3-nix-2.36.0/bin/nix-instantiate")
 JOBS = int(os.environ.get("JOBS", "5"))
 TESTS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIMIT = int(os.environ.get("LIMIT", "30"))
+# In MB. A random program can need any amount, and several of them run at the same time.
+MEMORY = int(os.environ.get("MEMORY", "2000"))
 
 # These differences are wrong results. The others are the order of texts, positions, and work that was done again.
 WRONG = ("crash", "exit", "value", "message", "stderr", "test")
@@ -45,14 +50,40 @@ def run(command, folder, variables=None, text=None):
     # Not in the folder: a program can read all of it, and a second time after a new start.
     counts_file = f"{tempfile.gettempdir()}/counts.{os.getpid()}.{random.getrandbits(48)}"
     env = environment(folder) | {"NIXEVAL_COUNTS": counts_file} | (variables or {})
+    pipe = subprocess.PIPE
+    stdin = subprocess.DEVNULL if text is None else pipe
+    process = subprocess.Popen(command, stdin=stdin, stdout=pipe, stderr=pipe, env=env, cwd=folder, start_new_session=True)
+    guard = threading.Thread(target=stop_at_limits, args=(process,), daemon=True)
+    guard.start()
     try:
-        process = subprocess.run(
-            ["timeout", "-s", "KILL", str(LIMIT), *command], input=text, env=env, cwd=folder, capture_output=True, check=False
-        )
+        out, err = process.communicate(text)
     finally:
+        kill(process)
+        guard.join()
         counts = read_counts(counts_file)
     code = process.returncode if process.returncode >= 0 else 128 - process.returncode
-    return Result(code, process.stdout.decode(errors="replace"), process.stderr.decode(errors="replace"), counts)
+    return Result(code, out.decode(errors="replace"), err.decode(errors="replace"), counts)
+
+
+def kill(process):
+    """Ends the program and all that it started."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def stop_at_limits(process):
+    """Such a program ends with 137, as a crash."""
+    end = time.monotonic() + LIMIT
+    while process.poll() is None:
+        try:
+            pages = int(open(f"/proc/{process.pid}/statm").read().split()[1])
+        except (OSError, IndexError):
+            return
+        if pages * 4096 > MEMORY << 20 or time.monotonic() > end:
+            return kill(process)
+        time.sleep(0.05)
 
 
 def read_counts(path):
@@ -161,11 +192,7 @@ class Report:
             f"{WITHOUT_SETTINGS.get(tool, 'plain')} {line.split()[0]}"
             for line in open(f"{TESTS}/known")
             if line.split()[1:] == [f"random/{tool}"]
-        } | {
-            f"{line.strip().rsplit('/')[-1]} again"
-            for line in open(f"{TESTS}/starts")
-            if line.startswith(f"random/{tool}/")
-        }
+        } | {f"{line.strip().rsplit('/')[-1]} again" for line in open(f"{TESTS}/starts") if line.startswith(f"random/{tool}/")}
         bad = [name for name in self.states if name.split()[-1] in WRONG + ("place", "order", "again")]
         status = int(any(name not in known for name in bad))
         for way in used:

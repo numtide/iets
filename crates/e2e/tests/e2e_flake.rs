@@ -492,11 +492,14 @@ fn get_flake_of_a_local_git_subdirectory() {
         stderr(&alias)
     );
 
+    // a pure evaluation opens the repository of its own project alone
     let eval = |mode: &str, query: &str| {
-        f.iets_eval(
-            &[("IETS_NIX_FALLBACK", "never")],
-            &["--raw", "--no-cache", mode, "--expr", &expr(query)],
-        )
+        (f.iets().current_dir(&repo))
+            .env("IETS_NIX_FALLBACK", "never")
+            .args(["eval", "--raw", "--no-cache", mode, "--expr"])
+            .arg(expr(query))
+            .output()
+            .unwrap()
     };
     let check = |mode: &str, query: &str| {
         let out = eval(mode, query);

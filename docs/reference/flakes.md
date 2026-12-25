@@ -40,7 +40,9 @@ prints.
   use the files in the checkout. Fetching a committed submodule from a local
   filesystem URL requires impure evaluation.
 - **Submodules of a local Git working tree**: `.?submodules=1#attr`
-  includes the checked-out submodules, nested ones too.
+  includes the checked-out submodules, nested ones too. In pure evaluation
+  the Git directory of each must be in that of the working tree, where `git
+  submodule` puts it. `git submodule absorbgitdirs` moves an older one.
 - iets does not take these, so classic mode falls back to Nix on them:
   - registry references (`nixpkgs#hello`, and `x#y` even where `./x`
     exists, as in Nix);
@@ -125,7 +127,9 @@ Each scheme keeps the query parameters Nix keeps for it. As in Nix,
   `tarball-ttl`. Such a run is not cached. Pure evaluation needs the `rev`.
 - A `git` reference with a `ref` and no `rev`, or to a repository that is
   not a local directory, is fetched as `fetchTree` fetches it. A local
-  repository with neither is read in place, local edits included.
+  repository with neither is read in place, local edits included. Pure
+  evaluation opens the repository of its own root alone, and `restrict-eval`
+  one that `allowed-uris` permits.
 - A tarball URL is downloaded on each impure evaluation. Pure evaluation
   needs its `narHash`. With a `narHash`, the flake has no `lastModified`;
   Nix has one.

@@ -976,12 +976,7 @@ fn restrict_eval_confines_paths_and_uris(bin: Iets) {
         r#"builtins.fetchTree {{ type = "git"; url = "{}"; }}"#,
         at("allowed")
     );
-    let o = eval(&["--impure", "-I", &at("allowed"), "-E", &tree]);
-    assert!(
-        !o.status.success() && !stderr(&o).contains("forbidden"),
-        "{}",
-        stderr(&o)
-    );
+    forbidden(&eval(&["--impure", "-I", &at("allowed"), "-E", &tree]));
     // the archive is read from the path that was checked, so `link/..`
     // cannot lead out of the search path
     let outside = dir.path().join("outside");

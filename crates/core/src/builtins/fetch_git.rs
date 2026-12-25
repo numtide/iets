@@ -5,7 +5,7 @@
 //! a local repository where it is, else of a clone (`crate::fetch::git`).
 
 use crate::sys::{self, OsStrExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::fetch::{emit_tree_attrs, input_attrs};
 use super::store_hooks;
@@ -73,7 +73,7 @@ pub fn fetch_git(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word
     if ev.pure() {
         check_locked(&args, &fixed, pos)?;
     }
-    let shown = input_string(&args, &fixed).unwrap_or(url.clone());
+    let shown = input_uri(&args, &fixed);
     source::check_uri(ev, &shown, pos)?;
     let mut tree = tree(ev, &args, &fixed, &shown, pos)?;
     // fetchTree.cc:emitTreeAttrs with `emptyRevFallback`
@@ -101,7 +101,7 @@ pub fn unhashed(ev: &mut Evaluator, mut args: Attrs, shallow: bool, pos: Pos) ->
     if shallow {
         args.entry("shallow".into()).or_insert(AttrVal::Bool(true));
     }
-    let shown = input_string(&args, &fixed).unwrap_or(url);
+    let shown = input_uri(&args, &fixed);
     tree(ev, &args, &fixed, &shown, pos)
 }
 
@@ -113,13 +113,7 @@ pub(crate) fn tree(
     shown: &str,
     pos: Pos,
 ) -> EvalResult<Tree> {
-    let root = local_git_path(url)
-        .filter(|p| p.starts_with('/'))
-        .map(|p| match source::allowed_uris_permits(ev, shown) {
-            true => Ok(sys::path_from_internal(p.as_bytes())),
-            false => store_hooks::local_dir(ev, p.as_bytes(), pos),
-        })
-        .transpose()?;
+    let root = local_repository(ev, args, url, pos)?;
     if bool_attr(args, "submodules") == Some(true) && bool_attr(args, "exportIgnore") == Some(true)
     {
         bail!(
@@ -139,6 +133,35 @@ pub(crate) fn tree(
         }
         _ => from_commit(ev, args, url, workdir, pos),
     }
+}
+
+/// Whether git may open the repository that `url` names, wherever on this
+/// machine it is.
+fn reads_any(ev: &Evaluator, args: &Attrs, url: &str) -> bool {
+    if !ev.confined() {
+        return true;
+    }
+    let fixed = flakeref::fix_git_url(url);
+    let uri = input_uri(args, fixed.as_deref().unwrap_or(url));
+    source::allowed_uris_permits(ev, &uri)
+}
+
+/// The directory of the repository that `url` names, when it is on this
+/// machine and this evaluation may open it.
+pub(crate) fn local_repository(
+    ev: &Evaluator,
+    args: &Attrs,
+    url: &str,
+    pos: Pos,
+) -> EvalResult<Option<PathBuf>> {
+    let Some(path) = local_git_path(url) else {
+        return Ok(None);
+    };
+    if reads_any(ev, args, url) {
+        let absolute = path.starts_with('/');
+        return Ok(absolute.then(|| sys::path_from_internal(path.as_bytes())));
+    }
+    store_hooks::own_repository(ev, path.as_bytes(), pos).map(Some)
 }
 
 /// git.cc:getPublicKeys. `publicKeys` is the JSON of a list of keys, and
@@ -259,6 +282,11 @@ fn input_string(args: &Attrs, url: &str) -> Option<String> {
     flakeref::attrs_to_string(input).ok()
 }
 
+/// The input `args` make, as Nix prints it and compares it with `allowed-uris`.
+fn input_uri(args: &Attrs, url: &str) -> String {
+    input_string(args, url).unwrap_or_else(|| url.into())
+}
+
 /// fetchTree.cc:fetchTree: a pure evaluation fetches a `rev` that is not
 /// the null revision, or warns and fetches what a `narHash` checks.
 fn check_locked(args: &Attrs, url: &str, pos: Pos) -> EvalResult<()> {
@@ -375,7 +403,12 @@ pub(crate) fn from_commit(
                 rev,
                 r#ref,
                 all_refs: bool_attr(args, "allRefs").unwrap_or(false),
-                local_ok: true,
+                local_ok: match fetch::git::is_remote(url) {
+                    // the `insteadOf` of the user can name a mirror that is
+                    // on this machine, and a `..` leads out of it
+                    true => !ev.confined() || !source::climbs(url),
+                    false => reads_any(ev, args, url),
+                },
             };
             let got = fetch::git::open(&want).map_err(io)?;
             (got.repo, got.rev, got.r#ref)
@@ -386,8 +419,8 @@ pub(crate) fn from_commit(
     let submodules = bool_attr(args, "submodules").unwrap_or(false);
     let name = str_attr(args, "name").unwrap_or("source");
     let r = submodules.then_some(r#ref.as_str());
-    // a pure evaluation reads a local repository only where `local_dir`
-    // allows, which a submodule's URL would get around
+    // a confined evaluation opens a local repository only where
+    // `local_repository` allows, which a submodule's URL would get around
     let local_ok = fetch::git::is_local(url) && !ev.confined();
     let lfs = bool_attr(args, "lfs").unwrap_or(false);
     let tree = source::commit_tree(ev, git, &repo, &rev, name, export, r, local_ok, lfs, pos)?;

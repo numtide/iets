@@ -64,6 +64,8 @@ it (primops/fetchTree.cc). Nix asks the question only in the mode that
 confines, and `pure-eval` is not that mode. iets checks local fetches in
 both `pure-eval` (against allowed store paths and the project root) and
 `restrict-eval` (against allowed store paths, `-I` roots, and `allowed-uris`).
+A Git repository is the exception under `restrict-eval`: as in Nix, only
+`allowed-uris` permits it, also below an `-I` root.
 
 ## The rule
 
@@ -99,9 +101,22 @@ outermost `iets.toml` one, else the entry's own directory
    a `file:` URL for a pure evaluation.
 
 A repository is the one source no copy can stand for, because `git` opens it
-in place. It must be a directory on disk that the root holds: under a flake
-the flake's own repository or a directory it tracks, else a directory of the
-project.
+in place. `git` also goes where the repository sends it: through links, a
+`gitdir:` file, `commondir`, alternates, and each file that the config names.
+So the place of a repository does not say what `git` reads. The rule for a
+repository is therefore about who made it:
+
+- A pure evaluation opens the repository of the root, and no other one on
+  this machine. You chose the root, so you chose its `.git`: a linked
+  worktree, a clone with alternates and a `.git` that is a link all work.
+- `.?submodules=1` reads a submodule of the root when its Git directory is
+  in the Git directory of the root. `git submodule` puts it there.
+  `git submodule absorbgitdirs` moves an older one.
+- `git` does not search the directories above the root.
+- A URL of another machine can also end on this one: the `insteadOf` of your
+  git config names a mirror. You chose the mirror, so iets reads it. A `..`
+  in such a URL can lead out of the mirror, so iets then refuses to read
+  this machine.
 
 The rule is about what an expression may ask for. `iets prefetch URL` reads
 the URL its user typed, and `nix flake prefetch-inputs` takes `--impure` for
@@ -158,6 +173,10 @@ affected: it is read below its parent's tree. An input that is already in
 `/nix/store` or in the input store is not exempt, because the check comes
 first, unless it is the store path its `narHash` computes.
 
+**A repository inside the root.** A pure evaluation does not open a
+repository that you cloned into the project, by `fetchGit`, a `git` input or
+`getFlake`. Use `--impure`, or make it a submodule.
+
 **A `path` input inside a working tree.** It is read through the root
 tree's filter, so an untracked file is not part of it, and its `narHash` is
 that of the tracked files. Nix copies the directory whole.
@@ -168,6 +187,11 @@ that of the tracked files. Nix copies the directory whole.
 not about schemes: a `path` input and a local repository have none to
 refuse. It would also refuse a `file:` URL below the project, which a
 `readFile` may read.
+
+**Checking where a repository leads.** iets could follow the links, the
+alternates and the config of a repository before it starts `git`. The check
+would have to know each way that each version of `git` has. One that it does
+not know opens the machine again.
 
 **Hiding the hash in the mismatch message.** A caller who can guess the
 content confirms it by success or failure, the existence of a file still
@@ -186,6 +210,20 @@ The sandbox is the second boundary, not the only one.
 - The root is found from the directory the command names, and the walk does
   not resolve the links above it. A root that is itself reached through a
   link is the place the user named.
+- The `.git` of the root is trusted. A commit cannot contain one, but an
+  archive can. Do not evaluate an unpacked archive of a stranger that has a
+  `.git`.
+- A mirror that `insteadOf` names is trusted, with all that is below its
+  directory. Do not keep the checkout of a stranger there.
+- `git status` opens the repository of a submodule, so iets keeps the
+  submodules from it. The check of a cached result asks two questions at the
+  same time: which files are tracked, and which have changed. When the tree
+  got its first submodule after the cached run, `git` can read once which
+  commit is checked out there. iets does not use that answer, and evaluates
+  again.
 - A classic name follows the rule too. A boundary that held for
   `iets eval-jobs` and not for `nix-eval-jobs` would protect nobody who had
-  not read this page.
+  not read this page. The exception is `getFlake`: when the rule refuses a
+  local repository, a classic name falls back to the real Nix, which has no
+  such rule ([Fallback rules](../reference/classic.md#fallback-rules)). Set
+  `IETS_NIX_FALLBACK=never` to prevent that.

@@ -58,6 +58,12 @@ pub fn is_local(url: &str) -> bool {
     }
 }
 
+/// Whether `url` has the scheme of a transport to another machine.
+pub fn is_remote(url: &str) -> bool {
+    let scheme = url.split_once("://").map(|(scheme, _)| scheme);
+    scheme.is_some_and(|s| protocols(false).split(':').any(|p| p == s))
+}
+
 /// git's safe transports, plus `file` when `local_ok`.
 fn protocols(local_ok: bool) -> &'static str {
     match local_ok {
@@ -179,7 +185,7 @@ pub fn open(want: &Want) -> Result<Fetched, String> {
     }
     if !want.local_ok && is_local(want.url) {
         return Err(format!(
-            "iets: refusing to fetch the submodule '{}': it is on this machine, and its superproject is remote or the evaluation is pure",
+            "iets: refusing to fetch '{}': it is on this machine, and the evaluation is pure or restricted, or it is a submodule of a remote repository",
             want.url
         ));
     }

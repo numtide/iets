@@ -220,16 +220,20 @@ pub enum Query {
     GitRefs,
     /// The file `core.attributesFile` names, which the export of a tree reads.
     GitAttributesFile,
+    /// [`Query::GitStatus`] of an index with gitlinks. git opens none of the
+    /// repositories that they stand for.
+    GitStatusAlone,
 }
 
 impl Query {
     /// Every permitted query, in the order that numbers their tags.
-    pub const ALL: [Query; 5] = [
+    pub const ALL: [Query; 6] = [
         Query::GitLsFiles,
         Query::GitStatus,
         Query::GitHead,
         Query::GitRefs,
         Query::GitAttributesFile,
+        Query::GitStatusAlone,
     ];
 
     /// The `Scm::name` of the system this query belongs to.
@@ -239,7 +243,8 @@ impl Query {
             | Query::GitStatus
             | Query::GitHead
             | Query::GitRefs
-            | Query::GitAttributesFile => "git",
+            | Query::GitAttributesFile
+            | Query::GitStatusAlone => "git",
         }
     }
 
@@ -247,7 +252,7 @@ impl Query {
     pub fn argv(self) -> &'static [&'static str] {
         match self {
             Query::GitLsFiles => &["git", "ls-files", "-z", "--cached", "--stage", "-v"],
-            Query::GitStatus => &[
+            Query::GitStatus | Query::GitStatusAlone => &[
                 "git",
                 "status",
                 "--porcelain=v1",
@@ -271,6 +276,7 @@ impl Query {
             Query::GitHead => 2,
             Query::GitRefs => 3,
             Query::GitAttributesFile => 4,
+            Query::GitStatusAlone => 5,
         }
     }
 
@@ -284,7 +290,14 @@ impl Query {
 pub fn run_query(dir: &Path, q: Query) -> io::Result<(i32, Vec<u8>)> {
     let args = &q.argv()[1..];
     match q {
-        Query::GitStatus => scm::git::status(dir, args),
+        Query::GitStatus => scm::git::status(dir, args, &[]),
+        Query::GitStatusAlone => {
+            let ls = run_query(dir, Query::GitLsFiles)?;
+            match ls.0 {
+                0 => scm::git::status(dir, args, &scm::git::gitlinks(dir, &ls.1)),
+                _ => Ok(ls),
+            }
+        }
         Query::GitLsFiles | Query::GitHead | Query::GitRefs | Query::GitAttributesFile => {
             git::output(git::plumbing(dir).args(args))
         }

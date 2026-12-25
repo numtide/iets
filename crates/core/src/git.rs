@@ -7,9 +7,9 @@
 
 use crate::sys::{self, OsStrExt};
 use std::ffi::{OsStr, OsString};
-use std::io;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::{env, fs, io};
 
 /// The settings with a fixed name that make git run a program while it reads.
 /// The `gpg` ones are git's own defaults.
@@ -25,9 +25,31 @@ const OFF: &[&str] = &[
 /// The variable that is the empty value of a `--config-env`.
 const EMPTY: &str = "GIT_NO_DRIVER";
 
+/// Whether git can open `dot`, a Git directory or a `gitdir:` file.
+fn is_repository(dot: &Path) -> bool {
+    let mut c = Command::new(sys::program(OsStr::new("git")));
+    c.args(["rev-parse", "--resolve-git-dir"]).arg(dot);
+    c.output().is_ok_and(|o| o.status.success())
+}
+
 fn git(dir: &Path) -> Command {
     let mut c = Command::new(sys::program(OsStr::new("git")));
     c.arg("-C").arg(dir);
+    // git looks above `dir` when the `.git` there is not a repository
+    if let Ok(real) = sys::fs::canonicalize(dir) {
+        match env::join_paths(real.parent()) {
+            Ok(above) => {
+                c.env("GIT_CEILING_DIRECTORIES", above);
+            }
+            // the list cannot hold a path with a `:`
+            Err(_) => {
+                let dot = real.join(".git");
+                if fs::symlink_metadata(&dot).is_ok() && !is_repository(&dot) {
+                    c.env("GIT_DIR", dot); // git fails, and does not search
+                }
+            }
+        }
+    }
     // a partial clone would fetch a missing object, over any transport
     c.env("GIT_NO_LAZY_FETCH", "1")
         // it names the one file that `git config` would read
@@ -117,7 +139,6 @@ pub(crate) mod tests {
     use crate::sys::fs::make_executable;
     use rstest::rstest;
     use std::path::PathBuf;
-    use std::{env, fs};
     use tempfile::TempDir;
 
     pub(crate) fn run(dir: &Path, args: &[&str]) -> String {

@@ -327,36 +327,29 @@ pub fn local_source(ev: &Evaluator, path: &[u8], pos: Pos) -> EvalResult<(Vec<u8
     open(ev, path, Follow::Full, pos)
 }
 
-/// [`local_source`] for a directory that a tool opens in place, such as a
-/// repository. No copy can stand for it, so it must be a directory on disk
-/// that the root tree or the project holds.
-pub fn local_dir(ev: &Evaluator, path: &[u8], pos: Pos) -> EvalResult<PathBuf> {
-    if !ev.confined() {
-        return Ok(os(path));
+/// The directory of the Git repository at `path`, which git opens in place.
+/// git follows links, a `gitdir:` file, alternates and includes by itself, so
+/// no check of `path` says where it reads. A confined evaluation opens only
+/// the working tree that is its root: the user chose the `.git` there, and the
+/// tree can hold any other one.
+pub fn own_repository(ev: &Evaluator, path: &[u8], pos: Pos) -> EvalResult<PathBuf> {
+    if ev.pure() {
+        let (res, _) = local_source(ev, path, pos)?;
+        let root = match ev.known.root_tree() {
+            Some((sp, dir)) if sp.to_full_string().as_bytes() == res => Some(dir),
+            _ => ev.is_allowed_root(&res).then(|| os(&res)),
+        };
+        // without a `.git`, git takes the root itself for a bare repository
+        if let Some(dir) = root.filter(|d| d.join(".git").exists()) {
+            return Ok(dir);
+        }
     }
-    // The tool opens `path` itself, and the kernel resolves `link/..` through
-    // the link, unlike the check below. Refuse a path where the two differ.
-    let lexical = canon_path(path);
-    let real = |p: &[u8]| sys::fs::canonicalize(&os(p)).ok();
-    if lexical != path && real(path) != real(&lexical) {
-        return Err(forbidden(ev, path, pos));
+    let mut e = forbidden(ev, path, pos);
+    if ev.pure() {
+        let why = "a pure evaluation opens only the Git repository of its own project";
+        e.hint = Some(why.into());
     }
-    let (res, at) = local_source(ev, path, pos)?;
-    let on_disk = matches!(at.src, Src::Fs { .. }) && !at.hidden();
-    match at.local() {
-        Some(dir) if on_disk && (ev.in_allowed_root(&res) || in_root_copy(ev, &res)) => Ok(dir),
-        _ => Err(forbidden(ev, path, pos)),
-    }
-}
-
-/// Whether `path` is the root tree's store path or lies below it.
-fn in_root_copy(ev: &Evaluator, path: &[u8]) -> bool {
-    let Some((sp, _)) = ev.known.root_tree() else {
-        return false;
-    };
-    let root = sp.to_full_string();
-    path.strip_prefix(root.as_bytes())
-        .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
+    Err(e)
 }
 
 /// The name of the mode that refused a read, for error messages.

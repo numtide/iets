@@ -69,7 +69,14 @@ fn api(repo: &Path, rev: &str) -> Result<(String, Option<String>), String> {
     let lfsconfig = format!("{rev}:.lfsconfig");
     let explicit = [
         &["config", "--get", "lfs.url"][..],
-        &["config", "--blob", &lfsconfig, "--get", "lfs.url"],
+        &[
+            "config",
+            "--no-includes",
+            "--blob",
+            &lfsconfig,
+            "--get",
+            "lfs.url",
+        ],
     ]
     .iter()
     .find_map(|args| match git::git(repo, args) {
@@ -374,6 +381,8 @@ fn cache_dir() -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::git::tests::{commit, run};
 
     /// A sibling may have put the good object at the path since, so a damaged
     /// read leaves the path to the download that replaces it.
@@ -420,6 +429,25 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.contains("unsupported scheme 'file'"), "{e}");
+    }
+
+    /// `git config` follows an `include.path` of a blob.
+    #[cfg(unix)]
+    #[test]
+    fn the_config_of_a_commit_includes_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        let file = dir.path().join("file");
+        fs::write(&file, "[lfs]\nurl = https://h.invalid/file\n").unwrap();
+        let include = format!("[include]\npath = {}\n", file.display());
+        commit(&repo, &[(".lfsconfig", &include)]);
+        run(
+            &repo,
+            &["remote", "add", "origin", "https://h.invalid/origin"],
+        );
+        let (url, _) = api(&repo, "HEAD").unwrap();
+        assert_eq!(url, "https://h.invalid/origin.git/info/lfs");
     }
 
     #[test]

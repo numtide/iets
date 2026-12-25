@@ -489,8 +489,14 @@ ways:
 - On a cache hit, the `Git tree '…' is dirty` warning is not printed again.
 - A submodule can point to a local repository only if the superproject is
   local too, and never in pure evaluation. Nix allows both.
+- Pure evaluation opens a local repository only when it is that of the root
+  ("A fetch from the local file system in pure evaluation", below).
+- An `include.path` in the `.gitmodules` or the `.lfsconfig` of a commit has
+  no effect.
 - git can use only the `https`, `http`, `ssh` and `git` transports, plus
-  `file` for local repositories, even if your git config allows more.
+  `file` for local repositories, even if your git config allows more. In
+  pure evaluation and under `restrict-eval`, a mirror that the `insteadOf` of
+  your git config names is local too, but not for a URL with a `..`.
 - In pure evaluation, an SCP-like URL (`user@host:path`) without a `rev`
   fails.
 
@@ -679,7 +685,10 @@ the working tree the entry file is in, else the nearest `flake.nix`
 directory, else the outermost `iets.toml` one, else the entry's own
 directory (`docs/explanation/flakes-and-sources.md`). Nix has no such root.
 Both Nix and iets support `restrict-eval` with `allowed-uris`, which confines
-reads to `-I` search paths and allowed store paths instead.
+reads to `-I` search paths and allowed store paths instead. Two
+rules of iets for `allowed-uris` are stricter: `getFlake` of a local
+repository needs an entry, and a `..` does not continue one, so
+`git+file:///srv` does not permit `git+file:///srv/../home`.
 
 These differences follow, and `nix` needs `--impure` to be compared against
 any of them:
@@ -715,7 +724,7 @@ with `access to absolute path '...' is forbidden in pure evaluation mode
 | `fetchurl` or `fetchTarball` of a `file:` URL, with a `sha256` | the file, or its hash in a `hash mismatch` error | forbidden |
 | a `tarball` input with a `file:` URL | the tree | forbidden |
 | a `path` input, and `getFlake "path:DIR?narHash=H"` | the tree, or its hash in a `NAR hash mismatch` error | forbidden |
-| a `git` input, and `fetchGit` with a `rev`, of a local repository | the commit | forbidden |
+| a `git` input, `getFlake`, and `fetchGit` with a `rev`, of a local repository | the commit | forbidden |
 
 A flake that locks `path:/abs`, `git+file:///abs` or `file:///abs.tar.gz`
 outside its own tree therefore needs `--impure`. A relative `path:` input
@@ -749,6 +758,14 @@ Four more things differ:
 Observe it: `iets eval -E 'builtins.fetchurl { url = "file:///etc/hostname";
 sha256 = ""; }'` is forbidden, and `nix eval --expr` of the same prints the
 hash of the file. `tests/pure.rs` has the cases.
+
+Only the repository of the root itself is open to `fetchGit`, a `git` input
+and `getFlake`. A repository in a directory of the root is forbidden, because
+`git` follows what the repository names out of the root.
+
+`.?submodules=1` fails for a submodule whose Git directory is not in that of
+the root, and for a `.gitmodules` that is a symlink. `git submodule
+absorbgitdirs` moves the Git directory of an older submodule.
 
 ## Daemon protocol versions
 

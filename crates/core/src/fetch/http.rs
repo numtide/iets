@@ -549,6 +549,8 @@ mod tests {
         assert_eq!(file_path("file:/abs/p"), Some("/abs/p"));
         assert_eq!(file_path("file://elsewhere/abs/p"), None);
         assert_eq!(file_path("https://x.example/p"), None);
+        let decoded = local_path("file:///a+b%2Bc%20d");
+        assert_eq!(decoded.as_deref(), Some("/a+b+c d"));
     }
 
     /// libarchive ignores what follows the last gzip member and bids its

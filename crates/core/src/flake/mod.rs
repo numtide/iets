@@ -196,7 +196,7 @@ fn scm_flake(
     let source = if let Some(rev) = source::str_attr(&p.input, "rev") {
         if !flakeref::is_rev(rev) {
             return Err(Error::Flake(format!(
-                "flake reference '{loc}': 'rev={rev}' is not a revision; name the 40 hex digits of a commit"
+                "flake reference '{loc}': 'rev={rev}' is not a revision; name the full hash of a commit"
             )));
         }
         SourceRef::Commit {

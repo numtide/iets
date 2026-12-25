@@ -1801,6 +1801,50 @@ fn a_git_input_needs_no_nix() {
 }
 
 #[test]
+fn a_sha256_git_repository() {
+    let Some(f) = F::new() else {
+        return;
+    };
+    let w = f.work();
+    let repo = w.join("sha256");
+    write(&repo.join("file"), "one");
+    git(&repo, &["init", "-q", "--object-format=sha256"]);
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "one"]);
+
+    let rev = stdout(&git(&repo, &["rev-parse", "HEAD"]))
+        .trim()
+        .to_string();
+    assert_eq!(rev.len(), 64);
+
+    // iets reads a working tree in place and clones a bare repository
+    for (name, attrs) in [
+        ("sha256", format!(r#"rev = "{rev}";"#)),
+        ("by-rev.git", format!(r#"rev = "{rev}";"#)),
+        ("by-ref.git", r#"ref = "main";"#.to_string()),
+        ("by-head.git", String::new()),
+    ] {
+        let url = format!("file://{}", f.w(name));
+        if name != "sha256" {
+            let from = repo.to_str().unwrap();
+            git(&w, &["clone", "-q", "--bare", from, name]);
+
+            // the next fetch fails if this one leaves a SHA-1 clone
+            let sha1 = "a".repeat(40);
+            let expr = format!(r#"(builtins.fetchGit {{ url = "{url}"; rev = "{sha1}"; }}).rev"#);
+            let o = f.iets_eval(&[], &["--raw", "--impure", "--no-cache", "-E", &expr]);
+            assert!(!o.status.success(), "{name}");
+        }
+
+        let expr = format!(
+            r#"let t = builtins.fetchGit {{ url = "{url}"; {attrs} }}; in "${{t.rev}} ${{toString t.revCount}} ${{builtins.readFile "${{t}}/file"}}""#
+        );
+        let o = f.iets_eval(&[], &["--raw", "--impure", "--no-cache", "-E", &expr]);
+        assert_eq!(stdout(&o), format!("{rev} 1 one"), "{name}: {}", stderr(&o));
+    }
+}
+
+#[test]
 fn without_a_lock() {
     let Some(mut f) = F::new().map(F::local_inputs) else {
         return;

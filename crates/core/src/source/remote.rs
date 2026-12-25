@@ -1059,7 +1059,7 @@ pub fn resolve_ref(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<St
 }
 
 /// github.cc:getDownloadUrl and tarball.cc: the URL and headers Nix downloads a
-/// locked archive input from. The `rev` is the 40 hex digits the lock holds.
+/// locked archive input from. The `rev` is the full hash the lock holds.
 fn tarball_url(
     cfg: &config::Config,
     attrs: &Attrs,

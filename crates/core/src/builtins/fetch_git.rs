@@ -446,7 +446,9 @@ pub(crate) fn from_commit(
 
 /// A full revision that is not the null one.
 fn is_rev(r: &str) -> bool {
-    r.len() == 40 && r != NULL_REV && r.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    matches!(r.len(), 40 | 64)
+        && r.bytes().any(|b| b != b'0')
+        && r.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// A branch or tag name by the rules of `git check-ref-format`. It cannot
@@ -473,7 +475,9 @@ mod tests {
     fn only_a_full_lowercase_rev_is_a_rev() {
         let rev = "61c2d57b4c40383bc42bf989900543aaba01d24f";
         assert!(is_rev(rev));
+        assert!(is_rev(&"a".repeat(64)));
         assert!(!is_rev(NULL_REV));
+        assert!(!is_rev(&"0".repeat(64)));
         assert!(!is_rev(&rev.to_uppercase()));
         assert!(!is_rev(&rev[..7]));
     }

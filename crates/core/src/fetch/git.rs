@@ -156,6 +156,32 @@ fn default_ref(dir: &Path, want: &Want, ttl: Duration) -> String {
     }
 }
 
+/// A commit of `want`'s remote, to learn its object format from.
+fn remote_rev(root: &Path, want: &Want) -> Result<String, String> {
+    let failed = || format!("Failed to fetch git repository '{}'", want.url);
+    let r#ref = want.r#ref.unwrap_or("master");
+    let ls = ["ls-remote", "--", want.url, "HEAD", r#ref];
+    let out = transport(root, &ls, want.local_ok)
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|_| failed())?;
+
+    let text = String::from_utf8_lossy(&out.stdout);
+    let rev = text
+        .split_whitespace()
+        .next()
+        .filter(|_| out.status.success());
+    rev.map(str::to_string).ok_or_else(failed)
+}
+
+/// The `git init` option for a clone that can hold `rev`.
+fn object_format(rev: &str) -> &'static str {
+    match rev.len() {
+        64 => "--object-format=sha256",
+        _ => "--object-format=sha1",
+    }
+}
+
 /// The commit `want` names in `repo`.
 fn resolve(repo: &Path, want: &Want, r#ref: &str) -> Result<String, String> {
     let name = format!("{}^{{commit}}", want.rev.unwrap_or(r#ref));
@@ -208,14 +234,24 @@ fn fetch(want: &Want) -> Result<Fetched, String> {
         return Err(format!("iets: cannot use '{}'", root.display()));
     }
     let (dir, _lock) = open_clone(&root, want.url)?;
-    if !dir.join("HEAD").exists()
-        && !git(&root, &["init", "-q", "--bare", &dir.to_string_lossy()]).0
-    {
-        return Err(format!(
-            "iets: cannot create a Git repository at '{}'",
-            dir.display()
-        ));
+    if !dir.join("HEAD").exists() {
+        let rev = match want.rev {
+            Some(rev) => rev.to_string(),
+            None if offline => {
+                return Err(format!("cannot fetch '{}': IETS_OFFLINE is set", want.url));
+            }
+            None => remote_rev(&root, want)?,
+        };
+
+        let path = dir.to_string_lossy();
+        if !git(&root, &["init", "-q", "--bare", object_format(&rev), &path]).0 {
+            return Err(format!(
+                "iets: cannot create a Git repository at '{}'",
+                dir.display()
+            ));
+        }
     }
+
     // submodule URLs are relative to `origin`
     git(&dir, &["config", "remote.origin.url", want.url]);
     // the age of a ref's file is when it was fetched, so gc must not pack it
@@ -267,6 +303,10 @@ fn fetch(want: &Want) -> Result<Fetched, String> {
         ];
         if !loud(&dir, &args, want.local_ok) {
             if want.rev.is_some() || !local_ref.exists() {
+                // an empty clone may have the wrong object format
+                if git(&dir, &["for-each-ref", "--count=1"]) == (true, String::new()) {
+                    let _ = fs::remove_dir_all(&dir);
+                }
                 return Err(format!("Failed to fetch git repository '{}'", want.url));
             }
             log::line(&format!(
@@ -342,7 +382,8 @@ fn history(dir: &Path, rev: &str) -> Result<PathBuf, String> {
     }
     if !hist.join("HEAD").exists() {
         let _ = fs::remove_dir_all(&hist);
-        let init = ["init", "--quiet", "--bare", &hist.to_string_lossy()];
+        let path = hist.to_string_lossy();
+        let init = ["init", "--quiet", "--bare", object_format(rev), &path];
         let filter = ["config", "remote.origin.partialclonefilter", "tree:0"];
         let ok = git(dir, &init).0
             && git(&hist, &["config", "remote.origin.url", &url]).0

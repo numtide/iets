@@ -24,7 +24,7 @@ prints.
   as the base. The fragment is percent-decoded, as in Nix.
 - **A local checkout an SCM names is also taken**:
   `git+file:///path[?ref=NAME&rev=SHA][&shallow=1][&dir=SUB]`, which is how CI pins the
-  tree it evaluates. With a `rev` — the 40 hex digits of a commit, and
+  tree it evaluates. With a `rev` — the full hash of a commit, and
   nothing else — the source is that revision, read out of the repository
   beside the checkout, so `self.rev`, `self.revCount` and
   `self.lastModified` are the commit's, as they are in Nix; a dirty working

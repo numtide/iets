@@ -17,7 +17,9 @@ pub fn dir(cache_dir: Option<&str>) -> Option<PathBuf> {
 
 /// The file's age is the answer's age, so a read never touches it.
 pub fn get(dir: &Path, url: &str, ttl: Duration) -> Option<String> {
-    let (_, md, bytes) = keyed::read(dir, &keyed::file_name(url), 64)?;
+    let limit = 64 + cachefs::SUM as u64;
+    let (_, md, bytes) = keyed::read(dir, &keyed::file_name(url), limit)?;
+
     if md.modified().ok()?.elapsed().ok()? >= ttl {
         return None;
     }
@@ -51,6 +53,15 @@ mod tests {
             None
         );
         assert_eq!(get(d.path(), "https://x/commits/other", hour), None);
+    }
+
+    #[test]
+    fn a_sha256_rev_is_kept() {
+        let d = tempdir().unwrap();
+        let rev = "a".repeat(64);
+        put(d.path(), "u", &rev);
+
+        assert_eq!(get(d.path(), "u", Duration::from_secs(3600)), Some(rev));
     }
 
     #[test]

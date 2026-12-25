@@ -122,6 +122,11 @@ impl Ranks {
         self.log.push(Event::Name(name));
     }
 
+    /// The shapes that this has.
+    pub(crate) fn shapes(&self) -> impl Iterator<Item = ShapeId> {
+        self.log.iter().filter_map(|event| if let Event::Folder(names) = *event { Some(names) } else { None })
+    }
+
     pub(crate) fn note_folder(&mut self, names: ShapeId) {
         self.add_event(Event::Folder(names));
     }

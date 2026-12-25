@@ -1,0 +1,49 @@
+! error:
+!        … while calling the 'seq' builtin
+!          at /pwd/error-that-waited.nix:16:1:
+!            15| in
+!            16| builtins.seq (genList ask 60 == genList ask 60) (builtins.addErrorContext "at last" kept.e33)
+!              | ^
+!            17|
+! 
+!        … at last
+! 
+!        … while evaluating the attribute 'e33'
+!          at /pwd/error-that-waited.nix:16:85:
+!            15| in
+!            16| builtins.seq (genList ask 60 == genList ask 60) (builtins.addErrorContext "at last" kept.e33)
+!              |                                                                                     ^
+!            17|
+! 
+!        … from the definition of 'e33'
+!          at /pwd/error-that-waited.nix:11:5:
+!            10|     name = "e${toString i}";
+!            11|     value = if i / 3 * 3 == i then builtins.addErrorContext "item ${toString i}" (throw "kept ${toString i}") else work i;
+!              |     ^
+!            12|   };
+! 
+!        … while evaluating the attribute 'e33'
+!          at /pwd/error-that-waited.nix:14:23:
+!            13|   kept = listToAttrs (genList item 60);
+!            14|   ask = i: [ (tryEval kept."e${toString i}").success (dead 9) ];
+!              |                       ^
+!            15| in
+! 
+!        … from the definition of 'e33'
+!          at /pwd/error-that-waited.nix:11:5:
+!            10|     name = "e${toString i}";
+!            11|     value = if i / 3 * 3 == i then builtins.addErrorContext "item ${toString i}" (throw "kept ${toString i}") else work i;
+!              |     ^
+!            12|   };
+! 
+!        … item 33
+! 
+!        … while calling the 'throw' builtin
+!          at /pwd/error-that-waited.nix:11:83:
+!            10|     name = "e${toString i}";
+!            11|     value = if i / 3 * 3 == i then builtins.addErrorContext "item ${toString i}" (throw "kept ${toString i}") else work i;
+!              |                                                                                   ^
+!            12|   };
+! 
+!        error: kept 33
+= 1

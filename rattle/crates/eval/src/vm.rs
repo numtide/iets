@@ -24,7 +24,7 @@ use crate::par::{self, Settings, Shared};
 use crate::print::PrintState;
 use crate::rank::Ranks;
 use crate::regex::Regexes;
-use crate::run::Machine;
+use crate::run::{MAX_NATIVE_DEPTH, Machine};
 use crate::set::SetState;
 use crate::shape::Shapes;
 use crate::slow::SlowState;
@@ -188,7 +188,10 @@ impl Vm {
             generator: GenState::new()?,
             parser: Parser::new(),
             code: Code::new(),
-            machine: Machine::new(heap.stacks()),
+            machine: Machine {
+                starts: Vec::with_capacity(MAX_NATIVE_DEPTH as usize + 1),
+                ..Machine::new(heap.stacks())
+            },
             heap,
             // It does not know which words the host has.
             collector: Collector::new(native::host::is_there()),

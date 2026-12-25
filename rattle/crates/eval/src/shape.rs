@@ -2,6 +2,9 @@
 //!
 //! The same shape number means the same names, and the other way round. Name arrays never move, start at a multiple of
 //! 32 bytes, and are filled up with `NONE` to whole lanes of 8.
+//!
+//! A program can make a new shape in each round of a loop, so a collection frees those that nothing has (`free_unused`). Their
+//! numbers never come again: a cache that still has one finds nothing with it.
 
 use crate::lanes::eq8;
 use crate::maps::HashMap;
@@ -20,9 +23,13 @@ pub struct Shape {
     pub names: *const Sym,
     pub n: u32,
     hash: u32,
-    /// Start in `orders`, or `NONE`.
-    order: u32,
-    pad: u32,
+    /// The slots in the byte order of the names, or null.
+    order: *mut u32,
+}
+
+impl Shape {
+    /// What a number has whose shape is gone.
+    const GONE: Shape = Shape { names: std::ptr::null(), n: 0, hash: 0, order: std::ptr::null_mut() };
 }
 
 /// Slots that follow each other in the result of `a // b` and in one of its sides: `first | count << 16`, and `FROM_RIGHT`
@@ -79,37 +86,97 @@ impl Plan {
 
 #[derive(Clone, Copy)]
 #[repr(align(32))]
-struct Lane([u32; 8]);
-
-const CHUNK_LANES: usize = 1 << 15;
-
-/// Arrays that never move.
-#[derive(Default)]
-struct Arena {
-    chunks: Vec<Table<Lane>>,
+struct Lane {
+    _words: [u32; 8],
 }
 
-impl Arena {
-    fn add(&mut self, words: &[u32]) -> *const u32 {
-        let lanes = words.len().div_ceil(8).max(1);
-        if self.chunks.last().is_none_or(|chunk| chunk.free() < lanes) {
-            self.chunks.push(Table::growing(CHUNK_LANES.max(lanes)));
+type Chunk = Table<Lane>;
+
+const CHUNK_LANES: usize = 1 << 15;
+/// So many free chunks stay for new arrays.
+const SPARE_CHUNKS: usize = 32;
+/// The smallest part of a chunk that goes back to the system.
+const PAGE: usize = 1 << 16;
+
+fn lanes_of(words: usize) -> usize {
+    words.div_ceil(8).max(1)
+}
+
+/// Arrays that never move. Those of all threads lie in one list, but for the chunk that a thread fills now.
+#[derive(Default)]
+struct Chunks {
+    full: Vec<Chunk>,
+    spare: Vec<Chunk>,
+}
+
+impl Chunks {
+    /// A chunk with this much room in the place of a full one.
+    fn next(&mut self, full: Chunk, lanes: usize) -> Chunk {
+        self.add_full(full);
+        match self.spare.pop() {
+            Some(chunk) if chunk.free() >= lanes => chunk,
+            _ => Table::growing(CHUNK_LANES.max(lanes)),
         }
-        let chunk = self.chunks.last_mut().unwrap();
-        let first = chunk.len();
-        for part in words.chunks(8) {
-            let mut lane = Lane([NONE; 8]);
-            lane.0[..part.len()].copy_from_slice(part);
-            chunk.push(lane);
+    }
+
+    fn add_full(&mut self, chunk: Chunk) {
+        if chunk.len() > 0 {
+            self.full.push(chunk);
         }
-        if words.is_empty() {
-            chunk.push(Lane([NONE; 8]));
+    }
+
+    /// Frees all arrays but these, each given by its start and its number of words. The chunks that threads fill now stay as they are.
+    fn keep(&mut self, arrays: impl Iterator<Item = (*const u32, usize)>) {
+        self.full.sort_unstable_by_key(|chunk| chunk.start().addr());
+        let pages = |chunk: &Chunk| chunk.bytes().div_ceil(PAGE);
+        let mut used: Vec<Vec<bool>> = self.full.iter().map(|chunk| vec![false; pages(chunk)]).collect();
+        for (start, words) in arrays {
+            let place = self.full.partition_point(|chunk| chunk.start().addr() <= start.addr());
+            let Some(place) = place.checked_sub(1) else { continue };
+            let first = start.addr() - self.full[place].start().addr();
+            if first < self.full[place].bytes() {
+                let last = first + lanes_of(words) * size_of::<Lane>() - 1;
+                used[place][first / PAGE..=last / PAGE].fill(true);
+            }
         }
-        unsafe { chunk.start().add(first as usize) as *const u32 }
+        const LANES: usize = PAGE / size_of::<Lane>();
+        for (mut chunk, used) in std::mem::take(&mut self.full).into_iter().zip(used) {
+            if !used.contains(&true) {
+                if chunk.room() == CHUNK_LANES && self.spare.len() < SPARE_CHUNKS {
+                    chunk.truncate(0);
+                    self.spare.push(chunk);
+                }
+                continue;
+            }
+            for (page, _) in used.iter().enumerate().filter(|page| !page.1) {
+                chunk.free_part(page * LANES..((page + 1) * LANES).min(chunk.len() as usize));
+            }
+            self.full.push(chunk);
+        }
     }
 
     fn bytes(&self) -> usize {
-        self.chunks.iter().map(Table::bytes).sum()
+        self.full.iter().map(Chunk::bytes).sum()
+    }
+}
+
+/// The chunk that a thread fills now.
+#[derive(Default)]
+struct Arena(Chunk);
+
+impl Arena {
+    fn add(&mut self, all: &mut Shared<All>, words: &[u32]) -> *const u32 {
+        let lanes = lanes_of(words.len());
+        if self.0.free() < lanes {
+            let _lock = all.lock();
+            self.0 = all.chunks.next(std::mem::take(&mut self.0), lanes);
+        }
+        let first = self.0.add_room(lanes);
+        unsafe {
+            first.add(lanes - 1).write(Lane { _words: [NONE; 8] });
+            std::ptr::copy_nonoverlapping(words.as_ptr(), first as *mut u32, words.len());
+        }
+        first as *const u32
     }
 }
 
@@ -133,7 +200,7 @@ pub struct Shapes {
     recent: Box<[Recent; RECENT]>,
     /// By the numbers of the plans.
     origins: Vec<Origins>,
-    /// The names and plans that this thread added.
+    /// The arrays that this thread adds: names, their orders, and the runs of plans.
     arena: Arena,
     all: Shared<All>,
 }
@@ -142,7 +209,6 @@ struct All {
     shapes: Table<Shape>,
     /// The shapes by their names.
     index: Numbers,
-    orders: Table<u32>,
     plans: Table<Plan>,
     plan_of: NumberMap,
     /// The plan of a shape without the names of a list.
@@ -153,9 +219,18 @@ struct All {
     union_of: HashMap<Box<[ShapeId]>, ShapeId>,
     /// The shape with only this name.
     single: NumberMap,
-    /// The arenas of helpers that have ended.
-    arenas: Vec<Arena>,
+    chunks: Chunks,
+    /// The shapes that were in use when `free_unused` came the last time, and how many numbers there were.
+    kept: Vec<ShapeId>,
+    settled: u32,
+    /// About the memory that shapes and plans need, and what it was after `free_unused`.
+    bytes: usize,
+    settled_bytes: usize,
 }
+
+/// What a shape or a plan needs in the tables that find it.
+const ENTRY: usize = 48;
+const INDEX: usize = if cfg!(miri) { 1 << 4 } else { 1 << 16 };
 
 fn no_searches() -> Box<[Recent; RECENT]> {
     Box::new([Recent { key: u64::MAX, slot: NONE }; RECENT])
@@ -186,16 +261,19 @@ impl Shapes {
     pub fn new() -> Shapes {
         const WHAT: &str = "table of shapes";
         let all = All {
-            shapes: Table::shared(WHAT, 1 << 27, 1 << 15),
-            index: Numbers::new(if cfg!(miri) { 1 << 4 } else { 1 << 16 }),
-            orders: Table::shared(WHAT, 1 << 30, 1 << 12),
+            shapes: Table::shared(WHAT, 1 << 28, 1 << 15),
+            index: Numbers::new(INDEX),
             plans: Table::shared(WHAT, 1 << 26, 1 << 13),
             plan_of: NumberMap::new(1 << 14),
             removal_of: NumberMap::new(1 << 10),
             removed: vec![u64::MAX; 1 << 10],
             union_of: HashMap::default(),
             single: NumberMap::new(1 << 12),
-            arenas: Vec::new(),
+            chunks: Chunks::default(),
+            kept: Vec::new(),
+            settled: 0,
+            bytes: 0,
+            settled_bytes: 0,
         };
         let mut shapes = Shapes::with(Shared::new(all));
         shapes.intern(&[]);
@@ -219,8 +297,58 @@ impl Shapes {
     /// The memory for names and plans, without the names from helpers that did not end.
     pub fn bytes(&self) -> usize {
         let _lock = self.all.lock();
-        let names = self.arena.bytes() + self.all.arenas.iter().map(Arena::bytes).sum::<usize>();
-        names + self.all.shapes.bytes() + self.all.plans.bytes()
+        self.arena.0.bytes() + self.all.chunks.bytes() + self.all.shapes.bytes() + self.all.plans.bytes()
+    }
+
+    /// About the memory of all that `free_unused` can free, and how much of it is new since the last time.
+    pub(crate) fn bytes_made(&self) -> (usize, usize) {
+        let _lock = self.all.lock();
+        (self.all.bytes, self.all.bytes - self.all.settled_bytes)
+    }
+
+    /// Frees all shapes but these, and all plans. No other thread runs now, and each one calls `forget_plans` before it goes on.
+    /// In a test, the entries of the others change, so that a use of them does not go well.
+    pub(crate) fn free_unused(&mut self, is_test: bool, is_used: impl Fn(ShapeId) -> bool) {
+        let all = &mut *self.all;
+        let count = all.shapes.len();
+        let known = std::mem::take(&mut all.kept);
+        let is_kept = |&shape: &ShapeId| shape == EMPTY || is_used(shape);
+        all.kept = known.into_iter().chain(all.settled..count).filter(is_kept).collect();
+        let shapes = &mut all.shapes;
+        let arrays = all.kept.iter().flat_map(|&shape| {
+            let Shape { names, n, order, .. } = shapes.get(shape);
+            let order = (!order.is_null()).then_some((order as *const u32, n as usize));
+            [Some((names, n as usize)), order].into_iter().flatten()
+        });
+        all.bytes =
+            all.kept.len() * ENTRY + arrays.clone().map(|array| lanes_of(array.1) * size_of::<Lane>()).sum::<usize>();
+        all.chunks.keep(arrays);
+        let mut first = 0;
+        for next in all.kept.iter().copied().chain([count]) {
+            if is_test {
+                (first.max(all.settled)..next).for_each(|gone| shapes.set(gone, Shape::GONE));
+            }
+            shapes.free_part(first as usize..next as usize);
+            first = next + 1;
+        }
+        (all.settled, all.settled_bytes) = (count, all.bytes);
+        all.index.restart(INDEX, &all.kept, |shape| shapes.get(shape).hash);
+        all.single = NumberMap::new(1 << 12);
+        for &shape in &all.kept {
+            if let [name] = unsafe { names_of(&shapes.get(shape)) } {
+                all.single.insert(*name as u64, shape);
+            }
+        }
+        all.union_of = HashMap::default();
+        all.plan_of = NumberMap::new(1 << 14);
+        all.plans.free_after(0);
+        self.forget_lists();
+        self.forget_plans();
+    }
+
+    /// Forgets what this thread knows about the plans, because their numbers get another meaning.
+    pub(crate) fn forget_plans(&mut self) {
+        self.origins = Vec::new();
     }
 
     /// The memory of the tables to find them.
@@ -228,13 +356,14 @@ impl Shapes {
         let _lock = self.all.lock();
         let all = &*self.all;
         let unions = all.union_of.keys().map(|shapes| shapes.len() * 4 + size_of::<(Box<[ShapeId]>, ShapeId)>());
-        let lists = all.index.bytes() + all.orders.bytes();
-        lists + all.plan_of.bytes() + all.single.bytes() + unions.sum::<usize>()
+        all.index.bytes() + all.plan_of.bytes() + all.single.bytes() + unions.sum::<usize>()
     }
 
     #[inline(always)]
     pub fn shape(&self, s: ShapeId) -> &Shape {
-        &self.all.shapes[s as usize]
+        let shape = &self.all.shapes[s as usize];
+        debug_assert!(!shape.names.is_null(), "the shape {s} is gone");
+        shape
     }
 
     /// The number of names.
@@ -245,8 +374,7 @@ impl Shapes {
 
     #[inline(always)]
     pub fn names(&self, s: ShapeId) -> &[Sym] {
-        let shape = self.shape(s);
-        unsafe { std::slice::from_raw_parts(shape.names, shape.n as usize) }
+        unsafe { names_of(self.shape(s)) }
     }
 
     /// `sorted` is in the order of symbol numbers, without double names.
@@ -267,14 +395,15 @@ impl Shapes {
     #[cold]
     fn add(&mut self, sorted: &[Sym], hash: u32, slot: usize) -> ShapeId {
         // Not with the lock: these pages can be new. If another thread is faster, this copy is of no use.
-        let names = self.arena.add(sorted);
+        let names = self.arena.add(&mut self.all, sorted);
         let _lock = self.all.lock();
         let slot = match par::look_again(slot, || self.look(sorted, hash)) {
             Ok(shape) => return shape,
             Err(slot) => slot,
         };
         let all = &mut *self.all;
-        let number = all.shapes.push(Shape { names, n: sorted.len() as u32, hash, order: NONE, pad: 0 });
+        let number = all.shapes.push(Shape { names, n: sorted.len() as u32, hash, order: std::ptr::null_mut() });
+        all.bytes += lanes_of(sorted.len()) * size_of::<Lane>() + ENTRY;
         all.index.add(slot, number, |shape| all.shapes.get(shape).hash);
         number
     }
@@ -330,28 +459,32 @@ impl Shapes {
 
     /// Makes the byte order of the names, for `ordered` and `nth_by_name`.
     pub fn order(&mut self, s: ShapeId, y: &Syms) {
-        if self.order_of(s) == NONE {
+        if self.order_of(s).is_null() {
             self.sort_names(s, y);
         }
     }
 
-    /// Where the order of a shape starts, or `NONE`.
+    /// Where the order of a shape starts, or null.
     #[inline(always)]
-    fn order_of(&self, s: ShapeId) -> u32 {
+    fn order_of(&self, s: ShapeId) -> *const u32 {
         // SAFETY: another thread can make the order now.
-        unsafe { par::read(&raw const self.shape(s).order) }
+        unsafe { par::read_address(&raw const self.shape(s).order) }
     }
 
     /// The names, and the slots in byte order of the names. Somebody must have called `order` for this shape.
     pub fn ordered(&self, s: ShapeId) -> (&[Sym], &[u32]) {
-        (self.names(s), self.all.orders.part(self.order_of(s), self.size(s)))
+        let order = self.order_of(s);
+        assert!(!order.is_null());
+        // SAFETY: there is a slot for each name.
+        (self.names(s), unsafe { std::slice::from_raw_parts(order, self.size(s) as usize) })
     }
 
     /// The k-th name in byte order, and its slot. Somebody must have called `order` for this shape.
     #[inline(always)]
     pub fn nth_by_name(&self, s: ShapeId, k: u32) -> (Sym, u32) {
-        let slot = self.all.orders.get(self.order_of(s) + k);
-        (self.names(s)[slot as usize], slot)
+        let (names, order) = self.ordered(s);
+        let slot = order[k as usize];
+        (names[slot as usize], slot)
     }
 
     #[cold]
@@ -365,10 +498,11 @@ impl Shapes {
             .collect();
         order.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| y.text(a.1).cmp(y.text(b.1))));
         let order: Vec<u32> = order.iter().map(|entry| entry.2).collect();
+        let first = self.arena.add(&mut self.all, &order) as *mut u32;
         let _lock = self.all.lock();
-        let first = self.all.orders.extend(&order);
+        self.all.bytes += lanes_of(order.len()) * size_of::<Lane>();
         // SAFETY: a field of the shape. A reader that sees the place finds the order.
-        unsafe { par::publish(&raw mut self.all.shapes[s as usize].order, first) };
+        unsafe { par::publish_address(&raw mut self.all.shapes[s as usize].order, first) };
     }
 
     /// The plan for `a // b`.
@@ -398,6 +532,7 @@ impl Shapes {
         if let Some(plan) = self.known_plan(a, b) {
             return plan;
         }
+        self.all.bytes += lanes_of(runs.len()) * size_of::<Lane>() + ENTRY;
         let plan = self.all.plans.push(plan);
         self.all.plan_of.insert(pair(a, b), plan);
         plan
@@ -406,7 +541,7 @@ impl Shapes {
     fn new_plan(&mut self, shape: ShapeId, runs: &[Run]) -> Plan {
         let words: Vec<u32> = runs.iter().map(|run| run.0).collect();
         let size = self.size(shape);
-        Plan { runs: self.arena.add(&words) as *const Run, run_count: words.len() as u32, size, shape }
+        Plan { runs: self.arena.add(&mut self.all, &words) as *const Run, run_count: words.len() as u32, size, shape }
     }
 
     /// The shape without the names at some slots, which are in ascending order. `runs` gets the slots that stay.
@@ -451,6 +586,7 @@ impl Shapes {
             self.all.removed[at] = pair(s, list);
         } else if self.known_removal(s, list).is_none() {
             let plan = self.new_plan(shape, runs);
+            self.all.bytes += lanes_of(runs.len()) * size_of::<Lane>() + ENTRY;
             let plan = self.all.plans.push(plan);
             self.all.removal_of.insert(pair(s, list), plan);
         }
@@ -506,6 +642,7 @@ impl Shapes {
         }
         let shape = self.intern(&parts[0]);
         let _lock = self.all.lock();
+        self.all.bytes += shapes.len() * 4 + ENTRY;
         self.all.union_of.insert(shapes.into(), shape);
         shape
     }
@@ -515,9 +652,16 @@ impl Drop for Shapes {
     /// The shapes of this thread stay until the end of all threads.
     fn drop(&mut self) {
         let _lock = self.all.lock();
-        let arena = std::mem::take(&mut self.arena);
-        self.all.arenas.push(arena);
+        let chunk = std::mem::take(&mut self.arena.0);
+        self.all.chunks.add_full(chunk);
     }
+}
+
+/// # Safety
+/// The shape is not gone.
+#[inline(always)]
+unsafe fn names_of(shape: &Shape) -> &'static [Sym] {
+    unsafe { std::slice::from_raw_parts(shape.names, shape.n as usize) }
 }
 
 /// The names of two sorted lists.
@@ -626,6 +770,53 @@ mod tests {
         let numbers: Vec<ShapeId> = (0..MANY).map(|i| shapes.intern(&[i, i + 1])).collect();
         for (i, &number) in numbers.iter().enumerate() {
             assert_eq!(shapes.intern(&[i as u32, i as u32 + 1]), number);
+        }
+    }
+
+    /// The shapes that stay lie in all parts of the chunks, and some of them are larger than a chunk.
+    #[test]
+    fn unused_shapes_go_away() {
+        const LONG: u32 = if cfg!(miri) { 0 } else { 300_000 };
+        let mut syms = Syms::new();
+        let mut shapes = Shapes::new();
+        let texts: Vec<Sym> = (0..MANY + 2).map(|i| syms.intern(format!("name{i}").as_bytes())).collect();
+        let first = texts.iter().copied().min().expect("a name");
+        let long: Vec<Sym> = (first..first + LONG.min(MANY)).collect();
+        for round in 0..3 {
+            let numbers: Vec<ShapeId> = (0..MANY).map(|i| shapes.intern(&[first + i, first + i + 1])).collect();
+            let large = shapes.intern(&long);
+            let single = shapes.single(first + round);
+            let is_kept = |shape: ShapeId| shape % 1000 == round || shape == large || shape == single;
+            shapes.merge(numbers[0], numbers[7]);
+            let order = numbers.iter().position(|&shape| is_kept(shape)).expect("one that stays");
+            let read_order = |shapes: &Shapes| {
+                let order = shapes.order_of(numbers[order]);
+                (!order.is_null()).then(|| unsafe { [*order, *order.add(1)] })
+            };
+            shapes.order(numbers[order], &syms);
+            let expected = read_order(&shapes);
+            assert!(expected.is_some());
+            let (all, count) = (shapes.bytes_made(), shapes.len());
+            shapes.free_unused(round != 0, is_kept);
+            let (after, new) = shapes.bytes_made();
+            assert!(after < all.0 / 10 + long.len() * 8 && new == 0, "{all:?} {after} {new}");
+            for (i, &number) in numbers.iter().enumerate() {
+                let names = [first + i as u32, first + i as u32 + 1];
+                let is_known = shapes.look(&names, hash_names(&names)).is_ok();
+                assert_eq!(is_known, is_kept(number), "{number}");
+                if is_known {
+                    assert_eq!((shapes.intern(&names), shapes.names(number)), (number, &names[..]));
+                }
+            }
+            assert_eq!(
+                (shapes.intern(&long), shapes.single(first + round), shapes.names(large)),
+                (large, single, &long[..])
+            );
+            assert_eq!(read_order(&shapes), expected);
+            let again = shapes.intern(&[first + 5, first + 6]);
+            assert!(is_kept(numbers[5]) || again as usize >= count, "a number has one meaning");
+            let plan = shapes.merge(again, single);
+            assert_eq!(shapes.names(shapes.plan(plan).0).len(), if round == 5 || round == 6 { 2 } else { 3 });
         }
     }
 

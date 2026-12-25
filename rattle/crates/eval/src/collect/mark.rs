@@ -60,6 +60,10 @@ pub(super) struct Ground<'v> {
     pub readers: [Word; 2],
     pub seen_origins: Vec<AtomicU8>,
     pub cuts: Mutex<Cuts>,
+    /// By the numbers of the errors: whether a thunk has it.
+    failures: Vec<AtomicU8>,
+    /// By the numbers of the shapes: whether something has it. Only if this collection frees shapes and pairs of origins.
+    used_shapes: Option<Vec<AtomicU8>>,
     seen: AtomicUsize,
 }
 
@@ -146,8 +150,13 @@ impl<'v> Ground<'v> {
         uses: &'v Uses,
         (objects, thunks): (Area, Area),
         readers: [Word; 2],
+        failures: usize,
+        frees_shapes: bool,
     ) -> Ground<'v> {
-        let seen_origins = (0..origins.len()).map(|_| AtomicU8::new(0)).collect();
+        let unseen = |count: usize| {
+            // SAFETY: a zero is a number of this type, and the system gives a large part without a write.
+            unsafe { std::mem::transmute::<Vec<u8>, Vec<AtomicU8>>(vec![0; count]) }
+        };
         Ground {
             shapes,
             code,
@@ -156,10 +165,46 @@ impl<'v> Ground<'v> {
             objects,
             thunks,
             readers,
-            seen_origins,
+            seen_origins: unseen(origins.len()),
             cuts: Mutex::default(),
+            failures: unseen(failures),
+            used_shapes: frees_shapes.then(|| unseen(shapes.len())),
             seen: AtomicUsize::new(0),
         }
+    }
+
+    /// A thunk has the error with this number. Two arguments of an application can look like such a thunk, with any number.
+    #[cold]
+    pub fn note_failure(&self, number: u32) {
+        if let Some(seen) = self.failures.get(number as usize) {
+            seen.store(1, Ordering::Relaxed);
+        }
+    }
+
+    /// By the numbers of the errors: whether a thunk has it.
+    pub fn failures(&self) -> Vec<bool> {
+        self.failures.iter().map(|seen| seen.load(Ordering::Relaxed) != 0).collect()
+    }
+
+    /// Something has a set with this shape word, or the shape itself.
+    #[inline(always)]
+    pub fn note_shape(&self, shape: u32) {
+        if let Some(used) = &self.used_shapes {
+            note_in(used, shape);
+        }
+    }
+
+    pub fn frees_shapes(&self) -> bool {
+        self.used_shapes.is_some()
+    }
+
+    /// Whether something has the shape, by its number. `None` if nobody looked.
+    pub fn used_shapes(&mut self) -> Option<Vec<AtomicU8>> {
+        self.used_shapes.take()
+    }
+
+    pub fn used_origins(&mut self) -> Vec<AtomicU8> {
+        std::mem::take(&mut self.seen_origins)
     }
 
     /// The weight of all that has a mark.
@@ -504,7 +549,9 @@ impl<'v, const MANY: bool> Marker<'v, MANY> {
             unsafe { self.application(w, par::argument_count(state) as usize) };
         } else {
             ground.thunks.cover::<MANY>(w, 1);
-            if state != state::FAILED {
+            if state == state::FAILED {
+                ground.note_failure(second);
+            } else {
                 self.closure(state >> 2, second);
             }
         }
@@ -555,7 +602,8 @@ impl<'v, const MANY: bool> Marker<'v, MANY> {
                 Ok(_) => {}
             }
             origin = match ground.origins.entry(origin) {
-                OriginEntry::Pair { left, right, .. } => {
+                OriginEntry::Pair { left, right, right_shape } => {
+                    ground.note_shape(right_shape);
                     has_list |= self.origin(right);
                     left
                 }
@@ -589,12 +637,14 @@ impl<'v, const MANY: bool> Marker<'v, MANY> {
             self.weight += VALUE;
             if kind == Kind::Mapped as u8 {
                 self.weight += (ATTRIBUTE + VALUE) * words;
+                ground.note_shape(second);
                 self.origin(head >> 8);
                 return self.mapped(w, words);
             }
             ground.objects.cover::<MANY>(w, words.div_ceil(2));
             let cells = if kind == Kind::Set as u8 {
                 self.weight += ATTRIBUTE * words;
+                ground.note_shape(second);
                 self.origin(head >> 8);
                 SLOTS..words
             } else if kind == Kind::List as u8 {
@@ -607,6 +657,7 @@ impl<'v, const MANY: bool> Marker<'v, MANY> {
                 self.weight += VALUE * words;
                 1..words
             } else if kind == Kind::Overlay as u8 {
+                ground.note_shape(second);
                 self.origin(head >> 8);
                 LAYERS..words
             } else if kind == Kind::Str as u8 {
@@ -687,6 +738,14 @@ impl<'v, const MANY: bool> Marker<'v, MANY> {
                 self.word(source);
             }
         }
+    }
+}
+
+#[inline(never)]
+fn note_in(used: &[AtomicU8], number: u32) {
+    // An overlay whose names nobody needed yet has a word that is no shape.
+    if let Some(used) = used.get(number as usize) {
+        used.store(1, Ordering::Relaxed);
     }
 }
 

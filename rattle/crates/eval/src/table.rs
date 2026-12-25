@@ -239,12 +239,13 @@ fn put(entries: View<Entry>, key: u64, value: u32) {
 pub struct Numbers {
     /// Number + 1, or 0. At most half of them are in use.
     slots: Slots<u32>,
+    used: usize,
 }
 
 impl Numbers {
     /// `capacity` is a power of two.
     pub fn new(capacity: usize) -> Numbers {
-        Numbers { slots: Slots::new(capacity, 0) }
+        Numbers { slots: Slots::new(capacity, 0), used: 0 }
     }
 
     /// The number of a thing, or the free slot for it. With several threads, `is_it` finds each number that it gets, and a new
@@ -270,7 +271,8 @@ impl Numbers {
     pub fn add(&mut self, slot: usize, number: u32, hash_of: impl Fn(u32) -> u32) {
         // SAFETY: a place of the table. A reader that sees the number finds the thing.
         unsafe { par::publish(self.slots.view().place(slot), number + 1) };
-        if (number as usize + 1) * 2 > self.slots.len() {
+        self.used += 1;
+        if self.used * 2 > self.slots.len() {
             self.slots.grow(0, |old, new| {
                 for at in 0..=old.mask {
                     // SAFETY: places of both tables.
@@ -293,11 +295,23 @@ impl Numbers {
             // SAFETY: a place of the table.
             unsafe { *slots.place(at) = 0 };
         }
+        self.used = 0;
         for number in 0..count {
             if let Some(hash) = hash_of(number) {
                 // SAFETY: a place of the table.
                 unsafe { *free_place(slots, hash) = number + 1 };
+                self.used += 1;
             }
+        }
+    }
+
+    /// Only these numbers stay, in a new table. No other thread may use the old one.
+    pub fn restart(&mut self, capacity: usize, numbers: &[u32], hash_of: impl Fn(u32) -> u32) {
+        *self = Numbers::new(capacity.max(numbers.len() * 2).next_power_of_two());
+        self.used = numbers.len();
+        for &number in numbers {
+            // SAFETY: a place of the table.
+            unsafe { *free_place(self.slots.view(), hash_of(number)) = number + 1 };
         }
     }
 
@@ -453,6 +467,11 @@ impl<T> Table<T> {
         &mut self.entries
     }
 
+    /// The number of entries that fit in this table.
+    pub fn room(&self) -> usize {
+        self.entries.capacity()
+    }
+
     /// The number of entries that fit before the entries move or a fixed table is full.
     pub fn free(&self) -> usize {
         self.entries.capacity() - self.entries.len()
@@ -469,6 +488,36 @@ impl<T> Table<T> {
     /// Drops the entries from `len` on.
     pub fn truncate(&mut self, len: u32) {
         self.entries.truncate(len as usize);
+    }
+
+    /// The same, and their memory goes back to the system. The table keeps its room.
+    pub fn free_after(&mut self, len: u32) {
+        self.truncate(len);
+        let unused = self.ready - self.entries.len();
+        crate::sys::give_back(&mut self.entries.spare_capacity_mut()[..unused]);
+        self.ready = self.entries.len();
+    }
+
+    /// Room for so many new entries, which the caller has to fill.
+    #[inline(always)]
+    pub fn add_room(&mut self, count: usize) -> *mut T {
+        self.make_sure(count);
+        let first = self.entries.len();
+        // SAFETY: `make_sure` has made room for them.
+        unsafe {
+            self.entries.set_len(first + count);
+            self.entries.as_mut_ptr().add(first)
+        }
+    }
+
+    /// Gives the memory of these entries back to the system. Nobody reads them again.
+    pub fn free_part(&mut self, entries: std::ops::Range<usize>) {
+        assert!(entries.end <= self.entries.len());
+        // SAFETY: a part of the entries, which have no destructor that anything calls.
+        unsafe {
+            let first = self.entries.as_mut_ptr().add(entries.start) as *mut MaybeUninit<T>;
+            crate::sys::give_back(std::slice::from_raw_parts_mut(first, entries.len()));
+        }
     }
 
     #[inline(always)]
@@ -560,6 +609,41 @@ mod tests {
         }
         assert_eq!(map.get(pair(9, 3)), Some(2));
         assert_eq!(map.get(pair(9, 4)), None);
+    }
+
+    #[test]
+    fn numbers_that_stay_are_found_again() {
+        const MANY: u32 = if cfg!(miri) { 100 } else { 5000 };
+        let hash = |number: u32| (number / 3).wrapping_mul(0x9E37_79B1);
+        let mut numbers = Numbers::new(4);
+        let add = |numbers: &mut Numbers, number: u32| {
+            let slot = numbers.find(hash(number), |known| known == number).expect_err("a new number");
+            numbers.add(slot, number, hash);
+        };
+        (0..MANY).for_each(|number| add(&mut numbers, number));
+        let kept: Vec<u32> = (0..MANY).filter(|number| number % 7 == 0).collect();
+        numbers.restart(4, &kept, hash);
+        for number in 0..MANY {
+            let is_found = numbers.find(hash(number), |known| known == number).is_ok();
+            assert_eq!(is_found, number % 7 == 0);
+        }
+        (0..MANY).filter(|number| number % 7 != 0).for_each(|number| add(&mut numbers, number));
+        assert!((0..MANY).all(|number| numbers.find(hash(number), |known| known == number) == Ok(number)));
+    }
+
+    #[test]
+    fn a_table_gives_memory_back() {
+        const MANY: u32 = 100_000;
+        let mut table = Table::growing(MANY as usize);
+        (0..MANY).for_each(|i| _ = table.push(i));
+        table.free_part(20_000..60_000);
+        assert!((0..20_000).chain(60_000..MANY).all(|i| table.get(i) == i));
+        table.free_after(10);
+        assert_eq!((table.len(), table.push(7)), (10, 10));
+        let room = table.add_room(2);
+        unsafe { (room.write(8), room.add(1).write(9)) };
+        assert_eq!(table.all()[8..], [8, 9, 7, 8, 9]);
+        assert_eq!(table.room(), MANY as usize);
     }
 
     #[test]

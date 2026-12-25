@@ -171,9 +171,6 @@ impl Vm {
                 return;
             }
         }
-        if !self.is_helper() {
-            self.look_before_offer();
-        }
         let calls = self.active_calls();
         self.par.team.push(Task { calls, ..task });
         self.start_for_task();

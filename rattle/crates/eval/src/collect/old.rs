@@ -126,6 +126,13 @@ impl<const MANY: bool> Marker<'_, MANY> {
                 } else {
                     0..0
                 };
+                if self.ground.frees_shapes()
+                    && (kind == Kind::Set as u8 || kind == Kind::Mapped as u8 || kind == Kind::Overlay as u8)
+                {
+                    let (head, shape) = read_pair(object);
+                    self.ground.note_shape(shape);
+                    self.origin(head >> 8);
+                }
                 if is_mixed && kind == Kind::Frame as u8 {
                     self.clear_frame_words(object.add(SLOTS), words - SLOTS);
                 }
@@ -266,9 +273,13 @@ impl<const MANY: bool> Marker<'_, MANY> {
                     let thunk = at(w);
                     if *thunk & 3 == state::DONE && !self.ground.is_new(*thunk) {
                         self.root(thunk.add(1));
+                    } else if *thunk == state::FAILED {
+                        self.ground.note_failure(*thunk.add(1));
                     } else if is_mixed {
                         let known = self.roots.count();
                         crosses |= self.old_unit(thunk) || self.roots.count() != known;
+                    } else if self.ground.frees_shapes() && self.ground.readers.contains(&*thunk.add(1)) {
+                        self.origin(small_int(*thunk.add(2)) as OriginId);
                     }
                 }
             }

@@ -13,7 +13,9 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 use crate::builtins::{BUILTINS, Last};
 use crate::code::{self, Body, Code, desc, op};
 use crate::error::Step;
-use crate::heap::{SLOTS, at, copy_arguments, copy_words, header, read_pair, read_shared, state, word_of, write_pair};
+use crate::heap::{
+    Ends, SLOTS, at, copy_arguments, copy_words, header, read_pair, read_shared, state, word_of, write_pair,
+};
 use crate::par;
 use crate::sys::{CODE_START, Stacks, pointer};
 use crate::team::Claim;
@@ -135,6 +137,9 @@ pub(crate) struct Machine {
     /// How many `run` and other recursive native functions are active.
     pub native_depth: u32,
     pub most_native: u32,
+    /// By `native_depth`: where the heap ended at the start of each active `run`. All that the native code below it can have is
+    /// older. Not in a helper. It has no length, only room: `run` writes there without a test.
+    pub starts: Vec<Ends>,
     /// A helper gives up at these addresses, because its stacks are smaller than those of the main thread.
     pub operand_limit: usize,
     pub control_limit: usize,
@@ -169,6 +174,7 @@ impl Machine {
             limit: Limit(AtomicPtr::new(records)),
             native_depth: 0,
             most_native: MAX_NATIVE_DEPTH,
+            starts: Vec::new(),
             operand_limit: stacks.operands + stacks.operand_bytes / 4 * 3,
             control_limit: stacks.control + stacks.control_bytes / 4 * 3,
             is_pulled: false,
@@ -502,6 +508,10 @@ impl Vm {
             }
 
             (*cs).kind = record::native(next, self.machine.native_depth);
+            if !HELPER {
+                let start = self.machine.starts.as_mut_ptr().add(self.machine.native_depth as usize);
+                start.write(self.heap.ends_at_start::<MANY>());
+            }
             (*cs).sp = sp.addr() as u32;
             cs = cs.add(1);
             sp = sp.add(count as usize);

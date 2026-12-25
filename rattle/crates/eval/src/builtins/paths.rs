@@ -86,8 +86,9 @@ impl Vm {
             return Failed;
         }
         let waiting = self.error.set_aside();
-        if self.host_builtin(name, args).is_ok() {
-            self.error.resume(waiting);
+        match self.host_builtin(name, args) {
+            Ok(_) => self.error.resume(waiting),
+            Err(Failed) => self.error.drop_waiting(waiting),
         }
         Failed
     }

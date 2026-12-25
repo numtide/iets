@@ -311,6 +311,7 @@ impl Vm {
         self.sets.names.clear();
         self.sets.names.extend(sorted.iter().map(|entry| entry.0));
         let shape = self.shapes.intern(&self.sets.names);
+        self.look_soon();
         self.new_set(shape, o, |slots| {
             for (slot, entry) in slots.iter_mut().zip(sorted) {
                 *slot = entry.1;
@@ -370,6 +371,7 @@ impl Vm {
         let names = self.shapes.names(shape);
         let names: Vec<Sym> = slots.iter().map(|&slot| names[slot as usize]).collect();
         let shape = self.shapes.intern(&names);
+        self.look_soon();
         let few = slots.len() * 4 < self.set_size(s) as usize;
         unsafe {
             if few {
@@ -407,6 +409,7 @@ impl Vm {
         let (mut names, mut runs) = (std::mem::take(&mut self.sets.names), std::mem::take(&mut self.sets.runs));
         let shape = self.shapes.without(from, removed, &mut names, &mut runs);
         self.shapes.keep_removal(from, list, shape, &runs);
+        self.look_soon();
         let made = self.part(s, shape, |_| &runs);
         (self.sets.names, self.sets.runs) = (names, runs);
         made
@@ -532,6 +535,7 @@ impl Vm {
             }
             let (left, right) = (self.shape_of(a), self.shape_of(b));
             let plan = self.shapes.merge(left, right);
+            self.look_soon();
             self.update_by_plan(plan, a, b)
         }
     }
@@ -589,6 +593,7 @@ impl Vm {
     /// `a // b` for large sets.
     #[inline(never)]
     unsafe fn overlay(&mut self, a: Word, b: Word) -> Word {
+        self.look_soon();
         let origin = self.overlay_origin(a, b);
         // `from_a` layers at the start are those of `a`, and `from_b` layers at the end are those of `b`.
         let mut layers = if a == b { Vec::new() } else { self.layers(&a).to_vec() };
@@ -735,6 +740,7 @@ impl Vm {
     fn overlay_shape(&mut self, s: Word) -> ShapeId {
         let shapes: Vec<ShapeId> = self.layers(&s).iter().map(|&layer| self.shape_word(layer)).collect();
         let shape = self.shapes.union(&shapes);
+        self.look_soon();
         unsafe {
             par::publish(at(s).add(1), shape);
             par::publish(at(s).add(BOUND), self.shapes.size(shape));

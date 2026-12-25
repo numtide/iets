@@ -1,0 +1,17 @@
+! error:
+!        … while evaluating the attribute '"attrsets.nix"'
+!          at /pwd/folder-that-goes-away.nix:10:58:
+!             9|   # Nix goes through a set in the order in which the names came to exist.
+!            10|   fails = names: listToAttrs (map (name: { inherit name; value = throw "${name} is the first"; }) names);
+!              |                                                          ^
+!            11| in
+! 
+!        … while calling the 'throw' builtin
+!          at /pwd/folder-that-goes-away.nix:10:66:
+!             9|   # Nix goes through a set in the order in which the names came to exist.
+!            10|   fails = names: listToAttrs (map (name: { inherit name; value = throw "${name} is the first"; }) names);
+!              |                                                                  ^
+!            11| in
+! 
+!        error: attrsets.nix is the first
+= 1

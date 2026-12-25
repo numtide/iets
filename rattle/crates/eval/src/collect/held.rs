@@ -40,6 +40,12 @@ impl Held for VecDeque<Word> {
     }
 }
 
+impl Held for [Word; 2] {
+    fn places(&mut self, add: &mut dyn FnMut(*mut Word)) {
+        self.iter_mut().for_each(|word| word.places(add));
+    }
+}
+
 impl<K> Held for (K, Word) {
     fn places(&mut self, add: &mut dyn FnMut(*mut Word)) {
         add(&raw mut self.1);

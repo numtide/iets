@@ -1,5 +1,6 @@
 use super::*;
 use crate::ctx::Union;
+use crate::sys;
 use crate::testing::{check_heap, eval, eval_as_program, many, vm_with};
 use crate::vm::Options;
 
@@ -130,11 +131,11 @@ fn helpers_rest_when_they_lose_most_of_their_work() {
 fn the_goal_is_near_the_memory_of_nix() {
     let (_lock, mut vm) = vm_with(Options::default());
     assert!(!vm.is_due(true));
-    vm.set_goal_after(Weight(2000 * MIB), 0, 0, true);
+    vm.set_goal_after(Weight(2000 * MIB), 0, 0, true, true);
     let goal = vm.collector.goal.bytes;
     assert!((3000 * MIB..3700 * MIB).contains(&goal), "{goal}");
     let mut goals = |is_outside: bool| {
-        vm.set_goal_after(Weight(MIB), 0, MIB, is_outside);
+        vm.set_goal_after(Weight(MIB), 0, MIB, is_outside, true);
         (vm.collector.goal.low, vm.collector.goal.bytes)
     };
     assert_eq!(goals(false), (goal, 512 * MIB), "inside of native code, this says nothing about the program");
@@ -176,11 +177,54 @@ fn handles_stay_between_questions() {
     assert!(vm.returns() > 10);
 }
 
+/// The first program filled the objects, and now thunks come.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn the_memory_of_dead_objects_goes_back() {
+    let (_lock, mut vm) = vm_with(Options::default());
+    let start = vm.heap.end_words();
+    let mut large = vec![b'x'; MIB];
+    for i in 0..100 {
+        large[i as usize] = i;
+        vm.heap.string(&large, 0);
+    }
+    unsafe { vm.heap.shrink(start, None) };
+    assert!(vm.heap.resident() >= 100 * MIB, "it stays after a collection");
+    assert_eq!(vm.heap.needed(200 * MIB, [MIB, MIB]), None);
+    assert_eq!(vm.heap.needed(64 * MIB, [MIB, 0]).map(|needed| needed[0]), Some(64 * MIB));
+    let needed = vm.heap.needed(64 * MIB, [0, MIB]).expect("too much memory");
+    let before = sys::resident().expect("a number");
+    vm.heap.give_back(needed);
+    let after = sys::resident().expect("a number");
+    assert!(vm.heap.resident() < 17 * MIB && before - after >= 80 * MIB, "{needed:?} {before} {after}");
+    let text = vm.heap.string(&large, 0);
+    assert!(vm.text_of(text) == large);
+    check_heap(&vm);
+}
+
+/// Many sets with names of their own, errors with texts of their own, and long comparisons. The tables stay small.
+#[test]
+fn collections_free_the_tables() {
+    let shapes =
+        "builtins.foldl' (a: i: a + builtins.length (builtins.attrNames { \"u${toString i}\" = 1; b = 2; })) 0";
+    let errors = "builtins.foldl' (a: i: if (builtins.tryEval (throw \"n${toString i}\")).success then a else a + 2) 0";
+    let equal = "builtins.foldl' (a: i: if { x = [ i { a = toString i; } ]; } == { x = [ i { a = toString i; } ]; } then a + 2 else a) 0";
+    for program in [shapes, errors, equal] {
+        let (_lock, mut vm) = vm_with(stress(1));
+        let cell = vm.eval_text(format!("{program} (builtins.genList (i: i) 500)").as_bytes(), b"/");
+        let value = vm.forced(cell).expect("a value");
+        assert_eq!(vm.heap.as_int(value), Some(1000));
+        assert!(vm.shapes.bytes_made().0 < 30 << 10, "{} {program}", vm.shapes.bytes_made().0);
+        assert!(vm.error.numbers() < 100 && vm.collections() > 100, "{} {program}", vm.error.numbers());
+    }
+}
+
 /// Two threads fill two parts of the heap. A view in the lower part is made after its owner in the upper part.
 #[test]
 fn an_old_view_keeps_a_new_owner() {
     let (_lock, mut vm) = vm_with(Options { threads: many(2), ..stress(1) });
     vm.heap.share();
+    vm.note_first_helper();
     let fence = vm.heap.new_border();
     let lower = vm.heap.take_area();
     vm.heap.set_area(crate::heap::Area::default());
@@ -199,7 +243,9 @@ fn an_old_view_keeps_a_new_owner() {
     );
     vm.heap.join(vec![upper]);
     let args = vm.machine.sp;
-    unsafe { vm.collect(0, fence, Active::Native { args, words: &mut [], held: &mut [], caller: None }) };
+    unsafe {
+        vm.collect(0, fence, Births::default(), Active::Native { args, words: &mut [], held: &mut [], caller: None })
+    };
     let first = vm.heap.item(both, 2);
     assert!(first < text, "the texts before it are gone");
     assert!(*vm.text_of(part) == bytes[100..3100] && *vm.text_of(first) == bytes);

@@ -168,6 +168,12 @@ pub struct Trace {
     pub always: bool,
 }
 
+impl Trace {
+    fn none() -> Trace {
+        Trace { msg: Msg::default(), at: Place::Unknown, always: false }
+    }
+}
+
 /// A part of a trace.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Step {
@@ -226,6 +232,10 @@ pub struct Errors {
     /// The index of the current error in `raised`, if a failed thunk keeps it, or `NONE`.
     number: u32,
     raised: Vec<Raised>,
+    /// Numbers of `raised` that no thunk has any more.
+    free: Vec<u32>,
+    /// The errors that native code has set aside, the last one on top.
+    waiting: Vec<Aside>,
     links: Vec<Link>,
     traces: Vec<Trace>,
     /// `raised` needs the links and the traces before these numbers. A new error can use the other ones again.
@@ -240,8 +250,10 @@ pub struct Errors {
     pub(crate) again: u32,
 }
 
-/// An error that waits while something else runs.
-pub(crate) struct Waiting {
+/// The place in `Errors::waiting` of an error that waits while something else runs. It ends with `resume` or `drop_waiting`.
+pub(crate) struct Waiting(usize);
+
+struct Aside {
     error: EvalError,
     last: u32,
     number: u32,
@@ -251,12 +263,13 @@ pub(crate) struct Waiting {
 
 impl Errors {
     pub fn new() -> Errors {
-        let current = EvalError { class: Class::Eval, msg: Msg::default(), at: Place::Unknown, similar: Vec::new() };
         Errors {
-            current,
+            current: Errors::none(),
             last: NONE,
             number: NONE,
             raised: Vec::new(),
+            free: Vec::new(),
+            waiting: Vec::new(),
             links: Vec::new(),
             traces: Vec::new(),
             kept: (0, 0),
@@ -267,6 +280,10 @@ impl Errors {
         }
     }
 
+    fn none() -> EvalError {
+        EvalError { class: Class::Eval, msg: Msg::default(), at: Place::Unknown, similar: Vec::new() }
+    }
+
     pub fn bytes(&self) -> usize {
         let raised = self.raised.iter().map(|raised| raised.error.msg.0.len() + size_of::<Raised>());
         let traces = self.traces.iter().map(|trace| trace.msg.0.len() + size_of::<Trace>());
@@ -275,7 +292,8 @@ impl Errors {
 
     /// All places that a message can need.
     pub(crate) fn places(&self) -> impl Iterator<Item = Place> {
-        let errors = self.raised.iter().map(|raised| &raised.error).chain([&self.current]);
+        let waiting = self.waiting.iter().map(|waiting| &waiting.error);
+        let errors = self.raised.iter().map(|raised| &raised.error).chain([&self.current]).chain(waiting);
         let of_step = |link: &Link| if let Step::Applied(at) = link.step { Some(at) } else { None };
         let steps = self.links.iter().filter_map(of_step);
         errors.map(|error| error.at).chain(self.traces.iter().map(|trace| trace.at)).chain(steps)
@@ -303,8 +321,77 @@ impl Errors {
 
     /// Forgets the current error. Those that failed thunks keep stay.
     pub(crate) fn forget(&mut self) {
-        self.start(Errors::new().current);
+        self.start(Errors::none());
         self.again = 0;
+    }
+
+    pub(crate) fn move_words(&mut self, renew: &dyn Fn(Word) -> Option<Word>) {
+        let waiting = self.waiting.iter_mut().map(|waiting| &mut waiting.cycle);
+        waiting.chain([&mut self.cycle]).for_each(|cycle| *cycle = renew(*cycle).unwrap_or(NONE));
+    }
+
+    /// How many numbers there are for `keep`.
+    pub(crate) fn numbers(&self) -> usize {
+        self.raised.len()
+    }
+
+    /// About the memory of the errors that thunks keep.
+    pub(crate) fn bytes_of_kept(&self) -> usize {
+        const RAISED: usize = 200;
+        const TRACE: usize = 120;
+        let raised = self.raised.len() - self.free.len();
+        raised * RAISED + self.kept.0 * size_of::<Link>() + self.kept.1 * TRACE
+    }
+
+    /// Frees the errors that no thunk has, and their steps. `is_needed` takes the number of an error.
+    pub(crate) fn free_unused(&mut self, is_needed: impl Fn(u32) -> bool) {
+        if self.raised.len() == self.free.len() {
+            return;
+        }
+        self.finish();
+        let mut is_free = vec![false; self.raised.len()];
+        self.free.iter().for_each(|&number| is_free[number as usize] = true);
+        for (number, raised) in self.raised.iter_mut().enumerate() {
+            let is_waiting = || self.waiting.iter().any(|waiting| waiting.number == number as u32);
+            if !is_free[number] && !is_needed(number as u32) && self.number != number as u32 && !is_waiting() {
+                *raised = Raised { error: Errors::none(), last: NONE };
+                self.free.push(number as u32);
+            }
+        }
+        let mut lasts: Vec<&mut u32> = self.raised.iter_mut().map(|raised| &mut raised.last).collect();
+        lasts.extend(self.waiting.iter_mut().map(|waiting| &mut waiting.last));
+        lasts.push(&mut self.last);
+        lasts.retain(|last| **last != NONE);
+        let mut is_live = vec![false; self.links.len()];
+        for last in &lasts {
+            let mut next = **last;
+            while next != NONE && !std::mem::replace(&mut is_live[next as usize], true) {
+                next = self.links[next as usize].inner;
+            }
+        }
+        // A step comes after the one nearer to the error, and it has its trace alone.
+        let mut places = vec![NONE; self.links.len()];
+        let (mut links, mut traces, mut kept) = (Vec::new(), Vec::new(), None);
+        for (at, link) in std::mem::take(&mut self.links).into_iter().enumerate().filter(|&(at, _)| is_live[at]) {
+            if at >= self.kept.0 {
+                kept.get_or_insert((links.len(), traces.len()));
+            }
+            let mut moved = |index: u32| {
+                traces.push(std::mem::replace(&mut self.traces[index as usize], Trace::none()));
+                traces.len() as u32 - 1
+            };
+            let step = match link.step {
+                Step::Text(index) => Step::Text(moved(index)),
+                Step::Defined(index, at) => Step::Defined(moved(index), at),
+                Step::Name(index) => Step::Name(moved(index)),
+                step => step,
+            };
+            places[at] = links.len() as u32;
+            links.push(Link { step, inner: if link.inner == NONE { NONE } else { places[link.inner as usize] } });
+        }
+        lasts.into_iter().for_each(|last| *last = places[*last as usize]);
+        self.kept = kept.unwrap_or((links.len(), traces.len()));
+        (self.links, self.traces) = (links, traces);
     }
 
     fn keep_steps(&mut self) {
@@ -359,8 +446,17 @@ impl Errors {
     /// The number that a failed thunk keeps for the current error.
     pub(crate) fn keep(&mut self) -> u32 {
         if self.number == NONE {
-            self.number = self.raised.len() as u32;
-            self.raised.push(Raised { error: self.current.clone(), last: NONE });
+            let raised = Raised { error: self.current.clone(), last: NONE };
+            self.number = match self.free.pop() {
+                Some(number) => {
+                    self.raised[number as usize] = raised;
+                    number
+                }
+                None => {
+                    self.raised.push(raised);
+                    self.raised.len() as u32 - 1
+                }
+            };
         }
         self.number
     }
@@ -398,11 +494,19 @@ impl Errors {
         self.finish();
         self.keep_steps();
         let Errors { last, number, cycle, is_caught, .. } = *self;
-        Waiting { error: self.current.clone(), last, number, cycle, is_caught }
+        self.waiting.push(Aside { error: self.current.clone(), last, number, cycle, is_caught });
+        Waiting(self.waiting.len() - 1)
+    }
+
+    /// What came after the error is the current one.
+    pub(crate) fn drop_waiting(&mut self, waiting: Waiting) {
+        self.waiting.truncate(waiting.0);
     }
 
     pub(crate) fn resume(&mut self, waiting: Waiting) {
         self.finish();
+        self.waiting.truncate(waiting.0 + 1);
+        let waiting = self.waiting.pop().expect("an error that waits");
         self.current = waiting.error;
         self.last = waiting.last;
         self.number = waiting.number;
@@ -641,5 +745,58 @@ mod tests {
             .collect();
         assert_eq!(texts, [&b"inner"[..], b"outer", b"again"]);
         assert_eq!(vm.error.links.len(), 3);
+    }
+
+    #[test]
+    fn a_collection_frees_the_errors_that_nobody_has() {
+        let (_lock, mut vm) = vm();
+        let show = |vm: &Vm| {
+            let steps = vm.error.steps().into_iter().map(|step| match step {
+                Step::Text(index) => String::from_utf8_lossy(vm.error.trace(index).msg.as_bytes()).into_owned(),
+                _ => panic!("{step:?}"),
+            });
+            [String::from_utf8_lossy(vm.error.current.msg.as_bytes()).into_owned()]
+                .into_iter()
+                .chain(steps)
+                .collect::<Vec<_>>()
+        };
+        let fail = |vm: &mut Vm, text: &'static str| {
+            vm.fail(Class::Throw, text);
+            vm.trace("inner", None);
+            let number = vm.error.keep();
+            vm.trace(text, None);
+            number
+        };
+        let numbers = ["a", "b", "c", "d"].map(|text| fail(&mut vm, text));
+        vm.error.repeat(numbers[2]);
+        vm.trace("waits", None);
+        let waiting = vm.error.set_aside();
+        fail(&mut vm, "current");
+        let before = vm.error.bytes_of_kept();
+        vm.error.free_unused(|number| number == numbers[1]);
+        assert!(vm.error.bytes_of_kept() < before);
+        assert_eq!(show(&vm), ["current", "inner", "current"]);
+        vm.error.repeat(numbers[1]);
+        assert_eq!(show(&vm), ["b", "inner", "b"]);
+        let new = [fail(&mut vm, "e"), fail(&mut vm, "f"), fail(&mut vm, "g")];
+        assert!(new.iter().all(|number| numbers.contains(number) && *number != numbers[1]), "{new:?}");
+        assert_eq!(vm.error.numbers(), 5);
+        vm.error.resume(waiting);
+        assert_eq!(show(&vm), ["c", "inner", "c", "waits"]);
+        vm.error.repeat(new[0]);
+        assert_eq!(show(&vm), ["e", "inner", "e"]);
+        // The number of an error that waits is still its own.
+        let number = fail(&mut vm, "h");
+        let waiting = vm.error.set_aside();
+        vm.fail(Class::Type, "other");
+        vm.error.free_unused(|_| false);
+        let others = [fail(&mut vm, "i"), fail(&mut vm, "j"), fail(&mut vm, "k")];
+        assert!(!others.contains(&number));
+        vm.error.resume(waiting);
+        assert_eq!(vm.error.keep(), number);
+        vm.fail(Class::Type, "other");
+        vm.error.repeat(number);
+        assert_eq!(show(&vm), ["h", "inner", "h"]);
+        assert!(vm.error.waiting.is_empty());
     }
 }

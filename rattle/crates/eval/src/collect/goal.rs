@@ -10,6 +10,8 @@ use crate::sys;
 
 /// Nothing is freed before the heap has so many bytes. An ordinary system needs less, and Nix starts with nearly as much.
 pub(crate) const FIRST_GOAL: usize = 512 * MIB;
+/// The tables can grow by so much before a collection comes only for them. An ordinary system needs less.
+const LEAST_TABLES: usize = 64 * MIB;
 /// How many bytes are made between two looks at the heap, at most and at least.
 const MOST_STEP: usize = 32 * MIB;
 const LEAST_STEP: usize = MIB;
@@ -41,8 +43,13 @@ pub(super) struct Goal {
     known: Weight,
     /// How many bytes were live at the last collection of the whole heap.
     whole: usize,
-    /// Where the heap ended at the last look.
+    /// Where the heap ended at the last look, and what the tables needed.
     last: EndWords,
+    last_tables: usize,
+    /// How many bytes of thunks and tables came with each byte of objects, the last time that this was known.
+    others: f64,
+    /// What the tables needed after the last collection.
+    pub tables: usize,
     /// The helpers rest until after so many collections, and how long they rested the last time. See `rest_helpers`.
     pub rest: u32,
     last_rest: u32,
@@ -109,7 +116,15 @@ impl Vm {
     }
 
     /// After a collection that saw this much after the fence. `settled` is the end of the collection before it.
-    pub(super) fn set_goal_after(&mut self, seen: Weight, old: usize, settled: usize, is_outside: bool) {
+    /// `is_whole` is false after `fence_after_survivors`.
+    pub(super) fn set_goal_after(
+        &mut self,
+        seen: Weight,
+        old: usize,
+        settled: usize,
+        is_outside: bool,
+        is_whole: bool,
+    ) {
         let live = bytes_before(self.heap.end_words());
         // What came between this fence and the collection before it counts as garbage, because nobody knows what is live there. If
         // that is wrong, `least_after` keeps the next collection away.
@@ -117,7 +132,7 @@ impl Vm {
         let known = Weight(known as usize + seen.0);
         let most = known.most_heap(self.other_bytes());
         self.collector.goal.known = known;
-        if old < self.collector.goal.whole || old <= self.least_old() {
+        if is_whole && (old < self.collector.goal.whole || old <= self.least_old()) {
             self.collector.goal.whole = live;
         }
         let low = self.collector.goal.low;
@@ -128,13 +143,31 @@ impl Vm {
         }
     }
 
-    /// Whether the heap is large enough for a collection. For `is_outside`, see `Goal::low`.
+    /// About the memory of what a collection can free outside of the heap. Nix needs little for a program that catches many errors,
+    /// so they count more.
+    pub(super) fn bytes_of_tables(&self) -> usize {
+        const ERRORS: usize = 4;
+        self.origins.bytes_made().0
+            + self.error.bytes_of_kept() * ERRORS
+            + self.shapes.bytes_made().0
+            + self.slow.bytes_made()
+    }
+
+    /// The part of `bytes_of_tables` that came after the last collection.
+    pub(super) fn new_tables(&self) -> usize {
+        self.bytes_of_tables().saturating_sub(self.collector.goal.tables)
+    }
+
+    /// Whether the heap or the tables are large enough for a collection. For `is_outside`, see `Goal::low`.
     pub(super) fn is_due(&self, is_outside: bool) -> bool {
-        let (ends, full) = (self.heap.end_words(), self.collector.full);
-        let bytes = bytes_before(ends) + self.origins.bytes_of_lists();
+        let (ends, full, tables) = (self.heap.end_words(), self.collector.full, self.new_tables());
         let goal = &self.collector.goal;
         let least = if is_outside { goal.low } else { goal.bytes };
-        bytes >= least || ends.objects >= full.objects || ends.thunks >= full.thunks
+        let most_tables = (bytes_before(self.collector.settled) / 4 + goal.tables / 2).max(LEAST_TABLES);
+        bytes_before(ends) + tables >= least
+            || tables >= most_tables
+            || ends.objects >= full.objects
+            || ends.thunks >= full.thunks
     }
 
     /// The next collection is for a heap with so many bytes.
@@ -160,15 +193,27 @@ impl Vm {
         self.let_helpers_use(self.collector.goal.bytes);
     }
 
-    /// How many bytes of objects can come before the next look. Thunks have no limit of their own, so this expects as many of them
-    /// as there were since the last look. `old` is what lies before the fence.
+    /// How many bytes of objects can come before the next look. Thunks and tables have no limit of their own, so this expects as many
+    /// of them as there were since the last look. `old` is what lies before the fence.
     pub(super) fn next_step(&mut self, old: usize) -> usize {
         let ends = self.heap.end_words();
         let last = std::mem::replace(&mut self.collector.goal.last, ends);
         let objects = ends.objects.saturating_sub(last.objects) as usize * 8;
+        let tables = self.bytes_of_tables();
+        let last_tables = std::mem::replace(&mut self.collector.goal.last_tables, tables);
         let thunks = ends.thunks.saturating_sub(last.thunks) as usize * 8;
+        let others = thunks + tables.saturating_sub(last_tables);
+        if self.options.collect_stress == 0
+            && let Some(needed) = self.heap.needed(self.collector.goal.bytes, [objects, thunks])
+        {
+            self.alone(|vm| vm.heap.give_back(needed));
+        }
         let left = self.collector.goal.bytes.max(Goal::least_after(old)).saturating_sub(bytes_before(ends));
         let step = left.clamp(LEAST_STEP, MOST_STEP);
-        if objects < LEAST_STEP { step } else { (step as f64 * objects as f64 / (objects + thunks) as f64) as usize }
+        // After a collection there is nothing to compare, but the program mostly goes on as before.
+        if objects >= LEAST_STEP || others >= MOST_STEP {
+            self.collector.goal.others = others as f64 / objects.max(1) as f64;
+        }
+        (step as f64 / (1.0 + self.collector.goal.others)) as usize + LEAST_STEP / 16
     }
 }

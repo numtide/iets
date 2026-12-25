@@ -11,10 +11,21 @@
 //! | The attributes of derivations              | the same, or `Drvs::move_attributes` if the text can be lost        |
 //! | The attributes in `Drvs::first`            | always `Drvs::move_attributes`; `forget_derivations`                |
 //! | `Collector::handles`                       | roots; `can_go_back` looks at them                                  |
-//! | `Collector::looks` and `floor`             | nothing before a fence moves; `can_go_back` looks at `floor`        |
+//! | `Collector::floor` and `Machine::starts`   | nothing before a fence moves; `can_go_back` looks at `floor`        |
 //! | `Collector::copy`                          | `collect` drops it if it moves something that the copy has          |
 //! | All others                                 | `move_tables`                                                       |
 //! | A helper                                   | nothing runs in a pause; its `ByWord` goes away with its part of the heap; `forget_before_pause` |
+//!
+//! The numbers of shapes, origins and errors have the same rule: a collection frees those that nothing in the heap, in the code or in
+//! the tables has. Native code can have those that are older than its `run` (`Births`). An error that waits is in `Errors::waiting`.
+//!
+//! | Who has them besides                       | Who renews them or forgets them                                     |
+//! |--------------------------------------------|---------------------------------------------------------------------|
+//! | Plans of `//`, removals, unions            | `Shapes::free_unused` forgets all of them                           |
+//! | Plans of patterns                          | `SlowState::forget_plans`                                           |
+//! | `Ranks`                                    | its shapes are roots                                                |
+//! | `par.failed`                               | an entry goes away with its thunk; it is no root                    |
+//! | A helper                                   | `forget_before_pause`: its own errors, and what it knows about plans |
 
 use super::*;
 
@@ -33,14 +44,14 @@ impl Vm {
             drvs: _,
             files: _,
             machine: _,
-            // Its words are from before the fence: the literals and the comparisons of native code that waits.
+            // Its words are from before the fence, or `Vm::next_sides` has them as roots.
             ops: _,
             // With a host, nothing moves.
             host: _,
             // The words in the code are for objects outside of the heap, or from before `floor`.
             code: _,
             generator: _,
-            // They have no words. An origin keeps its number while something live has it.
+            // They have no words. An origin or a shape keeps its number while something live has it.
             checks: _,
             ctxs: _,
             depth: _,
@@ -64,7 +75,7 @@ impl Vm {
         aliases.move_words(renew);
         par.team.move_words(renew);
         par.failed.retain_mut(|failure| renew(failure.thunk).map(|thunk| failure.thunk = thunk).is_some());
-        error.cycle = renew(error.cycle).unwrap_or(NONE);
+        error.move_words(renew);
     }
 
     /// All words of the tables.

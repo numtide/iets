@@ -328,6 +328,18 @@ pub(crate) struct EndWords {
     pub thunks: Word,
 }
 
+impl Ends {
+    pub fn words(self) -> EndWords {
+        EndWords { objects: word_of(self.objects), thunks: word_of(self.thunks) }
+    }
+}
+
+impl EndWords {
+    pub fn least(self, other: EndWords) -> EndWords {
+        EndWords { objects: self.objects.min(other.objects), thunks: self.thunks.min(other.thunks) }
+    }
+}
+
 /// The number of words of a text object with so many bytes.
 #[inline(always)]
 pub(crate) fn text_words(bytes: u32) -> usize {
@@ -359,12 +371,14 @@ pub struct Heap {
     /// The same for native code between two evaluations, which can free more.
     outer_limit: usize,
     object_end: usize,
-    /// The addresses of the last `new_border`.
-    border: (usize, usize),
+    /// The last `new_border` or `ends_at_start`.
+    border: Ends,
     thunk_limit: usize,
     thunk_end: usize,
     /// This thread has only a part of the area, and others have more of them.
     is_shared: bool,
+    /// Another thread can have made a part of the heap. It stays true.
+    pub has_had_helper: bool,
     /// The main thread looks at the parts that others take, too.
     watches: bool,
     /// The parts of the objects at the last `look_after`.
@@ -384,8 +398,8 @@ pub struct Heap {
     /// The bytes of the parts that a helper took for its task, and those before the current cell of the task.
     task_bytes: usize,
     cell_start: usize,
-    /// The result of `resident` at the last collection.
-    resident: usize,
+    /// The bytes of the area for objects and of the one for thunks that have their memory, at the last collection.
+    touched: [usize; 2],
     /// The frame of a file: no slots, no outer frame.
     pub root_frame: Word,
     pub counts: Counts,
@@ -472,10 +486,11 @@ impl Heap {
             object_limit: 0,
             outer_limit: usize::MAX,
             object_end: 0,
-            border: (0, 0),
+            border: Ends { objects: std::ptr::null_mut(), thunks: std::ptr::null_mut() },
             thunk_limit: 0,
             thunk_end: 0,
             is_shared: par::is_on(),
+            has_had_helper: false,
             watches: false,
             seen_parts: 0,
             region: None,
@@ -486,7 +501,7 @@ impl Heap {
             made_before: 0,
             task_bytes: 0,
             cell_start: 0,
-            resident: 0,
+            touched: [0; 2],
             root_frame: 0,
             counts: Counts::default(),
             by_word: ByWord::new(),
@@ -741,7 +756,7 @@ impl Heap {
 
     /// See `new_border`. A helper does not know the border.
     fn can_grow_from(&self, end: usize) -> bool {
-        self.team.is_none() && end != self.border.0 && end != self.border.1
+        self.team.is_none() && end != self.border.objects.addr() && end != self.border.thunks.addr()
     }
 
     /// As `more_objects`.
@@ -819,15 +834,28 @@ impl Heap {
     /// The same, and no later object or thunk starts before these words and ends after them. `collect.rs` starts to read there.
     pub(crate) fn new_border(&mut self) -> EndWords {
         let ends = self.end_words();
-        self.border = (at(ends.objects).addr(), at(ends.thunks).addr());
+        self.border = Ends { objects: at(ends.objects), thunks: at(ends.thunks) };
         ends
     }
 
+    /// Everything that exists now lies before these addresses. Native code that calls `run` has nothing else. As long as there is one
+    /// thread, everything new comes after them, too. Later, only what other threads make does so for sure.
+    #[inline(always)]
+    pub(crate) fn ends_at_start<const MANY: bool>(&mut self) -> Ends {
+        if !MANY || !self.has_had_helper {
+            return self.ends;
+        }
+        let end = |part: Part| sys::pointer(part.first() + part.taken()) as *mut u32;
+        self.border = Ends { objects: end(Part::Objects), thunks: end(Part::Thunks) };
+        self.border
+    }
+
     /// After a collection: the new ends. Nobody can reach the memory after them, so it becomes zero, or it gets `poison` in each
-    /// word. It stays in the process, because new memory from the system would cost more. With several threads, the one that takes a
-    /// part cleans it: see `Part::note_old`. The words after the old ends that `copy_words` wrote too much can be dead now.
+    /// word. It stays in the process, because new memory from the system would cost more: see `give_back`. With several threads, the
+    /// one that takes a part cleans it: see `Part::note_old`. The words after the old ends that `copy_words` wrote too much can be
+    /// dead now.
     pub(crate) unsafe fn shrink(&mut self, to: EndWords, poison: Option<u32>) {
-        self.resident = self.resident();
+        self.touched = self.touched_now();
         let old = std::mem::replace(&mut self.ends, Ends { objects: at(to.objects), thunks: at(to.thunks) });
         let parts = [
             (Part::Objects, self.ends.objects, old.objects, self.object_end),
@@ -843,10 +871,43 @@ impl Heap {
         }
     }
 
-    /// The bytes that the heap has had, because freed memory stays.
-    pub(crate) fn resident(&self) -> usize {
+    /// The bytes of both areas that have been in use, because freed memory stays.
+    fn touched_now(&self) -> [usize; 2] {
         let ends = self.end_words();
-        self.resident.max((ends.objects - FIRST_OBJECT + (ends.thunks - FIRST_THUNK)) as usize * 8)
+        let now = [ends.objects - FIRST_OBJECT, ends.thunks - FIRST_THUNK].map(|units| units as usize * 8);
+        [now[0].max(self.touched[0]), now[1].max(self.touched[1])]
+    }
+
+    pub(crate) fn resident(&self) -> usize {
+        self.touched_now().iter().sum()
+    }
+
+    /// The heap may have only `goal` bytes, but the next ones can be thunks where the ones before the last collection were objects.
+    /// Then some memory of one area should go back to the system before the other one gets more. This says how much of each area
+    /// stays, if it is not all. `made` is what came to each area in the last time.
+    pub(crate) fn needed(&self, goal: usize, made: [usize; 2]) -> Option<[usize; 2]> {
+        const STEP: usize = 16 << 20;
+        let touched = self.touched_now();
+        if self.resident() <= goal.saturating_add(goal / 32) {
+            return None;
+        }
+        let ends = self.end_words();
+        let used = [ends.objects - FIRST_OBJECT, ends.thunks - FIRST_THUNK].map(|units| units as usize * 8);
+        let room = goal.saturating_sub(used[0] + used[1]) as f64 / (made[0] + made[1]).max(1) as f64;
+        let needed =
+            [0, 1].map(|i| (used[i] + (made[i] as f64 * room) as usize).next_multiple_of(STEP).min(touched[i]));
+        (needed[0] + needed[1] + 2 * STEP <= touched[0] + touched[1]).then_some(needed)
+    }
+
+    /// Only these bytes of each area stay in the process. No other thread runs.
+    pub(crate) fn give_back(&mut self, needed: [usize; 2]) {
+        debug_assert!(!self.is_shared);
+        let touched = self.touched_now();
+        for (i, part) in [Part::Objects, Part::Thunks].into_iter().enumerate() {
+            // SAFETY: the heap ends before it.
+            unsafe { sys::clean(part.first() + needed[i], part.first() + touched[i]) };
+        }
+        self.touched = needed;
     }
 
     /// For a debug build, after a collection: the words of all objects and of all thunks from the fence on.

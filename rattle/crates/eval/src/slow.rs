@@ -38,6 +38,17 @@ impl SlowState {
         SlowState { plan_of: NumberMap::new(plans), plans: Vec::new(), copied: Vec::new() }
     }
 
+    /// About the memory of all plans.
+    pub(crate) fn bytes_made(&self) -> usize {
+        const EACH: usize = 96;
+        self.plans.len() * EACH
+    }
+
+    /// Forgets all plans, because many shapes are gone.
+    pub(crate) fn forget_plans(&mut self) {
+        (self.plan_of, self.plans) = (NumberMap::new(1 << 8), Vec::new());
+    }
+
     pub fn bytes(&self) -> usize {
         let plans = self.plans.iter().map(|plan| plan.len() * 4 + size_of::<Box<[u32]>>());
         self.plan_of.bytes() + plans.sum::<usize>()

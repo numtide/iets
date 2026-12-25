@@ -55,6 +55,9 @@ impl Vm {
         if self.par.team.is_other_pause(&mut self.collector.last_pause) {
             // Its caches went away with its area.
             self.error = Errors::new();
+            self.shapes.forget_plans();
+            self.slow.forget_plans();
+            self.origins.forget_pairs();
             debug_assert!(self.par.failed.is_empty() && self.collector.is_empty(), "a helper has words in a pause");
             // A frame can start with what was on the operand stack before. This thread runs nothing now.
             let start = self.machine.sp.addr();

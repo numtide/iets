@@ -41,8 +41,8 @@ a test. Say both in your report.
 - A string that you make can be an older object with the same bytes and context. So never change a string.
 - The content of a string or a list can lie in another object (`heap/views.rs`): a long result of `+` and `++`, a long part of a
   string, and the result of `tail`. So read them only with `text_of`, `str`, `items` and `item`. A view costs 24 bytes for a
-  string and 16 for a list. It keeps its owner: a collector that moves objects changes the word of the owner in the view and
-  keeps the offset. It keeps a buffer (`Kind::Buffer`) as a whole, or the part that views show, and the items of a buffer with
+  string and 16 for a list. A part with less than half of the text is a copy, because a view keeps the whole text. It keeps its
+  owner: a collector that moves objects changes the word of the owner in the view and keeps the offset. It keeps a buffer (`Kind::Buffer`) as a whole, or the part that views show, and the items of a buffer with
   the mark 1 are cells. The room outside of the part in use has no meaning.
 - Make a descriptor only with `desc::{local, thunk, constant, function, wide_local}`, and read it with `desc::read`.
 - Each table of the code is a `FixedTable` at a fixed address (`sys.rs`). A full one ends the program with a text.
@@ -151,7 +151,8 @@ Only the second pass makes traces (`needs_details`). Two things need care there:
 
 ## Memory that nobody needs
 
-`collect.rs` has the design and the rule for all code. The parts that others need:
+`collect.rs` has the design and the rule for all code. It also frees shapes, origins and errors that nothing has. The parts that
+others need:
 
 | Name | Use |
 |---|---|
@@ -161,6 +162,8 @@ Only the second pass makes traces (`needs_details`). Two things need care there:
 | `Vm::between_results(caller, results, open)`, `Vm::end_results` | As `safe_point!`, for a loop that turns one value after the other into text and needs no value again. The evaluator can go back to an older heap there: `collect/results.rs` |
 | `Vm::keep_all()` | Everything in the heap stays for ever, because code has a word of it. A helper cannot do this: it stops |
 | `Vm::keeping(origin, f)` | Calls `f`, which has a safe point of its own if a `Caller` goes to it, and keeps the list of an origin that the code reads after it |
+| `Errors::set_aside`, `resume`, `drop_waiting` | An error waits while something else runs. Each `set_aside` ends with one of the two others |
+| `Vm::look_soon()` | In native code that makes much without a call, such as `//`: the next safe point looks at the heap |
 | `Vm::has_forgotten()` | After an error, the traces can differ from those of Nix, and a cell can have no value where Nix has one. So evaluate again without `Options::heap_step` |
 
 A new builtin needs nothing of this. If it runs a loop that calls a function or forces cells, and what it keeps can be named, add a
@@ -172,17 +175,16 @@ the next thunk and gives the rest back. So a helper keeps no word between two ta
 (`collect/team.rs`). A helper loses what it did for the cell where it stops. If that is most of its work, the helpers rest for some
 collections (`Goal::rest_helpers`).
 
-Native code that waits for a call can have everything that existed when the call began: the fence. The evaluator notes it late, at the
-next look of the main thread, or before this thread offers work (`Vm::look_before_offer`). What helpers make before that stays until
-the call ends. So offer the work of a long call at its start.
+Native code that waits for a call can have everything that existed when the call began: the fence. Each `run` of the main thread notes
+it (`Machine::starts`).
 
 `collect/tables.rs` has the list of all that keeps words, and `Vm::move_tables` there gives them their new ones. It names each field of
 `Vm`, so a new field does not compile without an answer. A collection, the way back to an older heap and the check of a debug build
 use this function. A new cache with words is a field of `ByWord`; a new table with words in `par::Team` belongs into
 `Team::move_words`.
 
-A collection comes when the heap has more than `Collector::goal` bytes, or when one of the two areas has lost half of the room that
-it had after the last collection. The goal is what Nix would need for the live values, by their kinds and sizes: `collect/goal.rs`.
+A collection comes when the heap has more than `Collector::goal` bytes, when the tables that it can free have become large, or when
+one of the two areas has lost half of the room that it had after the last collection. The goal is what Nix would need for the live values, by their kinds and sizes: `collect/goal.rs`.
 It does not grow with the number of threads. The parts that threads take get smaller near the goal (`Part::usual_step`). The objects
 of constants are no part of the heap: `Code` has a table of its own for them (`table::OBJECTS`), and no collection looks at them.
 
@@ -351,7 +353,7 @@ and `host/*` translates values, calls and errors. `native::host::is_there()` tel
   The state of a thunk can have the number of a span (`SPAN` in `height.rs`), which looks like the word of an object to `old.rs`.
   `attrs` of a derivation is `NONE` if it comes from the store, and also if a collection has freed the set. In both cases `is_plain`
   says no, and Nix makes all derivations that need it. `go_together` starts a second team, but `note_first_helper` says that one
-  thread made all before it.
+  thread made all before it. `host.errors[].raised` are numbers of errors, and `Errors::free_unused` does not know them.
 
 Before a helper has run (`par::had_helpers`), the first pass makes all texts itself, and has no second pass
 (`Vm::has_second_pass`). Most errors and most small programs end there.

@@ -75,11 +75,15 @@ pub struct Origins {
 struct All {
     entries: Table<OriginEntry>,
     index: Numbers,
-    /// The entries `Each` with a list, and those whose list is gone. No live set has the number of one of these, not even in a
-    /// pair, because a collection keeps the lists of all pairs that something needs.
+    /// The entries `Each` with a list, and all that are `GONE`: those whose list is gone, and pairs that nothing needs. No live set
+    /// has the number of one of these, not even in a pair, because a collection keeps what the pairs need.
     lists: Vec<OriginId>,
     free: Vec<OriginId>,
+    /// How many entries were in use after `free_unused`.
+    settled: usize,
 }
+
+const GONE: OriginEntry = OriginEntry::Each(NONE);
 
 impl Default for Origins {
     fn default() -> Origins {
@@ -88,6 +92,7 @@ impl Default for Origins {
             index: Numbers::new(1 << 13),
             lists: Vec::new(),
             free: Vec::new(),
+            settled: 0,
         };
         let mut origins = Origins::with(Shared::new(all));
         // Nobody reads entry 0.
@@ -111,11 +116,12 @@ impl Origins {
         self.all.entries.bytes() + self.all.index.bytes()
     }
 
-    /// The memory for the entries that `move_lists` can free, in all tables.
-    pub(crate) fn bytes_of_lists(&self) -> usize {
+    /// About the memory of all entries that are not gone, and how much of it is new since `free_unused`.
+    pub(crate) fn bytes_made(&self) -> (usize, usize) {
         const EACH: usize = 32;
         let _lock = self.all.lock();
-        self.all.lists.len() * EACH
+        let used = self.all.entries.len() as usize - self.all.free.len();
+        (used * EACH, used.saturating_sub(self.all.settled) * EACH)
     }
 
     #[inline(always)]
@@ -129,7 +135,7 @@ impl Origins {
 
     /// `renew` gives the new words of the lists that are live.
     pub(crate) fn move_lists(&mut self, renew: &dyn Fn(Word) -> Option<Word>) {
-        let All { entries, index, lists, free } = &mut *self.all;
+        let All { entries, lists, free, .. } = &mut *self.all;
         if lists.is_empty() {
             return;
         }
@@ -137,16 +143,52 @@ impl Origins {
             let entry = &mut entries[number as usize];
             let OriginEntry::Each(list) = *entry else { unreachable!("an entry with a list") };
             let new = renew(list);
-            *entry = OriginEntry::Each(new.unwrap_or(NONE));
+            *entry = new.map_or(GONE, OriginEntry::Each);
             if new.is_none() {
                 free.push(number);
             }
             new.is_some()
         });
+        self.index_again();
+    }
+
+    fn index_again(&mut self) {
+        let All { entries, index, .. } = &mut *self.all;
         index.index_again(entries.len(), |number| {
             let entry = entries.get(number);
-            (entry != OriginEntry::Each(NONE)).then(|| entry.hash())
+            (entry != GONE).then(|| entry.hash())
         });
+    }
+
+    /// Frees the pairs and the values that nothing uses. Native code can have any of the first `old` numbers. The code has only
+    /// the numbers of other entries. `move_lists` comes after this, and each thread calls `forget_pairs` before it goes on.
+    pub(crate) fn free_unused(&mut self, old: OriginId, is_used: impl Fn(OriginId) -> bool) {
+        let All { entries, free, .. } = &mut *self.all;
+        let mut kept: Vec<bool> = (0..entries.len()).map(|number| number < old || is_used(number)).collect();
+        // A number comes again, so an old entry can have a part with a higher number.
+        let mut waiting: Vec<OriginId> = (0..old.min(entries.len())).collect();
+        while let Some(number) = waiting.pop() {
+            let parts = match entries.get(number) {
+                OriginEntry::Pair { left, right, .. } => [left, right],
+                OriginEntry::Value(origin) => [origin, 0],
+                _ => continue,
+            };
+            waiting.extend(parts.into_iter().filter(|&part| !std::mem::replace(&mut kept[part as usize], true)));
+        }
+        for number in (0..entries.len()).filter(|&number| !kept[number as usize]) {
+            if matches!(entries.get(number), OriginEntry::Pair { .. } | OriginEntry::Value(_)) {
+                entries.set(number, GONE);
+                free.push(number);
+            }
+        }
+        self.all.settled = self.all.entries.len() as usize - self.all.free.len();
+        self.index_again();
+        self.forget_pairs();
+    }
+
+    /// Forgets what this thread knows about pairs, because their numbers get another meaning.
+    pub(crate) fn forget_pairs(&mut self) {
+        self.last_pairs.fill(LastPair::default());
     }
 
     /// Whether this is so for all lists that the entry needs. It says no if there are many entries to look at.
@@ -404,6 +446,45 @@ let
         assert_eq!((origins.intern(OriginEntry::Each(40)), origins.pair(first[0], 0, 7)), (first[1], pair));
         let len = origins.len();
         assert_eq!(origins.intern(OriginEntry::Each(48)) as usize, len);
+    }
+
+    #[test]
+    fn unused_pairs_go_away() {
+        let mut origins = Origins::default();
+        let literals: Vec<OriginId> = (0..5).map(|literal| origins.literal(literal)).collect();
+        let list = origins.intern(OriginEntry::Each(16));
+        let old = origins.pair(literals[0], list, 1);
+        let count = origins.len() as OriginId;
+        let deep = origins.pair(literals[1], literals[2], 2);
+        let used = origins.pair(deep, literals[3], 3);
+        let value = origins.intern(OriginEntry::Value(used));
+        let unused = origins.pair(literals[3], literals[4], 4);
+        assert!(origins.bytes_made().1 > 0);
+        let entries = [old, deep, used, value].map(|number| (number, origins.entry(number)));
+        // The marks name all parts of what is live.
+        origins.free_unused(count, |number| [deep, used, value].contains(&number));
+        assert_eq!(origins.bytes_made().1, 0);
+        for (number, entry) in entries {
+            assert_eq!((origins.entry(number), origins.intern(entry)), (entry, number));
+        }
+        assert_eq!(origins.entry(list), OriginEntry::Each(16));
+        assert_eq!(origins.pair(literals[2], literals[4], 9), unused, "the number comes again");
+    }
+
+    /// Native code has the entry, and its number is smaller than the one of its part.
+    #[test]
+    fn a_part_of_an_old_pair_stays() {
+        let mut origins = Origins::default();
+        let literals: Vec<OriginId> = (0..3).map(|literal| origins.literal(literal)).collect();
+        let first = origins.pair(literals[0], literals[1], 1);
+        origins.pair(literals[0], literals[2], 2);
+        origins.free_unused(first, |_| false);
+        let part = origins.pair(literals[1], literals[0], 3);
+        let whole = origins.pair(part, literals[2], 4);
+        assert_eq!((whole, part), (first, first + 1));
+        let entries = [whole, part].map(|number| origins.entry(number));
+        origins.free_unused(part, |_| false);
+        assert_eq!([whole, part].map(|number| origins.entry(number)), entries);
     }
 
     #[test]

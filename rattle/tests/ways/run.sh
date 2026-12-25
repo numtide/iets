@@ -14,6 +14,7 @@
 #   # parallel        the state `idle` is possible
 #   # fails           Nix gives an error. A program without this line that ends with an error compares nothing: its state is `test`
 #   # again WHY       it may start again, because of WHY
+#   # one-pass        it may not evaluate again what failed: no error is new
 #   # often           it also runs in the ways with `only=often`: with so many collections, others need too much time
 set -u
 . "$(dirname "$0")/../lib.sh"
@@ -57,6 +58,8 @@ check() {
   if [ "$state" = ok ] && [ "$way" != plain ]; then
     limit=$(directive "$name" "memory $way")
     if grep -qs '^again ' "$dir/counts" && [ "$(sed -n 's/^again //p' "$dir/counts" | sort -u)" != "$(directive "$name" again)" ]; then
+      state=again
+    elif has "$name" one-pass && grep -qs '^# second pass' "$dir/counts"; then
       state=again
     elif [ -n "$limit" ] && [ "$(cat "$dir/peak")" -gt $((limit * 1000)) ]; then
       state=memory

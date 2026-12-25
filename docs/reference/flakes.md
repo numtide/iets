@@ -326,6 +326,14 @@ source control system iets reads (`docs/explanation/flakes-and-sources.md`).
 | git | the files in git's index that still exist in the working tree, with their working-tree contents and modes; untracked files, `.git` and, without `?submodules=1`, submodules are left out. Clean: `rev`, `shortRev`, `revCount` (not in a shallow clone; deprecated, lint `rev-count`). Dirty: `dirtyRev`, `dirtyShortRev`. `submodules` as given. `lastModified` is the time of the HEAD commit. iets counts `revCount` only when the evaluation reads it, and the tracing cache keeps the count per revision |
 | path | the whole directory; `lastModified` is the newest `lstat` mtime in it |
 
+Reading a repository starts no program that its config, its attributes or
+its hooks name, such as a filter driver. As in Nix, a file with a filter
+driver (Git LFS installs one) counts as changed when its stat is not the one
+in git's index and its content is not the stored blob, even if the driver
+would give that blob. `git add` on the file makes the tree clean again.
+iets doesn't fetch an object that a partial clone lacks. The evaluation stops
+with an error, and `git fetch --refetch --no-filter` gets the objects.
+
 The store path is the fixed-output path of the tree's NAR hash, named
 `source`. The copy is virtual: nothing is written or fetched, and every read
 under it goes to your working tree, where only the files git tracks are

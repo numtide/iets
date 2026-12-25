@@ -10,33 +10,45 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdout, Command, Stdio};
+use std::process::{ChildStdout, Stdio};
 use std::{fs, iter, str, thread};
 
 use super::{Commit, Entry, Scm, Snapshot};
 use crate::fetch::git as clone;
+use crate::git;
 use crate::trace::{Kind, Obs, Query, Trace};
 
 const NULL_REV: &str = "0000000000000000000000000000000000000000";
 
 pub struct Git;
 
-fn run(trace: &Trace, root: &Path, args: &[&str]) -> Result<(i32, Vec<u8>), String> {
-    let mut argv: Vec<Vec<u8>> = vec![b"git".to_vec()];
-    argv.extend(args.iter().map(|a| a.as_bytes().to_vec()));
-    trace
-        .cmd(root, &argv)
-        .map_err(|e| format!("iets: cannot run git: {e}"))
+fn no_git(e: io::Error) -> String {
+    format!("iets: cannot run git: {e}")
 }
 
-/// A traced query. Its argv comes from `trace::Query`, so the command and the
-/// observation that records it can never drift apart.
+/// `git ARGS` in `root`, which is no observation: its exit status and its
+/// stdout.
+fn run(root: &Path, args: &[&str]) -> Result<(i32, Vec<u8>), String> {
+    git::output(git::plumbing(root).args(args)).map_err(no_git)
+}
+
+/// A traced query and its exit status.
+fn ask(trace: &Trace, root: &Path, q: Query) -> Result<(i32, Vec<u8>), String> {
+    trace.query(root, q).map_err(no_git)
+}
+
+/// A traced query that has to succeed.
 fn query(trace: &Trace, root: &Path, q: Query) -> Result<Vec<u8>, String> {
-    git(trace, root, &q.argv()[1..])
+    succeeded(root, &q.argv()[1..], ask(trace, root, q)?)
 }
 
-fn git(trace: &Trace, root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let (status, out) = run(trace, root, args)?;
+/// `git ARGS` in `root`, which has to succeed.
+fn output(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    succeeded(root, args, run(root, args)?)
+}
+
+fn succeeded(root: &Path, args: &[&str], out: (i32, Vec<u8>)) -> Result<Vec<u8>, String> {
+    let (status, out) = out;
     if status != 0 {
         return Err(format!(
             "iets: `git {}` failed in '{}' (exit {status})",
@@ -50,16 +62,8 @@ fn git(trace: &Trace, root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
 /// A number that follows from a revision. The revision is an observation,
 /// so this command is none.
 fn of_rev(root: &Path, args: &[&str]) -> Result<u64, String> {
-    let out = git(&Trace::default(), root, args)?;
+    let out = output(root, args)?;
     Ok(String::from_utf8_lossy(&out).trim().parse().unwrap_or(0))
-}
-
-/// git in `root`, with the options of every `trace::Query`.
-fn git_in(root: &Path) -> Command {
-    let mut c = Command::new(sys::program(OsStr::new("git")));
-    c.args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-C"])
-        .arg(root);
-    c
 }
 
 /// `git ARGS` in `root` with `stdin` as its input; the exit status and the
@@ -77,7 +81,7 @@ fn piped<T>(
             root.display()
         )
     };
-    let mut child = git_in(root)
+    let mut child = git::plumbing(root)
         .args(args)
         .env("GIT_ATTR_NOSYSTEM", "1")
         .stdin(Stdio::piped())
@@ -121,14 +125,10 @@ fn observe(trace: &Trace, p: &Path) -> Option<Vec<u8>> {
 /// gives makes git read the same files. Both files, and the setting, are
 /// observed.
 fn attr_files(trace: &Trace, root: &Path) -> Result<String, String> {
-    let info = git(
-        &Trace::default(),
-        root,
-        &["rev-parse", "--git-path", "info/attributes"],
-    )?;
+    let info = output(root, &["rev-parse", "--git-path", "info/attributes"])?;
     let info = String::from_utf8_lossy(&info).trim_end().to_string();
     observe(trace, &root.join(info));
-    let (status, global) = run(trace, root, &Query::GitAttributesFile.argv()[1..])?;
+    let (status, global) = ask(trace, root, Query::GitAttributesFile)?;
     let global = String::from_utf8_lossy(&global).trim_end().to_string();
     if status != 0 || global.is_empty() {
         return Ok("core.attributesFile=/dev/null".into());
@@ -341,9 +341,8 @@ pub struct Submodule {
 
 /// The submodules `.gitmodules` at `rev` names that are gitlinks there.
 pub fn submodules_at(root: &Path, rev: &str) -> Result<Vec<Submodule>, String> {
-    let quiet = Trace::default();
     let blob = format!("{rev}:.gitmodules");
-    if run(&quiet, root, &["rev-parse", "-q", "--verify", &blob])?.0 != 0 {
+    if run(root, &["rev-parse", "-q", "--verify", &blob])?.0 != 0 {
         return Ok(Vec::new());
     }
     let args = [
@@ -354,7 +353,7 @@ pub fn submodules_at(root: &Path, rev: &str) -> Result<Vec<Submodule>, String> {
         "--get-regexp",
         r"^submodule\..*\.(path|url|branch)$",
     ];
-    let (_, out) = run(&quiet, root, &args)?;
+    let (_, out) = run(root, &args)?;
     let mut entries: HashMap<Vec<u8>, String> = HashMap::new();
     for entry in out.split(|&b| b == 0) {
         let Some(nl) = entry.iter().position(|&b| b == b'\n') else {
@@ -371,7 +370,7 @@ pub fn submodules_at(root: &Path, rev: &str) -> Result<Vec<Submodule>, String> {
         .collect();
     let mut args = vec!["ls-tree", "-z", rev, "--"];
     args.extend(paths.iter().map(|(_, p)| p.as_str()));
-    let ls = git(&quiet, root, &args)?;
+    let ls = output(root, &args)?;
     let gitlinks: HashMap<&[u8], &[u8]> = ls
         .split(|&b| b == 0)
         .filter_map(|e| {
@@ -432,13 +431,22 @@ pub fn resolve_submodule_url(base: &str, url: &str) -> String {
 /// repository: every blob as it is stored, a submodule as an empty
 /// directory, and with `export`, no entry that `export-ignore` drops.
 fn tree_at(trace: &Trace, root: &Path, rev: &str, export: bool) -> Result<Option<Commit>, String> {
-    let quiet = Trace::default();
     let commit = format!("{rev}^{{commit}}");
-    if run(&quiet, root, &["cat-file", "-e", &commit])?.0 != 0 {
+    if run(root, &["cat-file", "-e", &commit])?.0 != 0 {
         return Ok(None);
     }
+    let unreadable = || {
+        format!(
+            "iets: cannot read every object of revision {rev} in '{}'. \
+             If this is a partial clone, `git fetch --refetch --no-filter` gets them",
+            root.display()
+        )
+    };
     let last_modified = of_rev(root, &["log", "-1", "--format=%ct", rev])?;
-    let ls = git(&quiet, root, &["ls-tree", "-r", "-z", "--full-tree", rev])?;
+    let (status, ls) = run(root, &["ls-tree", "-r", "-z", "--full-tree", rev])?;
+    if status != 0 {
+        return Err(unreadable());
+    }
     let mut listed = Vec::new();
     for entry in ls.split(|&b| b == 0).filter(|e| !e.is_empty()) {
         let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
@@ -455,9 +463,7 @@ fn tree_at(trace: &Trace, root: &Path, rev: &str, export: bool) -> Result<Option
         .filter(|(_, mode, _)| mode != b"160000")
         .map(|(_, _, oid)| &oid[..])
         .collect();
-    let Some(read) = cat_blobs(root, &wanted)? else {
-        return Ok(None);
-    };
+    let read = cat_blobs(root, &wanted)?.ok_or_else(unreadable)?;
     let mut read = read.into_iter();
     let mut entries = Vec::with_capacity(listed.len());
     let mut oids = HashMap::new();
@@ -566,7 +572,7 @@ impl Scm for Git {
                 files.remove(&root.join(OsStr::from_bytes(&entry[3..])));
             }
         }
-        let head = run(trace, root, &Query::GitHead.argv()[1..])?;
+        let head = ask(trace, root, Query::GitHead)?;
         let head = (head.0 == 0).then(|| String::from_utf8_lossy(&head.1).trim().to_string());
         let last_modified = match &head {
             Some(h) => of_rev(root, &["log", "-1", "--format=%ct", h])?,
@@ -600,7 +606,7 @@ impl Scm for Git {
             r"^submodule\..*\.(path|url)$",
         ];
         // Not traced. `.gitmodules` itself was observed above.
-        let (_, out) = run(&Trace::default(), root, &args)?;
+        let (_, out) = run(root, &args)?;
         let mut paths = HashMap::new();
         let mut urls = HashSet::new();
         for entry in out.split(|&b| b == 0) {
@@ -638,10 +644,10 @@ impl Scm for Git {
     /// git-utils.cc:resolveRef, which is `git_revparse_single`: git's own
     /// lookup of a name, peeled to the commit. The refs are observed whole.
     fn resolve(&self, trace: &Trace, root: &Path, name: &str) -> Result<Option<String>, String> {
-        run(trace, root, &Query::GitRefs.argv()[1..])?;
+        ask(trace, root, Query::GitRefs)?;
         let commit = format!("{name}^{{commit}}");
         let args = ["rev-parse", "--verify", "-q", "--end-of-options", &commit];
-        let (status, out) = run(&Trace::default(), root, &args)?;
+        let (status, out) = run(root, &args)?;
         let rev = String::from_utf8_lossy(&out).trim().to_string();
         Ok((status == 0 && !rev.is_empty()).then_some(rev))
     }
@@ -678,7 +684,7 @@ impl Scm for Git {
     }
 
     fn untracked(&self, root: &Path, rel: &OsStr) -> Option<String> {
-        let tracked = git_in(root)
+        let tracked = git::plumbing(root)
             .args(["ls-files", "--error-unmatch", "--"])
             .arg(rel)
             .stdout(Stdio::null())
@@ -717,9 +723,10 @@ mod tests {
     use crate::sys::internal_string;
     use crate::trace::watch::watched;
     use rstest::rstest;
+    use std::process::Command;
 
     #[cfg(unix)]
-    use crate::sys::fs::make_executable;
+    use crate::git::tests::{add_config, commit, program, run as git, sign_head};
 
     #[test]
     fn batch_frames_keep_binary_bytes_and_reject_incomplete_blobs() {
@@ -739,26 +746,107 @@ mod tests {
         }
     }
 
-    /// A repository's config may name programs; reading it runs none.
     #[cfg(unix)]
-    #[test]
-    fn a_snapshot_runs_no_fsmonitor() {
+    #[rstest]
+    #[case::fsmonitor("[core]\nfsmonitor = @P@")]
+    #[case::clean("[filter \"x\"]\nclean = @P@")]
+    #[case::process("[filter \"x\"]\nprocess = @P@\nrequired = true")]
+    #[case::equals_in_the_name("[filter \"y=z\"]\nclean = @P@")]
+    #[case::include("[include]\npath = more")]
+    #[case::work_tree_config("[extensions]\nworktreeConfig = true")]
+    #[case::diff("[diff]\nexternal = @P@")]
+    #[case::textconv("[diff \"x\"]\ntextconv = @P@")]
+    #[case::signature("[log]\nshowSignature = true\n[gpg]\nprogram = @P@")]
+    #[case::openpgp("[log]\nshowSignature = true\n[gpg \"openpgp\"]\nprogram = @P@")]
+    #[case::lazy_fetch(
+        "[core]\nrepositoryFormatVersion = 1\nsshCommand = @P@\n\
+         [extensions]\npartialClone = o\n[remote \"o\"]\nurl = ssh://h.invalid/x\npromisor = true"
+    )]
+    fn reading_a_repository_runs_no_program_that_it_names(#[case] config: &str) {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("repo");
+        fs::create_dir(&root).unwrap();
+        commit(
+            &root,
+            &[
+                (".gitattributes", "a filter=x diff=x\nb filter=y=z\n"),
+                ("a", "a"),
+                ("b", "b"),
+            ],
+        );
+        sign_head(&root, "PGP SIGNATURE");
+        let marker = d.path().join("ran");
+        let evil = d.path().join("evil");
+        program(&evil);
+        let named = |text: &str| text.replace("@P@", evil.to_str().unwrap());
+        add_config(&root, &named(config));
+        for other in ["more", "config.worktree"] {
+            let text = named("[filter \"x\"]\nclean = @P@");
+            fs::write(root.join(".git").join(other), text).unwrap();
+        }
+        fs::write(root.join("a"), "A").unwrap();
+        fs::write(root.join("b"), "B").unwrap();
+
+        let trace = Trace::default();
+        let files = Git.snapshot(&trace, &root).unwrap().files;
+        Git.submodules(&trace, &root).unwrap();
+        Git.export_ignored(&trace, &root, &files).unwrap();
+        let head = Git.resolve(&trace, &root, "HEAD").unwrap().unwrap();
+        assert!(Git.tree_at(&trace, &root, &head, true).unwrap().is_some());
+        assert_eq!(Git.rev_count(&root, &head), Ok(1));
+        assert_eq!(Git.untracked(&root, OsStr::new("a")), None);
+        let missing = "0123456789012345678901234567890123456789";
+        let absent = Git.tree_at(&trace, &root, missing, false).unwrap();
+        assert!(absent.is_none());
+        assert!(!marker.exists(), "the program ran");
+
+        for args in [
+            &["status"][..],
+            &["diff"],
+            &["log", "-1"],
+            &["cat-file", "-e", missing],
+        ] {
+            let plain = Command::new("git").arg("-C").arg(&root).args(args).output();
+            plain.unwrap();
+        }
+        assert!(marker.exists(), "the setting has no effect on a plain git");
+    }
+
+    /// Without its objects, git cannot give a revision that it knows.
+    #[cfg(unix)]
+    #[rstest]
+    #[case::blob("HEAD:a")]
+    #[case::tree("HEAD^{tree}")]
+    fn a_missing_object_is_not_a_missing_revision(#[case] object: &str) {
         let d = tempfile::tempdir().unwrap();
         let root = d.path();
-        let marker = root.join("ran");
-        let hook = root.join("hook");
-        fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
-        make_executable(&fs::File::open(&hook).unwrap()).unwrap();
-        let git = |args: &[&str]| {
-            let ok = Command::new("git").arg("-C").arg(root).args(args).status();
-            assert!(ok.unwrap().success(), "git {args:?}");
-        };
-        git(&["init", "-q"]);
-        fs::write(root.join("f"), "x").unwrap();
-        git(&["add", "f"]);
-        git(&["config", "core.fsmonitor", hook.to_str().unwrap()]);
-        Git.snapshot(&Trace::default(), root).unwrap();
-        assert!(!marker.exists(), "the fsmonitor ran");
+        let rev = commit(root, &[("a", "a")]);
+        let id = git(root, &["rev-parse", object]);
+        let file = format!(".git/objects/{}/{}", &id[..2], &id[2..]);
+        fs::remove_file(root.join(file)).unwrap();
+        let e = tree_at(&Trace::default(), root, &rev, false).err().unwrap();
+        assert!(
+            e.contains(&format!("every object of revision {rev}")),
+            "{e}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_commit_keeps_its_own_tree() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let one = commit(root, &[("a", "one")]);
+        fs::write(root.join("b"), "two").unwrap();
+        git(root, &["add", "b"]);
+        git(root, &["commit", "-qm", "two"]);
+        let two = git(root, &["rev-parse", "HEAD"]);
+        git(root, &["replace", &two, &one]);
+        let commit = tree_at(&Trace::default(), root, &two, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(commit.entries.len(), 2);
+        assert!(!Git.snapshot(&Trace::default(), root).unwrap().dirty);
     }
 
     #[test]

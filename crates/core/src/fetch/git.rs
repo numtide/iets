@@ -3,7 +3,6 @@
 //! A fetch is `--depth 1`, since the tree of one commit is all it needs.
 //! `revCount` reads a separate commit-only clone (`history`).
 
-use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -12,6 +11,7 @@ use std::time::Duration;
 
 use crate::cachefs;
 use crate::flake::flakeref;
+use crate::git;
 use crate::log;
 use crate::session::Session;
 use crate::source::nix_conf;
@@ -58,9 +58,7 @@ pub fn is_local(url: &str) -> bool {
     }
 }
 
-/// `GIT_ALLOW_PROTOCOL`, which overrides the user's git config. `ext::`
-/// and other remote helpers can run commands, so only git's safe transports
-/// are allowed, plus `file` when `local_ok`.
+/// git's safe transports, plus `file` when `local_ok`.
 fn protocols(local_ok: bool) -> &'static str {
     match local_ok {
         true => "https:http:ssh:git:file",
@@ -68,18 +66,10 @@ fn protocols(local_ok: bool) -> &'static str {
     }
 }
 
-fn command(dir: &Path, args: &[&str]) -> Command {
-    let mut c = Command::new(sys::program(OsStr::new("git")));
-    c.arg("-C").arg(dir).args(args);
-    // the history clone is partial
-    c.env("GIT_NO_LAZY_FETCH", "1");
-    c
-}
-
-/// A command that talks to a remote, over the transports `protocols` allows.
+/// `git ARGS` talking to a remote from the clone `dir`.
 fn transport(dir: &Path, args: &[&str], local_ok: bool) -> Command {
-    let mut c = command(dir, args);
-    c.env("GIT_ALLOW_PROTOCOL", protocols(local_ok));
+    let mut c = git::transport(dir, protocols(local_ok));
+    c.args(args);
     c
 }
 
@@ -95,7 +85,9 @@ fn run(mut c: Command) -> (bool, String) {
 
 /// `git ARGS` in `dir`: whether it succeeded, and its output.
 pub(crate) fn git(dir: &Path, args: &[&str]) -> (bool, String) {
-    run(command(dir, args))
+    let mut c = git::plumbing(dir);
+    c.args(args);
+    run(c)
 }
 
 /// `git ARGS` talking to a remote from `dir`, its errors on the terminal.
@@ -397,9 +389,12 @@ pub fn verify_commit(repo: &Path, rev: &str, keys: &[String]) -> Result<(), Stri
     let file = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
     fs::write(file.path(), signers).map_err(|e| e.to_string())?;
     let allowed = format!("gpg.ssh.allowedSignersFile={}", file.path().display());
-    let out = Command::new(sys::program(OsStr::new("git")))
-        .args(["-c", &allowed, "-C"])
-        .arg(repo)
+    let mut cmd = git::plumbing(repo);
+    if let Some(p) = git::users_value(repo, "gpg.ssh.program") {
+        cmd.arg("-c").arg(format!("gpg.ssh.program={p}"));
+    }
+    let out = cmd
+        .args(["-c", &allowed])
         .args(["verify-commit", "--", rev])
         .output()
         .map_err(|e| format!("iets: cannot run git: {e}"))?;

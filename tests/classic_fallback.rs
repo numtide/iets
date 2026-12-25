@@ -1061,11 +1061,21 @@ fn fetch_git_submodules() {
     );
     let args = ["eval", "--impure", "--json", "--expr", &expr];
     c.same("fetchGit with submodules", &native(&f, &s, &args));
-    fs::write(repo.join("mid/leaf/c"), "changed\n").unwrap();
+    // the driver of a submodule is in the config of the submodule
+    let marker = s.dir().join("ran");
+    let clean = format!("touch '{}'; cat", marker.display());
+    git(
+        &repo.join("mid/leaf"),
+        &["config", "filter.x.clean", &clean],
+    );
+    fs::write(repo.join("mid/leaf/.gitattributes"), "* filter=x\n").unwrap();
+    // the same size, or git does not read the file
+    fs::write(repo.join("mid/leaf/c"), "d\n").unwrap();
     c.same(
         "fetchGit with a dirty nested submodule",
         &native(&f, &s, &args),
     );
+    c.check("no driver ran", !marker.exists(), String::new());
 }
 
 /// fetchGit of a repository that is not a working tree, which iets clones

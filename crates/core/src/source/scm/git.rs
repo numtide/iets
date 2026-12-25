@@ -17,7 +17,7 @@ use std::{fs, iter, str, thread};
 use super::{Commit, Entry, Scm, Snapshot};
 use crate::fetch::git as clone;
 use crate::git;
-use crate::trace::{Kind, Obs, Query, Trace};
+use crate::trace::{Kind, Obs, Query, Trace, run_query};
 
 const NULL_REV: &str = "0000000000000000000000000000000000000000";
 
@@ -626,6 +626,20 @@ fn tree_at(trace: &Trace, root: &Path, rev: &str, export: bool) -> Result<Option
     }))
 }
 
+/// The answer to `Query::GitHead`, the commit that it names, if any, and the
+/// date of the commit.
+type Head = ((i32, Vec<u8>), Option<String>, u64);
+
+fn head(root: &Path) -> Result<Head, String> {
+    let answer = run_query(root, Query::GitHead).map_err(no_git)?;
+    if answer.0 != 0 {
+        return Ok((answer, None, 0));
+    }
+    let head = String::from_utf8_lossy(&answer.1).trim().to_string();
+    let date = of_rev(root, &["log", "-1", "--format=%ct", &head])?;
+    Ok((answer, Some(head), date))
+}
+
 impl Scm for Git {
     fn name(&self) -> &'static str {
         "git"
@@ -669,19 +683,21 @@ impl Scm for Git {
             }
             files.insert(file);
         }
-        let status = query(trace, root, Query::GitStatus)?;
+        let (status, head) = thread::scope(|s| {
+            let status = s.spawn(|| run_query(root, Query::GitStatus));
+            let head = head(root);
+            (status.join().expect("git status"), head)
+        });
+        let (status, (rev_parse, head, last_modified)) = (status.map_err(no_git)?, head?);
+        trace.answer(root, Query::GitStatus, &status);
+        trace.answer(root, Query::GitHead, &rev_parse);
+        let status = succeeded(root, &Query::GitStatus.argv()[1..], status)?;
         for entry in status.split(|&b| b == 0).filter(|e| e.len() > 3) {
             dirty = true;
             if entry[0] == b'D' || entry[1] == b'D' {
                 files.remove(&root.join(OsStr::from_bytes(&entry[3..])));
             }
         }
-        let head = ask(trace, root, Query::GitHead)?;
-        let head = (head.0 == 0).then(|| String::from_utf8_lossy(&head.1).trim().to_string());
-        let last_modified = match &head {
-            Some(h) => of_rev(root, &["log", "-1", "--format=%ct", h])?,
-            None => 0,
-        };
         let shallow = common_dir(root).is_some_and(|d| {
             let shallow = d.join("shallow");
             trace.stat_now(shallow.as_os_str().as_bytes(), true) != Kind::Missing

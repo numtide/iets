@@ -543,15 +543,20 @@ impl Trace {
 
     /// Asks `query` in `dir`, records the answer, returns (status, stdout).
     pub fn query(&self, dir: &Path, query: Query) -> io::Result<(i32, Vec<u8>)> {
-        let (status, stdout) = run_query(dir, query)?;
+        let answer = run_query(dir, query)?;
+        self.answer(dir, query, &answer);
+        Ok(answer)
+    }
+
+    /// Records what [`run_query`] returned for `query` in `dir`.
+    pub fn answer(&self, dir: &Path, query: Query, (status, stdout): &(i32, Vec<u8>)) {
         if self.is_on() {
             self.record(Obs::Cmd {
                 dir: dir.as_os_str().as_bytes().to_vec(),
                 query,
-                hash: cmd_hash(status, &stdout),
+                hash: cmd_hash(*status, stdout),
             });
         }
-        Ok((status, stdout))
     }
 
     pub fn canon(&self, path: &[u8], target: Option<&Path>) {

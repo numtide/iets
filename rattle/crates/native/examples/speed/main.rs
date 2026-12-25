@@ -20,7 +20,7 @@ extern "C" fn fill_stack() {
 const HEAP: usize = 0x6000_0000;
 const HEAP_BYTES: usize = 24 << 30;
 
-const USAGE: &str = "usage: nativeprobe hash FILE.. | hash-speed | heap PAGES(huge|small) MIB | map
+const USAGE: &str = "usage: speed hash FILE.. | hash-speed | heap PAGES(huge|small) MIB | map
        | fault heap|stack|big-stack|c-stack|c-big-stack|wild|panic | stack MIB | pool THREADS | files WAY ROOT LIST";
 
 fn main() {

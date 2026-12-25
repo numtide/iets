@@ -40,13 +40,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nativeprobe"
-version = "0.1.0"
-dependencies = [
- "native",
-]
-
-[[package]]
 name = "nixeval"
 version = "0.1.0"
 dependencies = [

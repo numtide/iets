@@ -14,7 +14,7 @@
 //!    evaluate the cells, and the main thread only reads what is there. If this gives no answer, the program starts again with
 //!    one thread. A helper that does not know the order calls `Vm::guess`, and then the main thread does not wait for it.
 //!
-//! `tests/ahead` checks all this with a table of programs. With `NIXEVAL_COUNTS`, a helper also measures the longest time
+//! `tests/ahead` checks all this with a table of programs. With `NIXEVAL_PACE`, a helper also measures the longest time
 //! between two questions of rule 3.
 
 use std::cell::Cell;
@@ -39,7 +39,7 @@ pub(crate) const MOST_AT_ONCE: usize = 4 << 20;
 /// Most of a large file for `import` is a set whose values the parser skips.
 pub(crate) const MOST_CODE: usize = 32 << 20;
 /// Nor does it work with larger sets, because an operation with sets does not ask.
-const MOST_NAMES: u32 = 1 << 17;
+const MOST_NAMES: u32 = 1 << 20;
 /// Nor does it start something that needs more time and cannot end before.
 const MOST_NS: usize = 1_000_000;
 /// Something smaller needs no question.

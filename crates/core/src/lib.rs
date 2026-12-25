@@ -26,6 +26,7 @@ pub mod error;
 pub mod eval;
 pub mod fetch;
 pub mod flake;
+pub mod git;
 pub mod ignored;
 pub mod jobs;
 pub mod lint;

@@ -1061,11 +1061,69 @@ fn fetch_git_submodules() {
     );
     let args = ["eval", "--impure", "--json", "--expr", &expr];
     c.same("fetchGit with submodules", &native(&f, &s, &args));
-    fs::write(repo.join("mid/leaf/c"), "changed\n").unwrap();
+    // the driver of a submodule is in the config of the submodule
+    let marker = s.dir().join("ran");
+    let clean = format!("touch '{}'; cat", marker.display());
+    git(
+        &repo.join("mid/leaf"),
+        &["config", "filter.x.clean", &clean],
+    );
+    fs::write(repo.join("mid/leaf/.gitattributes"), "* filter=x\n").unwrap();
+    // the same size, or git does not read the file
+    fs::write(repo.join("mid/leaf/c"), "d\n").unwrap();
     c.same(
         "fetchGit with a dirty nested submodule",
         &native(&f, &s, &args),
     );
+    c.check("no driver ran", !marker.exists(), String::new());
+}
+
+/// fetchGit of a working tree with a filter driver, as Git LFS installs one.
+#[test]
+fn fetch_git_filter_driver() {
+    let s = store!();
+    let f = Farm::new(&s);
+    let mut c = Checks::default();
+    let repo = s.dir().join("filtered");
+    fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    let attributes = "*.bin filter=up\nz filter=slow\n";
+    fs::write(repo.join(".gitattributes"), attributes).unwrap();
+    fs::write(repo.join("a.bin"), "LOWER\n").unwrap();
+    fs::write(repo.join("plain"), "p\n").unwrap();
+    fs::write(repo.join("z"), "z\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    e2e::git_commit(&repo, "one", "1700000000 +0000");
+    for (key, value) in [
+        ("filter.up.clean", "tr a-z A-Z"),
+        ("filter.up.smudge", "tr A-Z a-z"),
+        ("filter.up.required", "true"),
+        // the index is then younger than the other files
+        ("filter.slow.smudge", "sleep 0.1; cat"),
+    ] {
+        git(&repo, &["config", key, value]);
+    }
+    let expr = format!(
+        r#"let r = builtins.fetchGit "{}"; in builtins.removeAttrs r [ "outPath" ] // {{ out = r.outPath; a = builtins.readFile (r + "/a.bin"); }}"#,
+        repo.display()
+    );
+    let args = ["eval", "--impure", "--json", "--expr", &expr];
+    let checkout = || {
+        for name in ["a.bin", "z"] {
+            fs::remove_file(repo.join(name)).unwrap();
+        }
+        git(&repo, &["checkout", "-q", "--", "a.bin", "z"]);
+    };
+    checkout();
+    let content = fs::read_to_string(repo.join("a.bin")).unwrap();
+    assert_eq!(content, "lower\n", "the driver of the checkout");
+    c.same("a new checkout", &native(&f, &s, &args));
+    fs::write(repo.join("a.bin"), "lower\n").unwrap();
+    c.same("a file written again", &native(&f, &s, &args));
+    checkout();
+    c.same("a second checkout", &native(&f, &s, &args));
+    fs::write(repo.join("plain"), "q\n").unwrap();
+    c.same("another file changed", &native(&f, &s, &args));
 }
 
 /// fetchGit of a repository that is not a working tree, which iets clones

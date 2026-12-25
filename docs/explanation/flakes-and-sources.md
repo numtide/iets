@@ -106,6 +106,8 @@ excluded. `git` supplies the
 tree before the evaluation starts: `ls-files --stage -v` and
 `status --porcelain -uno` give the file set and the dirty flag, and
 `rev-parse HEAD` and `log -1 --format=%ct` give the revision and its date.
+Before `status`, `config --list` names the filter drivers that it must not
+run.
 A clean tree gets `rev`, `shortRev` and `revCount`; a dirty one gets
 `dirtyRev` and `dirtyShortRev`.
 

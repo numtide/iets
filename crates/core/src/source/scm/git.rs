@@ -5,38 +5,51 @@
 //! getRevCount keep them by revision). The tree of a revision follows from
 //! it too; the name of a branch or a tag is a `Cmd` observation of the refs.
 
+use crate::sys::fs::{canonicalize, ctime_ns, file_id, is_executable, mtime_ns};
 use crate::sys::{self, OsStrExt};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdout, Command, Stdio};
+use std::process::{ChildStdout, Stdio};
 use std::{fs, iter, str, thread};
 
 use super::{Commit, Entry, Scm, Snapshot};
 use crate::fetch::git as clone;
-use crate::trace::{Kind, Obs, Query, Trace};
+use crate::git;
+use crate::trace::{Kind, Obs, Query, Trace, run_query};
 
 const NULL_REV: &str = "0000000000000000000000000000000000000000";
 
 pub struct Git;
 
-fn run(trace: &Trace, root: &Path, args: &[&str]) -> Result<(i32, Vec<u8>), String> {
-    let mut argv: Vec<Vec<u8>> = vec![b"git".to_vec()];
-    argv.extend(args.iter().map(|a| a.as_bytes().to_vec()));
-    trace
-        .cmd(root, &argv)
-        .map_err(|e| format!("iets: cannot run git: {e}"))
+fn no_git(e: io::Error) -> String {
+    format!("iets: cannot run git: {e}")
 }
 
-/// A traced query. Its argv comes from `trace::Query`, so the command and the
-/// observation that records it can never drift apart.
+/// `git ARGS` in `root`, which is no observation: its exit status and its
+/// stdout.
+fn run(root: &Path, args: &[&str]) -> Result<(i32, Vec<u8>), String> {
+    git::output(git::plumbing(root).args(args)).map_err(no_git)
+}
+
+/// A traced query and its exit status.
+fn ask(trace: &Trace, root: &Path, q: Query) -> Result<(i32, Vec<u8>), String> {
+    trace.query(root, q).map_err(no_git)
+}
+
+/// A traced query that has to succeed.
 fn query(trace: &Trace, root: &Path, q: Query) -> Result<Vec<u8>, String> {
-    git(trace, root, &q.argv()[1..])
+    succeeded(root, &q.argv()[1..], ask(trace, root, q)?)
 }
 
-fn git(trace: &Trace, root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let (status, out) = run(trace, root, args)?;
+/// `git ARGS` in `root`, which has to succeed.
+fn output(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    succeeded(root, args, run(root, args)?)
+}
+
+fn succeeded(root: &Path, args: &[&str], out: (i32, Vec<u8>)) -> Result<Vec<u8>, String> {
+    let (status, out) = out;
     if status != 0 {
         return Err(format!(
             "iets: `git {}` failed in '{}' (exit {status})",
@@ -50,16 +63,8 @@ fn git(trace: &Trace, root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
 /// A number that follows from a revision. The revision is an observation,
 /// so this command is none.
 fn of_rev(root: &Path, args: &[&str]) -> Result<u64, String> {
-    let out = git(&Trace::default(), root, args)?;
+    let out = output(root, args)?;
     Ok(String::from_utf8_lossy(&out).trim().parse().unwrap_or(0))
-}
-
-/// git in `root`, with the options of every `trace::Query`.
-fn git_in(root: &Path) -> Command {
-    let mut c = Command::new(sys::program(OsStr::new("git")));
-    c.args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-C"])
-        .arg(root);
-    c
 }
 
 /// `git ARGS` in `root` with `stdin` as its input; the exit status and the
@@ -77,7 +82,7 @@ fn piped<T>(
             root.display()
         )
     };
-    let mut child = git_in(root)
+    let mut child = git::plumbing(root)
         .args(args)
         .env("GIT_ATTR_NOSYSTEM", "1")
         .stdin(Stdio::piped())
@@ -121,14 +126,10 @@ fn observe(trace: &Trace, p: &Path) -> Option<Vec<u8>> {
 /// gives makes git read the same files. Both files, and the setting, are
 /// observed.
 fn attr_files(trace: &Trace, root: &Path) -> Result<String, String> {
-    let info = git(
-        &Trace::default(),
-        root,
-        &["rev-parse", "--git-path", "info/attributes"],
-    )?;
+    let info = output(root, &["rev-parse", "--git-path", "info/attributes"])?;
     let info = String::from_utf8_lossy(&info).trim_end().to_string();
     observe(trace, &root.join(info));
-    let (status, global) = run(trace, root, &Query::GitAttributesFile.argv()[1..])?;
+    let (status, global) = ask(trace, root, Query::GitAttributesFile)?;
     let global = String::from_utf8_lossy(&global).trim_end().to_string();
     if status != 0 || global.is_empty() {
         return Ok("core.attributesFile=/dev/null".into());
@@ -286,6 +287,109 @@ fn git_dir(root: &Path) -> Option<PathBuf> {
     Some(root.join(text.strip_prefix("gitdir: ")?.trim_end()))
 }
 
+/// The answer to `Query::GitStatus`: what git prints, or nothing when libgit2
+/// calls each file in it unmodified. git compares whole seconds, so it reads a
+/// file of the second in which the index was written, and the content of a
+/// file with a filter driver is never its blob: a new checkout would be dirty.
+/// This is what the trace holds, so a cached dirty tree ends with a checkout.
+pub(crate) fn status(root: &Path, args: &[&str]) -> io::Result<(i32, Vec<u8>)> {
+    let (code, mut out) = git::output(git::status(root)?.args(args))?;
+    let entries = out.split(|&b| b == 0).filter(|e| !e.is_empty());
+    let modified: Option<Vec<&[u8]>> = entries.map(|e| e.strip_prefix(b" M ")).collect();
+    if modified.is_some_and(|m| !m.is_empty() && same_stat(root, &m).unwrap_or(false)) {
+        out.clear();
+    }
+    Ok((code, out))
+}
+
+/// Whether each of `paths` is the file that the index saw, to the nanosecond.
+/// libgit2 (diff_generate.c:maybe_modified) then calls it unmodified.
+fn same_stat(root: &Path, paths: &[&[u8]]) -> Result<bool, String> {
+    let index = git_dir(root).map(|d| d.join("index"));
+    let Some(written) = index.and_then(|i| Some(mtime_ns(&fs::metadata(i).ok()?))) else {
+        return Ok(false);
+    };
+    let mut seen = HashMap::new();
+    for path in paths {
+        let file = root.join(OsStr::from_bytes(path));
+        let Ok(m) = fs::symlink_metadata(&file) else {
+            return Ok(false);
+        };
+        let mtime = mtime_ns(&m);
+        if mtime >= written || mtime / 1_000_000_000 != written / 1_000_000_000 {
+            return Ok(false);
+        }
+        let (_, ino) = file_id(&file, &m);
+        let mode = if is_executable(&m) {
+            "100755"
+        } else {
+            "100644"
+        };
+        let stat = [
+            ctime_ns(&file, &m),
+            mtime,
+            ino as u32 as i64,
+            m.len() as u32 as i64,
+        ];
+        seen.insert(*path, (mode, stat));
+    }
+    // `core.worktree` can name another tree, which `git status` then compares
+    let top = output(root, &["rev-parse", "--show-toplevel"])?;
+    let top = Path::new(OsStr::from_bytes(top.trim_ascii_end()));
+    if !canonicalize(root).is_ok_and(|r| r == top) {
+        return Ok(false);
+    }
+    // git sets `core.fileMode` to false where every file looks executable
+    let settings = r"^core\.(trustctime|filemode)$";
+    let (_, set) = run(root, &["config", "--type=bool", "--get-regexp", settings])?;
+    let set = String::from_utf8_lossy(&set);
+    let off = |key: &str| {
+        let last = set.lines().rfind(|l| l.starts_with(key));
+        last.is_some_and(|l| l.ends_with(" false"))
+    };
+    let (any_ctime, any_mode) = (off("core.trustctime"), off("core.filemode"));
+    let same = |entry: &[u8], index: [i64; 4], mode: &str, stat: [i64; 4]| {
+        entry.starts_with(if any_mode { b"100" } else { mode.as_bytes() })
+            && index[1..] == stat[1..]
+            && (any_ctime || index[0] == stat[0])
+    };
+    let ls = output(root, &["ls-files", "-z", "--cached", "--stage", "--debug"])?;
+    let mut rest = &ls[..];
+    while let Some(nul) = rest.iter().position(|&b| b == 0) {
+        let entry = &rest[..nul];
+        rest = &rest[nul + 1..];
+        let end = rest.iter().enumerate().filter(|(_, b)| **b == b'\n').nth(4);
+        let Some((end, _)) = end else {
+            return Ok(false);
+        };
+        let debug = &rest[..end];
+        rest = &rest[end + 1..];
+        let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
+            return Ok(false);
+        };
+        if let Some((mode, stat)) = seen.remove(&entry[tab + 1..])
+            && !index_stat(debug).is_some_and(|index| same(entry, index, mode, stat))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(seen.is_empty())
+}
+
+/// The ctime and the mtime in nanoseconds, the inode and the size, from the
+/// lines that `ls-files --debug` prints for an entry.
+fn index_stat(debug: &[u8]) -> Option<[i64; 4]> {
+    let number = |d: &[u8]| str::from_utf8(d).ok()?.parse::<i64>().ok();
+    let n: Vec<i64> = debug
+        .split(|b| !b.is_ascii_digit())
+        .filter_map(number)
+        .collect();
+    let [cs, cn, ms, mn, _dev, ino, _uid, _gid, size, ..] = n[..] else {
+        return None;
+    };
+    Some([cs * 1_000_000_000 + cn, ms * 1_000_000_000 + mn, ino, size])
+}
+
 /// The directory a linked work tree shares with its main one, which holds
 /// `shallow`; its `commondir` file names it.
 fn common_dir(root: &Path) -> Option<PathBuf> {
@@ -341,9 +445,8 @@ pub struct Submodule {
 
 /// The submodules `.gitmodules` at `rev` names that are gitlinks there.
 pub fn submodules_at(root: &Path, rev: &str) -> Result<Vec<Submodule>, String> {
-    let quiet = Trace::default();
     let blob = format!("{rev}:.gitmodules");
-    if run(&quiet, root, &["rev-parse", "-q", "--verify", &blob])?.0 != 0 {
+    if run(root, &["rev-parse", "-q", "--verify", &blob])?.0 != 0 {
         return Ok(Vec::new());
     }
     let args = [
@@ -354,7 +457,7 @@ pub fn submodules_at(root: &Path, rev: &str) -> Result<Vec<Submodule>, String> {
         "--get-regexp",
         r"^submodule\..*\.(path|url|branch)$",
     ];
-    let (_, out) = run(&quiet, root, &args)?;
+    let (_, out) = run(root, &args)?;
     let mut entries: HashMap<Vec<u8>, String> = HashMap::new();
     for entry in out.split(|&b| b == 0) {
         let Some(nl) = entry.iter().position(|&b| b == b'\n') else {
@@ -371,7 +474,7 @@ pub fn submodules_at(root: &Path, rev: &str) -> Result<Vec<Submodule>, String> {
         .collect();
     let mut args = vec!["ls-tree", "-z", rev, "--"];
     args.extend(paths.iter().map(|(_, p)| p.as_str()));
-    let ls = git(&quiet, root, &args)?;
+    let ls = output(root, &args)?;
     let gitlinks: HashMap<&[u8], &[u8]> = ls
         .split(|&b| b == 0)
         .filter_map(|e| {
@@ -432,13 +535,22 @@ pub fn resolve_submodule_url(base: &str, url: &str) -> String {
 /// repository: every blob as it is stored, a submodule as an empty
 /// directory, and with `export`, no entry that `export-ignore` drops.
 fn tree_at(trace: &Trace, root: &Path, rev: &str, export: bool) -> Result<Option<Commit>, String> {
-    let quiet = Trace::default();
     let commit = format!("{rev}^{{commit}}");
-    if run(&quiet, root, &["cat-file", "-e", &commit])?.0 != 0 {
+    if run(root, &["cat-file", "-e", &commit])?.0 != 0 {
         return Ok(None);
     }
+    let unreadable = || {
+        format!(
+            "iets: cannot read every object of revision {rev} in '{}'. \
+             If this is a partial clone, `git fetch --refetch --no-filter` gets them",
+            root.display()
+        )
+    };
     let last_modified = of_rev(root, &["log", "-1", "--format=%ct", rev])?;
-    let ls = git(&quiet, root, &["ls-tree", "-r", "-z", "--full-tree", rev])?;
+    let (status, ls) = run(root, &["ls-tree", "-r", "-z", "--full-tree", rev])?;
+    if status != 0 {
+        return Err(unreadable());
+    }
     let mut listed = Vec::new();
     for entry in ls.split(|&b| b == 0).filter(|e| !e.is_empty()) {
         let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
@@ -455,9 +567,7 @@ fn tree_at(trace: &Trace, root: &Path, rev: &str, export: bool) -> Result<Option
         .filter(|(_, mode, _)| mode != b"160000")
         .map(|(_, _, oid)| &oid[..])
         .collect();
-    let Some(read) = cat_blobs(root, &wanted)? else {
-        return Ok(None);
-    };
+    let read = cat_blobs(root, &wanted)?.ok_or_else(unreadable)?;
     let mut read = read.into_iter();
     let mut entries = Vec::with_capacity(listed.len());
     let mut oids = HashMap::new();
@@ -516,6 +626,20 @@ fn tree_at(trace: &Trace, root: &Path, rev: &str, export: bool) -> Result<Option
     }))
 }
 
+/// The answer to `Query::GitHead`, the commit that it names, if any, and the
+/// date of the commit.
+type Head = ((i32, Vec<u8>), Option<String>, u64);
+
+fn head(root: &Path) -> Result<Head, String> {
+    let answer = run_query(root, Query::GitHead).map_err(no_git)?;
+    if answer.0 != 0 {
+        return Ok((answer, None, 0));
+    }
+    let head = String::from_utf8_lossy(&answer.1).trim().to_string();
+    let date = of_rev(root, &["log", "-1", "--format=%ct", &head])?;
+    Ok((answer, Some(head), date))
+}
+
 impl Scm for Git {
     fn name(&self) -> &'static str {
         "git"
@@ -559,19 +683,21 @@ impl Scm for Git {
             }
             files.insert(file);
         }
-        let status = query(trace, root, Query::GitStatus)?;
+        let (status, head) = thread::scope(|s| {
+            let status = s.spawn(|| run_query(root, Query::GitStatus));
+            let head = head(root);
+            (status.join().expect("git status"), head)
+        });
+        let (status, (rev_parse, head, last_modified)) = (status.map_err(no_git)?, head?);
+        trace.answer(root, Query::GitStatus, &status);
+        trace.answer(root, Query::GitHead, &rev_parse);
+        let status = succeeded(root, &Query::GitStatus.argv()[1..], status)?;
         for entry in status.split(|&b| b == 0).filter(|e| e.len() > 3) {
             dirty = true;
             if entry[0] == b'D' || entry[1] == b'D' {
                 files.remove(&root.join(OsStr::from_bytes(&entry[3..])));
             }
         }
-        let head = run(trace, root, &Query::GitHead.argv()[1..])?;
-        let head = (head.0 == 0).then(|| String::from_utf8_lossy(&head.1).trim().to_string());
-        let last_modified = match &head {
-            Some(h) => of_rev(root, &["log", "-1", "--format=%ct", h])?,
-            None => 0,
-        };
         let shallow = common_dir(root).is_some_and(|d| {
             let shallow = d.join("shallow");
             trace.stat_now(shallow.as_os_str().as_bytes(), true) != Kind::Missing
@@ -600,7 +726,7 @@ impl Scm for Git {
             r"^submodule\..*\.(path|url)$",
         ];
         // Not traced. `.gitmodules` itself was observed above.
-        let (_, out) = run(&Trace::default(), root, &args)?;
+        let (_, out) = run(root, &args)?;
         let mut paths = HashMap::new();
         let mut urls = HashSet::new();
         for entry in out.split(|&b| b == 0) {
@@ -638,10 +764,10 @@ impl Scm for Git {
     /// git-utils.cc:resolveRef, which is `git_revparse_single`: git's own
     /// lookup of a name, peeled to the commit. The refs are observed whole.
     fn resolve(&self, trace: &Trace, root: &Path, name: &str) -> Result<Option<String>, String> {
-        run(trace, root, &Query::GitRefs.argv()[1..])?;
+        ask(trace, root, Query::GitRefs)?;
         let commit = format!("{name}^{{commit}}");
         let args = ["rev-parse", "--verify", "-q", "--end-of-options", &commit];
-        let (status, out) = run(&Trace::default(), root, &args)?;
+        let (status, out) = run(root, &args)?;
         let rev = String::from_utf8_lossy(&out).trim().to_string();
         Ok((status == 0 && !rev.is_empty()).then_some(rev))
     }
@@ -678,7 +804,7 @@ impl Scm for Git {
     }
 
     fn untracked(&self, root: &Path, rel: &OsStr) -> Option<String> {
-        let tracked = git_in(root)
+        let tracked = git::plumbing(root)
             .args(["ls-files", "--error-unmatch", "--"])
             .arg(rel)
             .stdout(Stdio::null())
@@ -717,9 +843,14 @@ mod tests {
     use crate::sys::internal_string;
     use crate::trace::watch::watched;
     use rstest::rstest;
+    use std::process::Command;
 
     #[cfg(unix)]
-    use crate::sys::fs::make_executable;
+    use crate::git::tests::{add_config, commit, program, run as git, sign_head};
+    #[cfg(unix)]
+    use crate::trace::validate::validate;
+    #[cfg(unix)]
+    use std::{fs::Permissions, os::unix::fs::PermissionsExt};
 
     #[test]
     fn batch_frames_keep_binary_bytes_and_reject_incomplete_blobs() {
@@ -739,26 +870,188 @@ mod tests {
         }
     }
 
-    /// A repository's config may name programs; reading it runs none.
+    #[cfg(unix)]
+    #[rstest]
+    #[case::fsmonitor("[core]\nfsmonitor = @P@")]
+    #[case::clean("[filter \"x\"]\nclean = @P@")]
+    #[case::process("[filter \"x\"]\nprocess = @P@\nrequired = true")]
+    #[case::equals_in_the_name("[filter \"y=z\"]\nclean = @P@")]
+    #[case::include("[include]\npath = more")]
+    #[case::work_tree_config("[extensions]\nworktreeConfig = true")]
+    #[case::diff("[diff]\nexternal = @P@")]
+    #[case::textconv("[diff \"x\"]\ntextconv = @P@")]
+    #[case::signature("[log]\nshowSignature = true\n[gpg]\nprogram = @P@")]
+    #[case::openpgp("[log]\nshowSignature = true\n[gpg \"openpgp\"]\nprogram = @P@")]
+    #[case::lazy_fetch(
+        "[core]\nrepositoryFormatVersion = 1\nsshCommand = @P@\n\
+         [extensions]\npartialClone = o\n[remote \"o\"]\nurl = ssh://h.invalid/x\npromisor = true"
+    )]
+    fn reading_a_repository_runs_no_program_that_it_names(#[case] config: &str) {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("repo");
+        fs::create_dir(&root).unwrap();
+        commit(
+            &root,
+            &[
+                (".gitattributes", "a filter=x diff=x\nb filter=y=z\n"),
+                ("a", "a"),
+                ("b", "b"),
+            ],
+        );
+        sign_head(&root, "PGP SIGNATURE");
+        let marker = d.path().join("ran");
+        let evil = d.path().join("evil");
+        program(&evil);
+        let named = |text: &str| text.replace("@P@", evil.to_str().unwrap());
+        add_config(&root, &named(config));
+        for other in ["more", "config.worktree"] {
+            let text = named("[filter \"x\"]\nclean = @P@");
+            fs::write(root.join(".git").join(other), text).unwrap();
+        }
+        fs::write(root.join("a"), "A").unwrap();
+        fs::write(root.join("b"), "B").unwrap();
+
+        let trace = Trace::default();
+        let files = Git.snapshot(&trace, &root).unwrap().files;
+        Git.submodules(&trace, &root).unwrap();
+        Git.export_ignored(&trace, &root, &files).unwrap();
+        let head = Git.resolve(&trace, &root, "HEAD").unwrap().unwrap();
+        assert!(Git.tree_at(&trace, &root, &head, true).unwrap().is_some());
+        assert_eq!(Git.rev_count(&root, &head), Ok(1));
+        assert_eq!(Git.untracked(&root, OsStr::new("a")), None);
+        let missing = "0123456789012345678901234567890123456789";
+        let absent = Git.tree_at(&trace, &root, missing, false).unwrap();
+        assert!(absent.is_none());
+        assert!(!marker.exists(), "the program ran");
+
+        for args in [
+            &["status"][..],
+            &["diff"],
+            &["log", "-1"],
+            &["cat-file", "-e", missing],
+        ] {
+            let plain = Command::new("git").arg("-C").arg(&root).args(args).output();
+            plain.unwrap();
+        }
+        assert!(marker.exists(), "the setting has no effect on a plain git");
+    }
+
+    /// A repository where the content of `a` is not its blob, because of the
+    /// driver.
+    #[cfg(unix)]
+    fn with_driver(root: &Path) {
+        let attributes = "a filter=up\nz filter=slow\n";
+        commit(
+            root,
+            &[(".gitattributes", attributes), ("a", "A\n"), ("z", "z\n")],
+        );
+        for (key, value) in [
+            ("filter.up.clean", "tr a-z A-Z"),
+            ("filter.up.smudge", "tr A-Z a-z"),
+            ("filter.up.required", "true"),
+            // the index is then younger than `a`
+            ("filter.slow.smudge", "sleep 0.1; cat"),
+        ] {
+            git(root, &["config", key, value]);
+        }
+        checkout(root);
+        assert_eq!(fs::read_to_string(root.join("a")).unwrap(), "a\n");
+    }
+
+    #[cfg(unix)]
+    fn checkout(root: &Path) {
+        fs::remove_file(root.join("a")).unwrap();
+        fs::remove_file(root.join("z")).unwrap();
+        git(root, &["checkout", "-q", "--", "a", "z"]);
+    }
+
+    /// libgit2 goes by the stat of the index, so a new checkout is clean and
+    /// a `touch` is not.
     #[cfg(unix)]
     #[test]
-    fn a_snapshot_runs_no_fsmonitor() {
+    fn a_new_checkout_with_a_filter_driver_is_clean() {
         let d = tempfile::tempdir().unwrap();
         let root = d.path();
-        let marker = root.join("ran");
-        let hook = root.join("hook");
-        fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
-        make_executable(&fs::File::open(&hook).unwrap()).unwrap();
-        let git = |args: &[&str]| {
-            let ok = Command::new("git").arg("-C").arg(root).args(args).status();
-            assert!(ok.unwrap().success(), "git {args:?}");
+        with_driver(root);
+        let look = || {
+            let trace = Trace::enabled();
+            let dirty = Git.snapshot(&trace, root).unwrap().dirty;
+            assert!(trace.is_cacheable());
+            (dirty, trace.take())
         };
-        git(&["init", "-q"]);
-        fs::write(root.join("f"), "x").unwrap();
-        git(&["add", "f"]);
-        git(&["config", "core.fsmonitor", hook.to_str().unwrap()]);
-        Git.snapshot(&Trace::default(), root).unwrap();
-        assert!(!marker.exists(), "the fsmonitor ran");
+        let (dirty, mut clean) = look();
+        assert!(!dirty, "a new checkout");
+        assert!(validate(&mut clean, 1).is_ok());
+
+        fs::write(root.join("a"), "a\n").unwrap();
+        assert!(validate(&mut clean, 1).is_err(), "it was written again");
+        let (dirty, mut written) = look();
+        assert!(dirty, "the same content, written again");
+        assert!(validate(&mut written, 1).is_ok());
+
+        checkout(root);
+        assert!(validate(&mut written, 1).is_err(), "it is clean again");
+        assert!(!look().0, "a second checkout");
+    }
+
+    /// What the config takes out of the stat does not count for libgit2.
+    #[cfg(unix)]
+    #[rstest]
+    #[case(&[], 0o600, true)]
+    #[case(&["core.trustctime"], 0o600, false)]
+    #[case(&["core.trustctime"], 0o700, true)]
+    #[case(&["core.trustctime", "core.fileMode"], 0o700, false)]
+    fn a_stat_counts_as_far_as_git_trusts_it(
+        #[case] off: &[&str],
+        #[case] mode: u32,
+        #[case] dirty: bool,
+    ) {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        with_driver(root);
+        for key in off {
+            git(root, &["config", key, "false"]);
+        }
+        fs::set_permissions(root.join("a"), Permissions::from_mode(mode)).unwrap();
+        let seen = Git.snapshot(&Trace::default(), root).unwrap().dirty;
+        assert_eq!(seen, dirty);
+    }
+
+    /// Without its objects, git cannot give a revision that it knows.
+    #[cfg(unix)]
+    #[rstest]
+    #[case::blob("HEAD:a")]
+    #[case::tree("HEAD^{tree}")]
+    fn a_missing_object_is_not_a_missing_revision(#[case] object: &str) {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let rev = commit(root, &[("a", "a")]);
+        let id = git(root, &["rev-parse", object]);
+        let file = format!(".git/objects/{}/{}", &id[..2], &id[2..]);
+        fs::remove_file(root.join(file)).unwrap();
+        let e = tree_at(&Trace::default(), root, &rev, false).err().unwrap();
+        assert!(
+            e.contains(&format!("every object of revision {rev}")),
+            "{e}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_commit_keeps_its_own_tree() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let one = commit(root, &[("a", "one")]);
+        fs::write(root.join("b"), "two").unwrap();
+        git(root, &["add", "b"]);
+        git(root, &["commit", "-qm", "two"]);
+        let two = git(root, &["rev-parse", "HEAD"]);
+        git(root, &["replace", &two, &one]);
+        let commit = tree_at(&Trace::default(), root, &two, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(commit.entries.len(), 2);
+        assert!(!Git.snapshot(&Trace::default(), root).unwrap().dirty);
     }
 
     #[test]

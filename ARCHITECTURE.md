@@ -113,6 +113,8 @@ Around it:
   bytes out of a tree goes through `treestore::StoredTree`.
 - `fetch/`: the HTTP client, the tarball spool, the unpack rules, and the
   Git and Git LFS fetchers.
+- `git.rs`: the one place that starts git, so that no command runs a
+  program that a repository names (`nix/ast-grep/no-other-git.yml`).
 - `treestore/`: the input store, where a fetched input lives.
 - `trace/`: the tracing evaluation cache.
 - `events.rs`: the `IETS_EVENTS` stream. A group that is off costs one

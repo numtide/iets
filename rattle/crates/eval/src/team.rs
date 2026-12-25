@@ -7,6 +7,7 @@
 use std::mem::swap;
 use std::time::Instant;
 
+use crate::ahead::pace;
 use crate::by_word::ByWord;
 use crate::drv::Drafts;
 
@@ -299,7 +300,9 @@ impl Vm {
             return false;
         }
         let mut area = self.take_area();
+        pace::note_rest(true);
         let waited = self.par.team.wait(cell, &mut area);
+        pace::note_rest(false);
         self.set_area(area);
         match waited {
             Waited::Changed => true,

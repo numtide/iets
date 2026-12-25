@@ -27,6 +27,7 @@ const MOST_STOPS: u32 = 8;
 const CHANCE: u32 = 512;
 /// A thread looks for a task so many times before it sleeps.
 const LOOKS: u32 = 400;
+const LARGE_SET: u32 = 1000;
 
 /// See `Vm::calls`.
 pub(crate) struct Calls {
@@ -81,11 +82,12 @@ impl Vm {
         self.waiting(set, size, how, |vm, i| vm.slot_of(set, i, how))
     }
 
-    /// The cells of a set come in the order in which the main thread needs them, if that is cheap to know. Then it soon uses what
-    /// a helper has made.
+    /// The cells of a large set come in the order in which the main thread needs them. So it soon uses what a helper has made, and
+    /// the helpers do not come to their limit of memory. In a small set, that order would make a NixOS system 10 % slower: the main
+    /// thread meets the helpers at each cell.
     #[inline(always)]
     fn slot_of(&mut self, set: Word, i: u32, how: How) -> Word {
-        if how == How::Json {
+        if how == How::Json && self.set_size(set) >= LARGE_SET {
             let shape = self.shape_of(set);
             return self.nth_by_name(set, shape, i).1;
         }

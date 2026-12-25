@@ -247,6 +247,13 @@ pub mod pace {
         }
     }
 
+    /// Around a time in which a thread does nothing.
+    pub(crate) fn note_rest(starts: bool) {
+        if super::is_helper() {
+            note(!starts);
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn note_question() {
         if IS_MEASURED.load(Ordering::Relaxed) && super::HELPER.get().is_some() {
@@ -348,11 +355,11 @@ impl Vm {
                 return true;
             }
             debug_assert!(par::holds_no_lock());
-            pace::note(false);
+            pace::note_rest(true);
             let mut area = self.take_area();
             self.par.team.rest(&mut area);
             self.set_area(area);
-            pace::note(true);
+            pace::note_rest(false);
         }
     }
 

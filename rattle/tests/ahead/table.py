@@ -2,7 +2,7 @@
 """table.py check BIN [CASE..]     runs each program of the table with 1, 2 and 8 threads and with small tasks, and compares it with Nix
 table.py record NIX [CASE..]    makes `results.jsonl` from Nix, or only these results in it
 table.py show CASE              prints one program
-table.py pace BIN [CASE..]      the longest time between two questions of a helper, for the cases with the largest ones
+table.py pace BIN [CASE..]      the longest time in µs between two questions of a helper: the median and the most for each poison
 
 The table is made here: each construct that can give work ahead, times each poison. A poison never ends, needs all memory, fails, or
 does something that somebody can see. The names of the cases:
@@ -481,12 +481,16 @@ def pace(program_path, cases):
         found, counts = run(program_path, case, folder, 20, WAYS["8"] | {"NIXEVAL_PACE": "1"}, False)
         return counts, case, found
 
-    results = list(common.in_parallel(one, cases))
-    for name in ("longest-work", "unasked", "lost"):
-        print(name)
-        for counts, case, _ in sorted(results, key=lambda result: -result[0][name])[: int(os.environ.get("LINES_MAX", "30"))]:
-            print(f"  {counts[name]:12} {case}")
+    times, sums = collections.defaultdict(list), collections.Counter()
+    for counts, case, _ in common.in_parallel(one, cases):
+        times[case.split("/")[2]].append((counts["longest-work"], case))
+        # A helper took much room without a question, or it had no other way out than to sleep for ever.
+        sums.update({name: counts[name] for name in ("unasked", "lost")})
+    for found in sorted(map(sorted, times.values()), key=lambda found: -found[len(found) // 2][0]):
+        print(f"{found[len(found) // 2][0]:8} {found[-1][0]:8}  {found[-1][1]}")
+    print(" ".join(f"{name} {number}" for name, number in sums.items()))
     subprocess.run(["rm", "-rf", folder], check=False)
+    return int(any(sums.values()))
 
 
 def main(args):

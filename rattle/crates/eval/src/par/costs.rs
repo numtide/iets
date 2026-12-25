@@ -14,7 +14,7 @@ static HAS_COSTS: AtomicBool = AtomicBool::new(false);
 pub const HIGH: u32 = u8::MAX as u32;
 const UNIT: u32 = 6;
 /// What a task has to cost, at least.
-pub const LEAST: u32 = 5_000 >> UNIT;
+pub const LEAST: u32 = 10_000 >> UNIT;
 
 fn place(code: u32) -> &'static AtomicU8 {
     &COSTS[(code.wrapping_mul(0x9E37_79B9) >> 16) as usize]

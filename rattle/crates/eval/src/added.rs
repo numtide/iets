@@ -5,8 +5,7 @@ use std::borrow::Cow;
 use std::io::ErrorKind;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::ahead::Pace;
-use crate::ahead::MOST_AT_ONCE;
+use crate::ahead::{MOST_AT_ONCE, Pace};
 use crate::builtins::messages;
 use crate::ctx::{Elem, tag};
 use crate::error::{Class, Failed, Msg};

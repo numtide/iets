@@ -28,6 +28,8 @@ const CHANCE: u32 = 512;
 /// A thread looks for a task so many times before it sleeps.
 const LOOKS: u32 = 400;
 const LARGE_SET: u32 = 1000;
+/// A helper looks at so many cells before it gives a task away. This takes less than 1 ms.
+const MOST_LOOKS: usize = 1 << 13;
 
 /// See `Vm::calls`.
 pub(crate) struct Calls {
@@ -97,16 +99,21 @@ impl Vm {
     /// The cells from the second one with work to the last one. The caller takes the first one.
     fn waiting(&mut self, source: Word, count: u32, how: How, cell: impl Fn(&mut Vm, u32) -> Word) -> Option<Task> {
         let (mut found, mut next, mut end, mut all) = (0, 0, 0, 0);
+        let mut looks = if self.is_helper() { MOST_LOOKS } else { usize::MAX };
         for i in 0..count {
+            if looks == 0 {
+                end = count;
+                break;
+            }
             let cell = cell(self, i);
-            let cost = self.work_of(cell, how, 0);
+            let cost = self.work_of(cell, how, 0, &mut looks);
             if cost > 0 {
                 found += 1;
                 if found == 2 {
                     next = i;
                 }
                 if found > 1 {
-                    all += cost;
+                    all = u32::saturating_add(all, cost);
                 }
                 end = i + 1;
             }
@@ -123,7 +130,8 @@ impl Vm {
     }
 
     /// The cost of the work of a cell that nobody does yet. Most cells of a derivation have none.
-    fn work_of(&mut self, cell: Word, how: How, level: u32) -> u32 {
+    fn work_of(&mut self, cell: Word, how: How, level: u32, looks: &mut usize) -> u32 {
+        *looks = looks.saturating_sub(1);
         let mut value = cell;
         if is_thunk(cell) {
             // SAFETY: the address of a thunk.
@@ -143,8 +151,8 @@ impl Vm {
             }
             let mut all = 0;
             for i in 0..self.length(value) {
-                all += self.work_of(self.heap.item(value, i), how, level + 1);
-                if all >= costs::LEAST {
+                all += self.work_of(self.heap.item(value, i), how, level + 1, looks);
+                if all >= costs::LEAST || *looks == 0 {
                     break;
                 }
             }
@@ -159,7 +167,7 @@ impl Vm {
         match self.get(value, sym::OUT_PATH) {
             // It can be the set itself.
             Some(_) if level > 1 => costs::HIGH,
-            Some(path) => self.work_of(path, how, level + 1),
+            Some(path) => self.work_of(path, how, level + 1, looks),
             None if how == How::Json => costs::HIGH,
             None => 0,
         }
@@ -192,7 +200,7 @@ impl Vm {
     #[inline(never)]
     fn offer_calls(&mut self, function: Word, list: Word) -> Option<Word> {
         let count = self.length(list);
-        if count < 2 || is_builtin(function) {
+        if count < 2 || is_builtin(function) || self.is_helper() && count > MOST_LOOKS {
             return None;
         }
         let cost = self.heap.code_of_function(function).map_or(costs::HIGH, cost_of);
@@ -320,8 +328,9 @@ impl Vm {
         if task.how == How::Work || task.is_asked {
             return Some(task);
         }
-        task.next = (task.next..task.end).find(|&i| self.needs_help(&task, i))?;
-        while task.end > task.next + 1 && !self.needs_help(&task, task.end - 1) {
+        let mut looks = MOST_LOOKS;
+        task.next = (task.next..task.end).find(|&i| looks == 0 || self.needs_help(&task, i, &mut looks))?;
+        while looks > 0 && task.end > task.next + 1 && !self.needs_help(&task, task.end - 1, &mut looks) {
             task.end -= 1;
         }
         let end = task.end.min(task.next + self.par.team.settings.batch);
@@ -331,9 +340,9 @@ impl Vm {
         Some(Task { end, ..task })
     }
 
-    fn needs_help(&mut self, task: &Task, i: u32) -> bool {
+    fn needs_help(&mut self, task: &Task, i: u32, looks: &mut usize) -> bool {
         let cell = self.cell_of(task, i);
-        self.work_of(cell, task.how, 0) > 0
+        self.work_of(cell, task.how, 0, looks) > 0
     }
 
     fn cell_of(&mut self, task: &Task, i: u32) -> Word {
@@ -464,6 +473,7 @@ impl Vm {
         if !self.is_new_walk(value, how) {
             return Ok(());
         }
+        self.ask_names_of(value)?;
         if let Some(task) = self.waiting_slots(value, how) {
             self.offer(task);
         }

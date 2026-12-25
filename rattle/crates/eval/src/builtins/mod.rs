@@ -367,6 +367,8 @@ impl Vm {
         if is_symbol(value) {
             return Ok(word_sym(value));
         }
+        let size = self.heap.text_of_object(value).len();
+        self.ask_room(size)?;
         Ok(self.syms.intern(self.heap.text_of_object(value)))
     }
 

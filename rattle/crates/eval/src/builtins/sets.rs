@@ -118,6 +118,7 @@ fn remove_attrs(vm: &mut Vm, a: Args) -> Answer {
     if let Some(made) = vm.without_again(set, names) {
         return Ok(made);
     }
+    vm.ask_time(20 * vm.length(names))?;
     let shape = vm.shape_of(set);
     let mut removed = vm.ops.words.take();
     for i in 0..vm.length(names) {
@@ -236,6 +237,7 @@ fn zip_attrs_with(vm: &mut Vm, a: Args) -> Answer {
         let set = vm.whole_set_for(vm.heap.item(list, i), why)?;
         let shape = vm.shape_of(set);
         let first = named.len();
+        vm.ask_names(first as u32)?;
         named.extend(vm.shapes.names(shape).iter().map(|&name| (name, NULL)));
         for (entry, &cell) in named[first..].iter_mut().zip(vm.slots(set)) {
             entry.1 = cell;

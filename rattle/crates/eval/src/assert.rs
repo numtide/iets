@@ -100,6 +100,7 @@ impl Vm {
 
     /// Fails if two cells differ. It follows `value_eq`. `at` is the `==`.
     fn assert_equal(&mut self, x: Word, y: Word, at: Place) -> Result<(), Failed> {
+        self.go_on_ahead()?;
         self.nested(|vm| vm.assert_equal_here(x, y, at))
     }
 

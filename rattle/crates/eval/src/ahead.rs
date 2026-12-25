@@ -41,11 +41,11 @@ pub(crate) const MOST_AT_ONCE: usize = 4 << 20;
 /// Most of a large file for `import` is a set whose values the parser skips.
 pub(crate) const MOST_CODE: usize = 32 << 20;
 /// Nor does it work with larger sets, because an operation with sets does not ask.
-const MOST_NAMES: u32 = 1 << 20;
+const MOST_NAMES: u32 = 1 << 18;
 /// Nor does it start something that needs more time and cannot end before.
 const MOST_NS: usize = 1_000_000;
 /// Something smaller needs no question.
-const SMALL: usize = 64 << 10;
+pub(crate) const SMALL: usize = 64 << 10;
 
 /// The bytes of the parts of the heap that the helpers took, without those that the main thread has used.
 static MADE: AtomicUsize = AtomicUsize::new(0);
@@ -163,6 +163,11 @@ pub fn must_end() -> bool {
     })
 }
 
+/// A part of a message. Nobody sees the failure of a helper, so it gets no parts that need time.
+pub(crate) fn part_of_message(part: &[u8]) -> &[u8] {
+    if part.len() >= SMALL && is_helper() { b"" } else { part }
+}
+
 /// Runs something for another thread, which needs all of it.
 pub(crate) fn for_others<T>(work: impl FnOnce() -> T) -> T {
     let team = HELPER.take();
@@ -215,17 +220,29 @@ impl Pace {
     }
 }
 
-/// The longest time between two questions of a helper, for the tests.
+/// The longest time between two questions of a helper, for the tests. It is processor time, so other programs do not change it.
 pub mod pace {
     use std::cell::Cell;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::time::Instant;
+
+    unsafe extern "C" {
+        fn clock_gettime(clock: i32, time: *mut [i64; 2]) -> i32;
+    }
+
+    /// Of this thread, in ns.
+    fn now() -> i64 {
+        const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
+        let mut time = [0; 2];
+        // SAFETY: a `timespec` is two `long` on Linux with 64 bits.
+        unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut time) };
+        time[0] * 1_000_000_000 + time[1]
+    }
 
     static IS_MEASURED: AtomicBool = AtomicBool::new(false);
     static LONGEST: AtomicU64 = AtomicU64::new(0);
 
     thread_local! {
-        static LAST: Cell<Option<Instant>> = const { Cell::new(None) };
+        static LAST: Cell<Option<i64>> = const { Cell::new(None) };
     }
 
     pub fn measure() {
@@ -240,9 +257,9 @@ pub mod pace {
     /// Between two calls with true, the time counts.
     pub(crate) fn note(is_working: bool) {
         if IS_MEASURED.load(Ordering::Relaxed) {
-            let now = Instant::now();
+            let now = now();
             if let Some(last) = LAST.replace(is_working.then_some(now)) {
-                LONGEST.fetch_max((now - last).as_micros() as u64, Ordering::Relaxed);
+                LONGEST.fetch_max((now - last) as u64 / 1000, Ordering::Relaxed);
             }
         }
     }

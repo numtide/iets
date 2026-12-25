@@ -2,6 +2,7 @@
 
 use super::messages::Message;
 use super::{Answer, Args, builtins};
+use crate::ahead::part_of_message;
 use crate::collect::Caller;
 use crate::error::{Class, Msg};
 use crate::ops::Coerce;
@@ -55,7 +56,7 @@ fn abort(vm: &mut Vm, a: Args) -> Answer {
 fn throw(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the error message passed to builtin.throw";
     let text = vm.text_for(vm.arg(a, 0), Coerce::COPY, why)?;
-    Err(vm.failed(Class::Throw, vm.text_of(text).to_vec()))
+    Err(vm.failed(Class::Throw, part_of_message(vm.text_of(text)).to_vec()))
 }
 
 fn seq(vm: &mut Vm, a: Args) -> Answer {

@@ -122,6 +122,10 @@ impl Writer<'_> {
         if self.vm.heap.is_function(v) {
             return self.function(v);
         }
+        if let Some((text, _)) = self.vm.heap.str(&self.vm.syms, v) {
+            let size = text.len();
+            self.vm.ask_room(size)?;
+        }
         self.constant(v);
         Ok(())
     }
@@ -189,6 +193,7 @@ impl Writer<'_> {
     }
 
     fn attributes(&mut self, set: Word) -> Result<(), Failed> {
+        self.vm.ask_names_of(set)?;
         let shape = self.vm.shape_of(set);
         let origin = self.vm.origin_of(set);
         let around = self.at;

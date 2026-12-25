@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use super::keys::Keys;
 use super::peeksort::peeksort;
 use super::{Answer, Args, BUILTINS, builtins};
+use crate::ahead::Pace;
 use crate::collect::Caller;
 use crate::error::{Class, Failed, Msg};
 use crate::lanes::equal_or_not_immediate;
@@ -395,10 +396,12 @@ fn generic_closure(vm: &mut Vm, a: Args) -> Answer {
     let f = vm.attr_for(args, sym::OPERATOR, "in the attrset passed as argument to builtins.genericClosure")?;
     let why = "while evaluating the 'operator' attribute passed as argument to builtins.genericClosure";
     let mut f = vm.need(Vm::need_function, f, why)?;
+    vm.ask_room(vm.length(start) * size_of::<Word>())?;
     let mut waiting: VecDeque<Word> = vm.heap.items(start).expect("a list").iter().copied().collect();
-    let (mut found, mut keys) = (Vec::new(), Keys::default());
+    let (mut found, mut keys, mut pace) = (Vec::new(), Keys::default(), Pace::default());
     while !waiting.is_empty() {
         safe_point!(vm, Caller::Builtin(a), [f], [waiting, found, keys]);
+        vm.go_at(&mut pace, 100, (waiting.len() + 3 * found.len()) * size_of::<Word>())?;
         let element = waiting.pop_front().expect("an element");
         let Ok(key) = vm.need_set(element).and_then(|set| vm.need_attr(set, sym::KEY)) else {
             return Err(about_element(vm, "in genericClosure element ", element));

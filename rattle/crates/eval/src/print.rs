@@ -226,6 +226,9 @@ impl Vm {
     }
 
     fn show_with(&mut self, v: Word, items: usize, bytes: usize, own: Word) -> Vec<u8> {
+        if self.is_helper() {
+            return Vec::new();
+        }
         let has_colors = items != usize::MAX;
         let mut show =
             Show { seen: HashSet::new(), own, names: 0, elements: 0, items, bytes, has_colors, out: Vec::new() };

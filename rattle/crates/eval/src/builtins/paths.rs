@@ -56,6 +56,7 @@ impl Vm {
         }
         let (mut text, mut contexts) = (Vec::new(), Union::default());
         self.coerce_with(value, Coerce::PLAIN, why, &mut text, &mut contexts)?;
+        self.ask_time(20 * text.len())?;
         if text.first() != Some(&b'/') {
             let msg = Msg::new("string '").bytes(&text).text("' doesn't represent an absolute path");
             let failed = self.failed(Class::Eval, msg);

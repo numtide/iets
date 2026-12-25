@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::io::ErrorKind;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use crate::ahead::Pace;
 use crate::ahead::MOST_AT_ONCE;
 use crate::builtins::messages;
 use crate::ctx::{Elem, tag};
@@ -945,7 +946,10 @@ fn parts_reversed(path: &[u8]) -> Vec<Vec<u8>> {
 fn hash_parts(text: &[u8]) -> HashSet<&[u8]> {
     let mut parts = HashSet::default();
     let mut start = 0;
-    while let Some(part) = text.get(start..start + HASH_DIGITS) {
+    let mut pace = Pace::default();
+    while pace.goes_on(100)
+        && let Some(part) = text.get(start..start + HASH_DIGITS)
+    {
         match part.iter().rposition(|&c| !is_nix32(c)) {
             Some(other) => start += other + 1,
             None => {

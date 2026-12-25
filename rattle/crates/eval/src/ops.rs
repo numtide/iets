@@ -1,6 +1,6 @@
 //! What Nix does with values: comparison, arithmetic, text of a value, deep evaluation.
 
-use crate::ahead::Pace;
+use crate::ahead::{Pace, SMALL};
 use crate::code::desc::{self, Desc};
 use crate::code::{length_of, op, part};
 use crate::collect::{Caller, Seen};
@@ -170,7 +170,8 @@ impl OpsState {
 }
 
 impl Vm {
-    /// Runs a native function that can call itself. Too many levels are an error, as they are for Nix.
+    /// Runs a native function that can call itself. Too many levels are an error, as they are for Nix. This does not ask if a helper
+    /// has to end, because then each call would cost the main thread more. So a function that goes through a value asks.
     #[inline(always)]
     pub fn nested<T>(&mut self, f: impl FnOnce(&mut Vm) -> Result<T, Failed>) -> Result<T, Failed> {
         self.nested_at(Place::Unknown, f)
@@ -387,6 +388,8 @@ impl Vm {
         }
         self.restore_literals();
         if !self.knows_order() {
+            let size = self.set_size(a);
+            self.ask_names(size)?;
             let mut names = self.shapes.names(left).to_vec();
             names.extend(self.shapes.names(right).iter().filter(|&&name| self.shapes.find(left, name).is_none()));
             let (first, others) = self.sure_order(&names);
@@ -426,6 +429,7 @@ impl Vm {
 
     /// The comparison of two sets with the same names. The order counts only if more than one step can fail or can end it.
     fn slots_eq(&mut self, a: Word, b: Word, shape: ShapeId) -> Result<bool, Failed> {
+        self.ask_names(self.shapes.size(shape))?;
         // The slots that do not surely have equal values, and those that have equal literals.
         let (mut slots, mut literals, mut are_open) = (Vec::new(), Vec::new(), false);
         let (left, right) = (self.cells(a), self.cells(b));
@@ -1142,7 +1146,9 @@ impl Vm {
         out: &mut Vec<u8>,
         c: &mut Union,
     ) -> Result<(), Failed> {
-        if let Some((text, context)) = self.heap.settled(v).and_then(|v| self.heap.str(&self.syms, v)) {
+        if let Some((text, context)) = self.heap.settled(v).and_then(|v| self.heap.str(&self.syms, v))
+            && text.len() < SMALL
+        {
             append(text, out);
             c.add(context);
             return Ok(());
@@ -1184,6 +1190,9 @@ impl Vm {
         c: &mut Union,
     ) -> Result<(), Failed> {
         if let Some((text, context)) = self.heap.str(&self.syms, v) {
+            if text.len() >= SMALL {
+                return self.add_large_text(v, out, c);
+            }
             append(text, out);
             c.add(context);
             return Ok(());
@@ -1207,6 +1216,15 @@ impl Vm {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn add_large_text(&mut self, string: Word, out: &mut Vec<u8>, c: &mut Union) -> Result<(), Failed> {
+        self.ask_room(out.len() + self.text_of(string).len())?;
+        append(self.text_of(string), out);
+        c.add(self.heap.context(string));
         Ok(())
     }
 
@@ -1314,7 +1332,9 @@ impl Vm {
     }
 
     fn deep_slots(&mut self, set: Word, deep: &mut Deep) -> Result<(), Failed> {
-        let open: Vec<u32> = (0..self.set_size(set)).filter(|&i| !self.is_deep(set, i)).collect();
+        let size = self.set_size(set);
+        self.ask_names(size)?;
+        let open: Vec<u32> = (0..size).filter(|&i| !self.is_deep(set, i)).collect();
         self.offer_slots(set, How::Deep);
         let shape = self.shape_of(set);
         if open.len() < 2 || self.knows_order() {

@@ -176,6 +176,7 @@ impl Reader<'_> {
 
     fn each_item(&mut self, list: Word, mut check: impl FnMut(&mut Self, Word) -> Checked) -> Checked {
         for i in 0..self.vm.length(list) {
+            self.vm.go_on_ahead()?;
             let item = self.vm.heap.item(list, i);
             check(self, item)?;
         }

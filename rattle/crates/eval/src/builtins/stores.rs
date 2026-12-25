@@ -177,7 +177,7 @@ fn get_context(vm: &mut Vm, a: Args) -> Answer {
 fn append_context(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the first argument passed to builtins.appendContext";
     let text = vm.need(Vm::need_string, vm.arg(a, 0), why)?;
-    let more = vm.set_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.appendContext")?;
+    let more = vm.whole_set_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.appendContext")?;
     for (path, _) in vm.entries(more) {
         if spath::is_store_path(&vm.options.store_dir, vm.syms.text(path)) && vm.is_missing_object(path)? {
             return vm.host_builtin("appendContext", &[text, more]);
@@ -231,6 +231,7 @@ fn add_elems(vm: &mut Vm, path: Sym, info: Word, at: Place, elems: &mut Vec<Elem
         if outputs != EMPTY_LIST && !is_drv {
             return Err(not_a_derivation(vm, "derivation output", path, at));
         }
+        vm.ask_time(50 * vm.length(outputs))?;
         for i in 0..vm.length(outputs) {
             let output = vm.need_symbol(vm.heap.item(outputs, i));
             let why = "while evaluating an output name within a string context";

@@ -93,9 +93,10 @@ fn concat_strings_sep(vm: &mut Vm, a: Args) -> Answer {
     let mut end = 0;
     vm.offer_items(list, How::Text);
     let mut pace = Pace::default();
+    vm.ask_room(vm.text_of(separator).len().saturating_mul(vm.length(list)))?;
     for i in 0..vm.length(list) {
         safe_point!(vm, Caller::Builtin(a), [list, separator], [text.long]);
-        vm.go_at(&mut pace, 20 + text.after.len().abs_diff(end) / 8, text.after.len())?;
+        vm.go_at(&mut pace, 20 + text.after.len().abs_diff(end) / 8, text.before.len() + text.after.len())?;
         end = text.after.len();
         if i > 0 {
             append(vm.text_of(separator), &mut text.after);

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""table.py check BIN [CASE..]     runs each program of the table with 1, 2 and 8 threads and with small tasks, and compares it with Nix
+"""table.py check BIN [CASE..]     runs each program of the table in all WAYS and compares it with Nix
 table.py record NIX [CASE..]    makes `results.jsonl` from Nix, or only these results in it
 table.py show CASE              prints one program
 table.py pace BIN [CASE..]      the longest time in µs between two questions of a helper: the median and the most for each poison
+
+table.py calls BIN [BUILTIN..]  gives large values to each builtin and operator in work ahead. Each helper has to ask often: see MOST_US
 
 The table is made here: each construct that can give work ahead, times each poison. A poison never ends, needs all memory, fails, or
 does something that somebody can see. The names of the cases:
@@ -46,6 +48,8 @@ WAYS = {
     "2": {"NIXEVAL_WORKERS": "2", "BRIDGE_THREADS": "2"},
     "8": {"NIXEVAL_WORKERS": "8", "BRIDGE_THREADS": "8"},
     "small": {"NIXEVAL_WORKERS": "8", "NIXEVAL_START": "0", "NIXEVAL_BATCH": "1"},
+    # A collection waits for all helpers.
+    "pauses": {"NIXEVAL_WORKERS": "8", "NIXEVAL_COLLECT_STRESS": "100"},
 }
 STORE = bool(os.environ.get("STORE"))
 
@@ -121,6 +125,25 @@ ENDLESS = {
     "network": 'builtins.fetchurl "http://127.0.0.1:1/x"',
     "network-tar": 'builtins.fetchTarball "http://127.0.0.1:1/x"',
     "build": 'builtins.readFile (drv { name = "built"; })',
+}
+# 60 lists or sets, but 2 ^ 60 items for an operation that walks through all of them.
+NESTED = "let l = x: builtins.foldl' (l: y: [ l l ]) [ x ] (genList (y: y) 60); s = builtins.foldl' (s: y: { a = s; b = s; }) { } (genList (y: y) 60); in "
+ENDLESS |= {
+    f"nested-{name}": NESTED + text
+    for name, text in {
+        "derivation": "(drv { a = l i; }).drvPath",
+        "structured": "(drv { __structuredAttrs = true; a = l i; b = s; }).drvPath",
+        "text": "toString (l i)",
+        "json": "builtins.toJSON (l i)",
+        "json-of-sets": "builtins.toJSON s",
+        "xml": "builtins.toXML (l i)",
+        "equal": "l i == l i",
+        "equal-sets": "s == (s // { b = s // { a = s.a // { }; }; })",
+        "less": "l i < l i",
+        "elem": "builtins.elem (l i) [ (l i) ]",
+        "names": "builtins.concatStringsSep \"\" (l i)",
+        "derivation-args": "(drv { args = l i; }).drvPath",
+    }.items()
 }
 # These end soon.
 ENDING = {
@@ -415,12 +438,13 @@ def check(program_path, cases):
                 break
         return way, case, found_state, want, found, counts
 
-    states, tasks = collections.Counter(), collections.Counter()
+    states, tasks, pauses = collections.Counter(), collections.Counter(), 0
     jobs = [(way, case) for case in cases for way in ways]
     with open(os.environ.get("STATES", os.devnull), "w") as file:
         for way, case, found_state, want, found, counts in common.in_parallel(one, jobs):
             states[found_state] += 1
             tasks[way] += counts.get("tasks", 0)
+            pauses += counts.get("collections", 0) if way == "pauses" else 0
             file.write(f"{found_state} ahead/{way}/{case}\n")
             if found_state not in ("ok", "unknown") and states[found_state] <= int(os.environ.get("LINES_MAX", "20")):
                 print(f"{found_state} {way}/{case}: {found['seconds']} s, {found['mb']} MB. Nix: {want['seconds']} s, {want['mb']} MB")
@@ -436,6 +460,9 @@ def check(program_path, cases):
         if int(WAYS[way]["NIXEVAL_WORKERS"]) > 1 and tasks[way] < 3 * len(cases):
             print(f"the helpers did only {tasks[way]} tasks in the way {way}")
             return 2
+    if "pauses" in ways and pauses < len(cases) and not STORE:
+        print(f"only {pauses} collections in the way pauses")
+        return 2
     print(f"ahead: {len(jobs)} cases, " + "  ".join(f"{name} {number}" for name, number in sorted(states.items())))
     return int(set(states) != {"ok"})
 
@@ -493,6 +520,113 @@ def pace(program_path, cases):
     return int(any(sums.values()))
 
 
+# The main thread makes the large values first, so that only the work with them is work ahead. `calls` is on a line of its own.
+CALLS = """\
+let
+  inherit (builtins) genList deepSeq;
+  double = x: n: if n == 0 then x else double (x + x) (n - 1);
+  kb = double "0123456789abcdef" 6;
+  drv = derivation { name = "x"; system = "s"; builder = "/b"; };
+  large = rec {
+    text = double kb 15;
+    spaces = double "a 1.2-b/" 21;
+    json = "[${double "1,[1]," 21}1]";
+    with-context = "${drv}${text}";
+    numbers = genList (x: x) 5000000;
+    texts = genList toString 1000000;
+    long-texts = genList (x: kb + toString x) 20000;
+    lists = genList (x: small.numbers) 2000000;
+    sets = genList (x: { name = toString x; value = x; key = x; a = x; }) 1000000;
+    set = builtins.listToAttrs sets;
+    same-sets = genList (x: small.attrs) 2000000;
+    large-sets = genList (x: set) 200;
+    nested = { a = numbers; b = { c = texts; d = set; }; };
+  };
+  small = {
+    number = 1; name = "a"; algo = "sha256"; pattern = "(a| )*"; path = /a; store-path = "${drv}";
+    numbers = genList (x: x) 100; names = [ "a" "b" ]; none = [ ]; attrs = { a = 1; b = 2; name = "a"; value = 1; key = 1; };
+    id = x: x; first = a: b: a; second = a: b: b; yes = x: true; less = a: b: false; name-of = x: "a"; as-list = x: [ x ]; lists = x: large.numbers;
+  };
+  values = builtins.attrValues;
+  all = values large ++ values small;
+  busy = k: builtins.foldl' (a: i: a + i) k (genList (i: i - i) 1000000);
+  wait = n: if n == 0 then throw "first" else builtins.seq (busy n) (wait (n - 1));
+  # One argument is large, or more.
+  one = f: map f (values large);
+  two = f: builtins.concatMap (x: map (f x) all) (values large) ++ builtins.concatMap (x: map (f x) (values large)) (values small);
+  three = f: builtins.concatMap (x: two (f x)) (with small; [ number name none names id first second numbers ]);
+  calls = CALLS;
+in deepSeq large (deepSeq (map (x: 0) calls) ([ (wait 25) ] ++ calls))
+"""
+# How many arguments, for those that are not in `functionArgs` of Nix. These never need work: they are values, or `calls` has no use for them.
+VALUES = "builtins currentSystem currentTime false langVersion nixPath nixVersion null storeDir true".split()
+THREE = "foldl' replaceStrings substring".split()
+TWO = """add addErrorContext all any appendContext bitAnd bitOr bitXor catAttrs compareVersions concatMap concatStringsSep deepSeq div elem elemAt
+filter filterSource findFile genList getAttr groupBy hasAttr hashFile hashString intersectAttrs lessThan map mapAttrs match mul partition
+removeAttrs scopedImport seq sort split sub toFile trace traceVerbose unsafeGetAttrPos warn zipAttrsWith""".split()
+OPERATORS = {
+    "==": "two (a: b: a == b)",
+    "<": "two (a: b: a < b)",
+    "//": "two (a: b: a // b)",
+    "++": "two (a: b: a ++ b)",
+    "+": "two (a: b: a + b)",
+    "text": 'two (a: b: "${a} ${b}")',
+    "call": "two (a: b: ({ a ? 1, ... }@x: x) a)",
+    "closure": "two (a: b: builtins.genericClosure { startSet = a; operator = b; })",
+    "path": 'two (a: b: builtins.path { path = a; name = "x"; filter = b; })',
+    "derivation": 'one (a: (derivation { name = "x"; system = "s"; builder = "/b"; inherit a; }).drvPath)',
+    "derivation-args": 'one (a: (derivation { name = "x"; system = "s"; builder = "/b"; args = a; }).drvPath)',
+    "derivation-structured": 'one (a: (derivation { name = "x"; system = "s"; builder = "/b"; __structuredAttrs = true; inherit a; }).drvPath)',
+    "convert": 'one (a: builtins.convertHash { hash = a; hashAlgo = "sha256"; toHashFormat = "base16"; })',
+}
+# In µs of processor time. The rule is 1 ms, but the system also needs time for the pages of large values, more on a busy machine. An
+# operation without a question needs some 100 ms with these values.
+MOST_US = 100000
+
+
+def calls(program_path, chosen):
+    """Nix does nothing of this, so there is nothing to compare with. The list of builtins comes from the evaluator."""
+    names = json.loads(subprocess.run(
+        [program_path, "--eval", "--strict", "--json", "--expr", "builtins.attrNames builtins"],
+        capture_output=True, check=True, env=common.environment("/none"),
+    ).stdout)
+    texts = dict(OPERATORS)
+    for name in names:
+        if name not in VALUES:
+            count = "three" if name in THREE else "two" if name in TWO else "one"
+            texts[name] = f"{count} builtins.{name}"
+    folder = tempfile.mkdtemp(prefix="ahead-")
+
+    def one(name):
+        own = tempfile.mkdtemp(prefix="call-", dir=folder)
+        with open(f"{own}/call.nix", "w") as file:
+            file.write(CALLS.replace("CALLS", texts[name]))
+        env = common.environment(own) | WAYS["8"] | {"NIXEVAL_COUNTS": f"{own}/counts", "NIXEVAL_PACE": "1"}
+        with open(f"{own}/err", "wb") as err:
+            command = [program_path, "--eval", "--readonly-mode", "--strict", "./call.nix"]
+            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=err, stderr=err, env=env, cwd=own, process_group=0)
+            code, used = wait(process, time.monotonic() + 60)
+        counts = common.read_counts(f"{own}/counts")
+        is_right = code == 1 and "error: first" in open(f"{own}/err", errors="replace").read()
+        return name, counts if is_right else None, used.ru_maxrss >> 10
+
+    bad, times = 0, []
+    for name, counts, mb in common.in_parallel(one, chosen or list(texts)):
+        times.append(counts["longest-work"] if counts else 0)
+        if counts is None:
+            print(f"crash {name}")
+            bad = 1
+        elif counts["longest-work"] > MOST_US or counts["unasked"] or counts["lost"] or not counts["tasks"]:
+            print(f"long {name}: " + " ".join(f"{key} {counts[key]}" for key in ("longest-work", "tasks", "unasked", "lost")) + f", {mb} MB")
+            bad = 1
+        elif chosen:
+            print(name, counts, mb)
+        sys.stdout.flush()
+    subprocess.run(["rm", "-rf", folder], check=False)
+    print(f"calls: {len(times)} builtins and operators, the median of the longest times {sorted(times)[len(times) // 2]} µs, the most {max(times)} µs")
+    return bad
+
+
 def main(args):
     global NIXPKGS
     NIXPKGS = os.environ.get("NIXPKGS") or open(f"{os.environ.get('RATTLE_HOME', os.path.expanduser('~/tmp/rattle'))}/base/nixpkgs-path").read().strip()
@@ -503,6 +637,8 @@ def main(args):
             return record(nix, cases)
         case ["show", case]:
             print(program(case)[0], end="")
+        case ["calls", program_path, *chosen]:
+            return calls(program_path, chosen)
         case ["pace", program_path, *cases]:
             return pace(program_path, cases)
         case _:

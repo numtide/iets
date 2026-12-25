@@ -552,18 +552,22 @@ impl<'a> Parser<'a> {
             let mut seen: Vec<(Sym, u32)> =
                 formals.iter().map(|f| (f.name, f.span.start)).collect();
             seen.sort_unstable();
-            for w in seen.windows(2) {
-                if w[0].0 == w[1].0 {
-                    let f = formals.iter().find(|f| f.span.start == w[1].1).unwrap();
-                    return Err(self.error_at(
-                        f.span.start,
-                        f.span.end,
-                        format!(
-                            "duplicate formal function argument '{}'",
-                            self.interner.name_str(f.name)
-                        ),
-                    ));
-                }
+            // of several duplicated names, the one a sequential run interned first
+            let dup = seen
+                .windows(2)
+                .filter(|w| w[0].0 == w[1].0)
+                .min_by_key(|w| self.interner.order_key(w[0].0))
+                .map(|w| w[1].1);
+            if let Some(start) = dup {
+                let f = formals.iter().find(|f| f.span.start == start).unwrap();
+                return Err(self.error_at(
+                    f.span.start,
+                    f.span.end,
+                    format!(
+                        "duplicate formal function argument '{}'",
+                        self.interner.name_str(f.name)
+                    ),
+                ));
             }
         }
         if let Some((b, span)) = bind

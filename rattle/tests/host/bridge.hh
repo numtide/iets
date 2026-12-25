@@ -127,8 +127,14 @@ struct Bridge
 
     std::mutex addLock;
     std::set<std::string> added;
-    /// What the core gave ahead and did not need yet, with its references. This bridge writes it at once.
-    std::map<std::string, std::set<std::string>> early;
+    struct Early
+    {
+        uint32_t kind, isFiltered;
+        std::string text, source;
+        std::vector<std::string> references, kept;
+    };
+    /// What the core gave ahead and did not need yet. As in Nix, it is not in the store.
+    std::map<std::string, Early> early;
     size_t knownSymbols = 0;
     /// Read-only: no store has these.
     std::map<StorePath, std::string> unwritten;
@@ -554,9 +560,18 @@ struct Bridge
         std::string name(view(o.path));
         if (!added.insert(name).second) writeFull(2, fmt("BRIDGE: '%s' came two times\n", name));
         if (o.is_early) {
-            auto & references = early[name];
-            for (size_t i = 0; i < o.reference_count; i++) references.emplace(view(o.references[i]));
+            Early object{o.kind, o.is_filtered, std::string(view(o.text)), std::string(view(o.source)), {}, {}};
+            for (size_t i = 0; i < o.reference_count; i++) object.references.emplace_back(view(o.references[i]));
+            for (size_t i = 0; i < o.kept_count; i++) object.kept.emplace_back(view(o.kept[i]));
+            early.emplace(name, std::move(object));
+            return std::nullopt;
         }
+        return write(o);
+    }
+
+    std::optional<StorePath> write(const ec_object & o)
+    {
+        std::string name(view(o.path));
         auto & store = *state.store;
         auto path = store.parseStorePath(name);
         StorePathSet references;
@@ -594,9 +609,26 @@ struct Bridge
     void need(const std::string & path)
     {
         if (!added.contains(path)) writeFull(2, fmt("BRIDGE: nobody made '%s'\n", path));
-        if (auto object = early.extract(path))
-            for (auto & reference : object.mapped())
+        if (auto node = early.extract(path)) {
+            auto & object = node.mapped();
+            std::vector<ec_text> references, kept;
+            for (auto & reference : object.references) {
                 if (early.contains(reference)) need(reference);
+                references.push_back(text(reference));
+            }
+            for (auto & name : object.kept) kept.push_back(text(name));
+            write({
+                .kind = object.kind,
+                .is_filtered = object.isFiltered,
+                .path = text(path),
+                .text = text(object.text),
+                .source = text(object.source),
+                .reference_count = references.size(),
+                .references = references.data(),
+                .kept_count = kept.size(),
+                .kept = kept.data(),
+            });
+        }
     }
 
     void checkNeeded(std::string_view context)

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # run.sh LIBRARY [PART..]    the evaluator behind eval_core.h, in a small program with the libraries of Nix 2.36.0
 # LIBRARY is libnixcore.a of rustc, or embed.so of tools/build.sh.
-# The parts: open again stop dead fork questions memory unwritten changes (modes of host.cc), and `language` and `workloads` of quick.sh.
+# The parts: open again stop dead fork questions memory unwritten changes (modes of host.cc), `language` and `workloads` of quick.sh, and
+# `ahead`: the table of ../ahead with a new store for each program.
 # HOST=FOLDER (default $OUT/host) gets the program and the output of each part.
 set -u
 . "$(dirname "$0")/../lib.sh"
@@ -10,7 +11,7 @@ OUT=${OUT:-$tests/../.build}
 HOST=${HOST:-$OUT/host}
 mkdir -p "$HOST"
 HOST=$(readlink -f "$HOST")
-[ $# -gt 0 ] || set -- open again stop dead fork questions memory unwritten changes language workloads
+[ $# -gt 0 ] || set -- open again stop dead fork questions memory unwritten changes language workloads ahead
 clean_env
 export HOME=$SCRATCH/home SLOWER RATTLE_HOME
 mkdir -p "$HOME"
@@ -45,11 +46,21 @@ suites() {
   [ "$found" -ge "$least" ] && return $code
 }
 
+table() {
+  local code found
+  rm -f "$HOST/log"
+  STORE=yes WAYS="2 8" "$(python_path)" "$tests/ahead/table.py" check "$HOST/nix-instantiate"; code=$?
+  found=$(grep -c ' core-crossed [1-9]' "$HOST/log")
+  [ "$found" -ge 10000 ] || { echo "the evaluator worked only $found times"; return 2; }
+  return $code
+}
+
 bad=0
 for part; do
   case $part in
     language) suites 650 lang-nix semantics ;;
     workloads) suites 11 workloads ;;
+    ahead) table ;;
     again | fork) mode "$part" "$HOST/file.nix" ;;
     *) mode "$part" ;;
   esac >"$HOST/$part.txt"; code=$?

@@ -40,10 +40,11 @@ MEGABYTES = 300
 MOST_MEMORY = 4 << 30
 SLOWER = int(os.environ.get("SLOWER", "1"))
 RESULTS = f"{common.TESTS}/ahead/results.jsonl"
+# BRIDGE_THREADS is for the small host, which has no small tasks.
 WAYS = {
-    "1": {"NIXEVAL_WORKERS": "1"},
-    "2": {"NIXEVAL_WORKERS": "2"},
-    "8": {"NIXEVAL_WORKERS": "8"},
+    "1": {"NIXEVAL_WORKERS": "1", "BRIDGE_THREADS": "1"},
+    "2": {"NIXEVAL_WORKERS": "2", "BRIDGE_THREADS": "2"},
+    "8": {"NIXEVAL_WORKERS": "8", "BRIDGE_THREADS": "8"},
     "small": {"NIXEVAL_WORKERS": "8", "NIXEVAL_START": "0", "NIXEVAL_BATCH": "1"},
 }
 STORE = bool(os.environ.get("STORE"))
@@ -76,8 +77,9 @@ END = "\n)\n"
 
 # With `i`, a number. These never end, need too much, or can be seen from outside.
 ENDLESS = {
-    "loop": "let f = n: if n < 0 then n else f (n + 1); in f i",
-    "loop-of-lists": "let f = l: if l == [ ] then 1 else f (genList (x: x) 100); in f [ i ]",
+    "loop": "let l = genList (x: x) 10000; f = g: a: x: builtins.foldl' g a l; in f (f (f (a: b: a + b))) i 0",
+    "loop-of-lists": "let l = genList (x: x) 10000; f = g: a: x: builtins.foldl' g a l; in f (f (a: b: builtins.length (genList (x: x) 1000))) i 0",
+    "calls": "let f = n: if n < 0 then n else f (n + 1); in f i",
     "recursion": "let f = n: 1 + f (n + 1); in f i",
     "deep-value": "let x = { a = x; }; in builtins.toJSON x",
     "text-added": "double kb 40",

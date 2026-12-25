@@ -529,7 +529,7 @@ impl Heap {
     /// Gives the parts away. After this, the thread can make nothing before `set_area`.
     pub(crate) fn take_area(&mut self) -> Area {
         let area = Area {
-            objects: Space { next: self.ends.objects.addr(), limit: self.object_limit, end: self.object_end },
+            objects: Space { next: self.ends.objects.addr(), limit: self.own_object_limit(), end: self.object_end },
             thunks: Space { next: self.ends.thunks.addr(), limit: self.thunk_limit, end: self.thunk_end },
             caches: Caches::default(),
         };
@@ -540,6 +540,11 @@ impl Heap {
     pub(crate) fn set_area(&mut self, area: Area) {
         self.set_objects(area.objects);
         self.set_thunks(area.thunks);
+    }
+
+    /// Without the sign of `note_part`.
+    fn own_object_limit(&self) -> usize {
+        if self.team.is_none() { self.object_limit } else { self.object_end.saturating_sub(MARGIN) }
     }
 
     fn set_objects(&mut self, space: Space) {
@@ -595,6 +600,8 @@ impl Heap {
         } else {
             self.cell_bytes += end - start;
             ahead::note_made(end - start);
+            // `needs_parts` at the next step, also if the parts always end in the middle of a native operation.
+            self.object_limit = 0;
         }
     }
 
@@ -608,6 +615,7 @@ impl Heap {
         if is_helper && (is_short(Part::Objects, self.rooms.0) || is_short(Part::Thunks, self.rooms.1)) {
             return false;
         }
+        self.object_limit = self.own_object_limit();
         if self.ends.objects.addr() > self.object_limit {
             self.more_objects(0);
         }

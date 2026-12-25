@@ -14,7 +14,7 @@ use std::sync::{Mutex, OnceLock};
 use native::files::{AFTER, Facts, HERE};
 use native::host;
 
-use crate::ahead::Pace;
+use crate::ahead::{self, Pace};
 use crate::par::MAX_THREADS;
 use crate::sym::MOST;
 use crate::word::{BASE, Sym};
@@ -1018,11 +1018,12 @@ pub(crate) fn read_with_facts(path: &[u8], to: &mut [u8]) -> Result<(usize, Fact
         return native::files::read_with_facts(HERE, &path, to, false);
     }
     let runs = lstat(path)? == FileKind::Regular { executable: true };
+    check_size_for_host(path)?;
     Ok((host::read(path, to)?, Facts { changed: 0, mode: if runs { OWNER_RUNS } else { 0 } }))
 }
 
 pub fn read_file(path: &[u8]) -> Result<Vec<u8>> {
-    let Some(path) = own_path(path) else { return host::read_all(path) };
+    let Some(path) = own_path(path) else { return read_all_by_host(path) };
     std::fs::read(path_of(&path))
 }
 
@@ -1031,11 +1032,24 @@ const EISDIR: i32 = 21;
 
 /// The size of a regular file, or 0 if only the host knows it. `None` if it is no file and no folder.
 pub fn size_to_read(path: &[u8]) -> Result<Option<usize>> {
-    let Some(path) = own_path(path) else {
-        return Ok((kind_of_host(host::kind(path)?) != FileKind::Other).then_some(0));
+    let own = own_path(path);
+    let about = match std::fs::metadata(path_of(own.as_deref().unwrap_or(path))) {
+        // The host can have files that are not on the disk. All of them have a small size, or the host has them in the memory.
+        Err(_) if own.is_none() => return Ok((kind_of_host(host::kind(path)?) != FileKind::Other).then_some(0)),
+        about => about?,
     };
-    let about = std::fs::metadata(path_of(&path))?;
     Ok(if about.is_file() { Some(about.len() as usize) } else { about.is_dir().then_some(0) })
+}
+
+/// The host reads a whole file at once, and it does not tell the size before.
+fn check_size_for_host(path: &[u8]) -> Result<()> {
+    let is_fine = !ahead::is_helper() || size_to_read(path)?.is_some_and(ahead::may_make);
+    if is_fine { Ok(()) } else { Err(ErrorKind::Interrupted.into()) }
+}
+
+pub fn read_all_by_host(path: &[u8]) -> Result<Vec<u8>> {
+    check_size_for_host(path)?;
+    host::read_all(path)
 }
 
 /// A file as Nix reads its sources: the size in its status counts. This is 0 for a file in `/proc`. A file that is not regular
@@ -1047,7 +1061,7 @@ pub fn read_source(path: &[u8]) -> Result<Vec<u8>> {
         if kind_of_host(host::kind(path)?) == FileKind::Other {
             return Err(Error::from_raw_os_error(EISDIR));
         }
-        return host::read_all(path);
+        return read_all_by_host(path);
     };
     // The open of a pipe must not wait for a writer.
     let file = std::fs::File::options().read(true).custom_flags(O_NONBLOCK).open(path_of(&path))?;

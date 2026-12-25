@@ -144,6 +144,11 @@ pub(crate) fn leave_if_helper() {
     }
 }
 
+/// For code that has no `Vm`.
+pub(crate) fn is_helper() -> bool {
+    HELPER.get().is_some()
+}
+
 /// Whether this helper has to end what it does. After a yes, no thunk gets a value from it, so an operation can leave its result
 /// empty. But it may not put a wrong entry into a table: then it returns an error.
 #[inline]

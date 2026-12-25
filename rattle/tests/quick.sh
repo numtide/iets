@@ -78,6 +78,7 @@ part garbage "$tests/garbage/run.sh" check "$bin"
 part edits "$tests/edits/run.sh" "$bin"
 part workloads "$tests/workloads.sh" "$bin"
 part nixpkgs "$tests/nixpkgs.sh" sample "$bin"
+part ahead env SOME=yes WAYS=8 "$(python_path)" "$tests/ahead/table.py" check "$bin"
 [ "$(jobs -p)" ] || { echo "there is no part $PARTS"; exit 2; }
 finish; bad=$?
 

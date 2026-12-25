@@ -118,12 +118,12 @@ impl Vm {
                 end = i + 1;
             }
         }
-        (found > 1 && self.is_enough(all)).then_some(Task::new(how, source, next..end))
+        (found > 1 && self.is_enough(all, found - 1)).then_some(Task::new(how, source, next..end))
     }
 
-    /// Whether a task with this cost is worth a question to another thread.
-    fn is_enough(&mut self, cost: u32) -> bool {
-        cost >= costs::LEAST || {
+    /// Whether a task with this cost and so many cells is worth a question to another thread.
+    fn is_enough(&mut self, cost: u32, cells: u32) -> bool {
+        cost >= costs::LEAST.max(cells.saturating_mul(costs::LEAST_CELL)) || {
             self.par.small += 1;
             self.par.small.is_multiple_of(CHANCE)
         }
@@ -204,7 +204,7 @@ impl Vm {
             return None;
         }
         let cost = self.heap.code_of_function(function).map_or(costs::HIGH, cost_of);
-        if !self.is_enough(cost.saturating_mul(count as u32 - 1)) {
+        if !self.is_enough(cost.saturating_mul(count as u32 - 1), count as u32 - 1) {
             return None;
         }
         let made = self.heap.list_of(count, |heap, i| heap.app(function, &[heap.item(list, i)]));
@@ -333,11 +333,22 @@ impl Vm {
         while looks > 0 && task.end > task.next + 1 && !self.needs_help(&task, task.end - 1, &mut looks) {
             task.end -= 1;
         }
-        let end = task.end.min(task.next + self.par.team.settings.batch);
+        let end = task.end.min(task.next + self.batch_for(&task));
         if end < task.end {
             self.par.team.give_back(Task { next: end, stops: 0, ..task });
         }
         Some(Task { end, ..task })
+    }
+
+    /// How many cells a helper takes at one time. The first one has work.
+    fn batch_for(&mut self, task: &Task) -> u32 {
+        let batch = self.par.team.settings.batch;
+        // For the tests, each cell is a task.
+        if batch == 1 {
+            return 1;
+        }
+        let cell = self.cell_of(task, task.next);
+        batch.max(costs::PART / self.heap.code_of(cell).map_or(costs::HIGH, cost_of))
     }
 
     fn needs_help(&mut self, task: &Task, i: u32, looks: &mut usize) -> bool {

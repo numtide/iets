@@ -108,14 +108,19 @@ without a cell: helpers read and hash the files of a large tree (`pipe.rs`) whil
   if nothing fails.
 - A helper that goes into a value asks `is_new_walk` first. A value can contain itself, as each derivation does. A look at a
   value without a force needs a limit, also through `outPath`.
-- A helper makes no list with more than 4 million items from a number (`vm.may_make_items`). If a helper finds no room at all,
-  it sleeps until the end, and the main thread takes the thunks that it needs.
-- A helper ends its task if it takes more than its share of the memory (`LEAST_SHARE` in `heap.rs`) and the main thread does not
-  wait for it. A thunk that it leaves gets its recipe back. The tasks that it gave away go, too (`Team::drop_tasks`).
+- **A helper works ahead: perhaps nobody needs its values.** The top of `ahead.rs` has the rule, and `tests/ahead` checks it. In short:
+  a loop in native code has a `Pace` and calls `vm.go_at(&mut pace, cost, bytes)?`, or `vm.go_on_ahead()?` if a step is not small. Before
+  a large text, list or buffer it calls `vm.ask_room(bytes)?`, before a set of any size `vm.ask_names(count)?`, and before the read of a
+  file `vm.ask_to_read(path, most)?`. For the main thread, all of these cost one comparison. A new builtin needs an entry in
+  `builtins/limits.rs`.
+- The main thread forces nothing out of the order of Nix, also not to know the result of `==` sooner. `vm.settle(&cells)` lets the
+  helpers evaluate the cells, and the main thread only reads what is there. If this gives no answer, it needs the order.
+- If a helper finds no room at all, it sleeps until the end, and the main thread takes the thunks that it needs. A thunk that a
+  helper leaves gets its recipe back. The tasks that it gave away go, too (`Team::drop_tasks`).
 - A helper has the same limits for the depth as the main thread. After eight tasks that were too deep, no helper takes a task
   until the end of this evaluation (`Team::note_too_deep`): in a chain that is nearly too deep, each of them loses all its work.
-- A guess is something that the main thread evaluates and Nix perhaps not: `Heap::start_guess` and `end_guess` around it. It ends
-  if all threads have made much more than before, so all that makes garbage has to count in `made()`.
+- A guess is something that a helper evaluates and Nix perhaps not, inside of a value that Nix needs: `vm.guess(|vm| ..)`. The main thread
+  does not wait for it. The main thread itself makes no guess.
 - A print without `--strict` shows which cells Nix has evaluated. So the caller asks `vm.prepare_to_show()` first. This starts
   again only if a helper took part and the main thread used something in another order than Nix.
 
@@ -139,7 +144,7 @@ Only the second pass makes traces (`needs_details`). Two things need care there:
 |---|---|
 | `par::wait_idle(vm)` | All helpers sleep, no task waits, nobody has a lock, and no thunk belongs to a helper. The next task wakes them. The only way to stop threads, for the main thread when it runs no thunk. `vm.par.team.has_lost()`: a helper without room kept its thunks |
 | `Vm::go_alone() -> bool` | The start of the second pass. False: start again |
-| `Heap::keep_room(is_helper) -> bool` | The only place between two steps that looks at the limits of the heap. False: the helper gives up |
+| `Vm::keep_room::<HELPER>() -> bool` | The only place between two steps that looks at the limits of the heap. False: the helper gives up |
 | `sys::Part::step()` | What a thread takes of the heap at once: 16 MiB for objects, 8 MiB for thunks. It is less for the first part of a helper and near the goal of the collector (`usual_step`), and at least 2 MiB. If the main thread gets the part that comes directly after its own, the two become one |
 | `Vm::border(done, all)` | Between two items of the outermost set or list of `--json`. No thunk runs. Copies go here |
 | `Vm::may_print() -> bool` | See above |

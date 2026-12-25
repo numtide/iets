@@ -15,6 +15,10 @@ pub const HIGH: u32 = u8::MAX as u32;
 const UNIT: u32 = 6;
 /// What a task has to cost, at least.
 pub const LEAST: u32 = 10_000 >> UNIT;
+/// What its cells have to cost on average. The main thread needs nearly as long for a value that another processor has made.
+pub const LEAST_CELL: u32 = 256 >> UNIT;
+/// What a helper takes of a task at one time, at least.
+pub const PART: u32 = 40_000 >> UNIT;
 
 fn place(code: u32) -> &'static AtomicU8 {
     &COSTS[(code.wrapping_mul(0x9E37_79B9) >> 16) as usize]

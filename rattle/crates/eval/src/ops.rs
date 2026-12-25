@@ -2,8 +2,9 @@
 
 use crate::code::desc::{self, Desc};
 use crate::code::{length_of, op, part};
-use crate::collect::{Caller, Seen};
+use crate::collect::{Caller, Held, Seen};
 use crate::ctx::Union;
+use crate::equal::Sides;
 use crate::error::{Class, Failed, INTERRUPTED, Msg, Place, Step, TOO_MANY_CALLS};
 use crate::escape::write_integer;
 use crate::heap::Recipe;
@@ -25,16 +26,18 @@ pub struct OpsState {
     /// The literals that `known_eq` has evaluated, and what these cells were before.
     evaluated: Vec<(Word, Recipe)>,
     /// The comparisons that run now, if they left out equal literals.
-    running: Vec<Comparison>,
+    pub(crate) running: Vec<Comparison>,
     /// The bytes of a file that `nar_hash` reads.
     pub(crate) buffer: Vec<u8>,
     /// For the words of a new list, and for the names and cells of a new set.
     pub(crate) words: Spare<Word>,
     pub(crate) pairs: Spare<(Sym, Word)>,
+    /// The cells that the active calls of `Vm::pairs_eq` have to compare.
+    pub(crate) pairs_eq: Vec<Vec<[Word; 2]>>,
 }
 
 /// A comparison of two sets with the same names.
-struct Comparison {
+pub(crate) struct Comparison {
     a: Word,
     b: Word,
     shape: ShapeId,
@@ -44,6 +47,13 @@ struct Comparison {
     at: u32,
     /// The last slot whose earlier literals are evaluated, so that the next printer need not look for them again.
     settled: u32,
+}
+
+impl Held for Comparison {
+    fn places(&mut self, add: &mut dyn FnMut(*mut Word)) {
+        add(&raw mut self.a);
+        add(&raw mut self.b);
+    }
 }
 
 /// How deep a comparison looks for values that are there already. It is a limit for the work that is done twice.
@@ -156,7 +166,8 @@ impl OpsState {
     #[cfg(debug_assertions)]
     pub(crate) fn words_before_fence(&self) -> impl Iterator<Item = Word> {
         let of_running = self.running.iter().flat_map(|comparison| [comparison.a, comparison.b]);
-        self.evaluated.iter().map(|&(cell, _)| cell).chain(of_running)
+        let of_pairs = self.pairs_eq.iter().flatten().copied().flatten();
+        self.evaluated.iter().map(|&(cell, _)| cell).chain(of_running).chain(of_pairs)
     }
 }
 
@@ -270,16 +281,17 @@ impl Vm {
             // Symbols, small integers and constants have one word each.
             return Ok(a == b && !is_builtin(a));
         }
-        self.nested(|vm| vm.objects_eq(a, b))
+        self.nested(|vm| vm.objects_eq(a, b, Caller::Any))
     }
 
+    /// All words of the caller are wrong after this, if it has a safe point. The same is true for the functions below.
     #[inline(never)]
-    fn objects_eq(&mut self, a: Word, b: Word) -> Result<bool, Failed> {
+    fn objects_eq(&mut self, a: Word, b: Word, caller: Caller) -> Result<bool, Failed> {
         if self.heap.is_list(a) && self.heap.is_list(b) {
-            return self.lists_eq(a, b);
+            return self.with_sides(a, b, caller, Vm::lists_eq);
         }
         if self.is_set(a) && self.is_set(b) {
-            return self.sets_eq(a, b);
+            return self.with_sides(a, b, caller, Vm::sets_eq);
         }
         Ok(self.objects_eq_simply(a, b))
     }
@@ -300,6 +312,10 @@ impl Vm {
 
     /// `==` for two elements. Here the same cell is equal to itself, also with a function or a NaN in it.
     pub fn cell_eq(&mut self, x: Word, y: Word) -> Result<bool, Failed> {
+        self.cell_eq_for(x, y, Caller::Any)
+    }
+
+    pub(crate) fn cell_eq_for(&mut self, x: Word, y: Word, caller: Caller) -> Result<bool, Failed> {
         self.nested(|vm| {
             let a = vm.forced(x)?;
             let b = vm.forced(y)?;
@@ -307,26 +323,26 @@ impl Vm {
                 return Ok(true);
             }
             if a == b && vm.heap.keeps_cell(a) {
-                return vm.value_eq_itself(a, x, y);
+                return vm.value_eq_itself(a, x, y, caller);
             }
-            if is_obj(a) || is_obj(b) { vm.objects_eq(a, b) } else { Ok(a == b && !is_builtin(a)) }
+            if is_obj(a) || is_obj(b) { vm.objects_eq(a, b, caller) } else { Ok(a == b && !is_builtin(a)) }
         })
     }
 
     /// `==` for two cells with the same value.
     #[cold]
     #[inline(never)]
-    fn value_eq_itself(&mut self, value: Word, x: Word, y: Word) -> Result<bool, Failed> {
+    fn value_eq_itself(&mut self, value: Word, x: Word, y: Word, caller: Caller) -> Result<bool, Failed> {
         if self.knows_order() && self.is_one_cell(x, y) {
             return Ok(true);
         }
         if self.knows_order() || !self.can_be_one_cell(x, y) {
-            return self.objects_eq(value, value);
+            return self.objects_eq(value, value, caller);
         }
         let was_in_doubt = self.par.is_in_doubt;
         self.start_doubt();
         self.count_doubt()?;
-        let equal = self.objects_eq(value, value);
+        let equal = self.objects_eq(value, value, caller);
         self.note_mixed();
         self.par.is_in_doubt = was_in_doubt;
         if equal.is_err() || equal == Ok(false) {
@@ -335,29 +351,31 @@ impl Vm {
         equal
     }
 
-    fn lists_eq(&mut self, a: Word, b: Word) -> Result<bool, Failed> {
-        let n = self.length(a);
-        if n != self.length(b) {
+    pub(crate) fn lists_eq(&mut self, mut sides: Sides) -> Result<bool, Failed> {
+        let n = self.length(sides.a);
+        if n != self.length(sides.b) {
             return Ok(false);
         }
         for i in 0..n {
-            if !self.cell_eq(self.heap.item(a, i), self.heap.item(b, i))? {
+            sides = self.next_sides(sides);
+            if !self.cell_eq_for(self.heap.item(sides.a, i), self.heap.item(sides.b, i), sides.caller())? {
                 return Ok(false);
             }
         }
         Ok(true)
     }
 
-    fn sets_eq(&mut self, a: Word, b: Word) -> Result<bool, Failed> {
+    pub(crate) fn sets_eq(&mut self, mut sides: Sides) -> Result<bool, Failed> {
+        let Sides { a, b, .. } = sides;
         if self.is_derivation(a)?
             && self.is_derivation(b)?
             && let (Some(x), Some(y)) = (self.get_known(a, sym::OUT_PATH), self.get_known(b, sym::OUT_PATH))
         {
-            return self.cell_eq(x, y);
+            return self.cell_eq_for(x, y, sides.caller());
         }
         let (left, right) = (self.shape_of(a), self.shape_of(b));
         if left == right {
-            return self.slots_eq(a, b, left);
+            return self.slots_eq(sides, left);
         }
         if self.set_size(a) != self.set_size(b)
             || self.is_known_to_differ(a, b, KNOWN_LEVELS) && self.ops.evaluated.is_empty()
@@ -368,10 +386,10 @@ impl Vm {
         if !self.knows_order() {
             let pairs = (0..self.set_size(a)).filter_map(|i| {
                 let (name, x) = (self.shapes.names(left)[i as usize], self.slot(a, i));
-                self.get(b, name).map(|y| (x, y))
+                self.get(b, name).map(|y| [x, y])
             });
             let pairs = pairs.collect();
-            return self.pairs_eq(pairs, false);
+            return self.pairs_eq(sides, pairs, false);
         }
         let mut left_order = self.in_order(self.shapes.names(left).to_vec());
         let mut right_order = self.in_order(self.shapes.names(right).to_vec());
@@ -380,8 +398,9 @@ impl Vm {
             if self.shapes.names(left)[i as usize] != self.shapes.names(right)[j as usize] {
                 return Ok(false);
             }
-            let (x, y) = (self.slot(a, i), self.slot(b, j));
-            if !self.cell_eq(x, y)? {
+            sides = self.next_sides(sides);
+            let (x, y) = (self.slot(sides.a, i), self.slot(sides.b, j));
+            if !self.cell_eq_for(x, y, sides.caller())? {
                 return Ok(false);
             }
         }
@@ -398,7 +417,8 @@ impl Vm {
     }
 
     /// The comparison of two sets with the same names. The order counts only if more than one step can fail or can end it.
-    fn slots_eq(&mut self, a: Word, b: Word, shape: ShapeId) -> Result<bool, Failed> {
+    fn slots_eq(&mut self, sides: Sides, shape: ShapeId) -> Result<bool, Failed> {
+        let Sides { a, b, .. } = sides;
         // The slots that do not surely have equal values, and those that have equal literals.
         let (mut slots, mut literals, mut are_open) = (Vec::new(), Vec::new(), false);
         let (left, right) = (self.cells(a), self.cells(b));
@@ -416,7 +436,7 @@ impl Vm {
                     self.restore_literals();
                     slots.append(&mut literals);
                     slots.extend(i + 1..self.shapes.size(shape));
-                    return self.slots_eq_in_order(a, b, shape, &slots, false);
+                    return self.slots_eq_in_order(sides, shape, &slots, false);
                 }
             } else if self.ops.evaluated.len() != before {
                 literals.push(i);
@@ -428,15 +448,16 @@ impl Vm {
         }
         self.restore_literals();
         if !self.knows_order() {
-            let pairs = slots.iter().map(|&i| (self.slot(a, i), self.slot(b, i))).collect();
-            return self.pairs_eq(pairs, true);
+            let pairs = slots.iter().map(|&i| [self.slot(a, i), self.slot(b, i)]).collect();
+            return self.pairs_eq(sides, pairs, true);
         }
         if literals.is_empty() {
-            return self.slots_eq_in_order(a, b, shape, &slots, false);
+            return self.slots_eq_in_order(sides, shape, &slots, false);
         }
         self.ops.running.push(Comparison { a, b, shape, literals, at: NONE, settled: NONE });
-        let result = self.slots_eq_in_order(a, b, shape, &slots, true);
+        let result = self.slots_eq_in_order(sides, shape, &slots, true);
         let mut comparison = self.ops.running.pop().expect("this comparison");
+        let Comparison { a, b, .. } = comparison;
         if result == Ok(true) {
             for &i in &comparison.literals {
                 let (x, y) = (self.slot(a, i), self.slot(b, i));
@@ -454,8 +475,7 @@ impl Vm {
 
     fn slots_eq_in_order(
         &mut self,
-        a: Word,
-        b: Word,
+        mut sides: Sides,
         shape: ShapeId,
         slots: &[u32],
         is_noted: bool,
@@ -467,8 +487,9 @@ impl Vm {
             if is_noted {
                 self.ops.running.last_mut().expect("this comparison").at = i;
             }
-            let (x, y) = (self.slot(a, i), self.slot(b, i));
-            if !self.cell_eq(x, y)? {
+            sides = self.next_sides(sides);
+            let (x, y) = (self.slot(sides.a, i), self.slot(sides.b, i));
+            if !self.cell_eq_for(x, y, sides.caller())? {
                 return Ok(false);
             }
         }
@@ -478,22 +499,31 @@ impl Vm {
     /// Whether all these pairs are equal, for two sets of the same names if `equal`. The order of Nix is not known. Nix ends at the
     /// first pair that differs, so `false` is right only if none of the others fails. An error is right only if none differs and a
     /// `tryEval` catches it: then nobody sees which one it is.
-    fn pairs_eq(&mut self, pairs: Vec<(Word, Word)>, mut equal: bool) -> Result<bool, Failed> {
+    fn pairs_eq(&mut self, sides: Sides, pairs: Vec<[Word; 2]>, mut equal: bool) -> Result<bool, Failed> {
         // A name that only one set has ends the comparison, too.
         let count = pairs.len() + !equal as usize;
         let mut caught = None;
         let unused = self.unused_room();
         let limit = self.heap.start_guess(unused);
+        // The first one comes first.
+        self.ops.pairs_eq.push(pairs.into_iter().rev().collect());
         let result = self.unordered(count, |vm| {
             let was_in_doubt = vm.par.is_in_doubt;
-            for (x, y) in pairs {
+            loop {
+                vm.next_sides(sides);
+                let Some([x, y]) = vm.ops.pairs_eq.last_mut().expect("the pairs of this comparison").pop() else {
+                    break;
+                };
                 if !equal || caught.is_some() {
                     vm.start_doubt();
                 }
                 vm.count_doubt()?;
-                match vm.cell_eq(x, y) {
+                match vm.cell_eq_for(x, y, sides.caller()) {
                     Ok(is_equal) => equal &= is_equal,
                     Err(Failed) if equal && vm.is_caught() => {
+                        if let Some(waiting) = caught.take() {
+                            vm.error.drop_waiting(waiting);
+                        }
                         caught = Some(vm.error.set_aside());
                     }
                     Err(Failed) => return Err(Failed),
@@ -508,13 +538,18 @@ impl Vm {
             }
             Ok(equal)
         });
+        self.ops.pairs_eq.pop();
         self.heap.end_guess(limit);
         match caught {
             Some(error) if result.is_ok() => {
                 self.error.resume(error);
                 Err(Failed)
             }
-            _ => result,
+            Some(error) => {
+                self.error.drop_waiting(error);
+                result
+            }
+            None => result,
         }
     }
 

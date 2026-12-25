@@ -126,6 +126,7 @@ fn items_at(vm: &mut Vm, list: Word, places: &[u32]) -> Word {
 
 fn elem(vm: &mut Vm, a: Args) -> Answer {
     let mut list = vm.list_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.elem")?;
+    vm.set_arg(a, 1, list);
     let count = vm.length(list);
     let (mut word, mut is_known) = (None, false);
     let mut i = 0;
@@ -140,12 +141,14 @@ fn elem(vm: &mut Vm, a: Args) -> Answer {
             }
         }
         let collections = vm.collections();
-        safe_point!(vm, Caller::Builtin(a), [list], []);
+        safe_point!(vm, Caller::Builtin(a), [], []);
+        list = vm.arg(a, 1);
         let item = vm.heap.item(list, i);
         let was_done = vm.heap.done(item).is_some();
-        if vm.cell_eq(vm.arg(a, 0), item)? {
+        if vm.cell_eq_for(vm.arg(a, 0), item, Caller::Builtin(a))? {
             return Ok(TRUE);
         }
+        list = vm.arg(a, 1);
         vm.heap.shorten_item(list, i);
         // An evaluation can make a symbol of the text, and a collection or `shorten_item` can write it into the list.
         is_known = word != Some(HOLE) || was_done && vm.collections() == collections;

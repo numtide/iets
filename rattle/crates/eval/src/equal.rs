@@ -1,7 +1,7 @@
 //! `==` and `<` for two values that some code has on its operand stack.
 //!
-//! The values of the items can need much more memory than the lists. So the loop through the two outermost lists has a safe
-//! point, and the operands stay on the operand stack, where a collection finds them.
+//! The values of the items can need much more memory than the lists and sets. So the loops through them have safe points, on all
+//! levels: each level has its two sides on the operand stack, above the operands of the code, where a collection finds them.
 
 use crate::collect::Caller;
 use crate::error::Failed;
@@ -10,27 +10,77 @@ use crate::safe_point;
 use crate::vm::Vm;
 use crate::word::*;
 
+/// The two lists or sets of one level of a comparison.
+#[derive(Clone, Copy)]
+pub(crate) struct Sides {
+    pub a: Word,
+    pub b: Word,
+    /// Where they lie, if there are safe points.
+    place: Option<(Caller, Args)>,
+}
+
 /// Shorter lists are not worth the work.
 const LONG: usize = 16;
+
+impl Sides {
+    #[inline(always)]
+    pub fn caller(&self) -> Caller {
+        self.place.map_or(Caller::Any, |place| place.0)
+    }
+}
 
 impl Vm {
     /// `a == b` for the operation at the `pc` of the top record, which also has the frame of the code. `a` is the last operand on the
     /// stack, but behind its end, and both are wrong after the call. So is the frame.
     pub(crate) fn operands_eq(&mut self, a: Word, b: Word) -> Result<bool, Failed> {
-        if !is_obj(a) && !is_obj(b) {
-            return self.value_eq(a, b);
-        }
-        if !self.are_long_lists(a, b) {
+        let is_deep = |v: Word| self.heap.is_list(v) || self.is_set(v);
+        if !is_obj(a) || !is_obj(b) || !is_deep(a) || !is_deep(b) {
             return self.value_eq(a, b);
         }
         self.with_operands(a, b, |vm, operands| {
             vm.nested(|vm| {
-                if vm.length(vm.arg(operands, 0)) != vm.length(vm.arg(operands, 1)) {
-                    return Ok(false);
+                let (a, b, place) =
+                    (vm.arg(operands, 0), vm.arg(operands, 1), Some((Caller::Operation(operands), operands)));
+                let sides = Sides { a, b, place };
+                match (vm.heap.is_list(a), vm.heap.is_list(b)) {
+                    (true, true) => vm.lists_eq(sides),
+                    (false, false) => vm.sets_eq(sides),
+                    _ => Ok(false),
                 }
-                Ok(vm.first_difference(operands)?.is_none())
             })
         })
+    }
+
+    #[inline(always)]
+    pub(crate) fn with_sides<T>(
+        &mut self,
+        a: Word,
+        b: Word,
+        caller: Caller,
+        compare: impl FnOnce(&mut Vm, Sides) -> T,
+    ) -> T {
+        if !caller.is_known() {
+            return compare(self, Sides { a, b, place: None });
+        }
+        self.with_operands(a, b, |vm, operands| compare(vm, Sides { a, b, place: Some((caller, operands)) }))
+    }
+
+    /// Before the next parts of both sides. This is a safe point.
+    #[inline(always)]
+    pub(crate) fn next_sides(&mut self, sides: Sides) -> Sides {
+        match sides.place {
+            Some((caller, operands)) if self.heap.is_past_outer_limit() => self.renewed_sides(caller, operands),
+            _ => sides,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn renewed_sides(&mut self, caller: Caller, operands: Args) -> Sides {
+        let (mut running, mut pairs) = (std::mem::take(&mut self.ops.running), std::mem::take(&mut self.ops.pairs_eq));
+        safe_point!(self, caller, [], [running, pairs]);
+        (self.ops.running, self.ops.pairs_eq) = (running, pairs);
+        Sides { a: self.arg(operands, 0), b: self.arg(operands, 1), place: Some((caller, operands)) }
     }
 
     /// `a < b` in the same way.
@@ -68,7 +118,7 @@ impl Vm {
         for i in 0..count[0].min(count[1]) {
             safe_point!(self, Caller::Operation(operands), [], []);
             let [x, y] = [0, 1].map(|side| self.heap.item(self.arg(operands, side), i));
-            if !self.cell_eq(x, y)? {
+            if !self.cell_eq_for(x, y, Caller::Operation(operands))? {
                 return Ok(Some(i));
             }
         }

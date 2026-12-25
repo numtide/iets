@@ -360,6 +360,7 @@ impl Vm {
             let found = self.fixed_path(&args.name, args.method, digest, references)?;
             let item = self.syms.intern(&found);
             if !self.options.read_only && self.is_added(item) || self.is_stored(item)? {
+                self.show_stored_source(item, &path, args.method, references)?;
                 self.allow(&found);
                 return Ok(item);
             }

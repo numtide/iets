@@ -707,6 +707,7 @@ dependencies = [
  "libc",
  "libmimalloc-sys",
  "mimalloc",
+ "prost",
  "ring",
  "rstest",
  "serde_json",

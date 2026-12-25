@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 
 use e2e::classic::{Checks, Farm, show};
-use e2e::{Store, ok, stderr, stdout};
+use e2e::{Store, ok, resolved, stderr, stdout};
 
 /// A derivation named `NAME` whose builder runs `SCRIPT`. End a script in
 /// a shell builtin: bash execs a last program, and the daemon then kills
@@ -309,6 +309,44 @@ builtins.genList (i: import (drv "n${toString i}.nix" "echo ${toString i} > $out
         let o = eval(&s, &[args.as_slice(), &["many.nix"]].concat());
         let v: Vec<u64> = serde_json::from_str(&out(o)).unwrap();
         assert_eq!(v, (0..24).collect::<Vec<u64>>());
+    }
+}
+
+/// A link in an output that is read from the outputs cache is judged where it
+/// leads.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_link_out_of_a_copied_output_is_forbidden() {
+    let s = store!();
+    pure_fixture(&s);
+    let b = s.builder("far", &[]);
+    let secret = s.write("secret.nix", "\"outside\"");
+    let tools = resolved("ln");
+    s.write(
+        "pure/far.nix",
+        &format!(
+            r#"let
+  out = import ./drv.nix "far" "PATH={}; mkdir $out; ln -s {} $out/default.nix; echo 5 > $out/ok.nix";
+in {{
+  ok = import "${{out}}/ok.nix";
+  import = import out;
+  file = builtins.readFile "${{out}}/default.nix";
+}}
+"#,
+            tools.parent().unwrap().display(),
+            secret.display()
+        ),
+    );
+    let read = |attr: &str| {
+        let args = ["--pure-eval", "--builder", &b.url(), "-A", attr];
+        eval(&s, &[args.as_slice(), &["pure/far.nix"]].concat())
+    };
+    assert_eq!(out(read("ok")), "5");
+    for attr in ["import", "file"] {
+        let o = read(attr);
+        let err = stderr(&o);
+        assert!(!o.status.success(), "{attr}: {}", stdout(&o));
+        assert!(err.contains("is forbidden in pure"), "{attr}: {err}");
     }
 }
 

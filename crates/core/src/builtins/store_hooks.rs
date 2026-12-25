@@ -7,9 +7,9 @@
 //! evaluator reads for a store path goes through [`locate`]: `import`,
 //! `readFile`, `readDir`, `pathExists`, `readFileType`, `hashFile`,
 //! `findFile`, `storePath`, `fetchTree`, `builtins.path`, `filterSource` and
-//! string coercion. A read of a file goes through [`open`], which applies
-//! the allow list of pure evaluation first. The answer is a [`SrcPath`],
-//! one of:
+//! string coercion. A read of a file goes through [`open`], which follows the
+//! links and applies the allow list of pure evaluation first. The answer is a
+//! [`SrcPath`], one of:
 //!
 //! - the real file system;
 //! - a local tree that a virtual copy stands for;
@@ -296,21 +296,6 @@ pub fn located(
     Ok((res, at))
 }
 
-/// `import` and a copy keep the path they were given, as
-/// eval.cc:resolveExprPath does, and the kernel follows the links on the way.
-/// In a pure evaluation the place the links `mode` names lead to must be one
-/// the evaluation may read.
-pub fn confine(ev: &Evaluator, path: &[u8], mode: Follow, pos: Pos) -> EvalResult<()> {
-    if !ev.confined() {
-        return Ok(());
-    }
-    let (res, at) = located(ev, path.to_vec(), mode, pos)?;
-    if res != path {
-        check(ev, at, &res, mode, pos)?;
-    }
-    Ok(())
-}
-
 /// `path` as a path under the root tree, when it is at or below the local
 /// directory the root flake was copied from. The tree's filter then hides
 /// what the copy does not hold, as it does for a read.
@@ -340,9 +325,7 @@ pub fn local_source(ev: &Evaluator, path: &[u8], pos: Pos) -> EvalResult<(Vec<u8
     }
     let path = canon_path(path);
     let path = in_root_tree(ev, &path).unwrap_or(path);
-    let (path, at) = located(ev, path, Follow::Full, pos)?;
-    let at = check(ev, at, &path, Follow::Full, pos)?;
-    Ok((path, at))
+    open(ev, path, Follow::Full, pos)
 }
 
 /// [`local_source`] for a directory that a tool opens in place, such as a
@@ -424,9 +407,37 @@ pub fn check(
     Err(forbidden(ev, path, pos))
 }
 
-/// [`check`] of `path` located afresh.
-pub fn open(ev: &Evaluator, path: &[u8], pos: Pos) -> EvalResult<SrcPath> {
-    check(ev, locate(ev, path), path, Follow::Full, pos)
+/// Where a read of `path` ends ([`located`]), behind the allow list
+/// ([`check`]). The bytes are those of the [`SrcPath`]: another read of `path`
+/// could follow a link to a file that was not checked.
+pub fn open(
+    ev: &Evaluator,
+    path: Vec<u8>,
+    mode: Follow,
+    pos: Pos,
+) -> EvalResult<(Vec<u8>, SrcPath)> {
+    let (path, at) = located(ev, path, mode, pos)?;
+    let at = check(ev, at, &path, mode, pos)?;
+    Ok((path, at))
+}
+
+/// [`open`] of `name` in a directory where a walk ended ([`located`]). In a
+/// confined evaluation the parts of `dir` are no links and have passed the
+/// check, so only the last one is looked at.
+pub fn open_child(ev: &Evaluator, dir: Vec<u8>, name: &[u8], pos: Pos) -> EvalResult<Vec<u8>> {
+    let path = [&dir, b"/".as_slice(), name].concat();
+    let at = locate(ev, &path);
+    let is_link = match &at {
+        Some(at) => at.read_link().is_some(),
+        None => ev.confined() && !matches!(ev.trace().read_link(&path), Ok(None)),
+    };
+    if is_link {
+        return Ok(open(ev, path, Follow::Full, pos)?.0);
+    }
+    if at.is_some() {
+        check(ev, at, &path, Follow::Full, pos)?;
+    }
+    Ok(path)
 }
 
 /// git.cc:makeNotAllowedError, in Nix's words: a path on disk that a
@@ -769,8 +780,7 @@ pub fn copy_path_to_store(
     }
     // the entry is copied as it is, a link included, from where the links
     // above it lead, under a copied tree too
-    confine(ev, path, Follow::Ancestors, pos)?;
-    let at = check(ev, locate(ev, path), path, Follow::Ancestors, pos)?;
+    let (_, at) = open(ev, path.to_vec(), Follow::Ancestors, pos)?;
     let copy_err = |e: io::Error| {
         Error::boxed(
             ErrorKind::Io,

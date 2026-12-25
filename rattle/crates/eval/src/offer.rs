@@ -333,22 +333,11 @@ impl Vm {
         while looks > 0 && task.end > task.next + 1 && !self.needs_help(&task, task.end - 1, &mut looks) {
             task.end -= 1;
         }
-        let end = task.end.min(task.next + self.batch_for(&task));
+        let end = task.end.min(task.next + self.par.team.settings.batch);
         if end < task.end {
             self.par.team.give_back(Task { next: end, stops: 0, ..task });
         }
         Some(Task { end, ..task })
-    }
-
-    /// How many cells a helper takes at one time. The first one has work.
-    fn batch_for(&mut self, task: &Task) -> u32 {
-        let batch = self.par.team.settings.batch;
-        // For the tests, each cell is a task.
-        if batch == 1 {
-            return 1;
-        }
-        let cell = self.cell_of(task, task.next);
-        batch.max(costs::PART / self.heap.code_of(cell).map_or(costs::HIGH, cost_of))
     }
 
     fn needs_help(&mut self, task: &Task, i: u32, looks: &mut usize) -> bool {

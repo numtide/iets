@@ -198,8 +198,8 @@ some programs of `garbage`, from `garbage/run.sh compare` for `6b2bfcd2`. Each v
 | `loop-try` | 1.25 s, 80 MB | 0.10 s, 110 MB | 0.13 s, 116 MB |
 
 **`set-of-elements` and `list-equal` were much slower with 8 threads than with one** when this table was made: they have very many tiny
-tasks. Now they need 5.0 and 2.0 s with 8 threads, and 4.8 and 1.8 s with one. A helper takes parts of a task that cost at least 40 µs,
-and cells that cost less than 0.25 µs stay with the main thread (`par/costs.rs`).
+tasks. Now they need 5.1 and 2.0 s with 8 threads, and 5.0 and 1.8 s with one. Tasks that cost less than 10 µs, and cells that cost less
+than 0.25 µs, stay with the main thread (`par/costs.rs`).
 
 Large evaluations in one process, medians of 3 rounds, load average 1 to 4. "Without" is the same program with no collection. The JSON is
 equal to the one of Nix. This table is for `6b2bfcd2`; "Speed" has the numbers for `31c8cd66` and for Nix:

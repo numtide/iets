@@ -358,3 +358,25 @@ fn open_at(code: &Code, wanted: u32) -> Open {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::vm;
+
+    #[test]
+    fn a_slot_with_a_large_number_counts() {
+        let (_lock, mut vm) = vm();
+        let names: String = (0..70_000).map(|i| format!("a{i} = {i};")).collect();
+        let cell = vm.eval_text(format!("(let {names} in x: a69999 + x) 1").as_bytes(), b"/");
+        vm.forced(cell).expect("a number");
+        let code = &vm.code;
+        let uses = Uses::new(code);
+        let wide = (0..code.bodies.len() as u32).filter(|&b| code.word(code.body(b).pc) & 0xFF == op::WIDE);
+        let wide: Vec<_> = wide.map(|b| (b, code.word(code.body(b).pc + 4))).collect();
+        assert!(!wide.is_empty());
+        for (b, slot) in wide {
+            assert!(uses.groups(uses.of(code, b)).iter().any(|&group| uses.slots(group).contains(&slot)), "{slot}");
+        }
+    }
+}

@@ -1518,6 +1518,24 @@ mod tests {
     }
 
     #[test]
+    fn each_rest_of_a_part_is_an_object() {
+        for words in [2, 4, 6, 16] {
+            let mut memory = [u64::MAX; 8];
+            let next = memory.as_mut_ptr().expose_provenance();
+            Heap::close(Space { next, limit: 0, end: next + words * 4 });
+            let object = memory.as_mut_ptr().cast::<u32>();
+            // SAFETY: the memory has an object now.
+            let size = unsafe {
+                match read_pair(object) {
+                    (head, second) if head as u8 == Kind::List as u8 => views::size_of_list(head >> 8, second),
+                    _ => views::size_of_text(object),
+                }
+            };
+            assert_eq!(size.next_multiple_of(2), words);
+        }
+    }
+
+    #[test]
     fn a_collection_cleans_what_was_copied_after_the_end() {
         let (_lock, mut heap) = heap();
         let ends = heap.end_words();

@@ -38,6 +38,7 @@ use crate::team::Caches;
 use crate::word::*;
 
 pub(crate) mod views;
+
 use views::{FIRST_SPECIAL, LONG_LIST, VIEW};
 
 /// The state word of a thunk. The two low bits tell the kind of state.
@@ -78,7 +79,7 @@ pub enum Pending {
 
 /// The place of the slots of a set, a frame or a partial application.
 pub const SLOTS: usize = 2;
-const STRING_BYTES: usize = 3;
+pub(crate) const STRING_BYTES: usize = 3;
 /// In the header of a string: `+` made it from a set, so a path on the right side is not copied to the store.
 const FROM_SET: u32 = 1;
 
@@ -321,7 +322,7 @@ pub(crate) struct Ends {
 }
 
 /// The words of `Ends`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub(crate) struct EndWords {
     pub objects: Word,
     pub thunks: Word,
@@ -380,8 +381,11 @@ pub struct Heap {
     guess_limit: usize,
     /// The result of `made` before this thread took the parts of all others.
     made_before: usize,
-    /// The bytes of the parts that a helper took for its task.
+    /// The bytes of the parts that a helper took for its task, and those before the current cell of the task.
     task_bytes: usize,
+    cell_start: usize,
+    /// The result of `resident` at the last collection.
+    resident: usize,
     /// The frame of a file: no slots, no outer frame.
     pub root_frame: Word,
     pub counts: Counts,
@@ -403,6 +407,8 @@ const LEAST_SHARE: usize = 512 << 20;
 static MAIN_BYTES: AtomicUsize = AtomicUsize::new(0);
 /// The bytes of the parts for tasks that needed too much memory.
 static LOST_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// See `Heap::take_paused_bytes`.
+static PAUSED_BYTES: AtomicUsize = AtomicUsize::new(0);
 /// The bytes that the collections have freed, without the ends of parts that nobody had used. Such an end can stay a part of the
 /// heap. So this number can be less than zero, and all sums with it wrap.
 static FREED_BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -422,6 +428,7 @@ impl Heap {
         let region = Region::new()?;
         MAIN_BYTES.store(0, Ordering::Relaxed);
         LOST_BYTES.store(0, Ordering::Relaxed);
+        PAUSED_BYTES.store(0, Ordering::Relaxed);
         FREED_BYTES.store(0, Ordering::Relaxed);
         let mut heap = Heap::empty(region.rooms());
         heap.region = Some(region);
@@ -478,6 +485,8 @@ impl Heap {
             guess_limit: usize::MAX,
             made_before: 0,
             task_bytes: 0,
+            cell_start: 0,
+            resident: 0,
             root_frame: 0,
             counts: Counts::default(),
             by_word: ByWord::new(),
@@ -504,6 +513,15 @@ impl Heap {
         self.take_all();
     }
 
+    /// After `join`, for a thread that goes on without `share`.
+    pub(crate) fn clean_rest(&mut self) {
+        // SAFETY: the heap ends before it.
+        unsafe {
+            Part::Objects.clean((self.ends.objects.addr(), self.object_end));
+            Part::Thunks.clean((self.ends.thunks.addr(), self.thunk_end));
+        }
+    }
+
     /// The bytes for objects and for thunks.
     pub(crate) fn rooms(&self) -> (usize, usize) {
         self.rooms
@@ -515,7 +533,12 @@ impl Heap {
 
     /// The other way: this thread has only the last part now.
     pub(crate) fn share(&mut self) {
-        let space = |part: Part, end: *mut u32| Space::new((end.addr(), part.free_after(end.addr() - part.first())));
+        let space = |part: Part, end: *mut u32| {
+            let place = (end.addr(), part.free_after(end.addr() - part.first()));
+            // SAFETY: the heap ends before it.
+            unsafe { part.clean(place) };
+            Space::new(place)
+        };
         let (objects, thunks) = (space(Part::Objects, self.ends.objects), space(Part::Thunks, self.ends.thunks));
         let made = self.made_before + objects.rest() + thunks.rest();
         self.set_objects(objects);
@@ -566,7 +589,11 @@ impl Heap {
 
     fn set_objects(&mut self, space: Space) {
         self.ends.objects = sys::pointer(space.next) as *mut u32;
-        (self.object_limit, self.outer_limit, self.object_end) = (space.limit, space.limit, space.end);
+        (self.object_limit, self.object_end) = (space.limit, space.end);
+        if !self.watches {
+            // With several threads, the last look decides, also after the main thread has waited without its parts.
+            self.outer_limit = space.limit;
+        }
     }
 
     fn set_thunks(&mut self, space: Space) {
@@ -602,6 +629,20 @@ impl Heap {
     pub(crate) fn start_task(&mut self) {
         self.task_bytes = 0;
         self.check_share();
+    }
+
+    pub(crate) fn start_cell(&mut self) {
+        self.cell_start = self.task_bytes;
+    }
+
+    /// A helper has to start again with its cell.
+    pub(crate) fn lose_cell(&mut self) {
+        PAUSED_BYTES.fetch_add(self.task_bytes - self.cell_start, Ordering::Relaxed);
+    }
+
+    /// The bytes of the parts for cells that ended early since the last call, because of a pause.
+    pub(crate) fn take_paused_bytes(&self) -> usize {
+        PAUSED_BYTES.swap(0, Ordering::Relaxed)
     }
 
     fn check_share(&self) -> bool {
@@ -674,12 +715,14 @@ impl Heap {
         if (words * 4).max(MARGIN) > self.object_end.saturating_sub(self.ends.objects.addr()) {
             let least = words * 4 + 8 * SMALL_WORDS;
             let old = Space { next: self.ends.objects.addr(), limit: 0, end: self.object_end };
+            let is_first = self.team.is_some() && self.object_end == 0;
+            let least = least.max(Part::Objects.usual_step(is_first));
             let more = old.more(Part::Objects, least, self.rooms.0, self.can_grow_from(self.object_end));
             let (space, part) = more.unwrap_or_else(|| self.end("heap"));
             if space.next != old.next {
                 Heap::close(old);
             }
-            if self.team.is_some() && self.object_end == 0 {
+            if is_first {
                 sys::start_small(part.0);
             }
             self.set_objects(space);
@@ -705,9 +748,11 @@ impl Heap {
         {
             let least = words * 4 + 8 * SMALL_WORDS;
             let old = Space { next: self.ends.thunks.addr(), limit: 0, end: self.thunk_end };
+            let is_first = self.team.is_some() && self.thunk_end == 0;
+            let least = least.max(Part::Thunks.usual_step(is_first));
             let more = old.more(Part::Thunks, least, self.rooms.1, self.can_grow_from(self.thunk_end));
             let (space, part) = more.unwrap_or_else(|| self.end("heap"));
-            if self.team.is_some() && self.thunk_end == 0 {
+            if is_first {
                 sys::start_small(part.0);
             }
             self.set_thunks(space);
@@ -758,6 +803,11 @@ impl Heap {
             let end = |part: Part| word_of(sys::pointer(part.first() + part.taken()) as *mut u32);
             return EndWords { objects: end(Part::Objects), thunks: end(Part::Thunks) };
         }
+        self.own_ends()
+    }
+
+    /// Where this thread makes its next object and its next thunk.
+    pub(crate) fn own_ends(&self) -> EndWords {
         EndWords { objects: word_of(self.ends.objects), thunks: word_of(self.ends.thunks) }
     }
 
@@ -768,19 +818,30 @@ impl Heap {
         ends
     }
 
-    /// After a collection: the new ends. Nobody can reach the memory after them, so it gets clean, or `poison` in each word. The
-    /// words after the old ends that `copy_words` wrote too much can be dead now.
+    /// After a collection: the new ends. Nobody can reach the memory after them, so it becomes zero, or it gets `poison` in each
+    /// word. It stays in the process, because new memory from the system would cost more. With several threads, the one that takes a
+    /// part cleans it: see `Part::note_old`. The words after the old ends that `copy_words` wrote too much can be dead now.
     pub(crate) unsafe fn shrink(&mut self, to: EndWords, poison: Option<u32>) {
+        self.resident = self.resident();
         let old = std::mem::replace(&mut self.ends, Ends { objects: at(to.objects), thunks: at(to.thunks) });
-        for (from, to, end) in
-            [(self.ends.objects, old.objects, self.object_end), (self.ends.thunks, old.thunks, self.thunk_end)]
-        {
+        let parts = [
+            (Part::Objects, self.ends.objects, old.objects, self.object_end),
+            (Part::Thunks, self.ends.thunks, old.thunks, self.thunk_end),
+        ];
+        for (part, from, to, end) in parts {
             let to = to.with_addr((to.addr() + LANE * 4).min(end));
             match poison {
                 Some(word) => unsafe { std::slice::from_raw_parts_mut(from, to.offset_from_unsigned(from)) }.fill(word),
-                None => unsafe { sys::clean(from.addr(), to.addr()) },
+                None if par::is_on() => part.note_old(to.addr()),
+                None => unsafe { sys::zero(from.addr(), to.addr()) },
             }
         }
+    }
+
+    /// The bytes that the heap has had, because freed memory stays.
+    pub(crate) fn resident(&self) -> usize {
+        let ends = self.end_words();
+        self.resident.max((ends.objects - FIRST_OBJECT + (ends.thunks - FIRST_THUNK)) as usize * 8)
     }
 
     /// For a debug build, after a collection: the words of all objects and of all thunks from the fence on.

@@ -26,8 +26,8 @@ const JOINED: u32 = 4;
 const MOST_JOINS: u32 = 3;
 const JOINED_LIST: u32 = FIRST_SPECIAL;
 /// From this number on, the header of a list has not just the length.
-pub(super) const FIRST_SPECIAL: u32 = 0x80_0000;
-pub(super) const LONG_LIST: u32 = 0xFF_FFFF;
+pub(crate) const FIRST_SPECIAL: u32 = 0x80_0000;
+pub(crate) const LONG_LIST: u32 = 0xFF_FFFF;
 /// The numbers in a buffer have 32 bits.
 const MOST_GROWN: usize = 1 << 30;
 /// The next words are the length, the owner, and the first item in words from the start of the owner.
@@ -64,10 +64,10 @@ impl Unit for Item {
 
 /// Some units of an owner, from its start.
 #[derive(Clone, Copy)]
-struct View {
-    owner: Word,
-    first: usize,
-    len: usize,
+pub(crate) struct View {
+    pub owner: Word,
+    pub first: usize,
+    pub len: usize,
 }
 
 impl View {
@@ -151,6 +151,20 @@ pub(crate) unsafe fn owner_of_view(object: *mut u32) -> Option<*mut Word> {
         (head >> 8 == VIEW_LIST).then(|| object.wrapping_add(2))
     } else {
         (head & VIEW << 8 != 0).then(|| object.wrapping_add(3))
+    }
+}
+
+/// What a text or a list shows, if it is a view.
+///
+/// # Safety
+/// `object` is a text or a list.
+#[inline(always)]
+pub(crate) unsafe fn view_at(object: *mut u32) -> Option<View> {
+    unsafe {
+        let owner = owner_of_view(object)?;
+        let is_list = *object as u8 == Kind::List as u8;
+        let len = if is_list { *object.add(1) } else { *object.add(2) };
+        Some(View { owner: *owner, first: *owner.add(1) as usize, len: len as usize })
     }
 }
 

@@ -690,12 +690,17 @@ impl Vm {
             }
             let (x, y) = (self.heap.item(a, i), self.heap.item(b, i));
             if !self.cell_eq(x, y)? {
-                let (x, y) = (self.forced(x)?, self.forced(y)?);
-                let less = self.less(x, y);
-                return self.explain(less, "while comparing two list elements");
+                return self.items_less(x, y);
             }
         }
         unreachable!()
+    }
+
+    /// For the first two items that are not equal.
+    pub(crate) fn items_less(&mut self, x: Word, y: Word) -> Result<bool, Failed> {
+        let (x, y) = (self.forced(x)?, self.forced(y)?);
+        let less = self.less(x, y);
+        self.explain(less, "while comparing two list elements")
     }
 
     #[cold]

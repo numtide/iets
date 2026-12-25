@@ -1,6 +1,6 @@
 # Status
 
-This is the state of 2026-12-24, after the merge of four packages: speed (Q), memory of texts and lists (M), threads (A2) and
+This is the state of 2026-12-25, after the merge of four packages: speed (Q), memory of texts and lists (M), threads (A2) and
 the collector (C). The parts about the caches and wide inputs are from 2026-12-23. The oracle is Nix 2.36.0. "Rattle" is
 `tools/build.sh o3`, and "rustc" is `cargo build --release`. `README.md` explains the suites and the states of a case.
 
@@ -19,7 +19,7 @@ task of its own.
 | command line | 594 | 594 | 594 | 594 | 594 | 594 | 594 |
 | builtins, 17 files with 1,415 cases | 17 | 17 | 17 | 17 | 17 | 17 | 17 |
 | edits, 61 cases with 4 runs each | 244 | 242 | 242 | 242 | 242 | 242 | 242 |
-| garbage, 60 programs with 1 thread and with the default | 120 | 120 | 120 | 120 | 120 | 120 | 120 |
+| garbage, 71 programs with 1 thread and with the default | 142 | | 141 | | | | 142 |
 | ways, 53 programs in 7 ways, and 10 of them in 2 more | 399 | 375 | 375 | 375 | 375 | | 375 |
 | workloads | 11 | 11 | 11 | 11 | 11 | 11 | 11 |
 | nixpkgs, sample | 725 | 725 | 725 | 725 | 725 | 725 | 725 |
@@ -35,15 +35,17 @@ task of its own.
   numbers are for the repair of the words that tables kept, and all others in the table are for `8f19af54`.
 - On the machine of the tests, `iets/eval-okay-virtual-copy` is `BAD` since 2026-12-24: the Nix store there has the object now that the
   test expects to be missing. The program of the commit before fails in the same way.
-- The suite `garbage` runs 60 programs that make much garbage. Two of them need more memory than Nix: `loop-fold` (467 MB with one
-  thread, 475 MB with the default, 466 MB in Nix) and `loop-try` (107, 114 and 81 MB).
+- The suite `garbage` runs 71 programs that make much garbage. The limit of 9 of them is 605 MB, and of `list-live` 1,505 MB: this is 1.3
+  times the memory of Nix. `loop-fold` and `loop-try` also need more than Nix.
+  With 8 threads, some are only 0 to 5 % below the limit, and more load on the machine can put them above it. In the last run with Rattle
+  this was `set-of-elements`.
 - With 16 threads, nixos-server was right in 100 of 100 runs, and all of nixpkgs in 10 of 10.
 - `gate.sh collections` runs all quick suites with a collection at each safe point (1 thread), and at each third one (8 threads and
   small tasks). The sample of nixpkgs, the workloads and the 37 private systems were also right with a collection at each 1st, 3rd, 7th,
   30th and 100th safe point, with 1 and with 8 threads.
 - ThreadSanitizer: no race in two runs of all quick suites with 8 threads and small tasks (a build with rustc). The
-  second run had a collection at each third safe point.
-- Unit tests: 237 passed with Rattle and 240 with rustc, 0 failed.
+  second run had a collection at each third safe point. The same again for `6b2bfcd2`, with one at each fifth safe point.
+- Unit tests: 250 passed with Rattle and 253 with rustc, 0 failed.
 - Random programs for the final commit: 20 minutes. 3,000 about scopes with both kinds of checks and 18,000 with
   collections; 7,000 with shared items, 5,000 with texts and lists that grow, and 400 with packages, in each way; 80,000 short
   ones with 1 and with 8 threads, most of them with collections; 800 edits of projects, 80 edits of systems, 1,000 TOML documents, and
@@ -111,50 +113,64 @@ The file `known` has them. Each other difference makes `quick.sh` and `gate.sh` 
 
 ## Memory
 
-`collect.rs` frees dead values inside of one evaluation. It starts when the heap has 512 MiB and 24 MiB for each thread, so an
-ordinary system does not need it. A text or a list that a loop makes longer grows in place (`heap/views.rs`). Time and peak for
-some programs of `garbage`, from `garbage/run.sh compare` for the final commit. Each value is equal to the one of Nix:
+`collect.rs` frees dead values inside of one evaluation. The first collection comes when the heap has 512 MiB, with several threads
+24 MiB more, so an ordinary system does not need it. After that, the goal is what Nix would need for the live values. It does not
+grow with the number of threads. A text or a list that a loop makes longer grows in place (`heap/views.rs`). Time and peak for
+some programs of `garbage`, from `garbage/run.sh compare` for `6b2bfcd2`. Each value is equal to the one of Nix:
 
 | Program | Nix | 1 thread | default (8) |
 |---|---|---|---|
-| `text-append` | 1.26 s, 441 MB | 0.00 s, 15 MB | 0.01 s, 16 MB |
-| `text-append-kept` | 0.45 s, 967 MB | 0.16 s, 343 MB | 0.16 s, 360 MB |
-| `text-versions` | 1.21 s, 469 MB | 0.43 s, 192 MB | 0.51 s, 201 MB |
-| `list-append` | 1.74 s, 3,566 MB | 0.00 s, 11 MB | 0.00 s, 11 MB |
-| `list-pipeline` | 0.84 s, 463 MB | 0.21 s, 131 MB | 0.53 s, 272 MB |
-| `list-drop` | 1.15 s, 483 MB | 0.28 s, 356 MB | 0.40 s, 362 MB |
-| `loop-count` | 2.42 s, 487 MB | 0.50 s, 339 MB | 0.60 s, 360 MB |
-| `loop-primes` | 1.33 s, 470 MB | 0.24 s, 11 MB | 0.55 s, 135 MB |
-| `set-tree` | 0.82 s, 443 MB | 0.21 s, 185 MB | 0.13 s, 222 MB |
-| `loop-fold` | 0.93 s, 466 MB | 0.32 s, 467 MB | 0.39 s, 479 MB |
-| `loop-try` | 1.35 s, 80 MB | 0.10 s, 107 MB | 0.14 s, 113 MB |
+| `text-append` | 1.23 s, 442 MB | 0.01 s, 17 MB | 0.01 s, 17 MB |
+| `text-append-kept` | 0.46 s, 966 MB | 0.16 s, 345 MB | 0.15 s, 365 MB |
+| `text-versions` | 1.18 s, 469 MB | 0.42 s, 194 MB | 0.46 s, 209 MB |
+| `text-part` | 6.59 s, 467 MB | 3.17 s, 572 MB | 0.76 s, 562 MB |
+| `text-first-line` | 5.24 s, 466 MB | 3.35 s, 560 MB | 0.88 s, 556 MB |
+| `text-part-of-split` | 18.91 s, 465 MB | 3.73 s, 554 MB | 0.81 s, 564 MB |
+| `list-append` | 1.66 s, 3,566 MB | 0.00 s, 13 MB | 0.00 s, 13 MB |
+| `list-pipeline` | 0.84 s, 463 MB | 0.30 s, 133 MB | 0.48 s, 275 MB |
+| `list-drop` | 1.08 s, 484 MB | 0.25 s, 357 MB | 0.37 s, 369 MB |
+| `list-equal` | 4.17 s, 466 MB | 1.79 s, 553 MB | 5.74 s, 552 MB |
+| `list-live` | 6.45 s, 1,141 MB | 1.47 s, 986 MB | 1.71 s, 1,329 MB |
+| `loop-count` | 1.91 s, 490 MB | 0.68 s, 342 MB | 0.61 s, 365 MB |
+| `loop-primes` | 1.15 s, 473 MB | 0.20 s, 13 MB | 0.41 s, 139 MB |
+| `loop-long-chains` | 4.08 s, 1,250 MB | 0.42 s, 842 MB | 0.47 s, 735 MB |
+| `set-tree` | 0.76 s, 443 MB | 0.18 s, 187 MB | 0.09 s, 216 MB |
+| `set-of-elements` | 6.96 s, 468 MB | 4.56 s, 576 MB | 34.13 s, 588 MB |
+| `loop-fold` | 0.77 s, 466 MB | 0.26 s, 469 MB | 0.29 s, 515 MB |
+| `loop-try` | 1.25 s, 80 MB | 0.10 s, 110 MB | 0.13 s, 116 MB |
 
-Large evaluations in one process, one run of each, while other tests ran (load average 7 to 8). The JSON is equal to the one of Nix:
+**`set-of-elements` and `list-equal` are slower with 8 threads than with one, and slower than Nix.** This is not the collector: they
+have very many tiny tasks. In `set-of-elements`, 85 % of the processor time are helpers that look for one, and `list-equal` is as slow
+without collections.
 
-| Program | Nix | 1 thread | 4 threads | 8 threads |
-|---|---|---|---|---|
-| 16 NixOS systems (`systems`) | 20.7 s, 1.58 GB | 5.7 s, 1.46 GB | 3.3 s, 1.68 GB | 2.4 s, 2.62 GB |
-| all of nixpkgs | 65 s, 9.4 GB | 19.6 s, 3.3 GB | 7.9 s, 4.3 GB | 4.5 s, 5.5 GB |
+Large evaluations in one process, medians of 3 rounds, load average 1 to 4. "Without" is the same program with no collection. The JSON is
+equal to the one of Nix, which needs 20.7 s and 1.34 to 1.60 GB for the systems, and 65 s and 9.2 GB for nixpkgs:
 
-- **With 8 threads, `systems` needs 1.7 times the memory of Nix.** An earlier collection (`GROWTH = 1`) took 20 % less memory and 40 %
-  more time with 8 threads, for both programs.
-- **The collector makes large evaluations slower.** Medians of 3 rounds from `scaling.csv`, for `51bc6671` without it (`c2301133` for
-  nixpkgs with 1 thread) and for `8f19af54`. The load was not equal: others used 0 to 8 % before, and 7 to 17 % now.
-
-| | before: 1 / 4 / 8 threads | now: 1 / 4 / 8 threads | memory before | memory now | instructions, 1 thread |
+| Program | Threads | without | with collections | time | instructions |
 |---|---|---|---|---|---|
-| `systems` | 4.6 / 2.2 / 2.2 s | 5.6 / 3.1 / 2.3 s | 1.5 / 3.0 / 3.0 GB | 1.5 / 2.2 / 2.7 GB | +15 % |
-| all of nixpkgs | 15.9 / 3.8 / 2.5 s | 19.1 / 7.1 / 3.4 s | 3.9 / 5.7 / 5.8 GB | 3.4 / 4.5 / 5.6 GB | +60 % |
+| 16 NixOS systems (`systems`) | 1 | 4.37 s, 1.37 GB | 4.01 s, 0.84 GB | -8 % | -5 % |
+| | 4 | 2.03 s, 2.92 GB | 2.28 s, 0.95 GB | +12 % | +6 % |
+| | 8 | 1.65 s, 2.96 GB | 1.96 s, 1.15 GB | +19 % | +13 % |
+| all of nixpkgs | 1 | 14.25 s, 3.73 GB | 14.59 s, 4.16 GB | +2 % | +11 % |
+| | 4 | 5.51 s, 5.53 GB | 4.91 s, 4.05 GB | -11 % | +32 % |
+| | 8 | 3.55 s, 5.58 GB | 3.47 s, 4.37 GB | -2 % | +34 % |
 
+With one thread, "without" uses copies of the process to free memory, and its number is the peak of the largest one.
 
+- **With 4 and 8 threads, `systems` pays more than 10 % for its collections.** Of the 0.31 s with 8 threads, about 0.15 s are pauses.
+  In the rest, the main thread often works alone, because it is too deep for a collection and the helpers have no more room.
+- **More than 1.3 times the memory of Nix:** a program where independent parts make garbage while much lives (1.0 to 1.5 times
+  with 8 threads), builtins that cut large texts in 8 threads (`split`, up to 1.5 times), `==` of two sets (3.4 times, 1,590 against
+  467 MB), and native code that starts when the heap is just below the goal: what was garbage before stays until this code
+  ends (1.6 times).
 - With one thread, the evaluator goes back to an older heap between two hosts: `collect/results.rs`. With more threads it
   cannot, because the helpers have parts of the next hosts. In all of nixpkgs there are messages in between, so it cannot either.
-- **A collection needs about 2 s for each GB that lives**, and it has one thread while the others wait. So with more threads, and
-  if much of the new data lives, the next one comes later (`set_goal_after`).
-- A stop of the helpers takes 0.01 to 0.3 ms, and at most 4 ms were seen.
-- **Not freed:** what one `==`, one `derivationStrict` or the output of one XML makes, symbols, contexts, shapes, origins,
-  derivations, imported files, and everything that is there at a `scopedImport`. `==` of two lists with 8,000 large lists each
-  took 1,914 MiB, and Nix 463 MiB.
+- **A collection needs 0.4 to 0.8 s for each GB that lives**, with 4 or 8 threads together, and 2 to 3.4 s of processor time.
+  `design/next/parallel-collection.md` has the time of each step.
+- A stop of the helpers takes 0.01 to 0.9 ms. If one is inside of a long call of a builtin, it took up to 380 ms.
+- **Not freed:** what one `==` of sets, one `derivationStrict` or the output of one XML makes, symbols, contexts, shapes,
+  derivations, imported files, and everything that is there at a `scopedImport`. `==` and `<` of lists have a safe point for each item
+  (`equal.rs`). The number of a position is free again when its list is gone. The attributes of a derivation can go with `--readonly-mode`.
 - What a builtin has when it calls a function stays until this call ends. So garbage from before a long `foldl'` can stay.
 
 ## Do the tests find a fault?
@@ -343,5 +359,5 @@ the same question again, and "edit" is a new `networking.hostName`.
 
 `design/PLAN2.md` and `design/DECISIONS.md` have the plan. These come from this merge:
 
-1. A safe point in `==`, and a collection that several threads do together.
+1. A safe point in `==` of sets, and fewer tiny tasks for the helpers.
 2. Downloads, submodules, and a lock file in memory. They are the largest part that is missing.

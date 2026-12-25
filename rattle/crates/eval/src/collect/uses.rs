@@ -1,29 +1,34 @@
 //! What code can still read: the slots that a body reads of the frames around it, and what a body has on the operand stack and in
 //! its own frames when it goes on at some address.
 
-use std::collections::HashMap;
 use std::ops::Range;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::code::{Arg, Code, MAX_FRAME, OPERATIONS, Operand, desc, length_of, op};
 use crate::r#gen::slot_of_name;
+use crate::maps::HashMap;
+use crate::par;
+use crate::sys::Lasting;
 use crate::word::*;
 
-/// Which slots the code of each body reads.
-#[derive(Default)]
+/// Which slots the code of each body reads. Several threads can look at the same time.
 pub(super) struct Uses {
-    /// By body: a part of `groups`. The end is `NONE` if nobody looked yet.
-    ranges: Vec<(u32, u32)>,
-    groups: Vec<Group>,
-    slots: Vec<u32>,
+    /// By body: a part of `groups`, the end in the high half. 0 if nobody looked yet.
+    ranges: Lasting<[u32; 2]>,
+    groups: Lasting<Group>,
+    slots: Lasting<u32>,
     /// The large parts of `slots`. Many late values have the same scope, so they have the same part.
-    known: HashMap<Vec<u32>, u32>,
+    known: Mutex<HashMap<Vec<u32>, u32>>,
     /// By literal: a part of `groups`.
-    literals: HashMap<LitId, (u32, u32)>,
+    literals: Mutex<HashMap<LitId, (u32, u32)>>,
     /// By scope: the slots of its names. Here `Group::depth` is the level.
-    scopes: HashMap<u32, Vec<Group>>,
+    scopes: Mutex<HashMap<u32, Arc<Vec<Group>>>>,
     /// By address.
-    open: HashMap<u32, Rc<Open>>,
+    open: Mutex<HashMap<u32, Arc<Open>>>,
+}
+
+pub(super) fn locked<T>(table: &Mutex<T>) -> MutexGuard<'_, T> {
+    table.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The slots of one frame: how far it is from the frame of the closure, and a part of `Uses::slots`.
@@ -42,9 +47,6 @@ impl Group {
         self.len >= MANY_SLOTS
     }
 
-    fn slots(self) -> Range<usize> {
-        self.start as usize..self.start as usize + self.len as usize
-    }
 }
 
 /// What a body has when it goes on at an address.
@@ -80,27 +82,38 @@ impl Found {
 }
 
 impl Uses {
-    /// What a body reads, as a part of the groups.
-    #[inline(always)]
-    pub fn of(&mut self, code: &Code, b: BodyId) -> Range<u32> {
-        match self.ranges.get(b as usize) {
-            Some(&(start, end)) if end != NONE => start..end,
-            _ => self.look(code, b),
+    pub fn new(code: &Code) -> Uses {
+        const WHAT: &str = "table of what the code reads";
+        Uses {
+            ranges: Lasting::new(0, code.bodies.cursor.room as usize, WHAT),
+            groups: Lasting::new(1, 1 << 27, WHAT),
+            slots: Lasting::new(2, 1 << 28, WHAT),
+            known: Mutex::default(),
+            literals: Mutex::default(),
+            scopes: Mutex::default(),
+            open: Mutex::default(),
         }
     }
 
+    /// What a body reads, as a part of the groups.
     #[inline(always)]
-    pub fn group(&self, i: u32) -> Group {
-        self.groups[i as usize]
+    pub fn of(&self, code: &Code, b: BodyId) -> Range<u32> {
+        let range = unsafe { par::read_both(self.ranges.place(b) as *const u32) };
+        if range != 0 { range as u32..(range >> 32) as u32 } else { self.look(code, b) }
+    }
+
+    #[inline(always)]
+    pub fn groups(&self, groups: Range<u32>) -> &[Group] {
+        self.groups.part(groups.start, groups.end - groups.start)
     }
 
     #[inline(always)]
     pub fn slots(&self, group: Group) -> &[u32] {
-        &self.slots[group.slots()]
+        self.slots.part(group.start, group.len as u32)
     }
 
     #[inline(never)]
-    fn look(&mut self, code: &Code, b: BodyId) -> Range<u32> {
+    fn look(&self, code: &Code, b: BodyId) -> Range<u32> {
         let body = code.body(b);
         let mut found = Found::default();
         let mut open = (body.arity != 0) as u32;
@@ -126,16 +139,13 @@ impl Uses {
                 open = jump.1;
             }
         }
-        let range = self.keep(found);
-        if self.ranges.len() <= b as usize {
-            // Another thread can have made it, so `code.bodies.len()` can be less.
-            self.ranges.resize((b as usize + 1).next_multiple_of(1 << 12), (0, NONE));
-        }
-        self.ranges[b as usize] = range;
-        range.0..range.1
+        // Another thread can have done the same.
+        let (start, end) = self.keep(found);
+        unsafe { par::publish_both(self.ranges.place(b) as *mut u32, start as u64 | (end as u64) << 32) };
+        start..end
     }
 
-    fn operation(&mut self, code: &Code, pc: u32, open: u32, found: &mut Found) {
+    fn operation(&self, code: &Code, pc: u32, open: u32, found: &mut Found) {
         let (operation, a, operands) = code.decode(pc);
         match operation.arg {
             Arg::Slot => found.add(a, 0, open),
@@ -167,14 +177,14 @@ impl Uses {
         }
     }
 
-    fn descriptor(&mut self, code: &Code, descriptor: u32, open: u32, found: &mut Found) {
+    fn descriptor(&self, code: &Code, descriptor: u32, open: u32, found: &mut Found) {
         match desc::read(descriptor) {
             desc::Desc::Local { slot, depth } => found.add(slot, depth, open),
             desc::Desc::WideLocal(i) => found.add(code.descs.get(i), code.descs.get(i + 1), open),
             desc::Desc::Constant(_) => {}
             desc::Desc::Thunk(b) | desc::Desc::Function(b) => {
-                for i in self.of(code, b) {
-                    self.add_group(self.group(i), open, found);
+                for &group in self.groups(self.of(code, b)) {
+                    self.add_group(group, open, found);
                 }
             }
         }
@@ -193,21 +203,23 @@ impl Uses {
     }
 
     /// Code that is not made yet can read each name of its scope. `level` is the level of this code.
-    fn scope(&mut self, code: &Code, mut number: u32, level: u32, open: u32, found: &mut Found) {
+    fn scope(&self, code: &Code, mut number: u32, level: u32, open: u32, found: &mut Found) {
         while number != 0 {
             let scope = code.scopes.get(number);
             if scope.first == NONE {
                 found.add(scope.end, level - scope.level, open);
             } else {
-                if !self.scopes.contains_key(&number) {
+                let known = locked(&self.scopes).get(&number).cloned();
+                let groups = known.unwrap_or_else(|| {
                     let names = (scope.first..scope.end).map(|i| code.scope_names.get(i).1);
                     let mut slots: Vec<(u32, u32)> = names.filter_map(slot_of_name).collect();
                     slots.sort_unstable();
                     slots.dedup();
-                    let groups = self.groups_of(&slots);
-                    self.scopes.insert(number, groups);
-                }
-                for &group in &self.scopes[&number] {
+                    let groups = Arc::new(self.groups_of(&slots));
+                    locked(&self.scopes).insert(number, groups.clone());
+                    groups
+                });
+                for &group in &*groups {
                     self.add_group(Group { depth: (level - group.depth as u32) as u16, ..group }, open, found);
                 }
             }
@@ -216,42 +228,37 @@ impl Uses {
     }
 
     /// Makes the groups of slots that are sorted by their frame.
-    fn groups_of(&mut self, slots: &[(u32, u32)]) -> Vec<Group> {
+    fn groups_of(&self, slots: &[(u32, u32)]) -> Vec<Group> {
         let parts = slots.chunk_by(|a, b| a.0 == b.0).flat_map(|part| part.chunks(u16::MAX as usize));
-        parts.map(|part| self.group_of(part[0].0, part.iter().map(|entry| entry.1))).collect()
+        parts.map(|part| self.group_of(part[0].0, part.iter().map(|entry| entry.1).collect())).collect()
     }
 
-    fn group_of(&mut self, depth: u32, slots: impl Iterator<Item = u32>) -> Group {
-        let start = self.slots.len();
-        self.slots.extend(slots);
+    fn group_of(&self, depth: u32, slots: Vec<u32>) -> Group {
         let depth = u16::try_from(depth).expect("few frames in each other");
-        let mut group = Group { depth, len: (self.slots.len() - start) as u16, start: start as u32 };
-        if group.is_large() {
-            let known = *self.known.entry(self.slots[start..].to_vec()).or_insert(group.start);
-            if known != group.start {
-                self.slots.truncate(start);
-                group.start = known;
-            }
-        }
-        group
+        let len = slots.len() as u16;
+        let start = if len < MANY_SLOTS {
+            self.slots.add(&slots)
+        } else {
+            *locked(&self.known).entry(slots).or_insert_with_key(|slots| self.slots.add(slots))
+        };
+        Group { depth, len, start }
     }
 
-    fn keep(&mut self, mut found: Found) -> (u32, u32) {
+    fn keep(&self, mut found: Found) -> (u32, u32) {
         found.tidy();
         let mut groups = found.groups;
         groups.extend(self.groups_of(&found.slots));
         groups.sort_unstable();
-        let first = self.groups.len() as u32;
-        self.groups.extend_from_slice(&groups);
-        (first, self.groups.len() as u32)
+        let first = self.groups.add(&groups);
+        (first, first + groups.len() as u32)
     }
 
     /// What all cells of a large literal need of its frame.
-    pub fn of_literal(&mut self, code: &Code, literal: LitId) -> Range<u32> {
+    pub fn of_literal(&self, code: &Code, literal: LitId) -> Range<u32> {
         /// So many entries are tidied, because most of them are there many times.
         const FULL: usize = 1 << 16;
-        if let Some(range) = self.literals.get(&literal) {
-            return range.0..range.1;
+        if let Some(&(start, end)) = locked(&self.literals).get(&literal) {
+            return start..end;
         }
         let (lit, mut found) = (code.lits.get(literal), Found::default());
         for i in 0..lit.n {
@@ -261,13 +268,13 @@ impl Uses {
             }
         }
         let range = self.keep(found);
-        self.literals.insert(literal, range);
+        locked(&self.literals).insert(literal, range);
         range.0..range.1
     }
 
     /// What the body that has the operation at `pc` has before this operation.
-    pub fn open_at(&mut self, code: &Code, pc: u32) -> Rc<Open> {
-        self.open.entry(pc).or_insert_with(|| Rc::new(open_at(code, pc))).clone()
+    pub fn open_at(&self, code: &Code, pc: u32) -> Arc<Open> {
+        locked(&self.open).entry(pc).or_insert_with(|| Arc::new(open_at(code, pc))).clone()
     }
 }
 

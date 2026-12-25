@@ -229,6 +229,20 @@ impl Vm {
         unsafe { *place = w }
     }
 
+    /// Adds words to the operand stack. The place of the first one can have it already.
+    pub(crate) fn push_operands<const N: usize>(&mut self, words: [Word; N]) -> Args {
+        let sp = self.machine.sp;
+        // SAFETY: the stack has room for the operands of any operation, and native code uses it only from here on.
+        unsafe { (sp as *mut [Word; N]).write(words) };
+        self.machine.sp = sp.wrapping_add(N);
+        args_at(sp)
+    }
+
+    /// Removes these operands and all after them.
+    pub(crate) fn drop_operands(&mut self, first: Args) {
+        self.machine.sp = at(0).wrapping_add(first.0 as usize);
+    }
+
     #[inline(always)]
     unsafe fn body_at(&self, b: BodyId) -> Body {
         unsafe { *self.code.bodies.start().add(b as usize) }
@@ -902,7 +916,10 @@ impl Vm {
                                     let a = word >> 8;
                                     let left = pop!();
                                     save!();
-                                    let Ok(equal) = self.value_eq(left, acc) else {
+                                    (*cs).fp = word_of(fp);
+                                    let equal = self.operands_eq(left, acc);
+                                    fp = at((*cs).fp);
+                                    let Ok(equal) = equal else {
                                         self.error.set_step(Step::Operand);
                                         leave_to!(Next::Fail);
                                     };
@@ -917,7 +934,10 @@ impl Vm {
                                         ((left << 3) as i32) < ((acc << 3) as i32)
                                     } else {
                                         save!();
-                                        let Ok(less) = self.less(left, acc) else { leave_to!(Next::Fail) };
+                                        (*cs).fp = word_of(fp);
+                                        let less = self.is_operand_less(left, acc);
+                                        fp = at((*cs).fp);
+                                        let Ok(less) = less else { leave_to!(Next::Fail) };
                                         less
                                     };
                                     jump_if!(less == (word & 0xFF == op::JLT), a, 2);

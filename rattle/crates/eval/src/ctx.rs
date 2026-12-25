@@ -347,7 +347,7 @@ mod tests {
     #[test]
     fn many_contexts_keep_their_numbers() {
         // Another test can have helper threads, and then a table wants a lock.
-        let _heap = crate::testing::heap();
+        let (_lock, _heap) = crate::testing::heap();
         let mut ctxs = Ctxs::new();
         let elem = |i: u32| Elem { item: i / 3, tag: i % 3 };
         let ones: Vec<CtxId> = (0..10_000).map(|i| ctxs.one(elem(i))).collect();

@@ -87,6 +87,8 @@ pub enum Caller {
     Any,
     /// A builtin that has no words but its arguments, and that needs no other word after the call.
     Builtin(Args),
+    /// An operation of some code with two operands, which lie on the operand stack. Its record has the frame, as for a builtin.
+    Operation(Args),
     /// The program. It has only handles, and there is nothing on the stacks.
     Program,
 }

@@ -8,7 +8,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use native::files::{AFTER, HERE};
 
@@ -153,6 +153,12 @@ static IN_USE: AtomicBool = AtomicBool::new(false);
 /// The offsets of the next parts of the heap, for several threads.
 static NEXT_OBJECTS: AtomicUsize = AtomicUsize::new(0);
 static NEXT_THUNKS: AtomicUsize = AtomicUsize::new(0);
+/// See `Part::note_old`.
+static OLD_OBJECTS: AtomicUsize = AtomicUsize::new(0);
+static OLD_THUNKS: AtomicUsize = AtomicUsize::new(0);
+/// How many bytes the heap can have before the next collection, and how many threads there are.
+static HEAP_GOAL: AtomicUsize = AtomicUsize::new(usize::MAX);
+static HEAP_THREADS: AtomicUsize = AtomicUsize::new(1);
 
 /// The memory of one heap. The address is fixed, so a process has one at a time.
 pub struct Region {
@@ -178,6 +184,9 @@ impl Region {
         let areas = AREAS.get_or_init(|| reserve_areas().map_err(|error| error.raw_os_error().unwrap_or(0)));
         NEXT_OBJECTS.store(0, Ordering::Relaxed);
         NEXT_THUNKS.store(0, Ordering::Relaxed);
+        OLD_OBJECTS.store(0, Ordering::Relaxed);
+        OLD_THUNKS.store(0, Ordering::Relaxed);
+        set_heap_goal(usize::MAX, 1);
         areas.map(|areas| Region { areas }).map_err(Error::from_raw_os_error)
     }
 
@@ -276,6 +285,78 @@ impl Drop for NameTable {
     }
 }
 
+/// Entries of the collector at addresses that never change, so several threads can add to them. What nobody wrote is 0.
+pub(crate) struct Lasting<T> {
+    start: *mut T,
+    room: usize,
+    next: AtomicU32,
+    what: &'static str,
+}
+
+/// How many of them there are.
+const LASTING: usize = 3;
+
+impl<T: Copy> Lasting<T> {
+    /// Number `number`. The memory stays for the next evaluator, which wants the same room.
+    pub fn new(number: usize, room: usize, what: &'static str) -> Lasting<T> {
+        static AREAS: [OnceLock<(usize, usize)>; LASTING] = [const { OnceLock::new() }; LASTING];
+        const LEAST: usize = 1 << 20;
+        let (start, room) = *AREAS[number].get_or_init(|| {
+            let room = if cfg!(miri) { 1 << 23 } else { room * size_of::<T>() };
+            // The heap has most of a small address space already, and other tables need the rest.
+            let mut room = if has_address_limit() { (room_for(room) / 16).next_multiple_of(LEAST) } else { room };
+            loop {
+                match memory::reserve(0, room, false) {
+                    Ok(start) => return (start.addr(), room),
+                    Err(_) if room <= LEAST => exit_full(what),
+                    Err(_) => room = (room / 2).next_multiple_of(LEAST),
+                }
+            }
+        });
+        let start = pointer(start) as *mut T;
+        if cfg!(miri) {
+            unsafe { start.write_bytes(0, room / size_of::<T>()) };
+        }
+        // Entry 0 stays free.
+        Lasting { start, room: room / size_of::<T>(), next: AtomicU32::new(1), what }
+    }
+
+    /// Ends the process if there is no such entry.
+    #[inline(always)]
+    pub fn place(&self, at: u32) -> *mut T {
+        if at as usize >= self.room {
+            exit_full(self.what);
+        }
+        unsafe { self.start.add(at as usize) }
+    }
+
+    /// Entries that `add` has made.
+    #[inline(always)]
+    pub fn part(&self, first: u32, count: u32) -> &[T] {
+        debug_assert!((first + count) as usize <= self.room);
+        // SAFETY: nobody changes them again.
+        unsafe { std::slice::from_raw_parts(self.start.add(first as usize), count as usize) }
+    }
+
+    /// Returns the number of the first one.
+    pub fn add(&self, entries: &[T]) -> u32 {
+        let first = self.next.fetch_add(entries.len() as u32, Ordering::Relaxed);
+        if first as usize + entries.len() > self.room {
+            exit_full(self.what);
+        }
+        // SAFETY: only this thread has these places.
+        unsafe { std::ptr::copy_nonoverlapping(entries.as_ptr(), self.start.add(first as usize), entries.len()) };
+        first
+    }
+}
+
+impl<T> Drop for Lasting<T> {
+    fn drop(&mut self) {
+        // SAFETY: nobody has a reference to an entry.
+        unsafe { memory::discard(self.start.addr(), self.room * size_of::<T>()) }.expect("madvise");
+    }
+}
+
 /// One of the two areas of the heap. With several threads, each one takes parts of them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Part {
@@ -284,12 +365,34 @@ pub enum Part {
 }
 
 impl Part {
-    /// What a thread takes at once.
+    /// What a thread takes at most at once, if it does not need more.
     #[inline(always)]
     pub const fn step(self) -> usize {
         match self {
             Part::Objects => 16 << 20,
             Part::Thunks => 8 << 20,
+        }
+    }
+
+    /// Each part has a multiple of this. It is a huge page.
+    const LEAST_STEP: usize = 2 << 20;
+
+    pub const BOTH_STEPS: usize = Part::Objects.step() + Part::Thunks.step();
+
+    /// What a thread takes. The first part of a helper is small, because many helpers make only little.
+    ///
+    /// All threads fill their parts at the same time. So parts get smaller shortly before a collection. If not, the heap would
+    /// become larger than its goal by one part for each thread.
+    pub fn usual_step(self, is_first: bool) -> usize {
+        if is_first {
+            return Part::LEAST_STEP;
+        }
+        let left = HEAP_GOAL.load(Ordering::Relaxed).saturating_sub(Part::Objects.taken() + Part::Thunks.taken());
+        let share = left / HEAP_THREADS.load(Ordering::Relaxed) / 2;
+        if share >= Part::BOTH_STEPS {
+            self.step()
+        } else {
+            (share * self.step() / Part::BOTH_STEPS).max(Part::LEAST_STEP)
         }
     }
 
@@ -323,15 +426,43 @@ impl Part {
 
     /// `None` if there is no room, and an error with the start of the next free part if it is another one.
     fn take_at(self, start: usize, least: usize, room: usize) -> Option<std::result::Result<(usize, usize), usize>> {
-        let bytes = least.max(1).next_multiple_of(self.step());
+        let bytes = least.max(1).next_multiple_of(Part::LEAST_STEP);
         let end = start.checked_add(bytes).filter(|&end| end <= room)?;
         let part = (self.first() + start, self.first() + end);
-        Some(self.next().compare_exchange(start, end, Ordering::Relaxed, Ordering::Relaxed).map(|_| part))
+        let result = self.next().compare_exchange(start, end, Ordering::Relaxed, Ordering::Relaxed);
+        if result.is_ok() {
+            // SAFETY: no other thread has this part, and it has no object yet.
+            unsafe { self.clean(part) };
+        }
+        Some(result.map(|_| part))
+    }
+
+    fn old(self) -> &'static AtomicUsize {
+        match self {
+            Part::Objects => &OLD_OBJECTS,
+            Part::Thunks => &OLD_THUNKS,
+        }
+    }
+
+    /// The free memory before this address is not clean. Each thread cleans the parts that it takes, so nobody has to wait for it.
+    pub fn note_old(self, end: usize) {
+        self.old().fetch_max(end - self.first(), Ordering::Relaxed);
+    }
+
+    /// Makes free memory clean before somebody uses it.
+    ///
+    /// # Safety
+    /// Nobody needs what is there.
+    pub unsafe fn clean(self, (start, end): (usize, usize)) {
+        let end = end.min(self.first() + self.old().load(Ordering::Relaxed));
+        if start < end {
+            unsafe { zero(start, end) };
+        }
     }
 
     /// Everything after so many bytes is free again. With one thread only.
     pub fn free_after(self, bytes: usize) -> usize {
-        let taken = bytes.next_multiple_of(self.step());
+        let taken = bytes.next_multiple_of(Part::LEAST_STEP);
         self.next().store(taken, Ordering::Relaxed);
         self.first() + taken
     }
@@ -489,6 +620,25 @@ pub unsafe fn clean(from: usize, to: usize) {
     }
     zero(from, first);
     zero(last, to);
+}
+
+/// As `clean`, but the memory stays in the process.
+///
+/// # Safety
+/// As for `clean`.
+pub unsafe fn zero(from: usize, to: usize) {
+    unsafe { std::ptr::write_bytes(pointer(from), 0, to - from) };
+}
+
+pub(crate) fn set_heap_goal(bytes: usize, threads: usize) {
+    HEAP_GOAL.store(bytes, Ordering::Relaxed);
+    HEAP_THREADS.store(threads, Ordering::Relaxed);
+}
+
+/// The memory of the process in bytes, if the system tells it.
+pub(crate) fn resident() -> Option<usize> {
+    let text = std::fs::read_to_string("/proc/self/statm").ok()?;
+    Some(text.split(' ').nth(1)?.parse::<usize>().ok()? * 4096)
 }
 
 /// A file with this bit in its mode is executable for Nix.
@@ -823,6 +973,24 @@ pub fn now() -> i64 {
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_thread_cleans_the_part_that_it_takes() {
+        const START: usize = 64 << 20;
+        let (_lock, heap) = crate::testing::heap();
+        let room = heap.rooms().0;
+        let take = || Part::Objects.take(1, room).expect("a part");
+        let words = |(start, end)| unsafe { std::slice::from_raw_parts_mut(pointer(start) as *mut u64, (end - start) / 8) };
+        Part::Objects.free_after(START);
+        let first = take();
+        assert_eq!(first.0, Part::Objects.first() + START);
+        words(first).fill(1);
+        Part::Objects.free_after(START);
+        Part::Objects.note_old(first.1 - 8);
+        assert_eq!(take(), first);
+        let (last, others) = words(first).split_last().expect("words");
+        assert!(others.iter().all(|&word| word == 0) && *last == 1, "only what was old");
+    }
 
     #[test]
     fn a_large_file_can_give_its_memory_back() {

@@ -8,6 +8,7 @@
 //! | The stacks and the registers of `run`      | roots of `collect`; the same as before at the way back              |
 //! | Native code                                | the fence; `safe_point`; `Vm::keeping` for an origin                |
 //! | `files.cells`, `drvs.words`                | roots; `renew_cells` and `forget_derivations` at the way back       |
+//! | The attributes of derivations              | the same, or `Drvs::move_attributes` if the text can be lost        |
 //! | `Collector::handles`                       | roots; `can_go_back` looks at them                                  |
 //! | `Collector::looks` and `floor`             | nothing before a fence moves; `can_go_back` looks at `floor`        |
 //! | `Collector::copy`                          | `collect` drops it if it moves something that the copy has          |
@@ -36,7 +37,7 @@ impl Vm {
             // The words in the code are for objects outside of the heap, or from before `floor`.
             code: _,
             generator: _,
-            // They have no words. An origin has the same number for ever.
+            // They have no words. An origin keeps its number while something live has it.
             checks: _,
             ctxs: _,
             depth: _,
@@ -72,7 +73,7 @@ impl Vm {
         });
         let mut words = words.into_inner();
         let Vm { collector, drvs, files, ops, .. } = self;
-        words.extend(files.cells().chain(drvs.words()).chain(collector.handles.words()).map(|word| *word));
+        words.extend(files.cells().chain(drvs.words(true)).chain(collector.handles.words()).map(|word| *word));
         words.extend(ops.words_before_fence());
         words
     }

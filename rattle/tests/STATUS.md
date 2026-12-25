@@ -19,7 +19,7 @@ task of its own.
 | command line | 594 | 594 | 594 | 594 | 594 | 594 | 594 |
 | builtins, 17 files with 1,415 cases | 17 | 17 | 17 | 17 | 17 | 17 | 17 |
 | edits, 61 cases with 4 runs each | 244 | 242 | 242 | 242 | 242 | 242 | 242 |
-| garbage, 71 programs with 1 thread and with the default | 142 | | 142 | | | | 142 |
+| garbage, 71 programs with 1 thread and with the default | 142 | | 141 | | | | 142 |
 | ways, 53 programs in 7 ways, and 10 of them in 2 more | 399 | 375 | 375 | 375 | 375 | | 375 |
 | workloads | 11 | 11 | 11 | 11 | 11 | 11 | 11 |
 | nixpkgs, sample | 725 | 725 | 725 | 725 | 725 | 725 | 725 |
@@ -37,6 +37,8 @@ task of its own.
   test expects to be missing. The program of the commit before fails in the same way.
 - The suite `garbage` runs 71 programs that make much garbage. The limit of 9 of them is 605 MB, and of `list-live` 1,505 MB: this is 1.3
   times the memory of Nix. `loop-fold` and `loop-try` also need more than Nix.
+  With 8 threads, some are only 0 to 5 % below the limit, and more load on the machine can put them above it. In the last run with Rattle
+  this was `set-of-elements`.
 - With 16 threads, nixos-server was right in 100 of 100 runs, and all of nixpkgs in 10 of 10.
 - `gate.sh collections` runs all quick suites with a collection at each safe point (1 thread), and at each third one (8 threads and
   small tasks). The sample of nixpkgs, the workloads and the 37 private systems were also right with a collection at each 1st, 3rd, 7th,

@@ -1,5 +1,18 @@
 # Status
 
+## The branch `core-tables`
+
+`evaluator` (d2b90b96) and the work on the tables that never became smaller: see "Memory". MEASURED on 2026-12-25 against Nix 2.36.0:
+
+- `quick` with 1, 2 and 8 threads and with small tasks: 3,592 cases each, and all are good. The 82 programs of `garbage` stay below 1.3 times the
+  memory of Nix with one thread and 1.5 times with several, in each of these runs.
+- `collections`: 7,184 cases, good. `heap`: 3,000 programs in 5 ways, no difference. `checks`: the same with 300 programs and a debug build.
+- All of nixpkgs in one process and the 37 private systems are equal with 1 and 8 threads. `library`: all 13 parts are good. `units`: 251 tests pass.
+- `races` with a collection at each fifth safe point, in parts: it found one race, the count of origins. After the repair there is none.
+- Instructions with one thread against `evaluator`: hello -0.33 %, server -0.05 %, plasma -0.12 %, and the four small programs at most +0.20 %.
+- One wrong value is repaired: with one thread and several results, `[ b ] == [ c ]` gave true for two functions of their own, after the way back
+  to an older heap. `ways/aliases-of-results` shows it, and `evaluator` still has it.
+
 ## The branch `evaluator`
 
 One compiler (rustc), and no C. The branch joins `rattle-port` (798f5abf), `rattle-S` (40702043), `rust-R1` (75ea7e6b: the C files in

@@ -6,7 +6,6 @@ use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ops::{Index, IndexMut};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -1045,19 +1044,11 @@ pub fn read_file(path: &[u8]) -> Result<Vec<u8>> {
     std::fs::read(path_of(&path))
 }
 
-const O_NONBLOCK: i32 = 0o4000;
-const EISDIR: i32 = 21;
-
 /// A file as Nix reads its sources: the size in its status counts. This is 0 for a file in `/proc`. A file that is not regular
 /// gives the error of a folder.
 pub fn read_source(path: &[u8]) -> Result<Vec<u8>> {
     let Some(path) = own_path(path) else { return host::read_all(path) };
-    // The open of a pipe must not wait for a writer.
-    let file = std::fs::File::options().read(true).custom_flags(O_NONBLOCK).open(path_of(&path))?;
-    let about = file.metadata()?;
-    if !about.is_file() {
-        return Err(Error::from_raw_os_error(EISDIR));
-    }
+    let (file, about) = native::files::open(&path, true)?;
     let mut text = Vec::new();
     text.try_reserve_exact(about.len() as usize + 1)?;
     file.take(about.len()).read_to_end(&mut text)?;

@@ -74,7 +74,7 @@ impl Vm {
         self.write_place(at, "", &mut text);
         let mut out = Vec::new();
         indent("warning: ", &text, &mut out);
-        messages::log_warning(out.trim_ascii_end());
+        messages::log_warning(chomp(&out));
     }
 
     /// The first one is the farthest from the error.
@@ -402,12 +402,18 @@ fn write_similar(names: &[Similar], out: &mut Vec<u8>) {
     out.extend_from_slice(b"?\n");
 }
 
+/// `trim_ascii_end` would also take a form feed, which Nix keeps.
+fn chomp(text: &[u8]) -> &[u8] {
+    let end = text.iter().rposition(|c| !matches!(c, b' ' | b'\n' | b'\r' | b'\t'));
+    &text[..end.map_or(0, |last| last + 1)]
+}
+
 /// Puts `first` before the first line and as many spaces before the other ones. No line keeps spaces at its end.
 fn indent(first: &str, text: &[u8], out: &mut Vec<u8>) {
     let spaces = " ".repeat(first.len());
-    for (i, line) in text.trim_ascii_end().split(|&c| c == b'\n').enumerate() {
+    for (i, line) in chomp(text).split(|&c| c == b'\n').enumerate() {
         let line = [if i == 0 { first } else { &spaces }.as_bytes(), line].concat();
-        out.extend_from_slice(line.trim_ascii_end());
+        out.extend_from_slice(chomp(&line));
         out.push(b'\n');
     }
 }

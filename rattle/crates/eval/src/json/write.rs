@@ -373,9 +373,11 @@ impl Vm {
                 to.out.push(b',');
             }
             write(self, whole, i, to)?;
-            let size = to.out.len();
-            self.go_at(&mut to.pace, 20 + (size - to.asked), size)?;
-            to.asked = size;
+            if self.is_helper() {
+                let size = to.out.len();
+                self.go_at(&mut to.pace, 20 + (size - to.asked), size)?;
+                to.asked = size;
+            }
             i += 1;
         }
         to.open.pop();

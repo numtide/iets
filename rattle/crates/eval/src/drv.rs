@@ -301,9 +301,11 @@ impl Vm {
         let shape = self.shape_of(attrs);
         let (mut pace, mut asked) = (Pace::default(), 0);
         for k in 0..self.set_size(attrs) {
-            let size = draft.env.len() + draft.args.len() + draft.json.len();
-            self.go_at(&mut pace, 50 + (size - asked), size)?;
-            asked = size;
+            if self.is_helper() {
+                let size = draft.env.len() + draft.args.len() + draft.json.len();
+                self.go_at(&mut pace, 50 + (size - asked), size)?;
+                asked = size;
+            }
             let (key, cell) = self.nth_by_name(attrs, shape, k);
             if self.read_attribute(key, cell, draft).is_err() {
                 let msg =

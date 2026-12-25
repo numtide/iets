@@ -181,6 +181,8 @@ mod stop {
     pub const ALL: u32 = 2;
     /// This helper ends its task, and somebody goes on with it later.
     pub const LATER: u32 = 4;
+    /// This helper itself has ended what it does with a cell. See `ahead::give_up`.
+    pub const CELL: u32 = 8;
 }
 
 /// After so many tasks that were too deep, the main thread goes on alone. In a chain of values that is nearly too deep for Nix,
@@ -394,12 +396,22 @@ impl Team {
     /// Whether this helper has to end its task.
     #[inline(always)]
     pub fn must_stop(&self) -> bool {
+        crate::ahead::pace::note_question();
         self.own_stops().load(Ordering::Relaxed) != 0
     }
 
     #[inline(always)]
     pub(crate) fn own_stops(&self) -> &AtomicU32 {
         &self.signs.stops[self.me as usize]
+    }
+
+    /// Ends what this helper does until `start_cell`.
+    pub fn give_up(&self) {
+        self.own_stops().fetch_or(stop::CELL, Ordering::Relaxed);
+    }
+
+    pub fn start_cell(&self) {
+        self.own_stops().fetch_and(!stop::CELL, Ordering::Relaxed);
     }
 
     /// Helpers are of no use until the end of this evaluation.

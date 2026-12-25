@@ -1,5 +1,6 @@
 //! What Nix does with values: comparison, arithmetic, text of a value, deep evaluation.
 
+use crate::ahead::Pace;
 use crate::code::desc::{self, Desc};
 use crate::code::{length_of, op, part};
 use crate::collect::{Caller, Seen};
@@ -133,9 +134,9 @@ impl Deep {
     }
 
     /// The current set or list, before its next part.
-    fn next(&mut self, vm: &mut Vm) -> Word {
+    fn next(&mut self, vm: &mut Vm) -> Result<Word, Failed> {
         safe_point!(vm, self.caller, [], [self.open, self.seen]);
-        self.current()
+        Ok(self.current())
     }
 }
 
@@ -309,6 +310,7 @@ impl Vm {
     /// `==` for two elements. Here the same cell is equal to itself, also with a function or a NaN in it.
     pub fn cell_eq(&mut self, x: Word, y: Word) -> Result<bool, Failed> {
         self.nested(|vm| {
+            vm.go_on_ahead()?;
             let a = vm.forced(x)?;
             let b = vm.forced(y)?;
             if x == y {
@@ -677,6 +679,7 @@ impl Vm {
 
     /// `cell_eq` if all values are there, so nothing can fail. `levels` ends it for a value that contains itself.
     fn known_eq(&mut self, x: Word, y: Word, levels: u32) -> Option<bool> {
+        self.go_on_ahead().ok()?;
         let a = self.sure_value(x)?;
         if x == y {
             return Some(true);
@@ -939,6 +942,9 @@ impl Vm {
         if let &[part] = parts {
             return part;
         }
+        if self.ask_to_join(parts).is_err() {
+            return ERR;
+        }
         let mut contexts = Union::default();
         for &part in parts {
             contexts.add(self.heap.context(part));
@@ -947,8 +953,20 @@ impl Vm {
         self.heap.join_texts(&self.syms, parts, context)
     }
 
+    /// See `ahead.rs`.
+    #[inline(always)]
+    fn ask_to_join(&mut self, parts: &[Word]) -> Result<(), Failed> {
+        if !self.is_helper() {
+            return Ok(());
+        }
+        self.ask_room(parts.iter().map(|&part| self.text_of(part).len()).sum())
+    }
+
     /// The path of a path and some strings.
     pub(crate) fn join_path(&mut self, parts: &[Word]) -> Word {
+        if self.ask_to_join(parts).is_err() {
+            return ERR;
+        }
         if parts.iter().any(|&part| self.heap.context(part) != 0) {
             self.fail(Class::Eval, "a string that refers to a store path cannot be appended to a path");
             self.error.set_place(Place::Operand);
@@ -1197,10 +1215,11 @@ impl Vm {
         out: &mut Vec<u8>,
         c: &mut Union,
     ) -> Result<(), Failed> {
-        let n = self.length(list);
+        let (n, mut pace) = (self.length(list), Pace::default());
         self.offer_items(list, How::Text);
         for i in 0..n {
             safe_point!(self, line.caller, [list], []);
+            self.go_at(&mut pace, 20, out.len())?;
             let item = self.heap.item(list, i);
             let of_item = Line { text: "while evaluating one element of the list", caller: Caller::Any, ..line };
             let result = self.coerce_with(item, how, of_item, out, c);
@@ -1243,7 +1262,13 @@ impl Vm {
         }
         match (left, right) {
             (EMPTY_LIST, list) | (list, EMPTY_LIST) => list,
-            _ => self.heap.join_lists(&[left, right]),
+            _ => {
+                let count = self.length(left) + self.length(right);
+                if self.ask_room(count * size_of::<Word>()).is_err() {
+                    return ERR;
+                }
+                self.heap.join_lists(&[left, right])
+            }
         }
     }
 
@@ -1305,7 +1330,7 @@ impl Vm {
 
     /// Slots of the current set whose order is not known.
     fn deep_unordered(&mut self, slots: Vec<u32>, deep: &mut Deep) -> Result<(), Failed> {
-        let set = deep.next(self);
+        let set = deep.next(self)?;
         let mut cells = Vec::with_capacity(slots.len());
         for &i in &slots {
             let cell = self.slot(set, i);
@@ -1326,7 +1351,7 @@ impl Vm {
 
     fn deep_each(&mut self, slots: Vec<u32>, deep: &mut Deep) -> Result<(), Failed> {
         slots.into_iter().try_for_each(|i| {
-            let set = deep.next(self);
+            let set = deep.next(self)?;
             let cell = self.slot(set, i);
             self.deep_new(cell, deep).map_err(|_| self.trace_attribute(deep.current(), i))
         })
@@ -1347,7 +1372,7 @@ impl Vm {
     fn deep_items(&mut self, list: Word, deep: &mut Deep) -> Result<(), Failed> {
         self.offer_items(list, How::Deep);
         for i in 0..self.length(list) {
-            let list = deep.next(self);
+            let list = deep.next(self)?;
             let cell = self.heap.item(list, i);
             if self.deep_new(cell, deep).is_err() {
                 self.trace(Msg::new("while evaluating list element at index ").shown(i), None);

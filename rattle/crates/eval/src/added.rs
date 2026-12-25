@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::io::ErrorKind;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use crate::ahead::MOST_AT_ONCE;
 use crate::builtins::messages;
 use crate::ctx::{Elem, tag};
 use crate::error::{Class, Failed, Msg};
@@ -211,6 +212,10 @@ impl Guide for Files<'_> {
     fn part(&mut self, file: &[u8], kind: FileKind) -> Result<Part, Failed> {
         if !self.keeps(file, kind)? {
             return Ok(Part::Out);
+        }
+        // Nix fails here, before it asks the filter about another file.
+        if self.is_ahead && self.filter != NONE && !sys::is_readable(&[self.source, file].concat(), kind) {
+            self.vm.need_order()?;
         }
         if let Some(kept) = &mut self.kept {
             kept.insert(file.to_vec());
@@ -426,7 +431,7 @@ impl Vm {
     pub fn file_text(&mut self, path: &[u8]) -> Result<Cow<'static, [u8]>, Failed> {
         match self.access_to_read(path)? {
             Located::Disk(real) => {
-                self.leave_pipe_to_main(&real)?;
+                self.ask_to_read(&real, MOST_AT_ONCE)?;
                 match sys::read_source(&real) {
                     Ok(text) => Ok(text.into()),
                     Err(error) => Err(self.fail_read("opening", path, error)),
@@ -436,14 +441,6 @@ impl Vm {
             Located::Names(_) => Err(self.fail_in_memory(path, "is not a regular file")),
             Located::Nothing => Err(self.fail_absent(path)),
         }
-    }
-
-    /// Before a read. A pipe can wait for ever for its writer, and Nix perhaps does not read it.
-    pub(crate) fn leave_pipe_to_main(&mut self, path: &[u8]) -> Result<(), Failed> {
-        if native::host::is_there() && self.is_helper() && matches!(sys::lstat(path), Ok(FileKind::Other)) {
-            self.need_main()?;
-        }
-        Ok(())
     }
 
     /// The names in a folder with their kinds, in no order.
@@ -572,6 +569,7 @@ impl Vm {
                 if native::host::is_there() {
                     return Err(self.leave_to_host("a copy of a file that is only in memory"));
                 }
+                self.go_on_ahead()?;
                 let object = Object::Text { text, references: adding.references };
                 return self.add_object(&adding, &digest, object);
             }
@@ -585,12 +583,14 @@ impl Vm {
             kept = new_kept;
             tree
         } else {
-            self.leave_pipe_to_main(&source)?;
+            self.ask_to_read(&source, MOST_AT_ONCE)?;
             match sys::read_source(&source) {
                 Ok(text) => hash(Algo::Sha256, &text),
                 Err(error) => return Err(self.fail_read("opening", path, error)),
             }
         };
+        // After a sign to end, a digest is wrong.
+        self.go_on_ahead()?;
         let object = Object::Tree { source: source.into_owned(), kept, references: adding.references };
         self.add_object(&adding, &digest, object)
     }
@@ -753,7 +753,11 @@ impl Vm {
 
     /// `builtins.toFile`
     pub fn add_text(&mut self, name: &[u8], text: &[u8], references: CtxId) -> Result<Sym, Failed> {
-        let path = self.fixed_path(name, Method::Text, &hash(Algo::Sha256, text), references)?;
+        self.ask_room(text.len())?;
+        let digest = hash(Algo::Sha256, text);
+        // After a sign to end, the digest is wrong.
+        self.go_on_ahead()?;
+        let path = self.fixed_path(name, Method::Text, &digest, references)?;
         let item = self.syms.intern(&path);
         if native::host::is_there() {
             let references: Vec<Sym> = self.ctxs.elems(references).iter().map(|elem| elem.item).collect();
@@ -811,6 +815,10 @@ impl Vm {
         if let Some(stored) = known {
             return Ok(stored);
         }
+        if self.is_helper() {
+            // The answer can come from a daemon or from the host.
+            return Err(Trouble::Own("the main thread asks".to_string()));
+        }
         let mut said = Vec::new();
         let answer = if native::host::is_there() {
             native::host::references(path)
@@ -822,8 +830,6 @@ impl Vm {
         if !said.is_empty() {
             if self.may_print() {
                 said.iter().for_each(|text| messages::log(text));
-            } else if self.is_helper() {
-                return Err(Trouble::Own("the main thread asks again, for the texts".to_string()));
             }
         }
         let references = answer?.map(|paths| {

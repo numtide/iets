@@ -5,6 +5,7 @@ use std::ops::Range;
 use native::copy::{Answer, Side};
 
 use super::float_text;
+use crate::ahead::Pace;
 use crate::collect::{Caller, Results};
 use crate::ctx::Union;
 use crate::error::{Class, Failed, Msg, Place};
@@ -30,6 +31,9 @@ struct Writer<'w> {
     /// If the caller is known: the sets and lists that have a part that is not written, from the outermost one.
     open: Vec<Word>,
     results: Results,
+    pace: Pace,
+    /// The size of `out` at the last step of `pace`.
+    asked: usize,
 }
 
 /// When copies of this process write parts of the text. See `write_in_copy`.
@@ -85,6 +89,8 @@ impl<'w> Writer<'w> {
             caller,
             open: Vec::new(),
             results: Results::default(),
+            pace: Pace::default(),
+            asked: 0,
         }
     }
 
@@ -354,6 +360,9 @@ impl Vm {
                 to.out.push(b',');
             }
             write(self, whole, i, to)?;
+            let size = to.out.len();
+            self.go_at(&mut to.pace, 20 + (size - to.asked), size)?;
+            to.asked = size;
             i += 1;
         }
         to.open.pop();

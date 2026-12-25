@@ -253,6 +253,7 @@ impl Vm {
     pub fn set_for(&mut self, cell: Word, why: &str) -> Result<Word, Failed> {
         let value = self.forced(cell)?;
         if self.is_set(value) {
+            self.ask_names_of(value)?;
             return Ok(value);
         }
         let failed = self.wrong_type("a set", cell);
@@ -348,6 +349,7 @@ impl Vm {
 
     pub fn need_plain_text(&mut self, cell: Word) -> Result<Vec<u8>, Failed> {
         let value = self.need_plain_string(cell)?;
+        self.ask_room(self.text_of(value).len())?;
         Ok(self.text_of(value).to_vec())
     }
 

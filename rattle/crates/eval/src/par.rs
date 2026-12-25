@@ -19,6 +19,7 @@ use crate::heap::state;
 use crate::vm::Vm;
 use crate::word::*;
 
+pub mod costs;
 mod schedule;
 pub use schedule::*;
 

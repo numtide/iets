@@ -10,6 +10,7 @@
 use std::mem::MaybeUninit;
 
 use crate::code::{Lit, op};
+use crate::error::Failed;
 use crate::heap::{SLOTS, at, copy_words, header, kind_at, word_of, write_pair};
 use crate::par;
 use crate::shape::{PlanId, Run};
@@ -464,6 +465,9 @@ impl Vm {
         if b == EMPTY_SET {
             return if self.shape_word(a) == crate::shape::EMPTY { b } else { a };
         }
+        if self.ask_names_of(a).is_err() || self.ask_names_of(b).is_err() {
+            return a;
+        }
         unsafe {
             // Sets that make an overlay have no plan.
             match self.shapes.known_plan(self.shape_word(a), self.shape_word(b)) {
@@ -584,6 +588,12 @@ impl Vm {
     /// The number of names of a set that is not empty, or more.
     fn bound(&self, s: Word) -> u32 {
         if self.is_overlay(s) { unsafe { par::read(at(s).add(BOUND)) } } else { self.shapes.size(self.shape_word(s)) }
+    }
+
+    /// See `ahead.rs`.
+    #[inline(always)]
+    pub(crate) fn ask_names_of(&mut self, s: Word) -> Result<(), Failed> {
+        if self.is_helper() && s != EMPTY_SET { self.ask_names(self.bound(s)) } else { Ok(()) }
     }
 
     /// `a // b` for large sets.

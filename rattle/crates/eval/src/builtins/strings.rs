@@ -1,6 +1,7 @@
 //! Strings and the formats that are strings.
 
 use super::{Answer, Args, builtins};
+use crate::ahead::Pace;
 use crate::collect::Caller;
 use crate::ctx::Union;
 use crate::error::{Class, Failed, Msg};
@@ -89,9 +90,13 @@ fn concat_strings_sep(vm: &mut Vm, a: Args) -> Answer {
     let mut contexts = Union::default();
     contexts.add(vm.heap.context(separator));
     let mut text = Joined::default();
+    let mut end = 0;
     vm.offer_items(list, How::Text);
+    let mut pace = Pace::default();
     for i in 0..vm.length(list) {
         safe_point!(vm, Caller::Builtin(a), [list, separator], [text.long]);
+        vm.go_at(&mut pace, 20 + text.after.len().abs_diff(end) / 8, text.after.len())?;
+        end = text.after.len();
         if i > 0 {
             append(vm.text_of(separator), &mut text.after);
         }
@@ -99,7 +104,7 @@ fn concat_strings_sep(vm: &mut Vm, a: Args) -> Answer {
         if i < FEW_ITEMS && text.add_long(vm, cell, &mut contexts) {
             continue;
         }
-        let end = text.after.len();
+        end = text.after.len();
         let why = "while evaluating one element of the list of strings to concat passed to builtins.concatStringsSep";
         vm.add_text_for(cell, Coerce::COPY, why, &mut text.after, &mut contexts)?;
         if text.after.len() - end >= LONG {
@@ -109,6 +114,7 @@ fn concat_strings_sep(vm: &mut Vm, a: Args) -> Answer {
             }
         }
     }
+    vm.ask_room(text.before.len() + text.long.map_or(0, |long| vm.text_of(long).len()) + text.after.len())?;
     let context = vm.ctxs.union(&contexts);
     Ok(match text.long {
         Some(long) => vm.heap.surround(&vm.syms, &text.before, long, &text.after, context),
@@ -149,6 +155,9 @@ impl Joined {
     }
 }
 
+/// `replaceStrings` copies parts of this size, so that a helper can ask between them.
+const PLAIN_PART: usize = 1 << 16;
+
 fn replace_strings(vm: &mut Vm, a: Args) -> Answer {
     let from = vm.list_for(vm.arg(a, 0), "while evaluating the first argument passed to builtins.replaceStrings")?;
     let to = vm.list_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.replaceStrings")?;
@@ -157,8 +166,12 @@ fn replace_strings(vm: &mut Vm, a: Args) -> Answer {
         let msg = "'from' and 'to' arguments passed to builtins.replaceStrings have different lengths";
         return Err(vm.failed(Class::Eval, msg));
     }
+    // Each step looks at all patterns.
+    let step_cost = 20 + 4 * n;
+    vm.ask_time(step_cost)?;
     let mut patterns = Vec::with_capacity(n);
     for i in 0..n {
+        vm.go_on_ahead()?;
         let why = "while evaluating one of the strings to replace passed to builtins.replaceStrings";
         let pattern = vm.need(Vm::need_string, vm.heap.item(from, i), why)?;
         patterns.push(vm.text_of(pattern).to_vec());
@@ -174,13 +187,15 @@ fn replace_strings(vm: &mut Vm, a: Args) -> Answer {
     let text = vm.need(Vm::need_string, vm.arg(a, 2), why)?;
     let mut contexts = Union::default();
     contexts.add(vm.heap.context(text));
+    vm.ask_room(vm.text_of(text).len())?;
     let source = vm.text_of(text).to_vec();
+    let mut pace = Pace::default();
     let mut used = vec![false; n];
     let mut out = Vec::with_capacity(source.len());
     let mut at = 0;
     // An empty pattern matches at the end, too.
     while at <= source.len() {
-        let rest = &source[at..];
+        let rest = &source[at..source.len().min(at + PLAIN_PART)];
         let plain = rest.iter().position(|&byte| can_start[byte as usize]).unwrap_or(rest.len());
         out.extend_from_slice(&rest[..plain]);
         at += plain;
@@ -193,20 +208,27 @@ fn replace_strings(vm: &mut Vm, a: Args) -> Answer {
                 contexts.add(vm.heap.context(new));
                 used[i] = true;
             }
+            let size = vm.text_of(new).len();
+            if size > PLAIN_PART {
+                vm.ask_room(out.len() + size)?;
+            }
             append(vm.text_of(new), &mut out);
             step = patterns[i].len();
+            vm.go_at(&mut pace, size / 8, out.len())?;
         }
         if step == 0 {
             out.extend_from_slice(&source[at..(at + 1).min(source.len())]);
             step = 1;
         }
         at += step;
+        vm.go_at(&mut pace, step_cost + plain / 2, out.len())?;
     }
     Ok(vm.heap.string(&out, vm.ctxs.union(&contexts)))
 }
 
 fn compiled(vm: &mut Vm, expression: Word, why: &str) -> Result<Rc<Regex>, Failed> {
     let name = vm.need(Vm::need_symbol, expression, why)?;
+    vm.ask_time(20 * vm.syms.text(name).len())?;
     vm.regexes.get(name, vm.syms.text(name)).map_err(|error| {
         let start = match error {
             regex::Error::Invalid => "invalid regular expression '",
@@ -241,7 +263,9 @@ fn split(vm: &mut Vm, a: Args) -> Answer {
     let text =
         vm.need(Vm::need_string, vm.arg(a, 1), "while evaluating the second argument passed to builtins.split")?;
     let (mut items, mut last, mut was_empty) = (Vec::new(), 0, false);
+    let mut pace = Pace::default();
     while vm.regexes.matcher.find(&regex, vm.heap.text_of(&vm.syms, text), last, was_empty) {
+        vm.go_at(&mut pace, 100, items.len() * size_of::<Word>())?;
         let (start, end) = (vm.regexes.matcher.start, vm.regexes.matcher.end());
         items.push(part_of(vm, text, last..start));
         items.push(group_texts(vm, &regex, text));
@@ -270,6 +294,7 @@ fn compare_versions(vm: &mut Vm, a: Args) -> Answer {
     let first = vm.need(Vm::need_plain_string, vm.arg(a, 0), why)?;
     let why = "while evaluating the second argument passed to builtins.compareVersions";
     let second = vm.need(Vm::need_plain_string, vm.arg(a, 1), why)?;
+    vm.ask_time(4 * (vm.text_of(first).len() + vm.text_of(second).len()))?;
     let order = version::compare(vm.text_of(first), vm.text_of(second));
     Ok(vm.heap.int(order))
 }
@@ -277,6 +302,7 @@ fn compare_versions(vm: &mut Vm, a: Args) -> Answer {
 fn split_version(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the first argument passed to builtins.splitVersion";
     let text = vm.need(Vm::need_plain_text, vm.arg(a, 0), why)?;
+    vm.ask_time(20 * text.len())?;
     let parts: Vec<Word> = version::components(&text).iter().map(|part| sym_word(vm.syms.intern(part))).collect();
     Ok(vm.heap.list(&parts))
 }

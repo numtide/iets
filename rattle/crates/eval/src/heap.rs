@@ -628,6 +628,9 @@ impl Heap {
             return;
         }
         if (words * 4).max(MARGIN) > self.object_end.saturating_sub(self.ends.objects.addr()) {
+            if self.team.is_some() {
+                ahead::check_room(words * 4);
+            }
             let least = words * 4 + 8 * SMALL_WORDS;
             let old = Space { next: self.ends.objects.addr(), limit: 0, end: self.object_end };
             let is_first = self.team.is_some() && self.object_end == 0;
@@ -947,6 +950,29 @@ impl Heap {
         if state & 3 == state::CODE { Some(state >> 2) } else { None }
     }
 
+    /// A number for the code of a thunk that nobody has forced.
+    pub(crate) fn code_of(&self, cell: Word) -> Option<u32> {
+        // SAFETY: the address of a thunk.
+        let (state, second) = is_thunk(cell).then(|| unsafe { read_shared::<true>(at(cell)) })?;
+        match state & 3 {
+            state::CODE => Some(state >> 2),
+            state::APPLY => self.code_of_function(second),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn code_of_function(&self, function: Word) -> Option<u32> {
+        let mut function = self.done(function)?;
+        while let Some((inner, _)) = self.as_partial(function) {
+            function = inner;
+        }
+        match self.lambda(function) {
+            Some((body, _)) => Some(body),
+            None if is_builtin(function) => Some(!function),
+            None => None,
+        }
+    }
+
     /// The body of a thunk that runs. An application can run a second time inside of itself, and that one can have failed.
     pub(crate) fn busy_body(&self, thunk: Word) -> Option<BodyId> {
         let state = unsafe { par::read(at(thunk)) };
@@ -1187,27 +1213,16 @@ impl Heap {
         word
     }
 
-    /// `make` gives the items, first to last. It can allocate, but it cannot run code. If a helper has to end, the rest is `null`:
-    /// see `Vm::finish_as_helper`.
+    /// `make` gives the items, first to last. It can allocate, but it cannot run code.
     #[inline]
     pub fn list_of(&mut self, n: usize, mut make: impl FnMut(&mut Heap, usize) -> Word) -> Word {
-        const STEP: usize = 1 << 13;
         if n == 0 {
             return EMPTY_LIST;
         }
         let (word, items) = self.new_list(n);
-        let mut start = 0;
-        while start < n {
-            let end = if n - start > STEP { start + STEP } else { n };
-            for i in start..end {
-                let item = make(self, i);
-                unsafe { *items.add(i) = item };
-            }
-            start = end;
-            if start < n && ahead::must_end() {
-                unsafe { std::slice::from_raw_parts_mut(items.add(start), n - start) }.fill(NULL);
-                break;
-            }
+        for i in 0..n {
+            let item = make(self, i);
+            unsafe { *items.add(i) = item };
         }
         word
     }

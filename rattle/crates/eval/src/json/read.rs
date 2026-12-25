@@ -1,5 +1,6 @@
 //! `builtins.fromJSON`. The checks, their order and the messages are those of nlohmann/json 3.12.0, which Nix uses.
 
+use crate::ahead::Pace;
 use crate::error::{Class, Failed, Msg};
 use crate::vm::Vm;
 use crate::word::*;
@@ -376,7 +377,11 @@ impl Vm {
     fn read_json(&mut self, reader: &mut Reader) -> Result<Word, Failed> {
         let mut values = Values::default();
         let mut token = reader.token();
+        let (mut pace, mut start) = (Pace::default(), 0);
         loop {
+            let open = values.items.len() + 2 * values.entries.len();
+            self.go_at(&mut pace, 20 + 2 * (reader.at - start), open * size_of::<Word>())?;
+            start = reader.at;
             let Some(value) = self.start_value(reader, &mut values, &mut token)? else { continue };
             if self.finish_value(reader, &mut values, value, &mut token)? {
                 return Ok(values.items[0]);
@@ -465,7 +470,10 @@ impl Vm {
                             self.read_key(reader, values, key)?;
                             break;
                         }
-                        Token::EndObject => value = values.close_object(self, start),
+                        Token::EndObject => {
+                            self.ask_names((values.entries.len() - start) as u32)?;
+                            value = values.close_object(self, start)
+                        }
                         _ => return Err(self.fail_json(reader.message(*token, "object", Token::EndObject.name()))),
                     }
                 }

@@ -14,6 +14,7 @@ use std::sync::{Mutex, OnceLock};
 use native::files::{AFTER, Facts, HERE};
 use native::host;
 
+use crate::ahead::Pace;
 use crate::par::MAX_THREADS;
 use crate::sym::MOST;
 use crate::word::{BASE, Sym};
@@ -1028,10 +1029,24 @@ pub fn read_file(path: &[u8]) -> Result<Vec<u8>> {
 const O_NONBLOCK: i32 = 0o4000;
 const EISDIR: i32 = 21;
 
+/// The size of a regular file, or 0 if only the host knows it. `None` if it is no file and no folder.
+pub fn size_to_read(path: &[u8]) -> Result<Option<usize>> {
+    let Some(path) = own_path(path) else {
+        return Ok((kind_of_host(host::kind(path)?) != FileKind::Other).then_some(0));
+    };
+    let about = std::fs::metadata(path_of(&path))?;
+    Ok(if about.is_file() { Some(about.len() as usize) } else { about.is_dir().then_some(0) })
+}
+
 /// A file as Nix reads its sources: the size in its status counts. This is 0 for a file in `/proc`. A file that is not regular
 /// gives the error of a folder.
 pub fn read_source(path: &[u8]) -> Result<Vec<u8>> {
     let Some(path) = own_path(path) else { return host::read_all(path) };
+    // The host opens the file again for its error. If it is a pipe, the writer goes on after the first open, and the second one waits
+    // for ever.
+    if host::is_there() && std::fs::metadata(path_of(&path)).is_ok_and(|about| !about.is_file()) {
+        return Err(Error::from_raw_os_error(EISDIR));
+    }
     // The open of a pipe must not wait for a writer.
     let file = std::fs::File::options().read(true).custom_flags(O_NONBLOCK).open(path_of(&path))?;
     let about = file.metadata()?;
@@ -1060,13 +1075,22 @@ pub fn real_path(path: &[u8]) -> Result<Vec<u8>> {
     std::fs::canonicalize(path_of(path)).map(|path| path.into_os_string().into_vec())
 }
 
+/// Whether a read of a file will work, as far as its rights say.
+pub fn is_readable(path: &[u8], kind: FileKind) -> bool {
+    !matches!(kind, FileKind::Regular { .. }) || own_path(path).is_none_or(|path| native::files::is_readable(&path))
+}
+
 /// The names in a folder with their kinds, in no order.
 pub fn read_dir(path: &[u8]) -> Result<Vec<(Vec<u8>, FileKind)>> {
     let Some(path) = own_path(path) else {
         return Ok(host::list(path)?.into_iter().map(|(name, kind)| (name, kind_of_host(kind))).collect());
     };
     let mut entries = Vec::new();
+    let mut pace = Pace::default();
     for entry in std::fs::read_dir(path_of(&path))? {
+        if !pace.goes_on(300) {
+            return Err(ErrorKind::Interrupted.into());
+        }
         let entry = entry?;
         let kind = entry.file_type()?;
         let kind = if kind.is_file() {

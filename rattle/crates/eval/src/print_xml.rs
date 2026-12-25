@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 
+use crate::ahead::Pace;
 use crate::ctx::Union;
 use crate::error::{self, Failed};
 use crate::lex::{class, is_class};
@@ -31,7 +32,7 @@ impl Vm {
     pub fn print_xml(&mut self, v: Word, how: Xml, out: &mut Vec<u8>, c: &mut Union) -> Result<(), Failed> {
         out.extend_from_slice(b"<?xml version='1.0' encoding='utf-8'?>\n");
         let at = error::Place::Unknown;
-        let mut writer = Writer { vm: self, how, out, contexts: c, depth: 0, at, seen: HashSet::new() };
+        let mut writer = Writer { vm: self, how, out, contexts: c, depth: 0, at, seen: HashSet::new(), pace: Pace::default(), asked: 0 };
         writer.element("expr", &[], |writer| writer.value(v))
     }
 }
@@ -50,6 +51,9 @@ struct Writer<'a> {
     at: error::Place,
     /// The `drvPath` of each derivation that has its attributes in the output.
     seen: HashSet<Vec<u8>>,
+    pace: Pace,
+    /// The size of `out` at the last step of `pace`.
+    asked: usize,
 }
 
 impl Writer<'_> {
@@ -93,6 +97,9 @@ impl Writer<'_> {
         self.vm.start_call(self.at)?;
         let result = self.value_here(cell);
         self.vm.end_call();
+        let size = self.out.len();
+        self.vm.go_at(&mut self.pace, 50 + (size - self.asked), size)?;
+        self.asked = size;
         result
     }
 

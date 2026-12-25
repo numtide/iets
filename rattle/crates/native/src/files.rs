@@ -26,11 +26,21 @@ pub struct Facts {
     pub mode: u32,
 }
 
+const R_OK: i32 = 4;
+const W_OK: i32 = 2;
+
 /// Whether this user can read and write a file or a folder.
 pub fn is_writable(path: &[u8]) -> bool {
+    has_rights(path, R_OK | W_OK)
+}
+
+pub fn is_readable(path: &[u8]) -> bool {
+    has_rights(path, R_OK)
+}
+
+fn has_rights(path: &[u8], rights: i32) -> bool {
     let path = [path, b"\0"].concat();
-    // R_OK and W_OK
-    unsafe { access(path.as_ptr(), 4 | 2) == 0 }
+    unsafe { access(path.as_ptr(), rights) == 0 }
 }
 
 pub fn is_root() -> bool {

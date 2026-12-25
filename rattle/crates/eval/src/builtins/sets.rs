@@ -174,6 +174,7 @@ fn cat_attrs(vm: &mut Vm, a: Args) -> Answer {
         let set = vm.set_for(vm.heap.item(list, i), why)?;
         found.extend(vm.get(set, name));
     }
+    vm.ask_room(size_of_val(&found[..]))?;
     let made = vm.heap.list(&found);
     vm.ops.words.put(found);
     Ok(made)
@@ -203,6 +204,7 @@ fn list_to_attrs(vm: &mut Vm, a: Args) -> Answer {
         let origin = vm.origin_of(entry);
         origins = Some(if origins.is_none_or(|known| known == origin) { origin } else { NONE });
     }
+    vm.ask_names(named.len() as u32)?;
     named.sort_unstable_by_key(|&(name, i, _)| pair(name, i));
     named.dedup_by_key(|entry| entry.0);
     // Of a double name, only the first entry needs a value.
@@ -239,7 +241,7 @@ fn zip_attrs_with(vm: &mut Vm, a: Args) -> Answer {
             entry.1 = cell;
         }
     }
-    Ok(grouped(vm, named, |vm, name, cells| vm.heap.app(f, &[sym_word(name), cells])))
+    grouped(vm, named, |vm, name, cells| vm.heap.app(f, &[sym_word(name), cells]))
 }
 
 #[cfg(test)]

@@ -7,6 +7,7 @@ use native::host;
 use native::sha256::Sha256;
 
 use crate::added::is_missing;
+use crate::ahead::{may_make, must_end};
 use crate::error::{Class, Failed};
 use crate::files::STATUS;
 use crate::hash::Digest;
@@ -225,6 +226,9 @@ impl Text {
         let start = self.used + HEAD;
         let (size, facts) = sys::read_with_facts(path, &mut self.bytes[start..start + SMALL_FILE])?;
         let (is_executable, is_large) = (facts.mode & OWNER_RUNS != 0, size > SMALL_FILE);
+        if is_large && !may_make(size) {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
         if is_executable && !is_large {
             self.bytes.copy_within(start..start + size, start + RUNS);
         }
@@ -323,6 +327,10 @@ impl Walk<'_> {
     }
 
     fn node(&mut self, kind: FileKind, known: Option<Known>, depth: usize) -> Result<(), NarError> {
+        // See `ahead.rs`.
+        if must_end() {
+            return Err(NarError::Failed);
+        }
         if matches!(kind, FileKind::Regular { .. }) {
             self.file(known)?;
         } else {

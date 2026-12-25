@@ -52,6 +52,8 @@ pub struct Par {
     /// How many cells were given away before there were helpers.
     pub(crate) offered: u32,
     pub(crate) started: Instant,
+    /// How many tasks were too small for another thread.
+    pub small: u32,
     /// How often `Vm::settle` had to ask the helpers.
     pub asked: u32,
     /// Where the helpers run that this thread starts, if that is not where it runs itself. Threads with one L3 cache need up to
@@ -129,6 +131,7 @@ impl Par {
             has_forgotten: false,
             offered: 0,
             started: Instant::now(),
+            small: 0,
             asked: 0,
             near: None,
         }

@@ -10,11 +10,13 @@ use std::collections::HashMap;
 
 use super::Regex;
 use super::program::{First, Op, Program};
+use crate::ahead::{self, Pace};
 
 const UNSET: usize = usize::MAX;
 
 /// After this many steps, the matcher remembers which states it has finished, so that no expression needs very long.
 const STEPS_WITHOUT_MEMORY: u32 = 1 << 18;
+const STEPS_WITHOUT_QUESTION: u32 = 1 << 12;
 
 /// The way that is tried when the current one ends.
 enum Way {
@@ -46,6 +48,9 @@ pub struct Matcher {
     end: usize,
     best: Vec<usize>,
     pub start: usize,
+    /// The steps of the last `run`.
+    steps: u32,
+    pace: Pace,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -78,7 +83,15 @@ impl Matcher {
         }
         let from = from + was_empty as usize;
         let last = if program.only_at_start { 0 } else { text.len() };
-        (from..=last).any(|start| self.run(program, text, start, Mode::Longest { not_empty: false }))
+        for start in from..=last {
+            if self.run(program, text, start, Mode::Longest { not_empty: false }) {
+                return true;
+            }
+            if !self.pace.goes_on(4 * (1 + self.steps as usize)) {
+                return false;
+            }
+        }
+        false
     }
 
     /// Whether something that starts like `first` can be at a position.
@@ -90,6 +103,7 @@ impl Matcher {
     }
 
     fn run(&mut self, program: &Program, text: &[u8], start: usize, mode: Mode) -> bool {
+        self.steps = 0;
         if !Matcher::is_possible(&program.first, text, start, mode) {
             return false;
         }
@@ -99,19 +113,28 @@ impl Matcher {
         self.finished.clear();
         self.matches = 0;
         self.start = start;
-        self.follow(program, text, mode);
+        self.steps = self.follow(program, text, mode);
         self.matches > 0
     }
 
-    fn follow(&mut self, program: &Program, text: &[u8], mode: Mode) {
+    /// Returns the number of steps.
+    fn follow(&mut self, program: &Program, text: &[u8], mode: Mode) -> u32 {
         let (mut op, mut at) = (0, self.start);
         let mut steps = 0;
+        let mut next_question = STEPS_WITHOUT_MEMORY / 4;
         loop {
             steps += 1;
+            if steps > next_question {
+                next_question = steps + STEPS_WITHOUT_QUESTION;
+                if self.has_to_end() {
+                    self.matches = 0;
+                    return steps;
+                }
+            }
             if steps > STEPS_WITHOUT_MEMORY && is_fork(program.ops[op as usize]) && self.is_finished(program, op, at) {
                 match self.next_way(program, text, mode) {
                     Some(next) => (op, at) = next,
-                    None => return,
+                    None => return steps,
                 }
                 continue;
             }
@@ -150,6 +173,7 @@ impl Matcher {
                 Op::Run(run) => {
                     let part = &program.runs[run as usize];
                     let len = text[at..].iter().take_while(|&&c| part.bytes[c as usize]).count();
+                    steps += (len / 32) as u32;
                     let low = at + part.least;
                     if at + len < low {
                         false
@@ -159,7 +183,7 @@ impl Matcher {
                         false
                     }
                 }
-                Op::Match if self.accept(text, at, mode) => return,
+                Op::Match if self.accept(text, at, mode) => return steps,
                 Op::Match => false,
             };
             if goes_on {
@@ -168,9 +192,16 @@ impl Matcher {
             }
             match self.next_way(program, text, mode) {
                 Some(next) => (op, at) = next,
-                None => return,
+                None => return steps,
             }
         }
+    }
+
+    /// See `ahead.rs`.
+    #[cold]
+    fn has_to_end(&self) -> bool {
+        let bytes = self.ways.len() * size_of::<Way>() + self.finished.len() * size_of::<(State, bool)>();
+        !ahead::may_make(bytes) || ahead::must_end()
     }
 
     fn save(&mut self, register: u32, value: usize) -> bool {

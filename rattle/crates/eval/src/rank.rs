@@ -221,10 +221,12 @@ impl Vm {
             return if names.len() < 2 { (all, Vec::new()) } else { (Vec::new(), all) };
         }
         let end = self.ranks.sure;
-        let InOrder { known, unknown } = self.in_order_of_log(names.iter().copied());
-        let is_sure = |&(Reverse(rank), _): &(Reverse<Rank>, u32)| rank.0 <= end;
-        let (known, late): (Vec<_>, Vec<_>) = known.into_iter().partition(is_sure);
-        let mut order = InOrder { known, unknown };
+        let mut order = self.in_order_of_log(names.iter().copied());
+        let late = order.known.partition_point(|(Reverse(rank), _)| rank.0 > end);
+        if order.unknown.is_empty() && late == 0 {
+            return (order.known.iter().rev().map(|entry| entry.1 as usize).collect(), Vec::new());
+        }
+        let late: Vec<_> = order.known.drain(..late).collect();
         let mut first = Vec::with_capacity(names.len());
         loop {
             let limit = order.known.last().map_or(end, |(Reverse(rank), _)| rank.0);

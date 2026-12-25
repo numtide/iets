@@ -1,6 +1,7 @@
 //! Work for the helper threads: cells that the main thread is about to force.
 
 use std::thread::Builder;
+use std::time::Instant;
 
 use native::near::Processors;
 
@@ -8,6 +9,7 @@ use crate::ahead;
 use crate::collect::Held;
 use crate::error::{Class, Failed};
 use crate::heap::{at, read_shared, state};
+use crate::par::costs::{self, cost_of};
 use crate::par::{self, How, Task, Work};
 use crate::run::{Args, NATIVE_STACK};
 use crate::sym;
@@ -21,6 +23,8 @@ const MAX_LEVELS: u32 = 20;
 const FEW_ITEMS: usize = 4;
 /// Perhaps nobody needs a cell that no helper can end between two pauses.
 const MOST_STOPS: u32 = 8;
+/// A task that costs little is given away one time in so many. Then the thread knows if that is still right.
+const CHANCE: u32 = 512;
 /// A thread looks for a task so many times before it sleeps.
 const LOOKS: u32 = 400;
 
@@ -79,49 +83,72 @@ impl Vm {
 
     /// The cells from the second one with work to the last one. The caller takes the first one.
     fn waiting(&mut self, source: Word, count: u32, how: How, cell: impl Fn(&mut Vm, u32) -> Word) -> Option<Task> {
-        let (mut found, mut next, mut end) = (0, 0, 0);
+        let (mut found, mut next, mut end, mut all) = (0, 0, 0, 0);
         for i in 0..count {
             let cell = cell(self, i);
-            if self.has_work(cell, how, 0) {
+            let cost = self.work_of(cell, how, 0);
+            if cost > 0 {
                 found += 1;
                 if found == 2 {
                     next = i;
                 }
+                if found > 1 {
+                    all += cost;
+                }
                 end = i + 1;
             }
         }
-        (found > 1).then_some(Task::new(how, source, next..end))
+        (found > 1 && self.is_enough(all)).then_some(Task::new(how, source, next..end))
     }
 
-    /// Whether a cell has work that nobody does yet. Most cells of a derivation have none.
-    fn has_work(&mut self, cell: Word, how: How, level: u32) -> bool {
+    /// Whether a task with this cost is worth a question to another thread.
+    fn is_enough(&mut self, cost: u32) -> bool {
+        cost >= costs::LEAST || {
+            self.par.small += 1;
+            self.par.small.is_multiple_of(CHANCE)
+        }
+    }
+
+    /// The cost of the work of a cell that nobody does yet. Most cells of a derivation have none.
+    fn work_of(&mut self, cell: Word, how: How, level: u32) -> u32 {
         let mut value = cell;
         if is_thunk(cell) {
             // SAFETY: the address of a thunk.
             let (state, second) = unsafe { read_shared::<true>(at(cell)) };
             match state & 3 {
                 state::DONE => value = second,
-                state::BUSY => return false,
-                _ => return true,
+                state::BUSY => return 0,
+                _ => return self.heap.code_of(cell).map_or(costs::HIGH, cost_of),
             }
         }
         if how == How::Value || !is_obj(value) {
-            return false;
+            return 0;
         }
         if self.heap.is_list(value) {
-            return level > 1
-                || (0..self.length(value)).any(|i| self.has_work(self.heap.item(value, i), how, level + 1));
+            if level > 1 {
+                return costs::HIGH;
+            }
+            let mut all = 0;
+            for i in 0..self.length(value) {
+                all += self.work_of(self.heap.item(value, i), how, level + 1);
+                if all >= costs::LEAST {
+                    break;
+                }
+            }
+            return all;
         }
         if !self.is_set(value) {
-            return false;
+            return 0;
         }
         if how == How::Deep {
-            return true;
+            return costs::HIGH;
         }
         match self.get(value, sym::OUT_PATH) {
             // It can be the set itself.
-            Some(path) => level > 1 || self.has_work(path, how, level + 1),
-            None => how == How::Json,
+            Some(_) if level > 1 => costs::HIGH,
+            Some(path) => self.work_of(path, how, level + 1),
+            None if how == How::Json => costs::HIGH,
+            None => 0,
         }
     }
 
@@ -153,6 +180,10 @@ impl Vm {
     fn offer_calls(&mut self, function: Word, list: Word) -> Option<Word> {
         let count = self.length(list);
         if count < 2 || is_builtin(function) {
+            return None;
+        }
+        let cost = self.heap.code_of_function(function).map_or(costs::HIGH, cost_of);
+        if !self.is_enough(cost.saturating_mul(count as u32 - 1)) {
             return None;
         }
         let made = self.heap.list_of(count, |heap, i| heap.app(function, &[heap.item(list, i)]));
@@ -289,7 +320,7 @@ impl Vm {
 
     fn needs_help(&mut self, task: &Task, i: u32) -> bool {
         let cell = self.cell_of(task, i);
-        self.has_work(cell, task.how, 0)
+        self.work_of(cell, task.how, 0) > 0
     }
 
     fn cell_of(&mut self, task: &Task, i: u32) -> Word {
@@ -301,7 +332,7 @@ impl Vm {
 
     fn do_task(&mut self, task: Task) {
         if task.how == How::Work {
-            return self.par.team.do_work();
+            return ahead::for_others(|| self.par.team.do_work());
         }
         self.set_calls_before(task.calls);
         self.heap.start_task();
@@ -309,18 +340,26 @@ impl Vm {
         if task.is_asked {
             return self.do_asked(task, given);
         }
+        let mut start = Instant::now();
         for i in task.next..task.end {
             if self.par.team.is_too_deep() {
                 break;
             }
+            self.par.team.start_cell();
             if self.par.team.must_stop() {
                 self.par.team.put_back(Task { next: i, ..task });
                 break;
             }
             self.par.start_task();
             let cell = self.cell_of(&task, i);
+            let code = self.heap.code_of(cell);
             if self.is_running(cell) || self.help_with(cell, task.how, 0).is_ok() {
                 self.heap.start_task();
+                if let Some(code) = code {
+                    let now = Instant::now();
+                    costs::note_cost(code, now - start);
+                    start = now;
+                }
                 continue;
             }
             if self.error.current.class == Class::Recursion {

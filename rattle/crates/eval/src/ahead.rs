@@ -26,7 +26,7 @@ use crate::builtins::internal_builtin;
 use crate::error::Failed;
 use crate::heap::{Heap, at, state};
 use crate::par::{self, How, Task, Team};
-use crate::sys;
+use crate::sys::{self, Part};
 use crate::vm::Vm;
 use crate::word::*;
 
@@ -68,16 +68,31 @@ fn cells() -> MutexGuard<'static, Vec<(Word, usize)>> {
 
 /// For a new evaluator.
 pub(crate) fn start() {
-    USED.store(0, Ordering::Relaxed);
     IS_SHORT.store(false, Ordering::Relaxed);
     par::costs::forget();
     forget();
+    USED.store(0, Ordering::Relaxed);
 }
 
-/// After a pause, the words of the cells are wrong, and the garbage is away.
+/// The words of the cells are wrong now, and the garbage is away.
 pub(crate) fn forget() {
     cells().clear();
     MADE.store(0, Ordering::Relaxed);
+}
+
+/// At the start of a pause. The main thread gives back so many bytes of its parts, because nothing is in them.
+pub(crate) fn start_pause(rest: usize) {
+    count_used();
+    USED.store(USED.load(Ordering::Relaxed).saturating_sub(rest), Ordering::Relaxed);
+}
+
+/// At its end. What the main thread did not use and what is still there is work ahead, also if it is garbage.
+pub(crate) fn end_pause() {
+    forget();
+    let all = Part::Objects.taken() + Part::Thunks.taken();
+    let used = USED.load(Ordering::Relaxed).min(all);
+    USED.store(used, Ordering::Relaxed);
+    MADE.store(all - used, Ordering::Relaxed);
 }
 
 /// The main thread took a part of the heap.

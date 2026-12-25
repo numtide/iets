@@ -49,7 +49,7 @@ WAYS = {
     "8": {"NIXEVAL_WORKERS": "8", "BRIDGE_THREADS": "8"},
     "small": {"NIXEVAL_WORKERS": "8", "NIXEVAL_START": "0", "NIXEVAL_BATCH": "1"},
     # A collection waits for all helpers.
-    "pauses": {"NIXEVAL_WORKERS": "8", "NIXEVAL_COLLECT_STRESS": "100"},
+    "pauses": {"NIXEVAL_WORKERS": "8", "NIXEVAL_COLLECT_STRESS": "300"},
 }
 STORE = bool(os.environ.get("STORE"))
 

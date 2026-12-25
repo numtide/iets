@@ -724,6 +724,11 @@ impl Heap {
         self.outer_limit = if outside_now { 0 } else { self.object_limit };
     }
 
+    /// The bytes of the parts of this thread that have nothing in them yet.
+    pub(crate) fn rest(&self) -> usize {
+        self.object_end.saturating_sub(self.ends.objects.addr()) + self.thunk_end.saturating_sub(self.ends.thunks.addr())
+    }
+
     /// Everything that exists lies before these words.
     pub(crate) fn end_words(&self) -> EndWords {
         if self.is_shared {

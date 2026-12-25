@@ -32,12 +32,13 @@ impl Vm {
             self.heap.stop_looking();
             return None;
         };
+        crate::ahead::start_pause(self.heap.rest());
         self.heap.join(areas);
-        crate::ahead::forget();
         let needs_locks = par::need_locks(false);
         let result = work(self);
         par::need_locks(needs_locks);
         self.heap.share();
+        crate::ahead::end_pause();
         self.par.team.resume();
         Some(result)
     }

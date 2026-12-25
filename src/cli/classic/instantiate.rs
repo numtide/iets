@@ -120,7 +120,13 @@ pub fn main(argv: &[String]) -> i32 {
         fallback(NAME, argv, "the selected store is not the local daemon");
     }
     // read-only, Nix refuses the import because the `.drv` is not in the store
-    let ec = building(eval_config(&i.c, &cfg), &transport, &options).builds(!i.readonly);
+    let mut ec = building(eval_config(&i.c, &cfg), &transport, &options).builds(!i.readonly);
+    if !i.readonly {
+        ec.ensure_context_path = Some(apibuild::ensure_context_path(
+            transport.clone(),
+            options.clone(),
+        ));
+    }
     let i = Arc::new(i);
     let inst = Arc::clone(&i);
     let eval_options = options.clone();

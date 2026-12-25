@@ -48,7 +48,7 @@ fn start(from: &layout::Options) -> Result<JoinHandle<()>, String> {
     if let Some(feature) = unknown_feature(&from.features()) {
         return Err(format!("the experimental feature '{feature}' is not known"));
     }
-    std::panic::set_hook(Box::new(|info| host::end(&info.to_string())));
+    std::panic::set_hook(Box::new(|info| host::end_by_fault(&info.to_string())));
     let is_shown = from.flags & flag::WARNINGS_ARE_SHOWN != 0;
     messages::set_level(if is_shown { Level::Info } else { Level::Error });
     if from.max_bytes != 0 {

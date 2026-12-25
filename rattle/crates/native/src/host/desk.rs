@@ -235,8 +235,18 @@ thread_local! {
 
 /// Ends the evaluator. Any thread of it calls this, also in a handler of a signal.
 pub(crate) fn on_end(text: &str) -> ! {
+    end(text, |_| {})
+}
+
+/// The same with a line for the user.
+pub(crate) fn on_fault(text: &str) -> ! {
+    end(text, fault::report)
+}
+
+fn end(text: &str, report: fn(&str)) -> ! {
     static HAS_ENDED: AtomicBool = AtomicBool::new(false);
     if !HAS_ENDED.swap(true, SeqCst) {
+        report(text);
         set_why(text);
         DEAD.store(class::DEAD, SeqCst);
         IS_BROKEN.store(true, SeqCst);
@@ -475,7 +485,7 @@ extern "C" fn stop(_: *mut c_void) {
     lower(&LIMITS[0]);
 }
 
-extern "C" fn end(_: *mut c_void) {
+extern "C" fn close_core(_: *mut c_void) {
     if !is_whole() {
         // The threads that are left never come back to the host. Their memory stays.
         while INSIDE.load(SeqCst) != 0 {
@@ -510,7 +520,7 @@ static OWN: Core = Core {
     set_flags,
     statistics,
     stop,
-    end,
+    end: close_core,
     expect: None,
     release: None,
     text: None,

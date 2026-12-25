@@ -5,6 +5,12 @@ use std::ptr::{null_mut, without_provenance_mut};
 
 use libc::{MAP_ANONYMOUS, MAP_FAILED, MAP_FIXED_NOREPLACE, MAP_NORESERVE, MAP_PRIVATE, PROT_NONE, PROT_READ, PROT_WRITE};
 
+/// A multiple of the size of a page. On ARM, the kernel decides between 4, 16 and 64 KiB.
+pub const PAGE: usize = if cfg!(target_arch = "aarch64") { 64 << 10 } else { LEAST_PAGE };
+
+/// What the smallest page of a system has. A longer area can end with a page that is not there.
+pub const LEAST_PAGE: usize = 4096;
+
 /// `reserve` without huge pages.
 pub const SMALL_PAGES: usize = usize::MAX;
 
@@ -59,7 +65,7 @@ pub unsafe fn discard(at: *const u8, bytes: usize) -> Result<()> {
 /// Takes the memory for the pages of this part in one call, which is cheaper than a fault for each page. It changes no
 /// byte.
 pub fn populate(at: *const u8, bytes: usize) {
-    let before = at.addr() % 4096;
+    let before = at.addr() % PAGE;
     advise(at.wrapping_sub(before), bytes + before, libc::MADV_POPULATE_WRITE);
 }
 

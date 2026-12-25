@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, RwLock};
 use std::thread::JoinHandle;
 
-pub use crate::fault::end;
-pub(crate) use desk::on_end;
+pub use crate::fault::{end, end_by_fault};
+pub(crate) use desk::{on_end, on_fault};
 pub use desk::{serve, there, unwatch, watch, was_stopped};
 use layout::{Core, Host, Object, Options, Text};
 

@@ -128,10 +128,12 @@ fn signal_stack() -> *mut u8 {
     if !known.is_null() {
         return known;
     }
-    let stack = vm::area(SIGNAL_STACK);
-    if stack.is_null() {
+    let area = vm::area(vm::PAGE + SIGNAL_STACK);
+    // SAFETY: nobody uses the area yet. Without this page, a handler with a full stack writes to what lies below.
+    if area.is_null() || unsafe { vm::protect(area, vm::PAGE) }.is_err() {
         end(NO_STACK_TEXT)
     }
+    let stack = area.wrapping_add(vm::PAGE);
     if let Some(place) = place {
         place.store(stack, SeqCst);
     }
@@ -178,23 +180,59 @@ pub fn end(text: &str) -> ! {
     if HAS_HOST.load(SeqCst) {
         host::on_end(text)
     }
-    write(text);
+    write(text.as_bytes());
     // SAFETY: it does not return.
     unsafe { libc::_exit(EXIT_CODE.load(Relaxed)) }
 }
 
-fn write(text: &str) {
+/// The same for a fault of the evaluator, which is not a limit. The host works on without a word, so this writes a line.
+pub fn end_by_fault(text: &str) -> ! {
+    if HAS_HOST.load(SeqCst) {
+        host::on_fault(text)
+    }
+    end(text)
+}
+
+/// No allocator: a handler of a signal can call it.
+pub(crate) fn report(text: &str) {
+    let text = text.strip_prefix("error: ").unwrap_or(text).trim_end();
+    let bytes = b"warning: a fault ended the fast evaluator: ".iter().chain(text.as_bytes());
+    let mut line = [b'\n'; 512];
+    let most = line.len() - 1;
+    let size = line[..most].iter_mut().zip(bytes).map(|(to, &byte)| *to = if byte == b'\n' { b' ' } else { byte }).count();
+    write(&line[..=size]);
+}
+
+fn write(text: &[u8]) {
     // SAFETY: the bytes are there. Nobody can use an error.
     unsafe { libc::write(libc::STDERR_FILENO, text.as_ptr().cast(), text.len()) };
 }
 
+/// Whether another process has sent the signal. Then it says nothing about this thread, and it does not come again.
+fn is_from_outside(info: *const siginfo_t) -> bool {
+    // SAFETY: the system gives it to a handler with `SA_SIGINFO`, and a signal of a process has the process.
+    unsafe { (*info).si_code <= 0 && (*info).si_pid() != libc::getpid() }
+}
+
+fn end_by_signal(number: i32) {
+    // SAFETY: a handler can call both. The signal waits until the handler returns.
+    unsafe {
+        libc::signal(number, libc::SIG_DFL);
+        libc::raise(number);
+    }
+}
+
 /// Only what a handler of a signal can do: no allocator and no lock.
 extern "C" fn on_fault(number: i32, info: *const siginfo_t, context: *mut c_void) {
-    if HAS_HOST.load(SeqCst) && !IS_OWN.get() {
+    let has_host = HAS_HOST.load(SeqCst);
+    if has_host && (!IS_OWN.get() || is_from_outside(info)) {
         return pass_on(number, info, context);
     }
+    if is_from_outside(info) {
+        return end_by_signal(number);
+    }
     if number == SIGILL || number == SIGABRT {
-        end(PANIC_TEXT)
+        end_by_fault(PANIC_TEXT)
     }
     // SAFETY: the system gives both to a handler with `SA_SIGINFO`.
     let (at, (stack, code)) = unsafe { ((*info).si_addr().addr(), registers(context.cast())) };
@@ -213,10 +251,10 @@ extern "C" fn on_fault(number: i32, info: *const siginfo_t, context: *mut c_void
     let _ = writeln!(rest, "error: invalid memory access at {at:#x}, from the code at {code:#x}");
     let left = rest.len();
     let text = str::from_utf8(&room[..room.len() - left]).unwrap_or_default();
-    if HAS_HOST.load(SeqCst) {
-        end(text)
+    if has_host {
+        end_by_fault(text)
     }
-    write(text);
+    write(text.as_bytes());
     // The access runs again, and then ends the process.
     unsafe { libc::signal(number, libc::SIG_DFL) };
 }
@@ -229,6 +267,8 @@ fn pass_on(number: i32, info: *const siginfo_t, context: *mut c_void) {
     unsafe {
         let old = (*BEFORE.0.get())[i].assume_init_ref();
         match old.sa_sigaction {
+            libc::SIG_IGN if is_from_outside(info) => {}
+            libc::SIG_DFL if is_from_outside(info) => end_by_signal(number),
             libc::SIG_DFL | libc::SIG_IGN => _ = libc::signal(number, libc::SIG_DFL),
             handler if old.sa_flags & libc::SA_SIGINFO != 0 => {
                 std::mem::transmute::<usize, Handler>(handler)(number, info, context)
@@ -254,4 +294,21 @@ unsafe fn registers(context: *const libc::ucontext_t) -> (usize, usize) {
 unsafe fn registers(context: *const libc::ucontext_t) -> (usize, usize) {
     let registers = unsafe { &(*context).uc_mcontext };
     (registers.sp as usize, registers.pc as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    /// A handler with a full stack must not write to what lies below.
+    #[test]
+    fn a_signal_stack_has_a_guard() {
+        super::use_signal_stack();
+        // SAFETY: a `stack_t` of zeros is valid, and this only reads.
+        let stack = unsafe {
+            let mut stack: libc::stack_t = std::mem::zeroed();
+            libc::sigaltstack(std::ptr::null(), &mut stack);
+            stack.ss_sp.addr()
+        };
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        assert!(maps.lines().any(|line| line.contains(&format!("-{stack:x} ---p"))), "{stack:x}\n{maps}");
+    }
 }

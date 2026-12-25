@@ -2,6 +2,8 @@
 //! evaluator is for ever.
 
 use std::ffi::c_void;
+use std::os::unix::process::ExitStatusExt;
+use std::process::{Command, Output};
 use std::ptr::null_mut;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::SeqCst};
@@ -19,6 +21,7 @@ const QUICK: u64 = 5;
 const WILD: u64 = 6;
 const MISSING: u64 = 7;
 const NEW_OBJECTS: u64 = 8;
+const KILLED: u64 = 9;
 
 static LIMIT: AtomicUsize = AtomicUsize::new(usize::MAX);
 static ASKED_INSIDE: AtomicU32 = AtomicU32::new(0);
@@ -66,6 +69,10 @@ fn quick(question: &Question) -> bool {
     if question.id == WILD {
         // SAFETY: none. The handler has to end this evaluator, and not the process.
         unsafe { std::ptr::without_provenance_mut::<u32>(0x1234).write_volatile(1) };
+    }
+    if question.id == KILLED {
+        let command = format!("kill -ABRT {}", std::process::id());
+        Command::new("sh").args(["-c", &command]).status().unwrap();
     }
     if question.id == QUICK {
         question.answer(number(7));
@@ -214,6 +221,41 @@ fn handler_of(signal: i32) -> usize {
 
 fn a_place() -> *mut *const Core {
     std::ptr::from_mut(Box::leak(Box::new(std::ptr::null())))
+}
+
+/// Runs a test again, alone and in another process, which gets `IS_CHILD`.
+fn in_a_child(test: &str) -> Output {
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    // With one thread, the test runs on the main thread, which gets a signal from outside.
+    child.args(["--exact", test, "--nocapture", "--test-threads=1"]).env("IS_CHILD", "").output().unwrap()
+}
+
+fn is_child() -> bool {
+    std::env::var_os("IS_CHILD").is_some()
+}
+
+#[test]
+fn a_signal_from_outside_ends_the_process() {
+    if is_child() {
+        let core = host::open(a_host(a_place()), &options(), start).unwrap();
+        let _ = force(core, KILLED);
+        std::process::exit(0);
+    }
+    let output = in_a_child("a_signal_from_outside_ends_the_process");
+    assert_eq!(output.status.signal(), Some(libc::SIGABRT), "{output:?}");
+}
+
+#[test]
+fn a_fault_leaves_one_line() {
+    if is_child() {
+        let core = host::open(a_host(a_place()), &options(), start).unwrap();
+        assert_eq!(force(core, WILD), Err(1));
+        std::process::exit(0);
+    }
+    let output = in_a_child("a_fault_leaves_one_line");
+    let text = String::from_utf8(output.stderr).unwrap();
+    assert!(text.starts_with("warning: a fault ended the fast evaluator: invalid memory access at 0x1234, from"), "{text}");
+    assert_eq!((text.lines().count(), output.status.code()), (1, Some(0)));
 }
 
 #[test]

@@ -378,6 +378,26 @@ impl Vm {
         }
     }
 
+    /// Before helpers get work. What they make must not count as something that the native code can have which waits now, but this
+    /// thread can come to its first look after much of it.
+    pub(crate) fn look_before_offer(&mut self) {
+        /// To look at more records takes too long for each offer.
+        const MOST: usize = 64;
+        if self.collector.is_off {
+            return;
+        }
+        let count = self.records().len();
+        for place in (count.saturating_sub(MOST)..count).rev() {
+            let kind = unsafe { *self.place_of_kind(place) };
+            if record::is_native(kind) {
+                if kind & record::HAS_LOOK == 0 {
+                    self.fence();
+                }
+                return;
+            }
+        }
+    }
+
     unsafe fn look(&mut self, active: Active) {
         let all = bytes_before(self.heap.end_words());
         let border = self.heap.new_border();

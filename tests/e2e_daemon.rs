@@ -9,9 +9,12 @@ use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::net::UnixListener;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
-use std::sync::mpsc;
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use std::{env, fs, io, thread};
 
@@ -129,6 +132,84 @@ fn run_custom(s: &Store, case: &str, url: &str, env: &[(&str, &str)]) {
         fs::read(format!("{fetch}/{base}")).unwrap(),
         fs::read(&out).unwrap()
     );
+}
+
+/// A directory for a socket: darwin's TMPDIR is too long for sun_path, as
+/// in `Store::start_with`.
+fn socket_dir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("iets-e2e.")
+        .tempdir_in(fs::canonicalize("/tmp").expect("/tmp"))
+        .expect("tempdir")
+}
+
+/// A fake daemon, killed when the test ends, panicking or not.
+struct Daemon(Child);
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A daemon that exits before it listens fails the fixture at once, with
+/// its log, instead of being waited for.
+#[test]
+fn a_daemon_that_exits_before_answering_fails_at_once() {
+    let dir = socket_dir();
+    fs::write(dir.path().join("daemon.log"), "gone\n").unwrap();
+    let mut daemon = Daemon(Command::new("false").spawn().unwrap());
+    let err = catch_unwind(AssertUnwindSafe(|| {
+        e2e::wait_for_daemon(dir.path(), dir.path(), &mut daemon.0)
+    }))
+    .unwrap_err();
+    let msg = err.downcast_ref::<String>().unwrap();
+    assert!(msg.contains("exited") && msg.contains("gone"), "{msg}");
+}
+
+/// A daemon that accepts and then fails the probe fails the fixture at
+/// once, with its log, instead of being probed again.
+#[test]
+fn a_daemon_that_fails_the_probe_fails_at_once() {
+    if e2e::which("nix-daemon").is_none() {
+        assert!(
+            env::var_os("IETS_TEST_E2E").is_none(),
+            "IETS_TEST_E2E is set, and no nix-daemon is on PATH"
+        );
+        eprintln!("skipped: no nix-daemon on PATH");
+        return;
+    }
+    let dir = socket_dir();
+    fs::write(dir.path().join("daemon.log"), "hung up\n").unwrap();
+    fs::create_dir(dir.path().join("conf")).unwrap();
+    fs::write(
+        dir.path().join("conf/nix.conf"),
+        "experimental-features = nix-command\n",
+    )
+    .unwrap();
+    let listener = UnixListener::bind(dir.path().join("socket")).unwrap();
+    // takes every connection and closes it at once
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let count = accepted.clone();
+    thread::spawn(move || {
+        for c in listener.incoming() {
+            count.fetch_add(1, Ordering::SeqCst);
+            drop(c);
+        }
+    });
+    let mut daemon = Daemon(Command::new("sleep").arg("600").spawn().unwrap());
+    let err = catch_unwind(AssertUnwindSafe(|| {
+        e2e::wait_for_daemon(dir.path(), dir.path(), &mut daemon.0)
+    }))
+    .unwrap_err();
+    let msg = err.downcast_ref::<String>().unwrap();
+    assert!(
+        msg.contains("did not answer") && msg.contains("hung up"),
+        "{msg}"
+    );
+    // the fixture's connect and the probe's: the probe failed on the hang-up
+    assert!(accepted.load(Ordering::SeqCst) >= 2);
 }
 
 #[test]

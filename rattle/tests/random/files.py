@@ -156,9 +156,10 @@ def compare(work):
         name = common.state(expected, found)
         if kind == "lock" and name in ("exit", "message") and any(part in found.err for part in REFUSES):
             name = "refused"
-        # This evaluator does not say all that Nix says when it repairs a lock file. Inside Nix, Nix reads these files.
-        if kind == "lock" and name == "stderr":
-            name = "warning"
+        # Inside Nix, Nix reads the lock files. This evaluator does not say all that Nix says when it repairs one, and with two faults
+        # in a file it can name the other one.
+        if kind == "lock":
+            name = {"stderr": "warning", "message": "other-error"}.get(name, name)
         # An assertion that fails ends a thread, and not always the program.
         if "panicked" in found.err or "fast evaluator" in found.err:
             name = "crash"

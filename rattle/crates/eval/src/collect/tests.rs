@@ -216,3 +216,40 @@ fn a_word_that_nobody_renewed_is_found() {
     vm.heap.by_word.texts[0] = text + 1;
     check::check_words(&mut vm);
 }
+
+/// The second pass needs the recipe of a thunk that failed before some collections.
+#[test]
+fn a_failed_thunk_gets_its_recipe_back() {
+    use crate::heap::{read_pair, state, write_pair};
+    let (_lock, mut vm) = vm_with(stress(1));
+    let expression = b"let garbage = builtins.genList (i: i) 300; numbers = map (i: i * builtins.length garbage) [ 1 2 3 ];
+        in builtins.seq (builtins.deepSeq numbers garbage) [ (map (i: i + 1) numbers) ]";
+    let cell = vm.eval_text(expression, b"/");
+    let list = vm.forced(cell).expect("a list");
+    let list = vm.hold(list);
+    let thunk = vm.heap.item(vm.held(list), 0);
+    assert!(vm.heap.done(thunk).is_none());
+    let (state, second) = unsafe { read_pair(at(thunk)) };
+    vm.par.failed.push(crate::team::Failure { thunk, state, second });
+    unsafe { write_pair(at(thunk), state::FAILED, 0) };
+    for _ in 0..3 {
+        vm.safe_point_now(Caller::Program, [], &mut []);
+    }
+    assert!(vm.collections() > 1);
+    let new = vm.heap.item(vm.held(list), 0);
+    assert!(new < thunk, "the garbage before it is gone");
+    let failed = vm.par.failed.pop().expect("a failure");
+    assert_eq!(failed.thunk, new);
+    unsafe { write_pair(at(new), failed.state, failed.second) };
+    assert_eq!(eval_list(&mut vm, new), [301, 601, 901]);
+}
+
+fn eval_list(vm: &mut Vm, cell: Word) -> Vec<i64> {
+    let list = vm.forced(cell).expect("a list");
+    let mut numbers = Vec::new();
+    for i in 0..vm.length(list) {
+        let item = vm.forced(vm.heap.item(list, i)).expect("a number");
+        numbers.push(vm.heap.as_int(item).expect("a number"));
+    }
+    numbers
+}

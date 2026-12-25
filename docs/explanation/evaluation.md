@@ -279,10 +279,12 @@ with effects is one of them. The demand path runs a thunk's effects the
 first time it takes its value, directly or through a thunk that read it,
 which is where the sequential run forced it. The mark `SPECULATED_FX`
 says a thunk has effects, so a read of one without them takes no lock. A
-`mapAttrs` entry keeps its value in the set's own cell, where a read does
-not take it, so a helper leaves an entry with effects unforced and its
-effects go to the thunk that forced it. A
-deep walk that meets a cell a helper is busy with does the cells after it
+packed `mapAttrs` entry stores its value in the visible attribute cell.
+The demand path computes it and forces the inputs its mapper actually
+uses. Helpers skip direct unfinished packed entries in independent ranges.
+A computation that needs one gives up its speculative result. Sets above
+65,536 entries use ordinary two-argument application thunks.
+A deep walk that meets a cell a helper is busy with does the cells after it
 as a helper would, then takes the cells from the busy one on, in order
 (`parallel::force::walk`). A thunk that fails keeps its effects with the
 thunk that forced it, because a `tryEval` can catch the error.

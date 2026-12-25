@@ -1062,6 +1062,18 @@ fn restrict_eval_confines_paths_and_uris(bin: Iets) {
     );
 }
 
+/// A tar archive with the file `d/f`, which holds an `x`.
+#[cfg(unix)]
+fn archive() -> Vec<u8> {
+    let mut tar = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(1);
+    header.set_mode(0o644);
+    header.set_cksum();
+    tar.append_data(&mut header, "d/f", &b"x"[..]).unwrap();
+    tar.into_inner().unwrap()
+}
+
 /// Nix checks `allowed-uris` before the path, so a local URL that the list
 /// permits needs no `-I` entry. The Git cases get past the check and fail in
 /// the fetcher, because the directory is not a repository.
@@ -1087,13 +1099,7 @@ fn allowed_uris_permits_a_local_url(
 ) {
     let dir = tempdir().unwrap();
     let path = resolved(dir.path()).display().to_string();
-    let mut tar = tar::Builder::new(Vec::new());
-    let mut header = tar::Header::new_gnu();
-    header.set_size(1);
-    header.set_mode(0o644);
-    header.set_cksum();
-    tar.append_data(&mut header, "d/f", &b"x"[..]).unwrap();
-    fs::write(dir.path().join("f"), tar.into_inner().unwrap()).unwrap();
+    fs::write(dir.path().join("f"), archive()).unwrap();
     let expr = expr.replace("@DIR@", &path);
     let eval = |uris: &str| {
         (bin.cmd())
@@ -1112,6 +1118,47 @@ fn allowed_uris_permits_a_local_url(
         "{}",
         stderr(&o)
     );
+}
+
+/// An entry can name the complete input. It permits no other hash.
+#[cfg(unix)]
+#[rstest]
+#[case::tarball("tarball", "/f", "sha256-THLxN/MnSXSjba+rHU3Zp5sdhfaqWy+d2/VlKGm4BtY=")]
+#[case::file("file", "", "sha256-LKC4zplvhl2zdhm/6RAjVZMFqtgVgEL8bdsO8dQ8W2c=")]
+fn allowed_uris_permits_a_complete_input(
+    bin: Iets,
+    #[case] kind: &str,
+    #[case] member: &str,
+    #[case] hash: &str,
+    #[values(false, true)] cached: bool,
+) {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("tarball"), archive()).unwrap();
+    fs::write(dir.path().join("file"), "x").unwrap();
+    let url = format!("file://{}/{kind}", resolved(dir.path()).display());
+    let input = format!(r#"{{ type = "{kind}"; url = "{url}"; narHash = "{hash}"; }}"#);
+    let expr = format!(r#"builtins.readFile (builtins.fetchTree {input} + "{member}")"#);
+    let eval = |options: &[&str]| {
+        (bin.cmd())
+            .args(["eval", "--no-cache", "--impure", "--raw", "-E", &expr])
+            .args(options)
+            .output()
+            .unwrap()
+    };
+    if cached {
+        let o = eval(&[]);
+        assert_eq!(stdout(&o), "x", "{}", stderr(&o));
+    }
+    let restricted = |hash: &str| {
+        let hash = hash.replace('+', "%2B").replace('=', "%3D");
+        let uri = format!("{url}?narHash={hash}");
+        let restrict = ["--option", "restrict-eval", "true"];
+        eval(&[&restrict[..], &["--option", "allowed-uris", &uri]].concat())
+    };
+    let o = restricted("sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+    assert!(stderr(&o).contains("is forbidden in"), "{}", stderr(&o));
+    let o = restricted(hash);
+    assert_eq!(stdout(&o), "x", "{}", stderr(&o));
 }
 
 /// The fetcher resolves a relative `file:` path against the working

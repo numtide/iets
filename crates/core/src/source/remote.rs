@@ -834,6 +834,15 @@ fn local_file(ev: &Evaluator, url: &str, pos: Pos) -> EvalResult<Option<SrcPath>
     Ok(Some(at))
 }
 
+/// [`local_file`] of the `url` of an input that is not a Git one. An entry
+/// of `allowed-uris` can name the complete input, as in [`check_input_uri`].
+fn local_input(ev: &Evaluator, attrs: &Attrs, url: &str, pos: Pos) -> EvalResult<Option<SrcPath>> {
+    if allowed_uris_permits(ev, &input_uri(attrs)) {
+        return Ok(None);
+    }
+    local_file(ev, url, pos)
+}
+
 /// Checks a URL that an expression fetches. Returns its [`local_file`], if
 /// any. Under `restrict-eval` any other URL needs `allowed-uris`.
 fn check_fetch_url(ev: &Evaluator, url: &str, pos: Pos) -> EvalResult<Option<SrcPath>> {
@@ -877,7 +886,7 @@ fn check_local(ev: &Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<()> {
     };
     match str_attr(attrs, "type") {
         Some("git") => fetch_git::local_repository(ev, attrs, url, pos).map(drop),
-        _ => local_file(ev, url, pos).map(drop),
+        _ => local_input(ev, attrs, url, pos).map(drop),
     }
 }
 
@@ -1136,7 +1145,7 @@ fn fetch_locked_download(
         .map_err(|e| fail(format!("iets: cannot fetch input '{name}': {e}")))?;
     let limits = Limits::new(nix_conf(ev.session()))
         .map_err(|e| fail(format!("iets: cannot fetch input '{name}': {e}")))?;
-    let local = local_file(ev, &url, pos)?;
+    let local = local_input(ev, attrs, &url, pos)?;
     download(ev, &url, local, &headers, limits, !plain_file, &mut spool)
         .map_err(|e| fail(format!("iets: cannot fetch input '{name}': {e}")))?;
     let tree = if plain_file {

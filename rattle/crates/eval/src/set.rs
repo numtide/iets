@@ -465,9 +465,6 @@ impl Vm {
         if b == EMPTY_SET {
             return if self.shape_word(a) == crate::shape::EMPTY { b } else { a };
         }
-        if self.ask_names_of(a).is_err() || self.ask_names_of(b).is_err() {
-            return a;
-        }
         unsafe {
             // Sets that make an overlay have no plan.
             match self.shapes.known_plan(self.shape_word(a), self.shape_word(b)) {
@@ -599,6 +596,9 @@ impl Vm {
     /// `a // b` for large sets.
     #[inline(never)]
     unsafe fn overlay(&mut self, a: Word, b: Word) -> Word {
+        if self.ask_names_of(a).is_err() || self.ask_names_of(b).is_err() {
+            return a;
+        }
         let origin = self.overlay_origin(a, b);
         // `from_a` layers at the start are those of `a`, and `from_b` layers at the end are those of `b`.
         let mut layers = if a == b { Vec::new() } else { self.layers(&a).to_vec() };

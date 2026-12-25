@@ -93,9 +93,9 @@ const POISON: u32 = 0xC0C0_C0C0;
 macro_rules! safe_point {
     ($vm:expr, $caller:expr, [$($word:ident),*], [$($held:expr),*]) => {
         if $vm.heap.is_past_outer_limit() {
+            $vm.go_on_ahead()?;
             [$($word),*] = $vm.safe_point_now($caller, [$($word),*], &mut [$(&mut $held),*]);
         }
-        $vm.go_on_ahead()?;
     };
 }
 

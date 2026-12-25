@@ -679,7 +679,6 @@ impl Vm {
 
     /// `cell_eq` if all values are there, so nothing can fail. `levels` ends it for a value that contains itself.
     fn known_eq(&mut self, x: Word, y: Word, levels: u32) -> Option<bool> {
-        self.go_on_ahead().ok()?;
         let a = self.sure_value(x)?;
         if x == y {
             return Some(true);
@@ -700,7 +699,9 @@ impl Vm {
         Some(self.objects_eq_simply(a, b))
     }
 
+    #[inline(never)]
     fn known_lists_eq(&mut self, a: Word, b: Word, levels: u32) -> Option<bool> {
+        self.go_on_ahead().ok()?;
         let n = self.length(a);
         if n != self.length(b) {
             return Some(false);
@@ -713,7 +714,9 @@ impl Vm {
         Some(true)
     }
 
+    #[inline(never)]
     fn known_sets_eq(&mut self, a: Word, b: Word, levels: u32) -> Option<bool> {
+        self.go_on_ahead().ok()?;
         for set in [a, b] {
             if let Some(kind) = self.get_known(set, sym::TYPE)
                 && self

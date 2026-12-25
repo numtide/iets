@@ -253,11 +253,18 @@ impl Vm {
     pub fn set_for(&mut self, cell: Word, why: &str) -> Result<Word, Failed> {
         let value = self.forced(cell)?;
         if self.is_set(value) {
-            self.ask_names_of(value)?;
             return Ok(value);
         }
         let failed = self.wrong_type("a set", cell);
         self.explain(Err(failed), why)
+    }
+
+    /// As `set_for`, for an operation with all names of the set.
+    #[inline(always)]
+    pub fn whole_set_for(&mut self, cell: Word, why: &str) -> Result<Word, Failed> {
+        let set = self.set_for(cell, why)?;
+        self.ask_names_of(set)?;
+        Ok(set)
     }
 
     /// The string for a value. Nix gives the reason only for a value that has no text.

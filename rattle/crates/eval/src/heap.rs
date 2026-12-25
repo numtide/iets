@@ -547,7 +547,8 @@ impl Heap {
         (self.object_limit, self.object_end) = (space.limit, space.end);
         if !self.watches {
             // With several threads, the last look decides, also after the main thread has waited without its parts.
-            self.outer_limit = space.limit;
+            // A helper is always past it, so that it asks at each safe point if it has to end.
+            self.outer_limit = if self.team.is_none() { space.limit } else { 0 };
         }
     }
 

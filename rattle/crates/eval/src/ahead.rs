@@ -276,13 +276,13 @@ impl Vm {
     /// this helper has to end.
     #[inline(always)]
     pub(crate) fn go_at(&mut self, pace: &mut Pace, cost: usize, bytes: usize) -> Result<(), Failed> {
-        if pace.is_time(cost) { self.ask(bytes) } else { Ok(()) }
+        if self.is_helper() && pace.is_time(cost) { self.ask(bytes) } else { Ok(()) }
     }
 
     #[cold]
     #[inline(never)]
     fn ask(&mut self, bytes: usize) -> Result<(), Failed> {
-        if !self.is_helper() || bytes <= MOST_AT_ONCE && self.waits_for_share(bytes) {
+        if bytes <= MOST_AT_ONCE && self.waits_for_share(bytes) {
             return Ok(());
         }
         Err(self.give_up())

@@ -70,4 +70,6 @@ ways/race/alias-of-an-alias
 ways/race/cycle-of-items
 ways/race/sets-with-a-cycle
 ways/stops/alias-of-an-alias
+ways/threads/alias-of-an-alias
 ways/threads/cycle-of-items
+ways/threads/sets-with-a-cycle

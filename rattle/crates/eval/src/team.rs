@@ -563,6 +563,7 @@ impl Vm {
         }
         let areas = self.par.team.areas();
         self.heap.join(areas);
+        self.heap.clean_rest();
         self.error.forget();
         self.par.stopped = false;
         self.par.is_second = true;

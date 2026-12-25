@@ -75,6 +75,8 @@ want_from_nix() {
     mkdir "$kept.$$" && cp "$2"/want.* "$kept.$$" && mv -T "$kept.$$" "$kept" 2>/dev/null || rm -rf "$kept.$$"
   fi
   cp "$kept"/want.* "$2"
+  # Such a case also reads the store of the machine, and that can have other objects now.
+  [ ! -s "$2/want.mode" ] || { rm "$2"/want.*; ask_nix "$1" "$2"; }
 }
 
 ask_nix() {

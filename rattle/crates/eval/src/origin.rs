@@ -75,8 +75,10 @@ pub struct Origins {
 struct All {
     entries: Table<OriginEntry>,
     index: Numbers,
-    /// The entries `Each`.
+    /// The entries `Each` with a list, and those whose list is gone. No live set has the number of one of these, not even in a
+    /// pair, because a collection keeps the lists of all pairs that something needs.
     lists: Vec<OriginId>,
+    free: Vec<OriginId>,
 }
 
 impl Default for Origins {
@@ -85,6 +87,7 @@ impl Default for Origins {
             entries: Table::shared("table of positions", MAX_ORIGINS, 1 << 12),
             index: Numbers::new(1 << 13),
             lists: Vec::new(),
+            free: Vec::new(),
         };
         let mut origins = Origins::with(Shared::new(all));
         // Nobody reads entry 0.
@@ -108,6 +111,13 @@ impl Origins {
         self.all.entries.bytes() + self.all.index.bytes()
     }
 
+    /// The memory for the entries that `move_lists` can free, in all tables.
+    pub(crate) fn bytes_of_lists(&self) -> usize {
+        const EACH: usize = 32;
+        let _lock = self.all.lock();
+        self.all.lists.len() * EACH
+    }
+
     #[inline(always)]
     pub(crate) fn entry(&self, origin: OriginId) -> OriginEntry {
         self.all.entries.get(origin)
@@ -117,9 +127,9 @@ impl Origins {
         self.all.entries.len() as usize
     }
 
-    /// `renew` gives the new words of the lists that are live. No set has the origin of another one.
+    /// `renew` gives the new words of the lists that are live.
     pub(crate) fn move_lists(&mut self, renew: &dyn Fn(Word) -> Option<Word>) {
-        let All { entries, index, lists } = &mut *self.all;
+        let All { entries, index, lists, free } = &mut *self.all;
         if lists.is_empty() {
             return;
         }
@@ -128,12 +138,30 @@ impl Origins {
             let OriginEntry::Each(list) = *entry else { unreachable!("an entry with a list") };
             let new = renew(list);
             *entry = OriginEntry::Each(new.unwrap_or(NONE));
+            if new.is_none() {
+                free.push(number);
+            }
             new.is_some()
         });
         index.index_again(entries.len(), |number| {
             let entry = entries.get(number);
             (entry != OriginEntry::Each(NONE)).then(|| entry.hash())
         });
+    }
+
+    /// Whether this is so for all lists that the entry needs. It says no if there are many entries to look at.
+    pub(crate) fn is_all(&self, origin: OriginId, is_so: &dyn Fn(Word) -> bool) -> bool {
+        let mut waiting = vec![origin];
+        for _ in 0..1000 {
+            let Some(origin) = waiting.pop() else { return true };
+            match self.entry(origin) {
+                OriginEntry::Pair { left, right, .. } => waiting.extend([left, right]),
+                OriginEntry::Value(element) => waiting.push(element),
+                OriginEntry::Each(list) if !is_so(list) => return false,
+                _ => {}
+            }
+        }
+        false
     }
 
     fn find(&self, entry: OriginEntry) -> Result<OriginId, usize> {
@@ -151,10 +179,14 @@ impl Origins {
             Err(slot) => slot,
         };
         let all = &mut *self.all;
-        if all.entries.len() as usize == MAX_ORIGINS {
-            exit_full("table of positions");
-        }
-        let number = all.entries.push(entry);
+        let number = match all.free.pop() {
+            Some(number) => {
+                all.entries[number as usize] = entry;
+                number
+            }
+            None if all.entries.len() as usize == MAX_ORIGINS => exit_full("table of positions"),
+            None => all.entries.push(entry),
+        };
         if matches!(entry, OriginEntry::Each(_)) {
             all.lists.push(number);
         }
@@ -358,6 +390,20 @@ let
             state = origins.pair(state, literals[i % 4], i as ShapeId % 4);
         }
         assert!(origins.all.entries.len() < 60, "{}", origins.all.entries.len());
+    }
+
+    #[test]
+    fn a_dead_list_gives_its_number_back() {
+        let mut origins = Origins::default();
+        let first = [16, 24, 32].map(|list| origins.intern(OriginEntry::Each(list)));
+        let pair = origins.pair(first[0], 0, 7);
+        origins.move_lists(&|list| (list != 24).then_some(list - 8));
+        assert_eq!(origins.entry(first[0]), OriginEntry::Each(8));
+        assert!(origins.is_all(pair, &|list| list == 8) && !origins.is_all(pair, &|list| list == 24));
+        assert_eq!(origins.intern(OriginEntry::Each(24)), first[2]);
+        assert_eq!((origins.intern(OriginEntry::Each(40)), origins.pair(first[0], 0, 7)), (first[1], pair));
+        let len = origins.len();
+        assert_eq!(origins.intern(OriginEntry::Each(48)) as usize, len);
     }
 
     #[test]

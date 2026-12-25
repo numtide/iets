@@ -8,14 +8,14 @@ disagree, Nix is right.
 | Team | Files in `src/` |
 |---|---|
 | A | `word` `sys` `lanes*` `maps` `heap` `heap/*` `sym` `shape` `set` `table` `testing` |
-| B | `lex` `strings` `scan` `lanes_scan` `skip` `parse` `exact` `grammar` `quick` `show` `check` `passed` `fronttest`, and `../grammar` `../front.sh` |
+| B | `lex` `strings` `scan` `lanes_scan` `skip` `parse` `exact` `grammar` `quick` `show` `check` `passed` `fronttest` `words` `tree_text`, and `../grammar` `../front.sh` |
 | C | `code` `room` `gen` `source` `verify` `disasm` `origin` `pos` |
-| D | `run` `slow` `ops` `error` `assert` `details` `report` `rank` `alias` `depth` `dynamic_function` |
+| D | `run` `slow` `ops` `equal` `error` `assert` `details` `report` `rank` `alias` `depth` `dynamic_function` |
 | E | `builtins/*` without `paths` and `stores`, `regex` `escape` `json` `toml` `version`, and `cases/*` |
-| F | `ctx` `hash` `spath` `nar` `drv` `files` `internal` `added` `store` `daemon` `sqlite` `git` `flake` `settings` `builtins/paths` `builtins/stores` `nix/*` |
+| F | `ctx` `hash` `spath` `nar` `pipe` `drv` `drv/*` `files` `internal` `added` `store` `daemon` `sqlite` `git` `flake` `settings` `builtins/paths` `builtins/stores` `nix/*` |
 | G | `print` `print_xml` `cli` `main`, and `../../tests` |
 | Library | `host` `host/*` `builtins/host`, and `../embed` `../native/src/host*` `../../native/desk.c` `../../tests/host` |
-| Collector | `collect` `collect/*` |
+| Collector | `collect` `collect/*` `by_word` |
 | Threads | `par` `par/schedule` `team` `offer` `height` `cli/threads`, and `../native/src/{park,near}.rs` |
 
 `vm.rs` and `lib.rs` have no owner. Do not add a field to `Vm`: each module has its own struct there (`SetState`, `Drvs`,
@@ -24,8 +24,9 @@ disagree, Nix is right.
 In the file of another team, do only this: add a line to a table (a symbol, an operation, a builtin), or repair a bug with
 a test. Say both in your report.
 
-`unsafe` is allowed in `heap` `heap/views` `shape` `set` `run` `slow` `code` `lanes*` `sys` `par` `par/schedule` `team` `offer`
-`height` `collect` `collect/*` `host`, and in no other file of this crate. The library has it in `../embed/src/memory.rs`, too.
+`unsafe` is allowed in `heap` `heap/views` `shape` `set` `sym` `ctx` `table` `run` `slow` `code` `depth` `lanes*` `sys` `par`
+`par/schedule` `team` `offer` `height` `collect` `collect/*` `host`, and in no other file of this crate. The library has it in
+`../embed/src/memory.rs`, too.
 
 ## What is fixed
 
@@ -139,13 +140,13 @@ Only the second pass makes traces (`needs_details`). Two things need care there:
 | `par::wait_idle(vm)` | All helpers sleep, no task waits, nobody has a lock, and no thunk belongs to a helper. The next task wakes them. The only way to stop threads, for the main thread when it runs no thunk. `vm.par.team.has_lost()`: a helper without room kept its thunks |
 | `Vm::go_alone() -> bool` | The start of the second pass. False: start again |
 | `Heap::keep_room(is_helper) -> bool` | The only place between two steps that looks at the limits of the heap. False: the helper gives up |
-| `sys::Part::step()` | What a thread takes of the heap at once: 16 MiB for objects, 8 MiB for thunks. If the main thread gets the part that comes directly after its own, the two become one |
+| `sys::Part::step()` | What a thread takes of the heap at once: 16 MiB for objects, 8 MiB for thunks. It is less for the first part of a helper and near the goal of the collector (`usual_step`), and at least 2 MiB. If the main thread gets the part that comes directly after its own, the two become one |
 | `Vm::border(done, all)` | Between two items of the outermost set or list of `--json`. No thunk runs. Copies go here |
 | `Vm::may_print() -> bool` | See above |
 | `par::has_helpers()` | False until the main thread starts the first helper. Before that, the order is that of Nix, also with `par::is_on()` |
 | record `TRY` in a helper | Its `fp` is no frame, but a number (`Team::given`) |
 | record `NATIVE` | Bits 8 to 14 of the kind are the `Next`, bit 15 is `HAS_LOOK` (`Vm::fence`), and the bits from 16 on are the native depth (`depth.rs`) |
-| operand stack of a helper | Two numbers lie at the start of each thunk that runs (`height.rs`). They are no cells |
+| operand stack of a helper | Three numbers lie at the start of each thunk that runs (`height.rs`). They are no cells |
 | state word of a thunk | Bits 0 and 1: the kind. `BUSY`: bits 24 to 29 are the thread, bit 30 is `WAITED`. `DONE`: bit 3 is `EARLY`, and the bits after it are a height (`height.rs`). All are 0 after the first use by the main thread, and with one thread |
 
 ## Memory that nobody needs
@@ -155,7 +156,7 @@ Only the second pass makes traces (`needs_details`). Two things need care there:
 | Name | Use |
 |---|---|
 | `safe_point!(vm, caller, [WORD..], [HELD..])` | Between two steps of a long loop in native code. The words that it names get their new values, and all other words, addresses and slices of this code are wrong after it |
-| `Caller::Builtin(args)`, `Caller::Program`, `Caller::Any` | Who called a function with a safe point. A function that has words which it does not name gives `Any` to what it calls, and then there is no safe point |
+| `Caller::Builtin(args)`, `Caller::Operation(args)`, `Caller::Program`, `Caller::Any` | Who called a function with a safe point. `Operation` is `==` or `<` of the code in `run`, see `equal.rs`. A function that has words which it does not name gives `Any` to what it calls, and then there is no safe point |
 | `Vm::hold`, `Vm::held`, `Vm::drop_handle` | The words of the program, which has nothing on the stacks: the command line, or a host such as Nix |
 | `Vm::between_results(caller, results, open)`, `Vm::end_results` | As `safe_point!`, for a loop that turns one value after the other into text and needs no value again. The evaluator can go back to an older heap there: `collect/results.rs` |
 | `Vm::keep_all()` | Everything in the heap stays for ever, because code has a word of it. A helper cannot do this: it stops |
@@ -167,20 +168,28 @@ A new builtin needs nothing of this. If it runs a loop that calls a function or 
 of a struct, name it there.
 
 With several threads, only the main thread frees memory (`collect/pause.rs`). It stops the helpers, and each one ends its task at
-the next thunk and gives the rest back. So a helper keeps no word between two tasks.
+the next thunk and gives the rest back. So a helper keeps no word between two tasks. Then several threads mark and move together
+(`collect/team.rs`). A helper loses what it did for the cell where it stops. If that is most of its work, the helpers rest for some
+collections (`Goal::rest_helpers`).
+
+Native code that waits for a call can have everything that existed when the call began: the fence. The evaluator notes it late, at the
+next look of the main thread, or before this thread offers work (`Vm::look_before_offer`). What helpers make before that stays until
+the call ends. So offer the work of a long call at its start.
 
 `collect/tables.rs` has the list of all that keeps words, and `Vm::move_tables` there gives them their new ones. It names each field of
 `Vm`, so a new field does not compile without an answer. A collection, the way back to an older heap and the check of a debug build
-use only this function. A new cache with words is a field of `ByWord`; a new table with words in `par::Team` belongs into
+use this function. A new cache with words is a field of `ByWord`; a new table with words in `par::Team` belongs into
 `Team::move_words`.
 
 A collection comes when the heap has more than `Collector::goal` bytes, or when one of the two areas has lost half of the room that
-it had after the last collection. The objects of constants are no part of the heap: `Code` has a table of its own for them
-(`table::OBJECTS`), and no collection looks at them.
+it had after the last collection. The goal is what Nix would need for the live values, by their kinds and sizes: `collect/goal.rs`.
+It does not grow with the number of threads. The parts that threads take get smaller near the goal (`Part::usual_step`). The objects
+of constants are no part of the heap: `Code` has a table of its own for them (`table::OBJECTS`), and no collection looks at them.
 
 A collection reads the old part of the heap from one object to the next, up to the place that `Heap::new_border` gave. So no object
-and no thunk may start before this place and end after it. The words after the end of the heap have to be 0 or `0xC0C0C0C0`: a frame
-can start with them.
+and no thunk may start before this place and end after it. The words after the last object and the last thunk in the part of a
+thread have to be 0 or `0xC0C0C0C0`: a frame can start with them. With several threads, the one that takes a part cleans it
+(`Part::note_old`), so what lies after all parts can still have old words.
 
 Prove a change with `tests/gate.sh collections`. There nearly each safe point frees all that it can
 (`NIXEVAL_COLLECT_STRESS`), freed words are `0xC0C0C0C0`, and each result goes back to an older heap. A debug build checks each
@@ -260,8 +269,8 @@ one thread):
 
 | Build | hello | minimal | server | plasma |
 |---|---|---|---|---|
-| Rattle | 290 M | 2895 M | 3758 M | 5855 M |
-| rustc | 302 M | 3082 M | 4006 M | 6154 M |
+| Rattle | 296 M | 2991 M | 3884 M | 6026 M |
+| rustc | 305 M | 3129 M | 4066 M | 6235 M |
 
 The C++ `nix` gets the build of rustc, so count both. Large searches for the order of names (`rank.rs`) read a file with the exact
 parser: one read of hackage-packages.nix, 16.8 MB, costs 1000 M. `==` of sets with many names can need it.
@@ -337,6 +346,12 @@ and `host/*` translates values, calls and errors. `native::host::is_there()` tel
 - **An error text with the path of a file**: Nix shows a file of a tree by the place of the tree, which only the host knows. So
   `fail_read_by_host` runs the builtin that failed again in Nix, and takes that error.
 - A question that waits must end soon after `stop`: a loop without calls asks `native::host::was_stopped()`.
+- **With a host, there is no collection** (`Collector::is_off`), and `collect` stops the program if one comes. These places need it:
+  `HostState`, `calls::Log` and `host::Known` have words that `move_tables` does not renew, and Nix has the words of cells as numbers.
+  The state of a thunk can have the number of a span (`SPAN` in `height.rs`), which looks like the word of an object to `old.rs`.
+  `attrs` of a derivation is `NONE` if it comes from the store, and also if a collection has freed the set. In both cases `is_plain`
+  says no, and Nix makes all derivations that need it. `go_together` starts a second team, but `note_first_helper` says that one
+  thread made all before it.
 
 Before a helper has run (`par::had_helpers`), the first pass makes all texts itself, and has no second pass
 (`Vm::has_second_pass`). Most errors and most small programs end there.

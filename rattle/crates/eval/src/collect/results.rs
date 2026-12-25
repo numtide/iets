@@ -47,8 +47,6 @@ pub(super) struct Copy {
     thunks: Vec<u32>,
     /// The code that waits below the loop: how many records, and the end of the operand stack.
     below: (usize, *mut u32),
-    /// How many origins there were.
-    origins: usize,
     messages: usize,
     /// `Results::count` when the evaluator was in this state for the first and for the last time.
     first: usize,
@@ -119,7 +117,7 @@ impl Vm {
         }
         let bytes = bytes_before(self.heap.end_words());
         let copy = self.take_copy(results);
-        let goal = copy.as_ref().map_or(self.collector.goal, |copy| copy.bytes() + copy.step());
+        let goal = copy.as_ref().map_or(self.collector.goal.low, |copy| copy.bytes() + copy.step());
         let stress = self.options.collect_stress != 0;
         if bytes < goal && !stress {
             if copy.is_some() {
@@ -142,7 +140,7 @@ impl Vm {
         }
         let count = self.collector.count;
         self.safe_point_now(caller, [], &mut [open]);
-        let is_useful = if stress { true } else { self.collector.goal > FIRST_GOAL && results.misses < MAX_MISSES };
+        let is_useful = stress || self.collector.goal.is_poor && results.misses < MAX_MISSES;
         let is_possible = self.collector.copy.is_none() && !self.heap.is_shared();
         let may_copy = is_possible && self.options.heap_step != usize::MAX;
         if self.collector.count > count && is_useful && may_copy {
@@ -164,7 +162,6 @@ impl Vm {
             objects: words(FIRST_OBJECT, ends.objects),
             thunks: words(FIRST_THUNK, ends.thunks),
             below: (self.records().len(), self.machine.sp),
-            origins: self.origins.len(),
             messages: messages::count(),
             first: count,
             count,
@@ -181,7 +178,7 @@ impl Vm {
         (self.records().len(), self.machine.sp) == copy.below
             && messages::count() == copy.messages
             && (floor.objects <= copy.ends.objects && floor.thunks <= copy.ends.thunks)
-            && self.collector.origins.iter().all(|&origin| (origin as usize) < copy.origins)
+            && self.collector.origins.iter().all(|&origin| self.origins.is_all(origin, &|list| copy.has(list)))
             && open.iter().chain(self.collector.handles.words().map(|word| &*word)).all(|&word| copy.has(word))
     }
 
@@ -199,6 +196,9 @@ impl Vm {
         if cfg!(debug_assertions) {
             self.heap.note_starts(copy.ends, [Vec::new(), Vec::new()]);
         }
+        self.collector.borders.retain(|border| border.objects <= copy.ends.objects);
+        self.collector.settled = copy.ends;
+        self.collector.crossings.forget();
         self.move_tables(&|word| copy.old_word(word));
         self.files.renew_cells(&mut self.heap, |word| copy.has(word));
         self.keep_output_texts(texts);

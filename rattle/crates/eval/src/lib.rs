@@ -19,6 +19,7 @@ mod disasm;
 pub mod drv;
 mod dynamic_function;
 mod early;
+mod equal;
 pub mod error;
 mod escape;
 pub mod exact;

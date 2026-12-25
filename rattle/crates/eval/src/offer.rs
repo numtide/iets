@@ -171,6 +171,9 @@ impl Vm {
                 return;
             }
         }
+        if !self.is_helper() {
+            self.look_before_offer();
+        }
         let calls = self.active_calls();
         self.par.team.push(Task { calls, ..task });
         self.start_for_task();
@@ -195,6 +198,7 @@ impl Vm {
             if number == 1 {
                 let most = self.par.team.settings.most as usize;
                 self.par.near = Processors::near().filter(|near| near.count >= most);
+                self.note_first_helper();
             }
             let near = self.par.near;
             self.code.share();
@@ -298,6 +302,7 @@ impl Vm {
                 break;
             }
             self.par.start_task();
+            self.heap.start_cell();
             let cell = self.cell_of(&task, i);
             if self.is_running(cell) || self.help_with(cell, task.how, 0).is_ok() {
                 continue;
@@ -306,6 +311,7 @@ impl Vm {
                 self.par.team.note_too_deep();
             }
             if self.par.team.is_pausing() {
+                self.heap.lose_cell();
                 self.put_rest_back(&task, i);
                 break;
             }

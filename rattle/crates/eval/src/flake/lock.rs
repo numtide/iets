@@ -180,6 +180,8 @@ impl Vm {
             return Ok(false);
         };
         let Ok(mut locked) = self.attrs_of(locked, Values::NoPaths)? else { return Ok(false) };
+        // `FlakeRef::fromAttrs` takes it away first.
+        locked.remove("dir");
         self.check_input(&mut locked)?;
         let is_relative = text_attr(&locked, "path").is_some_and(|path| !path.starts_with('/'));
         let is_locked = match text_attr(&locked, "type") {

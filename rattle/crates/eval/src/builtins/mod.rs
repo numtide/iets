@@ -8,6 +8,8 @@ pub(crate) mod basics;
 mod cases;
 pub(crate) mod host;
 mod keys;
+#[cfg(test)]
+mod limits;
 mod lists;
 pub mod messages;
 mod numbers;

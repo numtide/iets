@@ -174,7 +174,7 @@ part_tables() { python "$tests/random/tables.py" "$SEED" 1000 "$rattle_bin"; }
 part_packages() { python "$tests/random/packages.py" "$SEED" 200 "$rattle_bin"; }
 part_edits() { python "$tests/random/edits.py" "$SEED" 800 "$rattle_bin"; }
 part_systems() { python "$tests/random/edits.py" nixos "$SEED" 80 "$rattle_bin"; }
-part_ahead() { python "$tests/ahead/table.py" check "$rattle_bin"; }
+part_ahead() { python "$tests/ahead/table.py" check "$rattle_bin" && python "$tests/ahead/table.py" calls "$rattle_bin"; }
 part_fuzz() { "$tests/fuzz/run.sh" hunt "$SEED" 20000; }
 part_fuzz-state() { STATE=1 "$tests/fuzz/run.sh" hunt "$SEED" 20000; }
 part_races() { "$tests/sanitize.sh" thread; }

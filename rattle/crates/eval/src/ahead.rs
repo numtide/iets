@@ -15,7 +15,7 @@
 //!    one thread. A helper that does not know the order calls `Vm::guess`, and then the main thread does not wait for it.
 //!
 //! `tests/ahead` checks all this with a table of programs. With `NIXEVAL_PACE`, a helper also measures the longest time
-//! between two questions of rule 3.
+//! between two questions of rule 3. `builtins/limits.rs` says for each builtin what limits it.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

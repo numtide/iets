@@ -10,6 +10,7 @@ Each expected result comes from Nix 2.36.0, or from its test suite. The scripts 
     scaling.sh BIN          the same against the number of threads, 1 to 32. QUICK=yes needs about one minute
     status.sh FILE.states.. the cases that fail, by team and state
     code.sh OLD.a NEW.a     whether two builds of the library have the same machine code
+    count/count.py run ..   the exact number of instructions of each function, with qemu-user. Its text has all forms
 
 `gate.sh instructions` compares with the numbers in `instructions.txt`, so a new rustc that makes the evaluator slower shows, too.
 
@@ -46,7 +47,7 @@ need. LIBRARY is `target/release/libnixcore.a` (`cargo build --release -p embed`
 - `language` and `workloads` are suites of `quick.sh`. They are good only if the log says that the evaluator did the work.
 - `ONE_PROCESSOR=yes host/run.sh` gives each process one processor. Then the evaluator has one thread and checks each file first.
 - The other parts are for what only a library has: a stop in each kind of loop, a copy of the process, many starts and ends in one
-  process, a full heap, the price of a small question.
+  process, a full heap, the price of a small question, and a processor that is too old (with `qemu-user`).
 - `host/known` has the differences that only the library has.
 
 ## Suites of `quick.sh`
@@ -80,7 +81,10 @@ need. LIBRARY is `target/release/libnixcore.a` (`cargo build --release -p embed`
 | `random/packages.py SEED COUNT BIN` | errors and texts in packages of nixpkgs, in each way |
 | `random/edits.py SEED COUNT BIN` | random projects with random edits, one after the other with one cache |
 | `random/edits.py nixos SEED COUNT BIN` | random edits of a NixOS configuration, against an empty cache and against Nix |
+| `random/files.py SEED COUNT BIN` | damaged JSON, TOML, source and lock files: the program always says something, and the same as Nix |
 | `random/faults.py SEED COUNT` | nothing: it puts faults into the source, and the suites have to find them |
+| `faults/run.py [NAME..]` | the same for chosen faults: `faults/faults_list.py` says which test finds each one |
+| `access/run.sh PACKAGE` | what an expression, a repository or a flake can read and start, against a Nix with this evaluator |
 | `fuzz/run.sh hunt SEED COUNT` | random programs in one process. See `fuzz/README.md` |
 | `sanitize.sh thread` | `quick.sh` with ThreadSanitizer and 8 threads: the races by place, in 5 minutes |
 | `sanitize.sh miri` | the unit tests in the file `miri` under Miri. `sanitize.sh miri-all` tries all of them |

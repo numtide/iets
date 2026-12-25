@@ -1,9 +1,10 @@
 # The cases that may start again with one thread. The result is right, but all work is done two times. Those with
 # `NIXEVAL_HEAP_STEP=0` do it after copies of the process, and the others if several threads evaluate. They have an error or a
-# text whose order only one thread knows, or a text that shows a cell without a value in Nix that a helper has evaluated. Most of
-# them are so only if each cell with work is a task for a helper (`NIXEVAL_START=0 NIXEVAL_BATCH=1`). A new line needs a reason: a
-# real program can lose half of its time there. The programs of `random/items` are full of traces and of errors that something catches:
-# 22 % start again with small tasks, 4 % with 8 threads, and 1 % after a collection.
+# text whose order only one thread knows, a comparison of functions that depends on the order, or a text that shows a cell without
+# a value in Nix that a helper has evaluated. Most of them are so only if each cell with work is a task for a helper
+# (`NIXEVAL_START=0 NIXEVAL_BATCH=1`). A new line needs a reason: a real program can lose half of its time there. The programs of
+# `random/items` are full of traces and of errors that something catches: 22 % start again with small tasks, 4 % with 8 threads,
+# and 1 % after a collection.
 builtins/argument_order.txt
 builtins/fuzz.txt
 builtins/order.txt
@@ -62,6 +63,9 @@ semantics/threads-own-path
 semantics/threads-texts
 semantics/threads-unordered
 semantics/update-literal
+ways/pauses/alias-of-an-alias
 ways/pauses/cycle-of-items
+ways/race/alias-of-an-alias
 ways/race/cycle-of-items
+ways/stops/alias-of-an-alias
 ways/threads/cycle-of-items

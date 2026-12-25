@@ -7,6 +7,7 @@
 #   not run   it could not run, and DETAIL says why. That is not good: the exit status is 2. For BAD it is 1
 #
 # BIN=PROGRAM       test this program, without a build and without unit tests. LIBRARY=libnixcore.a is the same for the library
+# PACKAGE=FOLDER    a Nix with this evaluator, for the part `access`
 # BEFORE=PROGRAM    the program without the change: `instructions` compares with it, too. MORE=0.5 is the limit in %
 # SEED=N            the first random program. Without it, each commit has its own. PROGRAMS=20000 is for the part `threads`
 # GATE=FOLDER       the output, default $OUT/gate
@@ -23,7 +24,8 @@ library=${LIBRARY:-$CARGO_TARGET_DIR/release/libnixcore.a}
 mkdir -p "$GATE"
 
 parts=(build units quick library one-processor old-processor order one-thread four-threads eight-threads small-tasks collections slow nixpkgs hosts
-  repeat-server repeat-nixpkgs instructions limits scopes growth items threads tables packages edits systems fuzz fuzz-state races)
+  repeat-server repeat-nixpkgs instructions limits scopes growth items threads tables packages edits systems fuzz fuzz-state files races
+  miri faults access)
 # These run only if you name them.
 others=(scaling)
 
@@ -200,7 +202,19 @@ part_edits() { python "$tests/random/edits.py" "$SEED" 800 "$bin"; }
 part_systems() { python "$tests/random/edits.py" nixos "$SEED" 80 "$bin"; }
 part_fuzz() { "$tests/fuzz/run.sh" hunt "$SEED" 20000; }
 part_fuzz-state() { STATE=1 "$tests/fuzz/run.sh" hunt "$SEED" 20000; }
+# Damaged JSON, TOML, source and lock files, with the assertions of a debug build
+part_files() {
+  in_shell cargo build -q -j "$THREADS" -p nixeval && python "$tests/random/files.py" "$SEED" 20000 "$CARGO_TARGET_DIR/debug/nixeval"
+}
 part_races() { "$tests/sanitize.sh" thread; }
+part_miri() { "$tests/sanitize.sh" miri; }
+# Whether the tests find faults on purpose
+part_faults() { python "$tests/faults/run.py"; }
+# What Nix with this evaluator can read and start. PACKAGE is the folder of that Nix.
+part_access() {
+  [ -n "${PACKAGE:-}" ] || not_run "PACKAGE=FOLDER is missing: a Nix with this evaluator"
+  ACCESS=$GATE/access "$tests/access/run.sh" "$PACKAGE"
+}
 
 # The time against the number of threads
 part_scaling() {

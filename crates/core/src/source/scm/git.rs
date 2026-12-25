@@ -5,6 +5,7 @@
 //! getRevCount keep them by revision). The tree of a revision follows from
 //! it too; the name of a branch or a tag is a `Cmd` observation of the refs.
 
+use crate::sys::fs::{canonicalize, ctime_ns, file_id, is_executable, mtime_ns};
 use crate::sys::{self, OsStrExt};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -284,6 +285,109 @@ fn git_dir(root: &Path) -> Option<PathBuf> {
     }
     let text = fs::read_to_string(&dot).ok()?;
     Some(root.join(text.strip_prefix("gitdir: ")?.trim_end()))
+}
+
+/// The answer to `Query::GitStatus`: what git prints, or nothing when libgit2
+/// calls each file in it unmodified. git compares whole seconds, so it reads a
+/// file of the second in which the index was written, and the content of a
+/// file with a filter driver is never its blob: a new checkout would be dirty.
+/// This is what the trace holds, so a cached dirty tree ends with a checkout.
+pub(crate) fn status(root: &Path, args: &[&str]) -> io::Result<(i32, Vec<u8>)> {
+    let (code, mut out) = git::output(git::status(root)?.args(args))?;
+    let entries = out.split(|&b| b == 0).filter(|e| !e.is_empty());
+    let modified: Option<Vec<&[u8]>> = entries.map(|e| e.strip_prefix(b" M ")).collect();
+    if modified.is_some_and(|m| !m.is_empty() && same_stat(root, &m).unwrap_or(false)) {
+        out.clear();
+    }
+    Ok((code, out))
+}
+
+/// Whether each of `paths` is the file that the index saw, to the nanosecond.
+/// libgit2 (diff_generate.c:maybe_modified) then calls it unmodified.
+fn same_stat(root: &Path, paths: &[&[u8]]) -> Result<bool, String> {
+    let index = git_dir(root).map(|d| d.join("index"));
+    let Some(written) = index.and_then(|i| Some(mtime_ns(&fs::metadata(i).ok()?))) else {
+        return Ok(false);
+    };
+    let mut seen = HashMap::new();
+    for path in paths {
+        let file = root.join(OsStr::from_bytes(path));
+        let Ok(m) = fs::symlink_metadata(&file) else {
+            return Ok(false);
+        };
+        let mtime = mtime_ns(&m);
+        if mtime >= written || mtime / 1_000_000_000 != written / 1_000_000_000 {
+            return Ok(false);
+        }
+        let (_, ino) = file_id(&file, &m);
+        let mode = if is_executable(&m) {
+            "100755"
+        } else {
+            "100644"
+        };
+        let stat = [
+            ctime_ns(&file, &m),
+            mtime,
+            ino as u32 as i64,
+            m.len() as u32 as i64,
+        ];
+        seen.insert(*path, (mode, stat));
+    }
+    // `core.worktree` can name another tree, which `git status` then compares
+    let top = output(root, &["rev-parse", "--show-toplevel"])?;
+    let top = Path::new(OsStr::from_bytes(top.trim_ascii_end()));
+    if !canonicalize(root).is_ok_and(|r| r == top) {
+        return Ok(false);
+    }
+    // git sets `core.fileMode` to false where every file looks executable
+    let settings = r"^core\.(trustctime|filemode)$";
+    let (_, set) = run(root, &["config", "--type=bool", "--get-regexp", settings])?;
+    let set = String::from_utf8_lossy(&set);
+    let off = |key: &str| {
+        let last = set.lines().rfind(|l| l.starts_with(key));
+        last.is_some_and(|l| l.ends_with(" false"))
+    };
+    let (any_ctime, any_mode) = (off("core.trustctime"), off("core.filemode"));
+    let same = |entry: &[u8], index: [i64; 4], mode: &str, stat: [i64; 4]| {
+        entry.starts_with(if any_mode { b"100" } else { mode.as_bytes() })
+            && index[1..] == stat[1..]
+            && (any_ctime || index[0] == stat[0])
+    };
+    let ls = output(root, &["ls-files", "-z", "--cached", "--stage", "--debug"])?;
+    let mut rest = &ls[..];
+    while let Some(nul) = rest.iter().position(|&b| b == 0) {
+        let entry = &rest[..nul];
+        rest = &rest[nul + 1..];
+        let end = rest.iter().enumerate().filter(|(_, b)| **b == b'\n').nth(4);
+        let Some((end, _)) = end else {
+            return Ok(false);
+        };
+        let debug = &rest[..end];
+        rest = &rest[end + 1..];
+        let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
+            return Ok(false);
+        };
+        if let Some((mode, stat)) = seen.remove(&entry[tab + 1..])
+            && !index_stat(debug).is_some_and(|index| same(entry, index, mode, stat))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(seen.is_empty())
+}
+
+/// The ctime and the mtime in nanoseconds, the inode and the size, from the
+/// lines that `ls-files --debug` prints for an entry.
+fn index_stat(debug: &[u8]) -> Option<[i64; 4]> {
+    let number = |d: &[u8]| str::from_utf8(d).ok()?.parse::<i64>().ok();
+    let n: Vec<i64> = debug
+        .split(|b| !b.is_ascii_digit())
+        .filter_map(number)
+        .collect();
+    let [cs, cn, ms, mn, _dev, ino, _uid, _gid, size, ..] = n[..] else {
+        return None;
+    };
+    Some([cs * 1_000_000_000 + cn, ms * 1_000_000_000 + mn, ino, size])
 }
 
 /// The directory a linked work tree shares with its main one, which holds
@@ -727,6 +831,10 @@ mod tests {
 
     #[cfg(unix)]
     use crate::git::tests::{add_config, commit, program, run as git, sign_head};
+    #[cfg(unix)]
+    use crate::trace::validate::validate;
+    #[cfg(unix)]
+    use std::{fs::Permissions, os::unix::fs::PermissionsExt};
 
     #[test]
     fn batch_frames_keep_binary_bytes_and_reject_incomplete_blobs() {
@@ -810,6 +918,87 @@ mod tests {
             plain.unwrap();
         }
         assert!(marker.exists(), "the setting has no effect on a plain git");
+    }
+
+    /// A repository where the content of `a` is not its blob, because of the
+    /// driver.
+    #[cfg(unix)]
+    fn with_driver(root: &Path) {
+        let attributes = "a filter=up\nz filter=slow\n";
+        commit(
+            root,
+            &[(".gitattributes", attributes), ("a", "A\n"), ("z", "z\n")],
+        );
+        for (key, value) in [
+            ("filter.up.clean", "tr a-z A-Z"),
+            ("filter.up.smudge", "tr A-Z a-z"),
+            ("filter.up.required", "true"),
+            // the index is then younger than `a`
+            ("filter.slow.smudge", "sleep 0.1; cat"),
+        ] {
+            git(root, &["config", key, value]);
+        }
+        checkout(root);
+        assert_eq!(fs::read_to_string(root.join("a")).unwrap(), "a\n");
+    }
+
+    #[cfg(unix)]
+    fn checkout(root: &Path) {
+        fs::remove_file(root.join("a")).unwrap();
+        fs::remove_file(root.join("z")).unwrap();
+        git(root, &["checkout", "-q", "--", "a", "z"]);
+    }
+
+    /// libgit2 goes by the stat of the index, so a new checkout is clean and
+    /// a `touch` is not.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_checkout_with_a_filter_driver_is_clean() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        with_driver(root);
+        let look = || {
+            let trace = Trace::enabled();
+            let dirty = Git.snapshot(&trace, root).unwrap().dirty;
+            assert!(trace.is_cacheable());
+            (dirty, trace.take())
+        };
+        let (dirty, mut clean) = look();
+        assert!(!dirty, "a new checkout");
+        assert!(validate(&mut clean, 1).is_ok());
+
+        fs::write(root.join("a"), "a\n").unwrap();
+        assert!(validate(&mut clean, 1).is_err(), "it was written again");
+        let (dirty, mut written) = look();
+        assert!(dirty, "the same content, written again");
+        assert!(validate(&mut written, 1).is_ok());
+
+        checkout(root);
+        assert!(validate(&mut written, 1).is_err(), "it is clean again");
+        assert!(!look().0, "a second checkout");
+    }
+
+    /// What the config takes out of the stat does not count for libgit2.
+    #[cfg(unix)]
+    #[rstest]
+    #[case(&[], 0o600, true)]
+    #[case(&["core.trustctime"], 0o600, false)]
+    #[case(&["core.trustctime"], 0o700, true)]
+    #[case(&["core.trustctime", "core.fileMode"], 0o700, false)]
+    fn a_stat_counts_as_far_as_git_trusts_it(
+        #[case] off: &[&str],
+        #[case] mode: u32,
+        #[case] dirty: bool,
+    ) {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        with_driver(root);
+        for key in off {
+            git(root, &["config", key, "false"]);
+        }
+        fs::set_permissions(root.join("a"), Permissions::from_mode(mode)).unwrap();
+        let seen = Git.snapshot(&Trace::default(), root).unwrap().dirty;
+        assert_eq!(seen, dirty);
     }
 
     /// Without its objects, git cannot give a revision that it knows.

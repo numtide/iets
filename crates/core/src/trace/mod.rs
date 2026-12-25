@@ -29,6 +29,7 @@ use std::{fs, io, mem};
 
 use crate::cachefs;
 use crate::git;
+use crate::source::scm;
 use crate::store::hash::{Hash, HashAlgo};
 use crate::store::nar::{self, FileType};
 use sha2::{Digest, Sha256};
@@ -281,13 +282,13 @@ impl Query {
 /// Asks `q` in `dir`: the exit status and the stdout of git. Its stderr is
 /// inherited. A run and its validation both ask here.
 pub fn run_query(dir: &Path, q: Query) -> io::Result<(i32, Vec<u8>)> {
-    let mut cmd = match q {
-        Query::GitStatus => git::status(dir)?,
+    let args = &q.argv()[1..];
+    match q {
+        Query::GitStatus => scm::git::status(dir, args),
         Query::GitLsFiles | Query::GitHead | Query::GitRefs | Query::GitAttributesFile => {
-            git::plumbing(dir)
+            git::output(git::plumbing(dir).args(args))
         }
-    };
-    git::output(cmd.args(&q.argv()[1..]))
+    }
 }
 
 pub fn cmd_hash(status: i32, stdout: &[u8]) -> Digest32 {

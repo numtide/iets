@@ -22,7 +22,7 @@ pub mod scm;
 mod valid_paths;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::error;
 use crate::eval::{EvalResult, Evaluator, Pos};
@@ -33,7 +33,7 @@ pub(crate) use local::{commit_tree, path_tree, tracked_source, workdir};
 pub use lock::Lock;
 pub use remote::LazyStore;
 pub(crate) use remote::{
-    allowed_uris_permits, check_input_uri, check_uri, ensure_readable, fetch_file,
+    allowed_uris_permits, check_input_uri, check_uri, climbs, ensure_readable, fetch_file,
     fetch_tarball_unhashed, local_daemon, locked_unchecked, nix_conf, resolve_ref, store_commit,
     valid_in_store,
 };
@@ -160,6 +160,17 @@ impl SourceRef {
         match self {
             SourceRef::Locked(a) => str_attr(a, "narHash"),
             _ => None,
+        }
+    }
+
+    /// The local directory that the tree is of.
+    pub fn local(&self) -> Option<&Path> {
+        match self {
+            SourceRef::Path(dir) => Some(dir),
+            SourceRef::Tracked { root, .. }
+            | SourceRef::Submodules { root, .. }
+            | SourceRef::Commit { root, .. } => Some(root),
+            SourceRef::Locked(_) => None,
         }
     }
 }

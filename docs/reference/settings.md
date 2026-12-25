@@ -480,9 +480,9 @@ with `pure-eval`.
   drv.drvPath` works: Nix reads it through the store.
 - A fetch from the local file system is such a read. The file of a `file:`
   URL and the directory of a `path` input must lie in the root or under a
-  store path the evaluation holds; the repository of a local `git`
-  input must be a directory of the root on disk. A hash does not change
-  that. This is iets's rule, not Nix's
+  store path the evaluation holds. The repository of a local `git` input
+  must be that of the root itself: a repository inside the root is
+  forbidden. A hash does not change that. This is iets's rule, not Nix's
   (`docs/explanation/pure-eval-and-local-sources.md`).
 - `builtins.storePath` is refused.
 - `fetchTarball` and `fetchurl` need a `sha256`. `fetchTree` refuses an

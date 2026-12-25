@@ -22,13 +22,14 @@ use std::ffi::OsStr;
 use std::io::ErrorKind::{NotADirectory, NotFound};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fs, io, mem};
 
 use crate::cachefs;
+use crate::git;
+use crate::source::scm;
 use crate::store::hash::{Hash, HashAlgo};
 use crate::store::nar::{self, FileType};
 use sha2::{Digest, Sha256};
@@ -209,9 +210,7 @@ impl Obs {
 
 /// The queries of a working tree that a run may record. An entry holds the
 /// query, and validation builds its command line from this table, so a cache
-/// directory a stranger can write names no program of its own. `Scm`
-/// implementations reach it through [`Trace::cmd`], which refuses a command
-/// the table does not hold.
+/// directory a stranger can write names no program of its own.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Query {
     GitLsFiles,
@@ -221,16 +220,20 @@ pub enum Query {
     GitRefs,
     /// The file `core.attributesFile` names, which the export of a tree reads.
     GitAttributesFile,
+    /// [`Query::GitStatus`] of an index with gitlinks. git opens none of the
+    /// repositories that they stand for.
+    GitStatusAlone,
 }
 
 impl Query {
     /// Every permitted query, in the order that numbers their tags.
-    pub const ALL: [Query; 5] = [
+    pub const ALL: [Query; 6] = [
         Query::GitLsFiles,
         Query::GitStatus,
         Query::GitHead,
         Query::GitRefs,
         Query::GitAttributesFile,
+        Query::GitStatusAlone,
     ];
 
     /// The `Scm::name` of the system this query belongs to.
@@ -240,35 +243,17 @@ impl Query {
             | Query::GitStatus
             | Query::GitHead
             | Query::GitRefs
-            | Query::GitAttributesFile => "git",
+            | Query::GitAttributesFile
+            | Query::GitStatusAlone => "git",
         }
     }
 
-    /// `--no-optional-locks` on every query: evaluation writes nothing to a
-    /// repository. Without it `git status` persists its refreshed stat cache,
-    /// which rewrites `.git/index` whenever any worktree file's stat moved —
-    /// an untracked one is enough. The output is byte-identical either way,
-    /// but direnv watches that file, so a build would reload the shell for an
-    /// index whose content did not change. `core.fsmonitor` names a program
-    /// a repository's own config could make git run.
+    /// The command line, without the options that [`git`] puts on each one.
     pub fn argv(self) -> &'static [&'static str] {
         match self {
-            Query::GitLsFiles => &[
+            Query::GitLsFiles => &["git", "ls-files", "-z", "--cached", "--stage", "-v"],
+            Query::GitStatus | Query::GitStatusAlone => &[
                 "git",
-                "--no-optional-locks",
-                "-c",
-                "core.fsmonitor=false",
-                "ls-files",
-                "-z",
-                "--cached",
-                "--stage",
-                "-v",
-            ],
-            Query::GitStatus => &[
-                "git",
-                "--no-optional-locks",
-                "-c",
-                "core.fsmonitor=false",
                 "status",
                 "--porcelain=v1",
                 "-z",
@@ -276,34 +261,11 @@ impl Query {
                 "--no-renames",
                 "--ignore-submodules=all",
             ],
-            Query::GitHead => &[
-                "git",
-                "--no-optional-locks",
-                "-c",
-                "core.fsmonitor=false",
-                "rev-parse",
-                "--verify",
-                "-q",
-                "HEAD",
-            ],
-            Query::GitRefs => &[
-                "git",
-                "--no-optional-locks",
-                "-c",
-                "core.fsmonitor=false",
-                "show-ref",
-                "--head",
-            ],
-            Query::GitAttributesFile => &[
-                "git",
-                "--no-optional-locks",
-                "-c",
-                "core.fsmonitor=false",
-                "config",
-                "--path",
-                "--get",
-                "core.attributesFile",
-            ],
+            Query::GitHead => &["git", "rev-parse", "--verify", "-q", "HEAD"],
+            Query::GitRefs => &["git", "show-ref", "--head"],
+            Query::GitAttributesFile => {
+                &["git", "config", "--path", "--get", "core.attributesFile"]
+            }
         }
     }
 
@@ -314,40 +276,32 @@ impl Query {
             Query::GitHead => 2,
             Query::GitRefs => 3,
             Query::GitAttributesFile => 4,
+            Query::GitStatusAlone => 5,
         }
     }
 
     pub fn from_u8(b: u8) -> Option<Query> {
         Query::ALL.get(usize::from(b)).copied()
     }
-
-    /// The query `argv` is, or `None` for a command line this table does not
-    /// hold: its answer is then no observation and the run is uncacheable.
-    fn of(argv: &[Vec<u8>]) -> Option<Query> {
-        Query::ALL.into_iter().find(|q| {
-            let want = q.argv();
-            want.len() == argv.len() && want.iter().zip(argv).all(|(a, b)| a.as_bytes() == &b[..])
-        })
-    }
 }
 
-/// Runs `argv` in `dir` and returns its exit status and stdout; stderr is
-/// inherited.
-fn run_cmd(dir: &Path, argv: &[Vec<u8>]) -> io::Result<(i32, Vec<u8>)> {
-    let out = Command::new(sys::program(OsStr::from_bytes(&argv[0])))
-        .args(argv[1..].iter().map(|a| OsStr::from_bytes(a)))
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .stderr(Stdio::inherit())
-        .output()?;
-    Ok((out.status.code().unwrap_or(-1), out.stdout))
-}
-
-/// Asks `q` in `dir` again, for validation. The argv comes from the table,
-/// never from the entry.
+/// Asks `q` in `dir`: the exit status and the stdout of git. Its stderr is
+/// inherited. A run and its validation both ask here.
 pub fn run_query(dir: &Path, q: Query) -> io::Result<(i32, Vec<u8>)> {
-    let argv: Vec<Vec<u8>> = q.argv().iter().map(|a| a.as_bytes().to_vec()).collect();
-    run_cmd(dir, &argv)
+    let args = &q.argv()[1..];
+    match q {
+        Query::GitStatus => scm::git::status(dir, args, &[]),
+        Query::GitStatusAlone => {
+            let ls = run_query(dir, Query::GitLsFiles)?;
+            match ls.0 {
+                0 => scm::git::status(dir, args, &scm::git::gitlinks(dir, &ls.1)),
+                _ => Ok(ls),
+            }
+        }
+        Query::GitLsFiles | Query::GitHead | Query::GitRefs | Query::GitAttributesFile => {
+            git::output(git::plumbing(dir).args(args))
+        }
+    }
 }
 
 pub fn cmd_hash(status: i32, stdout: &[u8]) -> Digest32 {
@@ -600,23 +554,22 @@ impl Trace {
         }
     }
 
-    /// Runs `argv` in `dir`, records what it printed, returns (status, stdout).
-    /// A command line that [`Query`] does not hold still runs, but its answer
-    /// is no observation: validation would have to trust the entry for the
-    /// argv, so the run is uncacheable instead.
-    pub fn cmd(&self, dir: &Path, argv: &[Vec<u8>]) -> io::Result<(i32, Vec<u8>)> {
-        let (status, stdout) = run_cmd(dir, argv)?;
+    /// Asks `query` in `dir`, records the answer, returns (status, stdout).
+    pub fn query(&self, dir: &Path, query: Query) -> io::Result<(i32, Vec<u8>)> {
+        let answer = run_query(dir, query)?;
+        self.answer(dir, query, &answer);
+        Ok(answer)
+    }
+
+    /// Records what [`run_query`] returned for `query` in `dir`.
+    pub fn answer(&self, dir: &Path, query: Query, (status, stdout): &(i32, Vec<u8>)) {
         if self.is_on() {
-            match Query::of(argv) {
-                Some(query) => self.record(Obs::Cmd {
-                    dir: dir.as_os_str().as_bytes().to_vec(),
-                    query,
-                    hash: cmd_hash(status, &stdout),
-                }),
-                None => self.mark_uncacheable(),
-            }
+            self.record(Obs::Cmd {
+                dir: dir.as_os_str().as_bytes().to_vec(),
+                query,
+                hash: cmd_hash(*status, stdout),
+            });
         }
-        Ok((status, stdout))
     }
 
     pub fn canon(&self, path: &[u8], target: Option<&Path>) {
@@ -1198,23 +1151,12 @@ mod tests {
         assert!(t0.elapsed().as_secs() < 2, "{:?}", t0.elapsed());
     }
 
-    /// A command line the table does not hold has no observation the
-    /// validator could ask again, so the run is uncacheable instead.
     #[test]
-    fn only_a_named_query_is_an_observation() {
+    fn a_query_keeps_its_tag() {
         for q in Query::ALL {
-            let argv: Vec<Vec<u8>> = q.argv().iter().map(|a| a.as_bytes().to_vec()).collect();
-            assert_eq!(Query::of(&argv), Some(q));
             assert_eq!(Query::from_u8(q.to_u8()), Some(q));
         }
-        assert_eq!(Query::of(&[b"sh".to_vec(), b"-c".to_vec()]), None);
         assert_eq!(Query::from_u8(Query::ALL.len() as u8), None);
-
-        let t = Trace::enabled();
-        assert!(t.is_cacheable());
-        let _ = t.cmd(Path::new("/"), &[b"true".to_vec()]);
-        assert!(!t.is_cacheable(), "a command outside the table");
-        assert!(t.take().is_empty(), "and it leaves no observation");
     }
 
     /// The fused fingerprint must be byte-identical to the separate walk, or

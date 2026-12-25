@@ -318,12 +318,23 @@ pub fn commit_source(
 /// Adds each submodule listed in `.gitmodules` as its own working tree, like
 /// git.cc:getAccessorFromWorkdir. A dirty submodule makes the whole tree
 /// dirty. A gitlink missing from `.gitmodules` becomes an empty directory.
+///
+/// The tree can hold a `.git` or a `.gitmodules` that leads anywhere. With
+/// `within`, the root of a confined evaluation, neither may leave it.
 fn add_submodules(
     trace: &Trace,
     scm: &dyn Scm,
     root: &Path,
     at: &mut Snapshot,
+    within: Option<&Path>,
 ) -> Result<(), String> {
+    let modules = root.join(".gitmodules");
+    if within.is_some() && fs::symlink_metadata(&modules).is_ok_and(|m| m.is_symlink()) {
+        return Err(format!(
+            "iets: '{}' is a symlink, which only an impure evaluation follows",
+            modules.display()
+        ));
+    }
     let configured = scm.submodules(trace, root)?;
     let links = mem::take(&mut at.gitlinks);
     at.files.extend(links.iter().cloned());
@@ -331,7 +342,7 @@ fn add_submodules(
         let running: Vec<_> = links
             .iter()
             .filter(|l| configured.contains(*l))
-            .map(|l| s.spawn(|| submodule(trace, scm, l)))
+            .map(|l| s.spawn(move || submodule(trace, scm, l, within)))
             .collect();
         running
             .into_iter()
@@ -345,7 +356,12 @@ fn add_submodules(
     Ok(())
 }
 
-fn submodule(trace: &Trace, scm: &dyn Scm, root: &Path) -> Result<Snapshot, String> {
+fn submodule(
+    trace: &Trace,
+    scm: &dyn Scm,
+    root: &Path,
+    within: Option<&Path>,
+) -> Result<Snapshot, String> {
     let marker = scm.root_marker(root);
     if trace.stat_now(marker.as_os_str().as_bytes(), true) == Kind::Missing {
         return Err(format!(
@@ -353,8 +369,23 @@ fn submodule(trace: &Trace, scm: &dyn Scm, root: &Path) -> Result<Snapshot, Stri
             root.display()
         ));
     }
+    if let Some(top) = within
+        && !git::is_absorbed(trace, top, root)
+    {
+        // git moves a directory, but not the target of a `.git` file
+        let remedy = match fs::symlink_metadata(root.join(".git")) {
+            Ok(m) if m.is_dir() => "; `git submodule absorbgitdirs` moves it there",
+            _ => "",
+        };
+        return Err(format!(
+            "iets: the Git directory of the submodule '{}' is not in the one of '{}', so only an \
+             impure evaluation reads it{remedy}",
+            root.display(),
+            top.display()
+        ));
+    }
     let mut at = scm.snapshot(trace, root)?;
-    add_submodules(trace, scm, root, &mut at)?;
+    add_submodules(trace, scm, root, &mut at, within)?;
     Ok(at)
 }
 
@@ -372,7 +403,8 @@ pub fn workdir(
     let io = |e: String| Error::boxed(ErrorKind::Io, e, pos);
     let mut at = scm.snapshot(ev.trace(), root).map_err(io)?;
     if submodules {
-        add_submodules(ev.trace(), scm, root, &mut at).map_err(io)?;
+        let within = ev.confined().then_some(root);
+        add_submodules(ev.trace(), scm, root, &mut at, within).map_err(io)?;
     }
     let mut accepted = accepted_set(root, &at.files);
     if export {

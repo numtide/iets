@@ -40,7 +40,9 @@ prints.
   use the files in the checkout. Fetching a committed submodule from a local
   filesystem URL requires impure evaluation.
 - **Submodules of a local Git working tree**: `.?submodules=1#attr`
-  includes the checked-out submodules, nested ones too.
+  includes the checked-out submodules, nested ones too. In pure evaluation
+  the Git directory of each must be in that of the working tree, where `git
+  submodule` puts it. `git submodule absorbgitdirs` moves an older one.
 - iets does not take these, so classic mode falls back to Nix on them:
   - registry references (`nixpkgs#hello`, and `x#y` even where `./x`
     exists, as in Nix);
@@ -125,7 +127,9 @@ Each scheme keeps the query parameters Nix keeps for it. As in Nix,
   `tarball-ttl`. Such a run is not cached. Pure evaluation needs the `rev`.
 - A `git` reference with a `ref` and no `rev`, or to a repository that is
   not a local directory, is fetched as `fetchTree` fetches it. A local
-  repository with neither is read in place, local edits included.
+  repository with neither is read in place, local edits included. Pure
+  evaluation opens the repository of its own root alone, and `restrict-eval`
+  one that `allowed-uris` permits.
 - A tarball URL is downloaded on each impure evaluation. Pure evaluation
   needs its `narHash`. With a `narHash`, the flake has no `lastModified`;
   Nix has one.
@@ -325,6 +329,14 @@ source control system iets reads (`docs/explanation/flakes-and-sources.md`).
 |:---|:---|
 | git | the files in git's index that still exist in the working tree, with their working-tree contents and modes; untracked files, `.git` and, without `?submodules=1`, submodules are left out. Clean: `rev`, `shortRev`, `revCount` (not in a shallow clone; deprecated, lint `rev-count`). Dirty: `dirtyRev`, `dirtyShortRev`. `submodules` as given. `lastModified` is the time of the HEAD commit. iets counts `revCount` only when the evaluation reads it, and the tracing cache keeps the count per revision |
 | path | the whole directory; `lastModified` is the newest `lstat` mtime in it |
+
+Reading a repository starts no program that its config, its attributes or
+its hooks name, such as a filter driver. As in Nix, a file with a filter
+driver (Git LFS installs one) counts as changed when its stat is not the one
+in git's index and its content is not the stored blob, even if the driver
+would give that blob. `git add` on the file makes the tree clean again.
+iets doesn't fetch an object that a partial clone lacks. The evaluation stops
+with an error, and `git fetch --refetch --no-filter` gets the objects.
 
 The store path is the fixed-output path of the tree's NAR hash, named
 `source`. The copy is virtual: nothing is written or fetched, and every read

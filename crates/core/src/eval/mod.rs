@@ -11,7 +11,7 @@ mod tests;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::str::from_utf8;
 use std::sync::{Arc, OnceLock};
@@ -51,7 +51,7 @@ use crate::store::path::{StorePath, split_store_path, store_dir};
 use crate::store::source::{SourceOrigin, SrcPath};
 use crate::syntax::ast::{Ast, FileId};
 use crate::syntax::symbol::{FxHashMap, FxHashSet, Interner, Sym};
-use crate::trace::{self, Trace, store};
+use crate::trace::{Trace, store};
 use crate::{argv, config, parallel, syntax};
 
 #[cfg(not(target_os = "wasi"))]
@@ -451,10 +451,11 @@ pub struct Known {
     pub flake: Option<String>,
     /// Copied from a local path by this evaluation (`read-through-copy`).
     pub copy: bool,
-    /// The tree of the flake on the command line. A fetch from the local
-    /// file system reads below its directory through this copy
-    /// (`builtins::store_hooks::local_source`).
-    pub root: bool,
+    /// The local directory of the flake on the command line, when this is its
+    /// tree. A fetch from the local file system reads below the directory
+    /// through this copy (`builtins::store_hooks::local_source`). `origin` does
+    /// not always name it: a fetch of the same tree replaces that one.
+    pub root: Option<PathBuf>,
     /// From `builtins.fetchClosure`: a build sends it to a store that lacks it.
     pub fetched: Option<Arc<Fetched>>,
     /// A realised output read from the outputs cache. Not an origin: the
@@ -533,18 +534,17 @@ impl SharedMap<StorePath, Known> {
         }
     }
 
-    pub fn mark_root(&self, p: &StorePath) {
+    pub fn mark_root(&self, p: &StorePath, dir: Option<&Path>) {
         if let Some(k) = self.lock().get_mut(p) {
-            k.root = true;
+            k.root = dir.map(Path::to_path_buf);
         }
     }
 
     /// The root tree and the local directory it stands for.
     pub fn root_tree(&self) -> Option<(StorePath, PathBuf)> {
         let t = self.lock();
-        let (p, k) = t.iter().find(|(_, k)| k.root)?;
-        let dir = k.origin.as_ref()?.at.local()?;
-        Some((p.clone(), dir))
+        t.iter()
+            .find_map(|(p, k)| Some((p.clone(), k.root.clone()?)))
     }
 
     /// The locked trees no local directory stands for, by lock node name.
@@ -1044,6 +1044,10 @@ impl Evaluator {
         &self.allowed_uris
     }
 
+    pub fn is_allowed_root(&self, path: &[u8]) -> bool {
+        self.roots.iter().any(|root| root.path == path)
+    }
+
     fn root_of(&self, path: &[u8]) -> Option<&Root> {
         self.roots.iter().find(|root| under(path, &root.path))
     }
@@ -1052,6 +1056,13 @@ impl Evaluator {
     /// (`EvalConfig::allowed_roots`).
     pub fn in_allowed_root(&self, path: &[u8]) -> bool {
         self.root_of(path).is_some()
+    }
+
+    /// Whether an allowed root or a store path of this evaluation lies at or
+    /// below `path`.
+    pub fn above_allowed(&self, path: &[u8]) -> bool {
+        self.roots.iter().any(|root| under(&root.path, path))
+            || !self.known.is_empty() && under(&self.store_dir, path)
     }
 
     /// Whether the kernel shows that `path`, in a root by its text, resolves
@@ -1343,12 +1354,12 @@ impl Evaluator {
             read_through_copy(self, path, pos)?;
             return self.force(w);
         }
-        let resolved = self.resolve_import_path(path, pos)?;
+        let (resolved, end) = self.resolve_import_path(path, pos)?;
         // parallel: one lazy thunk per file; forcing it does the work once
         let w = match self.import_cache.get(&resolved) {
             Some(w) => w,
             None => {
-                let t = parallel::import_thunk(self, &resolved, pos);
+                let t = parallel::import_thunk(self, &resolved, &end, pos);
                 self.import_cache.get_or_insert(resolved, t)
             }
         };
@@ -1364,8 +1375,8 @@ impl Evaluator {
         path: &[u8],
         pos: Pos,
     ) -> EvalResult<Word> {
-        let resolved = self.resolve_import_path(path, pos)?;
-        let src = self.read_source(&resolved, pos)?;
+        let (resolved, end) = self.resolve_import_path(path, pos)?;
+        let src = self.read_import(&resolved, &end, pos)?;
         let names: Vec<Sym> = scope.iter().map(|a| a.sym).collect();
         let dir = dir_of(&resolved).to_vec();
         let ir = self.compile_path(&resolved, src, &dir, Some(&names))?;
@@ -1376,42 +1387,45 @@ impl Evaluator {
         self.eval(env, ir)
     }
 
-    fn resolve_import_path(&mut self, path: &[u8], pos: Pos) -> EvalResult<Vec<u8>> {
+    /// The file that `import path` names, and where its links end: the file
+    /// that passed the allow list and that [`Evaluator::read_import`] reads.
+    fn resolve_import_path(&mut self, path: &[u8], pos: Pos) -> EvalResult<(Vec<u8>, Vec<u8>)> {
         let mut p = path.to_vec();
         if p.starts_with(CorePkgs::PREFIX) {
-            return Ok(p);
+            return Ok((p.clone(), p));
         }
-        store_hooks::confine(self, &p, store_hooks::Follow::Full, pos)?;
-        // Only a final host link changes the base of relative imports
+        // Only a final link changes the base of relative imports
         // (eval.cc:resolveExprPath). Ancestors keep their lexical spelling.
+        let follow = store_hooks::Follow::Ancestors;
         let mut hops = 0;
-        let is_dir = loop {
-            let located = store_hooks::locate(self, &p);
+        let (is_dir, entry) = loop {
+            let (entry, located) = store_hooks::located(self, p.clone(), follow, pos)?;
             let virtual_tree = located.is_some();
-            let at = store_hooks::check(self, located, &p, store_hooks::Follow::Full, pos)?;
+            let at = store_hooks::check(self, located, &entry, follow, pos)?;
             if hops == 0 {
                 read_through_copy(self, &p, pos)?;
             }
-            if virtual_tree {
-                break at.is_dir(self);
-            }
-            match at.stat(self, false) {
-                Ok(FileKind::Symlink) => {}
-                kind => break kind.map(|k| k == FileKind::Directory),
-            }
-            let Some(target) = self.trace().read_link(&p).map_err(|e| {
-                Error::boxed(
-                    ErrorKind::Io,
-                    format!(
-                        "resolving import '{}': {}",
-                        String::from_utf8_lossy(&p),
-                        crate::error::io_text(&e)
-                    ),
-                    pos,
-                )
-            })?
-            else {
-                break at.is_dir(self);
+            let target = if virtual_tree {
+                at.read_link()
+            } else {
+                match at.stat(self, false) {
+                    Ok(FileKind::Symlink) => {}
+                    kind => break (kind.map(|k| k == FileKind::Directory), entry),
+                }
+                self.trace().read_link(&entry).map_err(|e| {
+                    Error::boxed(
+                        ErrorKind::Io,
+                        format!(
+                            "resolving import '{}': {}",
+                            String::from_utf8_lossy(&p),
+                            crate::error::io_text(&e)
+                        ),
+                        pos,
+                    )
+                })?
+            };
+            let Some(target) = target else {
+                break (at.is_dir(self), entry);
             };
             if hops == 1024 {
                 bail!(
@@ -1433,8 +1447,12 @@ impl Evaluator {
             p = compile::canon_path(&joined);
         };
         match is_dir {
-            Ok(true) => p.extend_from_slice(b"/default.nix"),
-            Ok(false) => {}
+            Ok(true) => {
+                p.extend_from_slice(b"/default.nix");
+                let end = store_hooks::open_child(self, entry, b"default.nix", pos)?;
+                Ok((p, end))
+            }
+            Ok(false) => Ok((p, entry)),
             Err(e) => bail!(
                 ErrorKind::Io,
                 pos,
@@ -1443,7 +1461,6 @@ impl Evaluator {
                 crate::error::io_text(&e)
             ),
         }
-        Ok(p)
     }
 
     /// `<name>` lookup.
@@ -1476,16 +1493,23 @@ impl Evaluator {
                 true => compile::canon_path(path),
                 false => path.clone(),
             };
-            store_hooks::open(self, &path, pos)?;
+            // eval.cc:resolveLookupPathPath ignores an entry that leads nowhere
+            if store_hooks::probe(self, path.clone(), pos)?.1 != Some(true) {
+                if !store_hooks::allowed(self, &path) {
+                    return Err(store_hooks::forbidden(self, &path, pos));
+                }
+                continue;
+            }
             let mut candidate = path.clone();
             if !suffix.is_empty() {
                 candidate.push(b'/');
                 candidate.extend_from_slice(suffix);
             }
-            let cp = compile::canon_path(&candidate);
-            let kind = store_hooks::stat(self, &cp, true);
-            if kind != trace::Kind::Missing {
-                return Ok(cp);
+            let candidate = compile::canon_path(&candidate);
+            match store_hooks::probe(self, candidate, pos)? {
+                (found, Some(true)) => return Ok(found),
+                (_, Some(false)) => {}
+                (found, None) => return Err(store_hooks::forbidden(self, &found, pos)),
             }
         }
         if let Some(rest) = name.strip_prefix(b"nix/".as_slice())
@@ -1512,12 +1536,22 @@ impl Evaluator {
     }
 
     pub(crate) fn read_source(&self, resolved: &[u8], pos: Pos) -> EvalResult<Vec<u8>> {
+        let end = match resolved.starts_with(CorePkgs::PREFIX) {
+            true => resolved.to_vec(),
+            false => store_hooks::open(self, resolved.to_vec(), store_hooks::Follow::Full, pos)?.0,
+        };
+        self.read_import(resolved, &end, pos)
+    }
+
+    /// The bytes of `resolved`, read at the `end` of its links
+    /// ([`Evaluator::resolve_import_path`]).
+    pub(crate) fn read_import(&self, resolved: &[u8], end: &[u8], pos: Pos) -> EvalResult<Vec<u8>> {
         if let Some(rest) = resolved.strip_prefix(CorePkgs::PREFIX)
             && let Some(src) = builtins::corepkgs(rest)
         {
             return Ok(src.to_vec());
         }
-        match store_hooks::resolve(self, resolved).read_import(self) {
+        match store_hooks::resolve(self, end).read_import(self) {
             Ok(s) => Ok(s),
             Err((_, e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
                 Err(Error::boxed(ErrorKind::Io, e.to_string(), pos))

@@ -1,0 +1,18 @@
+id: no-other-git
+message: "start git with crate::git, which turns off the programs that a repository names"
+severity: error
+language: rust
+ignores:
+  - crates/core/src/git.rs
+  - crates/e2e/**
+  - tests/**
+rule:
+  kind: call_expression
+  regex: '^(\w+::)*(Command|OsStr)::new\("git"\)$'
+  not:
+    inside:
+      kind: mod_item
+      stopBy: end
+      has:
+        field: name
+        regex: '^tests$'

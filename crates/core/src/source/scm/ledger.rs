@@ -136,7 +136,7 @@ impl Scm for Ledger {
 mod tests {
     use super::*;
     use crate::builtins::fetch::emit_tree_attrs;
-    use crate::builtins::store_hooks::open;
+    use crate::builtins::store_hooks::{Follow, open};
     use crate::eval::{EvalConfig, Evaluator, Pos};
     use crate::flake::parse_flake_ref;
     use crate::sys;
@@ -360,10 +360,12 @@ mod tests {
         let Ledger { root, _dir, .. } = ledger;
         let mut ev = Evaluator::new();
         let store = read_tree(&mut ev, &root).path.to_full_string();
-        assert!(open(&ev, format!("{store}/sub/lib.nix").as_bytes(), Pos::NONE).is_ok());
-        let e = open(&ev, format!("{store}/extra").as_bytes(), Pos::NONE)
-            .err()
-            .unwrap();
+        let read = |rel: &str| {
+            let path = format!("{store}/{rel}").into_bytes();
+            open(&ev, path, Follow::Full, Pos::NONE)
+        };
+        assert!(read("sub/lib.nix").is_ok());
+        let e = read("extra").err().unwrap();
         let (root, add) = (root.display(), root.join("extra"));
         let add = format!("ledger track \"{}\"", add.display());
         let msg = format!(

@@ -492,11 +492,14 @@ fn get_flake_of_a_local_git_subdirectory() {
         stderr(&alias)
     );
 
+    // a pure evaluation opens the repository of its own project alone
     let eval = |mode: &str, query: &str| {
-        f.iets_eval(
-            &[("IETS_NIX_FALLBACK", "never")],
-            &["--raw", "--no-cache", mode, "--expr", &expr(query)],
-        )
+        (f.iets().current_dir(&repo))
+            .env("IETS_NIX_FALLBACK", "never")
+            .args(["eval", "--raw", "--no-cache", mode, "--expr"])
+            .arg(expr(query))
+            .output()
+            .unwrap()
     };
     let check = |mode: &str, query: &str| {
         let out = eval(mode, query);
@@ -895,17 +898,7 @@ fn a_git_working_tree() {
         let dump = e2e::ok(f.iets().args(["cache", "dump"]).arg(&entry));
         for l in stdout(&dump).lines() {
             if let Some(rest) = l.strip_prefix(&format!("cmd {r} ")) {
-                let mut words = rest.split(' ').skip(1);
-                while let Some(w) = words.next() {
-                    match w {
-                        "-c" => _ = words.next(),
-                        w if w.starts_with('-') => {}
-                        w => {
-                            cmds.push(w.to_string());
-                            break;
-                        }
-                    }
-                }
+                cmds.extend(rest.split(' ').nth(1).map(str::to_string));
             }
         }
     }
@@ -1021,7 +1014,7 @@ fn rev_count() {
     write(
         &nolist.join("git"),
         &format!(
-            "#!/bin/sh\ncase \"$1\" in rev-list) exit 9 ;; esac\nexec {} \"$@\"\n",
+            "#!/bin/sh\ncase \" $* \" in *\" rev-list \"*) exit 9 ;; esac\nexec {} \"$@\"\n",
             real.display()
         ),
     );
@@ -2037,14 +2030,42 @@ fn symlinks_in_a_working_tree() {
     okdir = builtins.toJSON (builtins.readDir (self + "/okdir"));
     okex = builtins.toJSON (builtins.pathExists (self + "/okdir"));
     nar = self.narHash;
+    escdir = import ./escdir;
+    untdir = import ./untdir;
+    linkdir = import ./linkdir;
+    linkfile = import ./linkfile.nix;
+    newdir = import ./newdir;
+    todir = import ./okdir;
+    copy = builtins.readFile "${./okdir/t.txt}";
+    find = toString (builtins.findFile [ { prefix = "p"; path = ./.; } ] "p/okdir/t.txt");
+    findentry = toString (builtins.findFile [ { prefix = "p"; path = ./okdir/t.txt; } ] "p");
+    findesc = toString (builtins.findFile [ { prefix = "p"; path = ./.; } ] "p/esc");
+    findup = toString (builtins.findFile [ { prefix = "p"; path = ./.; } ] "p/up");
   };
 }
 "#,
     );
     write(&sym.join("flake.lock"), LOCK);
     write(&sym.join("d/t.txt"), "tracked\n");
+    write(&sym.join("d/b.nix"), "import ./v.nix\n");
+    write(&sym.join("d/v.nix"), "\"d\"\n");
+    write(&sym.join("d/default.nix"), "\"d/default\"\n");
+    write(&sym.join("v.nix"), "\"root\"\n");
+    symlink("d/b.nix", sym.join("linkfile.nix")).unwrap();
+    write(&sym.join("newdir/a.nix"), "1\n");
+    write(&sym.join("newdir/default.nix"), "\"untracked\"\n");
+    write(&sym.join("linkdir/v.nix"), "\"linkdir\"\n");
+    for (dir, target) in [
+        ("escdir", "../../outside.txt"),
+        ("untdir", "../untracked.txt"),
+        ("linkdir", "../d/b.nix"),
+    ] {
+        fs::create_dir_all(sym.join(dir)).unwrap();
+        symlink(target, sym.join(dir).join("default.nix")).unwrap();
+    }
     write(&sym.join("untracked.txt"), "untracked\n");
     symlink("../outside.txt", sym.join("esc")).unwrap();
+    symlink("..", sym.join("up")).unwrap();
     symlink("/nonexistent/iets-symlink-test", sym.join("abs")).unwrap();
     symlink("untracked.txt", sym.join("unt")).unwrap();
     symlink("d", sym.join("okdir")).unwrap();
@@ -2055,11 +2076,18 @@ fn symlinks_in_a_working_tree() {
             "add",
             "flake.nix",
             "flake.lock",
-            "d/t.txt",
+            "d",
             "esc",
+            "up",
             "abs",
             "unt",
             "okdir",
+            "escdir",
+            "untdir",
+            "linkdir",
+            "linkfile.nix",
+            "newdir/a.nix",
+            "v.nix",
         ],
     );
     git(&sym, &["commit", "-q", "-m", "sym"]);
@@ -2072,6 +2100,57 @@ fn symlinks_in_a_working_tree() {
     f.check_error(
         "sym: a link to an untracked file is Nix's git error",
         &format!("{s}#unt"),
+    );
+    f.check_error(
+        "sym: a default.nix that is a link out of the tree is refused",
+        &format!("{s}#escdir"),
+    );
+    f.check_error(
+        "sym: a default.nix that is a link to an untracked file",
+        &format!("{s}#untdir"),
+    );
+    f.check_error(
+        "sym: a lookup of a link out of the tree is refused",
+        &format!("{s}#findesc"),
+    );
+    f.check(
+        "sym: a lookup gives the path a link leads to",
+        &format!("{s}#find"),
+        &[],
+    );
+    f.check(
+        "sym: a lookup of the directory above the tree",
+        &format!("{s}#findup"),
+        &[],
+    );
+    f.check(
+        "sym: a search path entry below a link",
+        &format!("{s}#findentry"),
+        &[],
+    );
+    f.check(
+        "sym: a default.nix that is a tracked link",
+        &format!("{s}#linkdir"),
+        &[],
+    );
+    f.check_error(
+        "sym: a default.nix that is not tracked",
+        &format!("{s}#newdir"),
+    );
+    f.check(
+        "sym: an import of a link is relative to where it leads",
+        &format!("{s}#linkfile"),
+        &[],
+    );
+    f.check(
+        "sym: import of a link to a directory",
+        &format!("{s}#todir"),
+        &[],
+    );
+    f.check(
+        "sym: a copy of a file below a link",
+        &format!("{s}#copy"),
+        &[],
     );
     f.check(
         "sym: readFile through a tracked link",

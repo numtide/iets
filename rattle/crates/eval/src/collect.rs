@@ -142,7 +142,8 @@ pub(crate) struct Collector {
     /// The safe points after the last collection, and all of them, for `Options::collect_stress`.
     points: usize,
     all_points: usize,
-    /// The bytes after the fence, in all collections of a test.
+    /// See `look_in_test`.
+    waits_for_new: bool,
     tested: usize,
     handles: Handles,
     /// Not in a helper.
@@ -197,6 +198,7 @@ impl Collector {
             origins: Vec::new(),
             points: 0,
             all_points: 0,
+            waits_for_new: false,
             tested: 0,
             handles: Handles::default(),
             uses: None,
@@ -278,10 +280,9 @@ impl Vm {
         }
     }
 
-    /// A test with very many safe points or a large heap would take hours if it looked at each of them.
+    /// A test with very many safe points would take hours if it looked at each of them.
     fn has_many_tests(&self) -> bool {
-        const MOST_BYTES: usize = 1 << 32;
-        self.collector.all_points >= 200_000 || self.collector.count >= 10_000 || self.collector.tested >= MOST_BYTES
+        self.collector.all_points >= 200_000 || self.collector.count >= 10_000
     }
 
     /// How often this evaluation has freed something.
@@ -446,21 +447,27 @@ impl Vm {
     }
 
     /// Whether this evaluation is a test (`Options::collect_stress`), and whether it wants a collection now. They come more rarely
-    /// for a large heap, and a place with nothing to free has to wait longer: most looks are in short calls of native code.
+    /// for a large heap. Most looks are in short calls of native code, where nothing is new. So the next look that has something new
+    /// also wants one then.
     fn look_in_test(&mut self, all: usize, old: usize) -> (bool, bool) {
-        const LONGER: usize = 8;
+        // Such a collection costs more than the others.
+        const MOST_BYTES: usize = 1 << 30;
         let stress = self.options.collect_stress as usize;
         if stress == 0 {
             return (false, false);
         }
-        (self.collector.points, self.collector.all_points) = (self.collector.points + 1, self.collector.all_points + 1);
-        let needed = stress * (1 + all / MIB);
-        let is_due = self.collector.points >= if old < all { needed } else { needed * LONGER };
-        if is_due {
-            self.collector.points = 0;
-            self.collector.tested += all.saturating_sub(old);
+        let collector = &mut self.collector;
+        (collector.points, collector.all_points) = (collector.points + 1, collector.all_points + 1);
+        let (is_turn, new) = (collector.points >= stress * (1 + all / MIB), all.saturating_sub(old));
+        if is_turn {
+            collector.points = 0;
+            collector.waits_for_new = new == 0 && collector.tested < MOST_BYTES;
+        } else if collector.waits_for_new && new > 0 {
+            collector.waits_for_new = false;
+            collector.tested += new;
+            return (true, true);
         }
-        (true, is_due)
+        (true, is_turn)
     }
 
     /// The first record that belongs to the active `run`, the fence, and what else is older than this `run`.

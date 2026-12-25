@@ -45,7 +45,9 @@ fault("team-old", "threads builtins lang-iets",
        ""))
 fault("removals-old", "ways results-with-new-tables searches-after-garbage",
       ("eval/src/collect/tables.rs", "        shapes.forget_lists();\n",
-       ""))
+       ""),
+      ("eval/src/shape.rs", "        self.forget_lists();\n        self.forget_plans();\n",
+       "        self.forget_plans();\n"))
 fault("origins-old", "stress semantics",
       ("eval/src/collect/tables.rs", "        origins.move_lists(renew);\n",
        ""))
@@ -65,7 +67,7 @@ fault("searches-old", "ways searches-after-garbage",
 fault("hashes-old", "ways hashes-after-garbage",
       ("eval/src/by_word.rs", "        hashes.clear();\n",
        "        let _ = hashes;\n"))
-fault("stack-dirty", "checked old-words-on-the-stack",
+fault("stack-dirty", "stress lang-iets",
       ("eval/src/collect.rs", "            clean_stack(&slide, segment, machine.sp, &roots);\n",
        "            let _ = (segment, clean_stack as unsafe fn(_, _, _, _));\n"))
 fault("owner-free", "unit nixeval --lib an_old_view_keeps_a_new_owner",
@@ -119,7 +121,7 @@ fault("handles-free", "stress builtins",
 fault("origin-unkept", "ways origin-of-a-shown-set origin-of-a-text",
       ("eval/src/collect.rs", "            collector.origins.iter().for_each(|&origin| {\n                marker.origin(origin);\n            });\n",
        ""))
-fault("copy-stale", "checked results-with-an-inner-loop",
+fault("copy-stale", "ways results-that-move-the-copy",
       ("eval/src/collect.rs", "        self.drop_copy_after(fence);\n",
        ""))
 fault("scoped-helper", "unit nixeval --lib a_helper_gives_scoped_import_back",
@@ -141,7 +143,7 @@ fault("floor-only-main", "ways alias-of-an-alias caught-after-garbage",
 fault("hull-end", "ways growing-with-garbage error-at-the-end",
       ("eval/src/collect/cut.rs", "*shown = shown.start.min(units.start)..shown.end.max(units.end);",
        "*shown = shown.start.min(units.start)..units.end;"))
-fault("cut-live", "garbage text-first-line text-part-of-match",
+fault("cut-live", "ways list-that-its-items-need",
       ("eval/src/collect/cut.rs", "if objects.has(owner) {",
        "if objects.has(owner) && false {"))
 fault("list-units", "ways growing-with-garbage error-at-the-end",
@@ -188,7 +190,7 @@ fault("aliases-once", "ways alias-of-an-alias",
 fault("sides-old", "ways equal-with-garbage",
       ("eval/src/equal.rs", "=> self.renewed_sides(caller, operands),",
        "=> Sides { b: sides.b, ..self.renewed_sides(caller, operands) },"))
-fault("pairs-unnamed", "ways*2 equal-with-helpers",
+fault("pairs-unnamed", "ways*8 equal-with-helpers",
       ("eval/src/equal.rs", "[], [running, pairs]",
        "[], [running]"))
 fault("comparisons-unnamed", "ways equal-with-garbage",

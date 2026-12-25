@@ -324,6 +324,11 @@ a unit test find 11, and `faults/faults_list.py` says why the other three do not
 shape changes, and a collection waits for a place that has garbage. With 8 threads there are up to 46 times more collections. `gate.sh heap`
 runs `random/heap.py`: 1,200 programs in 5 ways with a release build, and 200 with a debug build, had no difference.
 
+The whole list was run again on `core-tables`: 74 faults, and the tests find the 61 that have an effect. At first they missed seven, because the
+better fences and the copies of short parts changed what the old programs did. `ways/results-that-move-the-copy` and
+`ways/list-that-its-items-need` are new for two of them. The others needed another test mode: a place with nothing new does not lose its turn.
+`pairs-unnamed` depends on the order of the threads, so its test runs up to 8 times.
+
 ## Wide inputs
 
 "Same error" is a name that fails in both programs with the same message. The rest is in the last column.

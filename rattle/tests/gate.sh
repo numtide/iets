@@ -22,7 +22,7 @@ bin=$CARGO_TARGET_DIR/release/nixeval
 library=${LIBRARY:-$CARGO_TARGET_DIR/release/libnixcore.a}
 mkdir -p "$GATE"
 
-parts=(build units quick library one-processor order one-thread four-threads eight-threads small-tasks collections slow nixpkgs hosts
+parts=(build units quick library one-processor old-processor order one-thread four-threads eight-threads small-tasks collections slow nixpkgs hosts
   repeat-server repeat-nixpkgs instructions limits scopes growth items threads tables packages edits systems fuzz fuzz-state races)
 # These run only if you name them.
 others=(scaling)
@@ -64,6 +64,14 @@ in_nix() {
 }
 part_library() { in_nix library; }
 part_one-processor() { ONE_PROCESSOR=yes in_nix one-processor; }
+# The form of the program and of the library for processors without AVX2
+part_old-processor() {
+  local folder=$GATE/old
+  CARGO_TARGET_DIR=$folder in_shell cargo build --release -j "$THREADS" -p nixeval -p embed \
+    --config 'build.rustflags=["-Ctarget-cpu=x86-64-v2"]' || return 1
+  HOST=$GATE/old-host OLD=yes "$tests/host/run.sh" "$folder/release/libnixcore.a" processors || return 1
+  quick old-processor "$folder/release/nixeval"
+}
 part_order() {
   # This option needs the order of one thread.
   grep '^plain' "$tests/ways/ways" >"$GATE/order.ways"

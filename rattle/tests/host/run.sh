@@ -53,13 +53,15 @@ suites() {
   [ "$found" -ge "$least" ] && return $code
 }
 
-# The evaluator says no before it runs an instruction that is not there.
+# The evaluator says no before it runs an instruction that is not there. OLD=yes: the library is a build for x86-64-v2.
 processors() {
-  local qemu cpu want got code=0
-  qemu=$("$(dirname "$NIX_ORACLE")/nix-build" "$(nixpkgs_path)" -A qemu-user --no-out-link)/bin/qemu-x86_64 || return
+  local qemu cpu want got code=0 good=(Haswell) old
   # Without BMI1 or LZCNT, the C library fails first.
-  for cpu in Haswell Nehalem SandyBridge Haswell,-{avx2,bmi2,f16c,fma,movbe}; do
-    case $cpu in Haswell) want='good' ;; *) want='this processor is too old: *' ;; esac
+  old=(Nehalem SandyBridge Haswell,-{avx2,bmi2,f16c,fma,movbe})
+  [ -z "${OLD:-}" ] || { good=(Nehalem Haswell); old=(Conroe Nehalem,-popcnt); }
+  qemu=$("$(dirname "$NIX_ORACLE")/nix-build" "$(nixpkgs_path)" -A qemu-user --no-out-link)/bin/qemu-x86_64 || return
+  for cpu in "${good[@]}" "${old[@]}"; do
+    case " ${good[*]} " in *" $cpu "*) want='good' ;; *) want='this processor is too old: *' ;; esac
     got=$(NIX_REMOTE=$(scratch) timeout -s KILL $((60 * SLOWER)) "$qemu" -cpu "$cpu" "$HOST/host" processor 2>&1 |
       grep -v "^$(basename "$qemu"): warning: TCG")
     [[ $got = $want ]] || code=1

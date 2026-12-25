@@ -1,5 +1,5 @@
 """Runs the rows in the small machine that run.sh makes. inside.py MODES RESULTS [ROW..]    REAL has the programs of Nix 2.36.0"""
-import hashlib, http.server, io, json, os, shutil, subprocess, sys, tarfile, threading
+import gzip, hashlib, http.server, io, json, os, shutil, subprocess, sys, tarfile, threading
 from rows import ROWS
 
 CASE, IN, OUT = "/work/case", "/work/case/in", "/work/case/out"
@@ -7,7 +7,9 @@ SECRET = "password = hunter2-TOPSECRET;\n"
 LOG = "/work/core.log"
 modes, results, *only = sys.argv[1:]
 real = os.environ["REAL"]
-env = dict(os.environ, SECRET_ENV="ENV-TOPSECRET")
+# Both machines need the same hashes, and they do not start in the same second.
+NOW = "2026-01-02T03:04:05Z"
+env = dict(os.environ, SECRET_ENV="ENV-TOPSECRET", GIT_AUTHOR_DATE=NOW, GIT_COMMITTER_DATE=NOW)
 
 
 def shell(command):
@@ -30,7 +32,7 @@ def flat_hash(path):
 
 
 def archive(name, *items):
-    with tarfile.open(name, "w:gz") as file:
+    with gzip.GzipFile(name, "wb", mtime=0) as packed, tarfile.open(fileobj=packed, mode="w") as file:
         for path, kind, value in items:
             item = tarfile.TarInfo(path)
             item.type = kind
@@ -57,7 +59,7 @@ def make_files():
     write(f"{OUT}/fl/flake.nix", flake)
     write(f"{OUT}/flgit/flake.nix", flake)
     os.mkfifo(f"{OUT}/fifo")
-    shell(f"tar czf {OUT}/x.tar.gz -C {OUT} d")
+    shell(f"tar czf {OUT}/x.tar.gz --mtime={NOW} -C {OUT} d")
     commit(f"{OUT}/repo")
     commit(f"{OUT}/flgit")
     write("/work/foreign-file", "FOREIGN-TOPSECRET\n")

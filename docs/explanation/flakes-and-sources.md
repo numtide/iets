@@ -165,12 +165,18 @@ evaluation's allow list:
   `readDir` and `pathExists` see the directory.
 
 `readFile`, `readDir`, `hashFile` and `builtins.path` resolve every
-component, `pathExists` every component but the last, and `readFileType`
-none, which is what each primop asks `realisePath` for. In a pure
-evaluation a path in the project is resolved the same way, and a link that
-leaves the project is refused
-([Pure evaluation and local sources](pure-eval-and-local-sources.md)). Any
-other path is left to the kernel.
+component, and `pathExists` every component but the last, which is what each
+primop asks `realisePath` for. `readFileType` does as `pathExists`: Nix
+resolves nothing there and refuses a path below a link. `import` resolves
+the file it reads, so also the `default.nix` of a directory. A search path
+lookup (`<name>`, `findFile`) resolves every component too, except on disk in
+an impure evaluation and in a fetched input: there it gives the path as
+written, where Nix resolves it.
+
+In a confined evaluation (pure, or with `restrict-eval`) a path on disk is
+resolved the same way, and a link that leaves what the evaluation may read is
+refused ([Pure evaluation and local sources](pure-eval-and-local-sources.md)).
+Any other path is left to the kernel.
 
 A flake directory that is itself a symlink to a working tree is that
 working tree: `git.cc` opens the repository, which resolves the path. An

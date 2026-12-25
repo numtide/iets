@@ -726,7 +726,7 @@ A `path` input is fetched from outside the root in one case, as in Nix: its
 `path` is the store path named `source` that its `narHash` was made from.
 Any other store path is forbidden, whatever `narHash` is given.
 
-Inside the root two things differ:
+Four more things differ:
 
 - A source below the root flake's directory is read through the root tree,
   so the tree's filter applies. An untracked file is `not tracked by Git`,
@@ -734,10 +734,17 @@ Inside the root two things differ:
   Nix copies the directory whole.
 - A link is resolved on the text of the path, and a link that leaves the
   root is forbidden. This holds for a plain read in a project too:
-  `readFile`, `readDir`, `hashFile`, `builtins.path`, `import`, the copy of
-  `"${./x}"`, and `readFileType` for a link above the last component, which
-  it reports as `symlink` as Nix does. `import` of a link that leaves the
-  root tree of a flake is forbidden as well.
+  `readFile`, `readDir`, `hashFile`, `builtins.path`, `findFile`, `import`,
+  the copy of `"${./x}"`, and `readFileType` for a link above the last
+  component. `import` of a link that leaves the root tree of a flake is
+  forbidden as well, and so is one of a directory whose `default.nix` is such
+  a link.
+- A directory above an allowed path, such as `/nix/store`, is forbidden. Nix
+  lists the entries of it that lead to an allowed path. Only a search path
+  lookup may end there, as in Nix.
+- `readFileType` of a link gives `symlink` as Nix does. Below a link that
+  stays in the root it gives the type of the entry, where Nix refuses the
+  path: `(or its ancestor) is a symlink`.
 
 Observe it: `iets eval -E 'builtins.fetchurl { url = "file:///etc/hostname";
 sha256 = ""; }'` is forbidden, and `nix eval --expr` of the same prints the

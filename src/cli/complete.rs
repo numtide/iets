@@ -12,6 +12,7 @@ use crate::api::Input;
 use crate::api::installable::Prefixes;
 use crate::cli::help::{self, Flag};
 use crate::cli::{classic, docs};
+use crate::session::Session;
 
 /// The shell adds files to the candidates.
 pub const DEFAULT: u8 = 0;
@@ -61,6 +62,45 @@ pub fn cmd_complete(words: &[String]) -> i32 {
     out.push_str(&format!(":{directive}\n"));
     help::out(&out);
     0
+}
+
+/// Nix prints this line before the candidates that are attribute names.
+const NIX_ATTRS: &str = "attrs\n";
+
+/// `NIX_GET_COMPLETIONS=INDEX nix WORD...`: the flake outputs for the word at
+/// `index`, where 0 is `nix`, in Nix's format. Returns 1 without output where
+/// the real Nix has to answer.
+pub fn cmd_nix_completions(words: &[String], index: usize) -> i32 {
+    let mut names = nix_completions(words, index);
+    // the format has no way to quote these
+    names.retain(|n| !n.contains(['\n', '\t']));
+    if names.is_empty() {
+        return 1;
+    }
+    let mut out = String::from(NIX_ATTRS);
+    for name in names {
+        out.push_str(&name);
+        out.push_str("\t\n");
+    }
+    help::out(&out);
+    0
+}
+
+fn nix_completions(words: &[String], index: usize) -> Vec<String> {
+    let Some((i, cur)) = index.checked_sub(1).and_then(|i| Some((i, words.get(i)?))) else {
+        return vec![];
+    };
+    if !cur.contains('#') || cur.starts_with('-') {
+        return vec![];
+    }
+    // The fallback must not inherit what the lookup sets: a silent log and
+    // settings without the file.
+    let session = Session::with_env(Session::current().env.clone());
+    let _entered = session.enter();
+    match classic::nix::installable_at(words, i) {
+        Some(prefixes) => attrs::flake_fragment(prefixes, cur, NIX_ATTRS.into()),
+        None => vec![],
+    }
 }
 
 type Candidates = Vec<(String, String)>;
@@ -189,7 +229,8 @@ pub fn complete(words: &[String]) -> (Candidates, u8) {
         && !cur.starts_with('-')
         && let Some(p) = fragment_prefixes(cmd)
     {
-        return (pairs_of(attrs::flake_fragment(p, cur)), NO_SPACE | NO_FILES);
+        let names = attrs::flake_fragment(p, cur, attrs::no_candidates());
+        return (pairs_of(names), NO_SPACE | NO_FILES);
     }
     if cur.starts_with('-') {
         let flags = table.iter().map(|f| (f.name, f.about));

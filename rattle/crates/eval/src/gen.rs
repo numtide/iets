@@ -443,6 +443,7 @@ impl GenState {
     }
 
     /// Gives `names` and `withs` the names of a scope.
+    #[inline(always)]
     fn enter_scope(&mut self, scope: u32, code: &Code) {
         if self.scope == scope {
             return;
@@ -1067,6 +1068,7 @@ impl Gen<'_> {
     }
 
     /// The names of a set that is not recursive, without its dynamic names.
+    #[inline(always)]
     fn literal(&mut self, set: u32) -> Result<LitId> {
         let tree = self.tree;
         let mut entries = self.state.pairs.take();

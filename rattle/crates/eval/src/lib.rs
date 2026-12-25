@@ -37,7 +37,13 @@ pub mod host;
 mod height;
 pub mod internal;
 pub mod json;
+#[cfg(target_feature = "avx2")]
 mod lanes;
+#[cfg(not(target_feature = "avx2"))]
+mod lanes_16;
+#[cfg(not(target_feature = "avx2"))]
+use lanes_16::{plain as lanes, scan as lanes_scan};
+#[cfg(target_feature = "avx2")]
 mod lanes_scan;
 mod lanes_text;
 pub mod lex;

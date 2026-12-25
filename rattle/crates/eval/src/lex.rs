@@ -396,7 +396,7 @@ impl<'t> Lexer<'t> {
 
     #[inline(always)]
     fn word_token(&self, at: usize, end: usize, y: &mut Syms) -> Token {
-        let sym = y.intern(&self.text[at..end]);
+        let sym = y.intern_here(&self.text[at..end]);
         let keyword = sym.wrapping_sub(sym::FIRST_KEYWORD) as usize;
         let kind = if keyword < KEYWORDS.len() { KEYWORDS[keyword] } else { Tok::Id };
         Token { kind, at: at as u32, end: end as u32, sym }

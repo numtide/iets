@@ -281,6 +281,7 @@ impl Tree {
         Bindings { tree: self, next: self.sets[set as usize].first }
     }
 
+    #[inline(always)]
     fn find(&self, set: u32, name: Sym) -> Option<u32> {
         let lit = self.sets[set as usize];
         if lit.count > SMALL_SET {
@@ -298,6 +299,7 @@ impl Tree {
     }
 
     /// Adds a binding whose name is not in the set.
+    #[inline(always)]
     fn push_binding(&mut self, set: u32, binding: Binding) {
         let number = self.bindings.len() as u32;
         let uid = self.sets_before + set;
@@ -976,6 +978,7 @@ impl<'t> Parser<'t> {
     }
 
     /// The value of a binding. A long one is not read.
+    #[inline(always)]
     fn binding_value(&mut self) -> Result<NodeId> {
         let start = self.token.at;
         if self.late && !self.ends_soon(start) {
@@ -1137,6 +1140,7 @@ impl<'t> Parser<'t> {
     }
 
     /// `ParserState::addAttr`: two set literals for one name become one set, also if one of them is `rec`.
+    #[inline(always)]
     fn add_attribute(&mut self, set: u32, binding: Binding) -> Result<()> {
         let name = binding.name;
         let old = if name & DYNAMIC == 0 { self.tree.find(set, name) } else { None };

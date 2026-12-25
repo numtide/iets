@@ -9,13 +9,14 @@
 //! below it still has the old address. This is safe, because a slot is filled once, and the old copy stays below `sp`.
 
 use std::sync::atomic::{AtomicPtr, Ordering};
+use std::hint::cold_path;
 
 use crate::builtins::{BUILTINS, Last};
 use crate::code::{self, Body, Code, desc, op};
 use crate::error::Step;
 use crate::heap::{SLOTS, at, copy_arguments, copy_words, header, read_pair, read_shared, state, word_of, write_pair};
 use crate::par;
-use crate::sys::{CODE_START, Stacks, pointer};
+use crate::sys::{CODE_START, Stacks, opaque, pointer};
 use crate::team::Claim;
 use crate::vm::Vm;
 use crate::word::*;
@@ -272,20 +273,20 @@ impl Vm {
 
     #[inline(always)]
     unsafe fn body_at(&self, b: BodyId) -> Body {
-        unsafe { *self.code.bodies.start().add(b as usize) }
+        unsafe { *self.code.bodies.entry_at(b as usize) }
     }
 
     /// The address of the code of a body. Another thread can compile a late one now.
     #[inline(always)]
     unsafe fn code_of<const MANY: bool>(&self, b: BodyId) -> *const u32 {
-        let place = unsafe { &raw const (*self.code.bodies.start().add(b as usize)).pc };
+        let place = unsafe { &raw const (*self.code.bodies.entry_at(b as usize)).pc };
         code::at(if MANY { unsafe { par::read(place) } } else { unsafe { *place } })
     }
 
     #[inline(always)]
     unsafe fn cache_at<const MANY: bool>(&self, index: u32) -> u64 {
         unsafe {
-            let place = self.code.caches.start().add(index as usize);
+            let place = self.code.caches.entry_at(index as usize);
             if MANY { par::read_both(place as *const u32) } else { *place }
         }
     }
@@ -293,7 +294,7 @@ impl Vm {
     #[inline(always)]
     pub(crate) unsafe fn set_cache<const MANY: bool>(&self, index: u32, cache: u64) {
         unsafe {
-            let place = self.code.caches.start().add(index as usize) as *mut u64;
+            let place = self.code.caches.entry_at(index as usize) as *mut u64;
             if MANY { par::publish_both(place as *mut u32, cache) } else { *place = cache }
         }
     }
@@ -341,6 +342,7 @@ impl Vm {
         let words = SLOTS + (header >> 8) as usize;
         if in_heap {
             if self.heap.is_past_limit() {
+                cold_path();
                 self.pull();
             }
             return (self.heap.alloc_in::<MANY>(words), sp);
@@ -377,12 +379,14 @@ impl Vm {
                 }
                 return (self.heap.new_thunk(descriptor, word_of(frame)), frame);
             }
+            // Two branches are cheaper than the jump table that LLVM makes from four of them.
+            let descriptor = opaque(descriptor);
             if descriptor & 3 == desc::LOCAL {
                 let holder = outer_frame(frame, (descriptor & 0xFFFF) >> 2);
                 return (*holder.add(SLOTS + (descriptor >> 16) as usize), frame);
             }
             if descriptor & 3 == desc::CONST {
-                return (*self.code.consts.start().add((descriptor >> 2) as usize), frame);
+                return (*self.code.consts.entry_at((descriptor >> 2) as usize), frame);
             }
             if descriptor as u8 == desc::FUNCTION as u8 {
                 let frame = self.in_heap::<MANY>(frame);
@@ -482,7 +486,12 @@ impl Vm {
             // What comes after the start of a function: its code, but a heap with much garbage comes first.
             macro_rules! started {
                 () => {
-                    if cs >= self.machine.limit.get() { Next::Collect } else { Next::Run }
+                    if cs >= self.machine.limit.get() {
+                        cold_path();
+                        Next::Collect
+                    } else {
+                        Next::Run
+                    }
                 };
             }
 
@@ -645,6 +654,9 @@ impl Vm {
                         };
                         // `count` always gets a value here, so that the loop does not keep it.
                         ($next:expr, $count:expr) => {{
+                            if matches!($next, Next::Fail | Next::Collect) {
+                                cold_path();
+                            }
                             next = $next;
                             count = $count;
                             break 'code;
@@ -778,6 +790,36 @@ impl Vm {
                                 continue 'code;
                             };
                         }
+                        // One arm for each kind of jump: a shared one has to find out its kind again.
+                        macro_rules! jump_if_bool {
+                            ($wanted:expr) => {{
+                                let a = *pc >> 8;
+                                if acc != TRUE && acc != FALSE {
+                                    self.fail_condition(acc);
+                                    leave_to!(Next::Fail);
+                                }
+                                jump_if!(acc == $wanted, a, 1);
+                            }};
+                        }
+                        macro_rules! jump_if_constant {
+                            ($wanted:expr) => {{
+                                let a = *pc >> 8;
+                                let constant = *pc.add(1);
+                                let equal = acc == constant || is_obj(acc) && self.equals_constant(acc, constant);
+                                jump_if!(equal == $wanted, a, 2);
+                            }};
+                        }
+                        macro_rules! jump_if_has {
+                            ($wanted:expr) => {{
+                                let a = *pc >> 8;
+                                let has = if let Some((_, slot)) = known_slot!(*pc.add(1), *pc.add(2)) {
+                                    slot != NONE
+                                } else {
+                                    self.find(acc, *pc.add(1), *pc.add(2)) != ERR
+                                };
+                                jump_if!(has == $wanted, a, 3);
+                            }};
+                        }
                         'calls: {
                             match *(pc as *const u8) as u32 {
                                 op::RET => break 'returns,
@@ -897,16 +939,8 @@ impl Vm {
                                         force!(pc);
                                     }
                                 }
-                                op::JHAS | op::JNHAS => {
-                                    let word = *pc;
-                                    let a = word >> 8;
-                                    let has = if let Some((_, slot)) = known_slot!(*pc.add(1), *pc.add(2)) {
-                                        slot != NONE
-                                    } else {
-                                        self.find(acc, *pc.add(1), *pc.add(2)) != ERR
-                                    };
-                                    jump_if!(has == (word & 0xFF == op::JHAS), a, 3);
-                                }
+                                op::JHAS => jump_if_has!(true),
+                                op::JNHAS => jump_if_has!(false),
                                 op::JHASD => {
                                     let a = *pc >> 8;
                                     let set = pop!();
@@ -922,22 +956,10 @@ impl Vm {
                                     pc = pc.add(1);
                                 }
                                 op::JMP => pc = pc.add((*pc >> 8) as usize),
-                                op::JF | op::JT => {
-                                    let word = *pc;
-                                    let a = word >> 8;
-                                    if acc != TRUE && acc != FALSE {
-                                        self.fail_condition(acc);
-                                        leave_to!(Next::Fail);
-                                    }
-                                    jump_if!((acc == TRUE) == (word & 0xFF == op::JT), a, 1);
-                                }
-                                op::JEQK | op::JNEK => {
-                                    let word = *pc;
-                                    let a = word >> 8;
-                                    let constant = *pc.add(1);
-                                    let equal = acc == constant || is_obj(acc) && self.equals_constant(acc, constant);
-                                    jump_if!(equal == (word & 0xFF == op::JEQK), a, 2);
-                                }
+                                op::JF => jump_if_bool!(FALSE),
+                                op::JT => jump_if_bool!(TRUE),
+                                op::JEQK => jump_if_constant!(true),
+                                op::JNEK => jump_if_constant!(false),
                                 op::JEQ | op::JNE => {
                                     let word = *pc;
                                     let a = word >> 8;
@@ -1017,9 +1039,9 @@ impl Vm {
                                 op::SET => {
                                     let word = *pc;
                                     let a = word >> 8;
-                                    let lit = *self.code.lits.start().add(a as usize);
+                                    let lit = *self.code.lits.entry_at(a as usize);
                                     let object = self.alloc_set(lit.shape, lit.n as usize, lit.origin);
-                                    let descs = self.code.descs.start().add(lit.desc as usize);
+                                    let descs = self.code.descs.entry_at(lit.desc as usize);
                                     for i in 0..lit.n as usize {
                                         let word = build!(*descs.add(i));
                                         *object.add(SLOTS + i) = word;
@@ -1230,8 +1252,7 @@ impl Vm {
                                 }
                                 continue 'code;
                             }
-                        } else if is_builtin(acc) {
-                            let number = acc - FIRST_BUILTIN;
+                        } else if let Some(number) = builtin_number(acc) {
                             let builtin = BUILTINS.get_unchecked(number as usize);
                             // Near the limit of the calls, the other way has a record that is counted.
                             let is_far = cs < self.machine.limit.get();
@@ -1294,7 +1315,7 @@ impl Vm {
                         top = top.sub(1);
                         let kind = (*top).kind;
                         if is_thunk(kind) {
-                            let done = if self.heap.keeps_cell(acc) { state::DONE_CELL } else { state::DONE };
+                            let done = self.heap.done_state(acc);
                             if !MANY {
                                 write_pair(at(kind), done, acc);
                             } else if !self.finish_thunk::<HELPER>(top, done, acc) {
@@ -1375,16 +1396,25 @@ pub(crate) enum Found {
     Nothing,
 }
 
+/// The number of a builtin. LLVM would go back from this difference to the word, and add the address of the table with a constant of
+/// 64 bits.
+#[inline(always)]
+fn builtin_number(w: Word) -> Option<u32> {
+    let number = opaque(w.wrapping_sub(FIRST_BUILTIN));
+    if number < FIRST_SYMBOL - FIRST_BUILTIN { Some(number) } else { None }
+}
+
 #[inline(always)]
 pub(crate) fn args_at(sp: *mut u32) -> Args {
-    Args((sp.addr().wrapping_sub(BASE) / 4) as u32)
+    Args(((sp.addr() / 4) as u32).wrapping_sub((BASE / 4) as u32))
 }
 
 #[inline(always)]
 pub(crate) unsafe fn outer_frame(mut frame: *mut u32, mut depth: u32) -> *mut u32 {
     while depth != 0 {
         frame = at(unsafe { *frame.add(1) });
-        depth -= 1;
+        // Most depths are 1 to 3, and LLVM would unroll a loop with a known count.
+        depth = opaque(depth).wrapping_sub(1);
     }
     frame
 }

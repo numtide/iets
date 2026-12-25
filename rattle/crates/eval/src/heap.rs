@@ -91,7 +91,8 @@ pub(crate) fn at(w: Word) -> *mut u32 {
 /// The word of an object, a thunk or a frame.
 #[inline(always)]
 pub(crate) fn word_of(p: *mut u32) -> Word {
-    (p.addr().wrapping_sub(BASE) >> 3) as u32
+    // Not `(address - BASE) >> 3`: LLVM makes a constant of 64 bits from `BASE` then.
+    ((p.addr() >> 3) as u32).wrapping_sub((BASE >> 3) as u32)
 }
 
 #[inline(always)]
@@ -115,8 +116,7 @@ pub(crate) unsafe fn write_pair(p: *mut u32, low: u32, high: u32) {
 
 #[inline(always)]
 pub(crate) unsafe fn read_pair(p: *mut u32) -> (u32, u32) {
-    let both = unsafe { (p as *const u64).read() };
-    (both as u32, (both >> 32) as u32)
+    unsafe { (*p, *p.add(1)) }
 }
 
 /// The state of a thunk and its second word, or the first two words of a set. With `MANY`, another thread can write them now.
@@ -151,6 +151,16 @@ pub(crate) unsafe fn copy_words(from: *const Word, to: *mut Word, count: usize) 
         if count > LANE {
             std::ptr::copy_nonoverlapping(from.add(LANE), to.add(LANE), count - LANE);
         }
+    }
+}
+
+/// Copies the last word first. For one to four words, a call of the general copy costs more.
+#[inline(always)]
+pub(crate) unsafe fn copy_few_up(from: *const Word, to: *mut Word, mut count: u32) {
+    while count != 0 {
+        // LLVM would see a copy here, and call the general one.
+        count = sys::opaque(count).wrapping_sub(1);
+        unsafe { *to.add(count as usize) = *from.add(count as usize) };
     }
 }
 
@@ -877,6 +887,7 @@ impl Heap {
     #[inline(always)]
     pub(crate) fn alloc(&mut self, words: usize) -> *mut u32 {
         if words >= SMALL_WORDS || self.ends.objects.addr() > self.object_limit {
+            std::hint::cold_path();
             self.more_objects(words);
         }
         self.alloc_here(words)
@@ -1161,7 +1172,8 @@ impl Heap {
 
     fn new_string(&mut self, bytes: &[u8], context: CtxId) -> Word {
         let (word, room) = self.text_object(Kind::Str, 0, bytes.len(), context);
-        room.copy_from_slice(bytes);
+        // SAFETY: it has room for the text.
+        unsafe { crate::lanes_text::copy_text(bytes, room.as_mut_ptr()) };
         word
     }
 
@@ -1428,11 +1440,18 @@ impl Heap {
     /// Nix can see the identity of such a value, so a slot must not swap its cell for the value.
     #[inline(always)]
     pub fn keeps_cell(&self, w: Word) -> bool {
+        self.done_state(w) != state::DONE
+    }
+
+    /// The state of a thunk with this value: `DONE_CELL` if `keeps_cell`, else `DONE`.
+    #[inline(always)]
+    pub fn done_state(&self, w: Word) -> u32 {
         if is_obj(w) {
             const PLAIN: u32 = 1 << Kind::Str as u32 | 1 << Kind::Path as u32 | 1 << Kind::Big as u32;
-            return PLAIN.wrapping_shr(unsafe { kind_at(self.object(w)) }) & 1 == 0;
+            const KEPT: u32 = !PLAIN << state::DONE_CELL.trailing_zeros();
+            return KEPT.wrapping_shr(unsafe { kind_at(self.object(w)) }) & state::DONE_CELL;
         }
-        is_builtin(w)
+        if is_builtin(w) { state::DONE_CELL } else { state::DONE }
     }
 }
 

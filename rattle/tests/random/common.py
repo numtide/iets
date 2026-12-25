@@ -13,7 +13,7 @@ import tempfile
 NIX = os.environ.get("NIX_ORACLE", "/nix/store/2k0k60h2bzva1ic8smphmppq7d5fi5s3-nix-2.36.0/bin/nix-instantiate")
 JOBS = int(os.environ.get("JOBS", "5"))
 TESTS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-LIMIT = 30
+LIMIT = int(os.environ.get("LIMIT", "30"))
 
 # These differences are wrong results. The others are the order of texts, positions, and work that was done again.
 WRONG = ("crash", "exit", "value", "message", "stderr", "test")

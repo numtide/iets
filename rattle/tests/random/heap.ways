@@ -1,0 +1,6 @@
+# The ways for heap.py, as ../ways/ways. A small program makes little garbage, so without a setting it has no collection.
+plain     NIXEVAL_WORKERS=1
+each      NIXEVAL_WORKERS=1 NIXEVAL_COLLECT_STRESS=1  collections>100
+some      NIXEVAL_WORKERS=1 NIXEVAL_COLLECT_STRESS={2..14}  collections>100 returns>10
+rare      NIXEVAL_WORKERS=1 NIXEVAL_COLLECT_STRESS={15..60}  collections>100
+threads   NIXEVAL_WORKERS=8 NIXEVAL_START=0 NIXEVAL_BATCH=1 NIXEVAL_COLLECT_STRESS={1..20}  collections>100 tasks>100

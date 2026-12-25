@@ -35,6 +35,7 @@ impl Aliases {
 
     /// `renew` gives the new word of what is live.
     pub(crate) fn move_words(&mut self, renew: &dyn Fn(Word) -> Option<Word>) {
+        self.known.extend(self.new.drain(..));
         let known = std::mem::take(&mut self.known).into_iter();
         let moved = known
             .filter_map(|(thunk, Alias { target, pc })| Some((renew(thunk)?, Alias { target: renew(target)?, pc })));

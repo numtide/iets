@@ -7,6 +7,7 @@
 #   not run   it could not run, and DETAIL says why. That is not good: the exit status is 2. For BAD it is 1
 #
 # BIN=PROGRAM       test this program, without a build and without unit tests
+# CHECKED=PROGRAM   a debug build for the part `checks`
 # BEFORE=PROGRAM    the program without the change: `instructions` compares with it. MORE=0.5 is the limit in %
 # SEED=N            the first random program. Without it, each commit has its own. PROGRAMS=20000 is for the part `threads`
 # GATE=FOLDER       the output, default $OUT/gate
@@ -23,7 +24,7 @@ rustc_bin=$CARGO_TARGET_DIR/release/nixeval
 mkdir -p "$GATE"
 
 parts=(build units quick quick-rustc library order one-thread four-threads eight-threads small-tasks collections slow nixpkgs hosts
-  repeat-server repeat-nixpkgs instructions limits scopes growth items threads tables packages edits systems fuzz fuzz-state races)
+  repeat-server repeat-nixpkgs instructions limits scopes growth items heap checks threads tables packages edits systems fuzz fuzz-state races)
 # These run only if you name them.
 others=(scaling)
 
@@ -169,6 +170,17 @@ part_limits() {
 part_scopes() { python "$tests/random/programs.py" "$SEED" 3000 "$rattle_bin" "$rattle_bin:all"; }
 part_growth() { python "$tests/random/growth.py" "$SEED" 1000 "$rattle_bin"; }
 part_items() { python "$tests/random/items.py" "$SEED" 3000 "$rattle_bin"; }
+part_heap() { python "$tests/random/heap.py" "$SEED" 3000 "$rattle_bin"; }
+# A debug build checks each word of the heap and of the tables after a collection. It is slow.
+part_checks() {
+  local program=${CHECKED:-}
+  if [ -z "$program" ]; then
+    [ -z "${BIN:-}" ] || not_run "BIN is given, and CHECKED is not"
+    (cd "$root" && nix develop "$root/.." -c cargo build -j "$THREADS") || return 1
+    program=$CARGO_TARGET_DIR/debug/nixeval
+  fi
+  LIMIT=${LIMIT:-120} python "$tests/random/heap.py" "$SEED" 300 "$(full_path "$program")"
+}
 part_threads() { python "$tests/random/threads.py" "$SEED" "${PROGRAMS:-20000}" "$rattle_bin"; }
 part_tables() { python "$tests/random/tables.py" "$SEED" 1000 "$rattle_bin"; }
 part_packages() { python "$tests/random/packages.py" "$SEED" 200 "$rattle_bin"; }

@@ -178,28 +178,38 @@ another one, and the collector does not know them. All other savings below work 
 `collect.rs` frees dead values inside of one evaluation. The first collection comes when the heap has 512 MiB, with several threads
 24 MiB more, so an ordinary system does not need it. After that, the goal is what Nix would need for the live values. It does not
 grow with the number of threads. A text or a list that a loop makes longer grows in place (`heap/views.rs`). Time and peak for
-some programs of `garbage`, from `garbage/run.sh compare` for `6b2bfcd2`. Each value is equal to the one of Nix:
+some programs of `garbage`, from `garbage/run.sh compare` for the branch `core-tables`, beside other work (load 6 to 10). Each value is
+equal to the one of Nix. The limit is 1.3 times the peak of Nix with one thread and 1.5 times with several, and no program is above it:
 
 | Program | Nix | 1 thread | default (8) |
 |---|---|---|---|
-| `text-append` | 1.23 s, 442 MB | 0.01 s, 17 MB | 0.01 s, 17 MB |
-| `text-append-kept` | 0.46 s, 966 MB | 0.16 s, 345 MB | 0.15 s, 365 MB |
-| `text-versions` | 1.18 s, 469 MB | 0.42 s, 194 MB | 0.46 s, 209 MB |
-| `text-part` | 6.59 s, 467 MB | 3.17 s, 572 MB | 0.76 s, 562 MB |
-| `text-first-line` | 5.24 s, 466 MB | 3.35 s, 560 MB | 0.88 s, 556 MB |
-| `text-part-of-split` | 18.91 s, 465 MB | 3.73 s, 554 MB | 0.81 s, 564 MB |
-| `list-append` | 1.66 s, 3,566 MB | 0.00 s, 13 MB | 0.00 s, 13 MB |
-| `list-pipeline` | 0.84 s, 463 MB | 0.30 s, 133 MB | 0.48 s, 275 MB |
-| `list-drop` | 1.08 s, 484 MB | 0.25 s, 357 MB | 0.37 s, 369 MB |
-| `list-equal` | 4.17 s, 466 MB | 1.79 s, 553 MB | 5.74 s, 552 MB |
-| `list-live` | 6.45 s, 1,141 MB | 1.47 s, 986 MB | 1.71 s, 1,329 MB |
-| `loop-count` | 1.91 s, 490 MB | 0.68 s, 342 MB | 0.61 s, 365 MB |
-| `loop-primes` | 1.15 s, 473 MB | 0.20 s, 13 MB | 0.41 s, 139 MB |
-| `loop-long-chains` | 4.08 s, 1,250 MB | 0.42 s, 842 MB | 0.47 s, 735 MB |
-| `set-tree` | 0.76 s, 443 MB | 0.18 s, 187 MB | 0.09 s, 216 MB |
-| `set-of-elements` | 6.96 s, 468 MB | 4.56 s, 576 MB | 34.13 s, 588 MB |
-| `loop-fold` | 0.77 s, 466 MB | 0.26 s, 469 MB | 0.29 s, 515 MB |
-| `loop-try` | 1.25 s, 80 MB | 0.10 s, 110 MB | 0.13 s, 116 MB |
+| `text-append` | 1.23 s, 443 MB | 0.01 s, 14 MB | 0.01 s, 14 MB |
+| `text-append-kept` | 0.47 s, 967 MB | 0.16 s, 341 MB | 0.16 s, 358 MB |
+| `text-versions` | 1.18 s, 469 MB | 0.44 s, 192 MB | 0.46 s, 207 MB |
+| `text-part` | 6.66 s, 469 MB | 3.32 s, 578 MB | 0.80 s, 554 MB |
+| `text-first-line` | 5.28 s, 466 MB | 3.38 s, 564 MB | 0.87 s, 534 MB |
+| `text-part-of-split` | 19.32 s, 466 MB | 3.91 s, 544 MB | 0.89 s, 535 MB |
+| `text-part-short` | 1.83 s, 469 MB | 1.12 s, 564 MB | 1.75 s, 604 MB |
+| `text-ends` | 3.23 s, 466 MB | 1.92 s, 542 MB | 0.61 s, 533 MB |
+| `list-append` | 1.85 s, 3,566 MB | 0.00 s, 9 MB | 0.00 s, 10 MB |
+| `list-pipeline` | 0.85 s, 463 MB | 0.31 s, 131 MB | 0.46 s, 273 MB |
+| `list-drop` | 1.11 s, 484 MB | 0.28 s, 356 MB | 0.32 s, 364 MB |
+| `list-equal` | 4.21 s, 466 MB | 1.83 s, 557 MB | 5.87 s, 571 MB |
+| `list-live` | 6.66 s, 1,159 MB | 1.61 s, 962 MB | 2.76 s, 843 MB |
+| `loop-count` | 2.07 s, 491 MB | 0.57 s, 340 MB | 0.60 s, 362 MB |
+| `loop-primes` | 1.16 s, 473 MB | 0.20 s, 10 MB | 0.39 s, 141 MB |
+| `loop-long-chains` | 10.65 s, 1,253 MB | 0.72 s, 818 MB | 0.62 s, 698 MB |
+| `loop-late` | 5.92 s, 470 MB | 3.13 s, 556 MB | 4.08 s, 548 MB |
+| `loop-fold` | 0.91 s, 467 MB | 0.30 s, 467 MB | 0.42 s, 513 MB |
+| `loop-try` | 1.64 s, 81 MB | 0.12 s, 44 MB | 0.17 s, 113 MB |
+| `loop-try-text` | 23.76 s, 185 MB | 1.33 s, 90 MB | 1.52 s, 166 MB |
+| `loop-try-context` | 15.58 s, 109 MB | 1.48 s, 72 MB | 1.77 s, 120 MB |
+| `set-tree` | 0.84 s, 444 MB | 0.20 s, 185 MB | 0.22 s, 212 MB |
+| `set-of-elements` | 7.80 s, 469 MB | 4.76 s, 394 MB | 26.47 s, 530 MB |
+| `set-equal` | 3.97 s, 468 MB | 1.94 s, 595 MB | 2.62 s, 598 MB |
+| `set-names` | 1.43 s, 597 MB | 1.76 s, 249 MB | 2.12 s, 352 MB |
+| `set-names-of-fold` | 13.75 s, 466 MB | 2.26 s, 252 MB | 2.27 s, 323 MB |
+| `set-updates` | 1.16 s, 545 MB | 2.10 s, 305 MB | 2.51 s, 385 MB |
 
 **`set-of-elements` and `list-equal` are slower with 8 threads than with one, and slower than Nix.** This is not the collector: they
 have very many tiny tasks. In `set-of-elements`, 85 % of the processor time are helpers that look for one, and `list-equal` is as slow
@@ -221,23 +231,35 @@ With one thread, "without" uses copies of the process to free memory, and its nu
 
 - **With 4 and 8 threads, `systems` pays more than 10 % for its collections.** Of the 0.31 s with 8 threads, about 0.15 s are pauses.
   In the rest, the main thread often works alone, because it is too deep for a collection and the helpers have no more room.
-- **More than 1.3 times the memory of Nix:** a program where independent parts make garbage while much lives (1.0 to 1.5 times
-  with 8 threads), builtins that cut large texts in 8 threads (`split`, up to 1.6 times), `==` of two sets (3.4 times, 1,590 against
-  467 MB), and native code that starts when the heap is just below the goal: what was garbage before stays until this code
-  ends (1.6 times).
-- **The first item of a list is slow and makes little, and helpers do the others: 2.6 times** (1,235 against 475 MB with 8 threads;
-  `8f19af54` needs 1,495 and `f6de4c38` 5,567 MB). The main thread notes what native code can have only at its next look, or when it
-  offers work (`Vm::look_before_offer`). Without either, 400 MB of the helpers can count as old. A note at each start of native code
-  would repair it, and costs a write for each call.
+- **More than 1.3 times the memory of Nix:** 200,000 errors that thunks keep need 1.06 times with one thread and 1.56 times with 8 (193 against
+  124 MB: each thread takes at least 2 MB of the heap at a time).
+- `set-names` and `set-updates` need less memory than Nix, but more time: they make a new list of names for each set.
 - With one thread, the evaluator goes back to an older heap between two hosts: `collect/results.rs`. With more threads it
   cannot, because the helpers have parts of the next hosts. In all of nixpkgs there are messages in between, so it cannot either.
 - **A collection needs 0.4 to 0.8 s for each GB that lives**, with 4 or 8 threads together, and 2 to 3.4 s of processor time.
   `design/next/parallel-collection.md` has the time of each step.
 - A stop of the helpers takes 0.01 to 0.9 ms. If one is inside of a long call of a builtin, it took up to 380 ms.
-- **Not freed:** what one `==` of sets, one `derivationStrict` or the output of one XML makes, symbols, contexts, shapes,
-  derivations, imported files, and everything that is there at a `scopedImport`. `==` and `<` of lists have a safe point for each item
-  (`equal.rs`). The number of a position is free again when its list is gone. The attributes of a derivation can go with `--readonly-mode`.
+- **Not freed:** what one `derivationStrict` or the output of one XML makes, and everything that is there at a `scopedImport`. The attributes
+  of a derivation can go with `--readonly-mode`.
 - What a builtin has when it calls a function stays until this call ends. So garbage from before a long `foldl'` can stay.
+
+A collection also frees shapes (the names of a set, their order, the plans for `//` and patterns), origins (positions) and errors that nothing
+has. The other tables only grow. "Worst" is the peak against Nix for a program that does only this, with 1 and 8 threads:
+
+| Table | Grows with | Worst |
+|---|---|---|
+| Symbols (`sym.rs`), and the log of their order (`rank.rs`) | each new name of an attribute. Parts of texts make at most 131,072 for each thread | 1.23, 1.31. Nix frees none of them, too |
+| The numbers of shapes (`shape.rs`). The pages of dead ones go back to the system | each new list of names | 0.54, 0.69 |
+| Contexts (`ctx.rs`) and their unions | each new set of store paths | 0.61, 0.71 |
+| Derivations (`drv.rs`) | each `derivationStrict` | 0.62, 0.67 |
+| Regular expressions | each new expression | 0.56, 0.56 |
+| Code, literals, files and their texts, uses of variables | each file, and each `scopedImport` | 0.18, 0.18. Nix keeps the syntax trees, too |
+| Hosts of the library: calls, answers, numbers, errors | each question to Nix | not measured |
+
+**With a host, shapes, origins and errors also stay**, because it has no collection. There, only the limit for parts of texts helps. The
+memory against Nix is 10.1 times for 25,000 new names in one set, 7.3 times for 6 M errors, 3.0 times for many `//`, and 7.2 times for
+a list that loses its first item in each step. 17.5 M sets from `//` fill the table of origins (2^24 entries): the core gives up, and Nix
+evaluates alone. In the program itself, this table is full only if so many origins live at the same time.
 
 ## Do the tests find a fault?
 
@@ -283,6 +305,11 @@ before a list or a set, or a collection does not move it. Two programs are stron
 Of the first 37, four have no effect that a test could see. `Errors::cycle` always lies before the fence, because only a native call runs while an error is on
 its way. A helper never uses its old errors. Tasks that stay after a caught error cost only time. `elem` also looks again after a
 collection at an item that has a value: this counts only if another thread makes the symbol at that moment.
+
+After the collector also freed shapes, origins and errors, 14 faults in this code. The suites found two of them. Seven new programs of `ways` and
+a unit test find 11, and `faults/faults_list.py` says why the other three do nothing. Two changes of the test mode helped: the entry of a dead
+shape changes, and a collection waits for a place that has garbage. With 8 threads there are up to 46 times more collections. `gate.sh heap`
+runs `random/heap.py`: 1,200 programs in 5 ways with a release build, and 200 with a debug build, had no difference.
 
 ## Wide inputs
 
@@ -468,7 +495,6 @@ the same question again, and "edit" is a new `networking.hostName`.
 
 `design/PLAN2.md` and `design/DECISIONS.md` have the plan. These come from this merge:
 
-1. A safe point in `==` of sets, and fewer tiny tasks for the helpers.
+1. Fewer tiny tasks for the helpers.
 2. Less memory over the goal with 8 threads and with small tasks, so that `garbage` is good.
-3. A note of what native code can have at each start of it, if the cost is small enough.
-4. Downloads, submodules, and a lock file in memory. They are the largest part that is missing.
+3. Downloads, submodules, and a lock file in memory. They are the largest part that is missing.

@@ -147,8 +147,9 @@ A line that starts with `#` is for people. Without these counts, a setting that 
 - `SHOW=1` prints the differences in `lang.sh` and `cli/run.sh`. The others print them always.
 - `WAS=FOLDER quick.sh` names the cases that were good in an earlier run. `PARTS="cli edits" quick.sh BIN` runs only these.
 - `OPTIONS="--check all" quick.sh BIN` puts options in front of the arguments of each evaluation.
-- `NIXEVAL_COLLECT_STRESS=N` frees all that is possible at each `N`-th safe point, more rarely for a large heap, and fills it with
-  a pattern. After 200,000 safe points, only the size of the heap counts. Cases with an error have the state `again` then.
+- `NIXEVAL_COLLECT_STRESS=N` frees all that is possible at each `N`-th safe point, and fills it with a pattern. A collection comes more
+  rarely for a large heap, and at a place where nothing is new. After 200,000 safe points, only the size of the heap counts. Cases
+  with an error have the state `again` then.
 - `NIXEVAL_WORKERS=8 quick.sh BIN` and other settings of the evaluator go to each evaluation.
 - `SLOWER=30` makes each limit of time longer, for a build with a sanitizer.
 - `SLOW=1 ways/run.sh` adds the programs that need much time. `WAYS=FILE` is another file of ways.

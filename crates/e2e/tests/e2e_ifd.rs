@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 
 use e2e::classic::{Checks, Farm, show};
-use e2e::{Store, ok, stderr, stdout};
+use e2e::{Store, ok, resolved, stderr, stdout};
 
 /// A derivation named `NAME` whose builder runs `SCRIPT`. End a script in
 /// a shell builtin: bash execs a last program, and the daemon then kills
@@ -309,6 +309,102 @@ builtins.genList (i: import (drv "n${toString i}.nix" "echo ${toString i} > $out
         let o = eval(&s, &[args.as_slice(), &["many.nix"]].concat());
         let v: Vec<u64> = serde_json::from_str(&out(o)).unwrap();
         assert_eq!(v, (0..24).collect::<Vec<u64>>());
+    }
+}
+
+/// A link in a path of the closure is judged where it leads, also on the first
+/// read under that path.
+#[test]
+fn a_link_out_of_the_closure_of_an_output_is_forbidden() {
+    let s = store!();
+    pure_fixture(&s);
+    let secret = s.write("secret.nix", "\"outside\"");
+    let tools = resolved("ln");
+    let make = format!(
+        "PATH={}; mkdir $out; ln -s {} $out/default.nix; ln -s {} $out/dir; echo 5 > $out/ok",
+        tools.parent().unwrap().display(),
+        secret.display(),
+        s.dir().display()
+    );
+    let read = |name: &str, expr: &str| {
+        let file = format!("pure/{name}.nix");
+        s.write(
+            &file,
+            &format!(
+                r#"let
+  drv = import ./drv.nix;
+  dep = drv "dep-{name}" "{make}";
+  out = drv "out-{name}" "echo ${{dep}} > $out";
+  # the context of `out` alone, so that its closure is what allows `at`
+  at = builtins.appendContext
+    (builtins.unsafeDiscardStringContext "${{dep}}")
+    (builtins.getContext "${{out}}");
+in {expr}
+"#
+            ),
+        );
+        eval(&s, &["--pure-eval", "--json", &file])
+    };
+    assert_eq!(
+        out(read("ok", r#"builtins.readFile "${at}/ok""#)),
+        r#""5\n""#
+    );
+    for (name, expr) in [
+        ("import", "import at"),
+        ("scoped", "builtins.scopedImport { } at"),
+        ("file", r#"builtins.readFile "${at}/default.nix""#),
+        ("below", r#"builtins.readFile "${at}/dir/secret.nix""#),
+        ("dir", r#"builtins.readDir "${at}/dir""#),
+        ("type", r#"builtins.readFileType "${at}/dir/secret.nix""#),
+        ("hash", r#"builtins.hashFile "sha256" "${at}/default.nix""#),
+        (
+            "path",
+            r#"builtins.path { path = "${at}/default.nix"; name = "x"; }"#,
+        ),
+    ] {
+        let o = read(name, expr);
+        let err = stderr(&o);
+        assert!(!o.status.success(), "{name}: {}", stdout(&o));
+        assert!(err.contains("is forbidden in pure"), "{name}: {err}");
+    }
+    let exists = r#"builtins.pathExists "${at}/dir/secret.nix""#;
+    assert_eq!(out(read("exists", exists)), "false");
+}
+
+/// The same holds for an output that is read from the outputs cache.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_link_out_of_a_copied_output_is_forbidden() {
+    let s = store!();
+    pure_fixture(&s);
+    let b = s.builder("far", &[]);
+    let secret = s.write("secret.nix", "\"outside\"");
+    let tools = resolved("ln");
+    s.write(
+        "pure/far.nix",
+        &format!(
+            r#"let
+  out = import ./drv.nix "far" "PATH={}; mkdir $out; ln -s {} $out/default.nix; echo 5 > $out/ok.nix";
+in {{
+  ok = import "${{out}}/ok.nix";
+  import = import out;
+  file = builtins.readFile "${{out}}/default.nix";
+}}
+"#,
+            tools.parent().unwrap().display(),
+            secret.display()
+        ),
+    );
+    let read = |attr: &str| {
+        let args = ["--pure-eval", "--builder", &b.url(), "-A", attr];
+        eval(&s, &[args.as_slice(), &["pure/far.nix"]].concat())
+    };
+    assert_eq!(out(read("ok")), "5");
+    for attr in ["import", "file"] {
+        let o = read(attr);
+        let err = stderr(&o);
+        assert!(!o.status.success(), "{attr}: {}", stdout(&o));
+        assert!(err.contains("is forbidden in pure"), "{attr}: {err}");
     }
 }
 

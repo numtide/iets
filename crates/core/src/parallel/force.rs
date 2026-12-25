@@ -1059,20 +1059,28 @@ fn range_step(ev: &mut Evaluator, c: &Cell, deep: bool, seen: &mut FxHashSet<u64
 }
 
 /// Lazy import: the cache maps a resolved path to this thunk so that the
-/// claim protocol serialises concurrent importers of one file.
-pub fn import_thunk(ev: &mut Evaluator, resolved: &[u8], pos: Pos) -> Word {
+/// claim protocol serialises concurrent importers of one file. `end` is where
+/// the links of `resolved` lead (`Evaluator::read_import`).
+pub fn import_thunk(ev: &mut Evaluator, resolved: &[u8], end: &[u8], pos: Pos) -> Word {
     let path = ev.mk_string(resolved);
+    let end = match end == resolved {
+        true => path,
+        false => ev.mk_string(end),
+    };
+    let paths = ev.mk_list(&[path, end]);
     let posw = Word::imm_int(pos.0 as i64);
     let s = ev.sym(b"importRaw");
     let op = ev.arena.mk_primop("importRaw", 2, import_raw, s);
-    ev.arena.mk_thunk_app2(op, path, posw)
+    ev.arena.mk_thunk_app2(op, paths, posw)
 }
 
 fn import_raw(ev: &mut Evaluator, args: &[Word], _pos: Pos) -> EvalResult<Word> {
-    let resolved = args[0].as_string().expect("path string").bytes;
+    let paths = args[0].as_list().expect("path list").cells();
+    let path = |i: usize| paths[i].get().as_string().expect("path string").bytes;
+    let (resolved, end) = (path(0), path(1));
     let pos = Pos(args[1].imm_int_value() as u32);
     let timing = ev.par.timeline_start.map(|start| (start, Instant::now()));
-    let src = ev.read_source(resolved, pos)?;
+    let src = ev.read_import(resolved, end, pos)?;
     let dir = eval::dir_of(resolved).to_vec();
     let ir = ev.compile_file(resolved, src, &dir)?;
     if let Some((start, t0)) = timing {

@@ -118,11 +118,13 @@ content can write it. A link in such a tree is resolved like any other: one
 that leaves what the evaluation may read is refused.
 
 A plain read in a project is judged the same way. `readFile`, `readDir`,
-`hashFile`, `builtins.path`, `import` and the copy of `"${./x}"` resolve the
-links below the project on the text of the path, or let the kernel prove
-that the path stays inside it (`store_hooks::admits`), and a link that leaves
-the project is refused. `"${./link}"` still copies the link itself, as Nix
-does.
+`readFileType`, `hashFile`, `builtins.path`, `findFile`, `import` and the copy
+of `"${./x}"` resolve the links below the project on the text of the path, or
+let the kernel prove that the path stays inside it (`store_hooks::admits`),
+and a link that leaves the project is refused. The bytes come from the place
+that passed the check (`store_hooks::open`), never from the path as it was
+written. `import` adds `/default.nix` to a directory, so that name is looked
+at too. `"${./link}"` still copies the link itself, as Nix does.
 
 The mismatch messages keep the hash. With the source confined, the message
 names the hash of a file the evaluation may read anyway, and `fix-hashes`

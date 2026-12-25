@@ -235,7 +235,8 @@ impl Pace {
     }
 }
 
-/// The longest time between two questions of a helper, for the tests. It is processor time, so other programs do not change it.
+/// The longest time between two questions of a helper, for the tests. It is processor time without that of the system, so
+/// other programs do not change it.
 pub mod pace {
     use std::cell::Cell;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

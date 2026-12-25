@@ -155,7 +155,7 @@ A new builtin needs an entry in `../crates/eval/src/builtins/limits.rs`. A new w
 | `returns N` | how often the evaluator went back to an older heap between two results |
 | `kept N` | results that came from an earlier run |
 | `lost N` | how often a helper with no more room kept its cells |
-| `longest-work N` | only with `NIXEVAL_PACE=1`: the longest processor time of a helper between two questions, in µs |
+| `longest-work N` | only with `NIXEVAL_PACE=1`: the longest processor time of a helper between two questions, without the system, in µs |
 | `unasked N` | the same: how often an operation took more memory than it may without a question |
 
 A line that starts with `#` is for people. Without these counts, a setting that has no effect any more looks good. So a line of

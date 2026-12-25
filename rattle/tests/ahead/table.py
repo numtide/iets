@@ -579,8 +579,8 @@ OPERATORS = {
     "derivation-structured": 'one (a: (derivation { name = "x"; system = "s"; builder = "/b"; __structuredAttrs = true; inherit a; }).drvPath)',
     "convert": 'one (a: builtins.convertHash { hash = a; hashAlgo = "sha256"; toHashFormat = "base16"; })',
 }
-# In µs of processor time. The rule is 1 ms, but the system also needs time for the pages of large values, more on a busy machine. An
-# operation without a question needs some 100 ms with these values.
+# In µs of processor time without the system. The rule is 1 ms, but the values here are larger than those of real programs. An operation
+# without a question needs some 100 ms with them.
 MOST_US = 100000
 
 

@@ -348,6 +348,35 @@ static void changes()
     std::filesystem::remove_all(folder);
 }
 
+/// Nix opens a pipe one time for its error, and this ends the wait of the writer. A second open would wait for ever.
+static void pipes()
+{
+    auto folder = std::filesystem::path(getEnv("TMPDIR").value_or("/tmp")) / fmt("pipes-%d", getpid());
+    createDirs(folder);
+    auto pipe = folder / "pipe";
+    if (mkfifo(pipe.c_str(), 0600)) throw SysError("no pipe");
+    int number = 0;
+    for (std::string read : {"builtins.readFile ./pipe", "builtins.hashFile \"sha256\" ./pipe", "import ./pipe", "builtins.path { path = ./pipe; recursive = false; }"}) {
+        auto file = folder / fmt("%d.nix", number++);
+        // Each number is work for a helper, so the first evaluation is not in the order of Nix.
+        writeFile(file, fmt("let xs = map (i: builtins.foldl' (a: b: a + b) i (builtins.genList (x: x) 1000)) (builtins.genList (i: i) 1000); in builtins.deepSeq xs (%s)", read));
+        Session session;
+        std::thread writer([&] { close(open(pipe.c_str(), O_WRONLY)); });
+        std::string got = "no error";
+        try {
+            session.file(file.string());
+        } catch (Error & e) {
+            got = e.info().msg.str();
+        }
+        writer.join();
+        check(got.find("is not a regular file") != std::string::npos, fmt("%s: %s", read, got));
+        size_t reads = session.bridge->counts["read"];
+        check(reads == 2, fmt("%s: Nix reads %d files, and not the program and the pipe", read, reads));
+        std::cout << read << "\n";
+    }
+    std::filesystem::remove_all(folder);
+}
+
 /// `x` needs the .drv files of two derivations, and `y` only the one that the store has.
 static void unwritten()
 {
@@ -543,6 +572,7 @@ int main(int argc, char ** argv)
         else if (mode == "memory") memory();
         else if (mode == "unwritten") unwritten();
         else if (mode == "changes") changes();
+        else if (mode == "pipes") pipes();
         else if (mode == "open") starts();
         else if (mode == "processor") processor();
         else throw UsageError("unknown mode '%s'", mode);

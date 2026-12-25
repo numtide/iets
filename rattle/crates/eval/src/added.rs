@@ -443,7 +443,7 @@ impl Vm {
         if native::host::is_there() && self.is_helper() && matches!(sys::lstat(path), Ok(FileKind::Other)) {
             self.need_main()?;
         }
-        Ok(())
+        self.check_unread(path)
     }
 
     /// The names in a folder with their kinds, in no order.
@@ -496,6 +496,9 @@ impl Vm {
             return Failed;
         };
         if let Some(number) = native::host::number_of(&error) {
+            if !self.is_helper() {
+                self.note_unread(&path, number);
+            }
             return self.fail_host_file(number);
         }
         let msg = match error.raw_os_error() {

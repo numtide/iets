@@ -23,6 +23,8 @@ pub(super) struct Log {
     /// The place after the last answer that was used again. The second pass has the order of the first one.
     next: usize,
     realised: HashMap<Vec<Vec<u8>>, Result<Vec<u8>, u64>>,
+    /// The files that it did not read, with the number of the error. Another open of a pipe can wait for ever.
+    unread: HashMap<Vec<u8>, u64>,
 }
 
 struct Call {
@@ -38,6 +40,7 @@ impl Log {
         self.calls.clear();
         self.next = 0;
         self.realised.clear();
+        self.unread.clear();
     }
 }
 
@@ -203,6 +206,18 @@ impl Vm {
             self.host.calls.calls.push(Call { name: name.to_string(), arguments: arguments.to_vec(), answer });
         }
         self.answer_or_fail(answer)
+    }
+
+    pub(crate) fn note_unread(&mut self, path: &[u8], number: u64) {
+        self.host.calls.unread.insert(path.to_vec(), number);
+    }
+
+    /// Fails if the first evaluation could not read the file.
+    pub(crate) fn check_unread(&mut self, path: &[u8]) -> Result<(), Failed> {
+        match self.host.calls.unread.get(path) {
+            Some(&number) if self.asks_again() => Err(self.fail_host_file(number)),
+            _ => Ok(()),
+        }
     }
 
     /// Whether this evaluation is the second one of something.

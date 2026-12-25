@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # run.sh LIBRARY [PART..]    the evaluator behind eval_core.h, in a small program with the libraries of Nix 2.36.0
 # LIBRARY is libnixcore.a (cargo build --release -p embed).
-# The parts: open again stop dead fork questions memory unwritten changes (modes of host.cc), `processors`: which ones of qemu are new
+# The parts: open again stop dead fork questions memory unwritten changes pipes (modes of host.cc), `processors`: which ones of qemu are new
 # enough, and `language` and `workloads` of quick.sh.
 # HOST=FOLDER (default $OUT/host) gets the program and the output of each part. ONE_PROCESSOR=yes gives each process only one.
 set -u
@@ -11,7 +11,7 @@ OUT=${OUT:-$tests/../.build}
 HOST=${HOST:-$OUT/host}
 mkdir -p "$HOST"
 HOST=$(readlink -f "$HOST")
-[ $# -gt 0 ] || set -- open processors again stop dead fork questions memory unwritten changes language workloads
+[ $# -gt 0 ] || set -- open processors again stop dead fork questions memory unwritten changes pipes language workloads
 clean_env
 export HOME=$SCRATCH/home SLOWER RATTLE_HOME
 mkdir -p "$HOME"

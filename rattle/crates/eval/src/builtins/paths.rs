@@ -92,6 +92,15 @@ impl Vm {
         Failed
     }
 
+    /// The same for the text of a file. Another open of a pipe can wait for ever, and no tree has a pipe.
+    pub(crate) fn fail_text_by_host(&mut self, path: &[u8], name: &str, args: &[Word]) -> Failed {
+        if matches!(self.kind_after_error(path), Ok(Some(FileKind::Other))) {
+            Failed
+        } else {
+            self.fail_read_by_host(name, args)
+        }
+    }
+
     /// The same for a copy to the store. If there is a file, a filter has run perhaps.
     pub(crate) fn fail_add_by_host(&mut self, path: &[u8], name: &str, args: &[Word]) -> Failed {
         if self.is_unresolved(path) { self.fail_read_by_host(name, args) } else { Failed }
@@ -99,13 +108,14 @@ impl Vm {
 
     /// Whether an operation has failed because there is no such file.
     fn is_unresolved(&mut self, path: &[u8]) -> bool {
-        if !native::host::is_there() {
-            return false;
-        }
+        native::host::is_there() && !matches!(self.kind_after_error(path), Ok(Some(_)))
+    }
+
+    fn kind_after_error(&mut self, path: &[u8]) -> Result<Option<FileKind>, Failed> {
         let waiting = self.error.set_aside();
         let kind = self.file_kind(path, true);
         self.error.resume(waiting);
-        !matches!(kind, Ok(Some(_)))
+        kind
     }
 
     /// The kind of a file for `readFileType`, which follows no links at all.
@@ -206,7 +216,7 @@ fn path_exists(vm: &mut Vm, a: Args) -> Answer {
 
 fn read_file(vm: &mut Vm, a: Args) -> Answer {
     let path = vm.need_file_path(vm.arg(a, 0))?;
-    let text = vm.file_text(&path).map_err(|_| vm.fail_read_by_host("readFile", &[vm.arg(a, 0)]))?;
+    let text = vm.file_text(&path).map_err(|_| vm.fail_text_by_host(&path, "readFile", &[vm.arg(a, 0)]))?;
     if text.contains(&0) {
         let path = vm.resolved(&path, true)?;
         let msg = Msg::new("the contents of the file '").path(&path).text("' cannot be represented as a Nix string");

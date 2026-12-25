@@ -3,6 +3,7 @@
 
 For Nix, one cell is always equal to itself. Two cells with one function are not equal. With helpers, the main thread does not know which
 names have one cell, so it needs the order of Nix. Each program has only one result: another one could ask for the order, and hide a fault.
+SOME=yes takes only a function and a list with one. STATES=FILE gets a line "STATE cells/WAY/VALUE/NAMES/QUESTION" with numbers for each run.
 """
 
 import collections
@@ -48,9 +49,12 @@ def main(args):
         print(__doc__)
         return 2
     program_path = os.path.abspath(args[0])
+    values = [VALUES[0], VALUES[9]] if os.environ.get("SOME") else VALUES
+    lines = []
 
     def one(case):
         value, names, question = case
+        name = f"{VALUES.index(value)}/{NAMES.index(names)}/{QUESTIONS.index(question)}"
         text = f"{WORK}  {names.replace('VALUE', f'({value})')}\nin builtins.seq warm ({question})\n"
         with common.Folder() as folder:
             with open(f"{folder}/cells.nix", "w") as file:
@@ -58,18 +62,22 @@ def main(args):
             options = ["--eval", "--strict", "--readonly-mode", "./cells.nix"]
             expected = common.run([common.NIX, *options], folder)
             found = {way: common.run([program_path, *options], folder, settings) for way, settings in WAYS.items()}
-        return text, expected, found
+        return name, text, expected, found
 
     states, tasks, answers = collections.Counter(), collections.Counter(), collections.Counter()
     with concurrent.futures.ThreadPoolExecutor(common.JOBS) as pool:
-        for text, expected, found in pool.map(one, itertools.product(VALUES, NAMES, QUESTIONS)):
+        for name, text, expected, found in pool.map(one, itertools.product(values, NAMES, QUESTIONS)):
             answers[expected.out.strip()] += 1
             for way, result in found.items():
                 state = common.state(expected, result)
                 tasks[way] += result.counts["tasks"]
                 states[state] += 1
+                lines.append(f"{state} cells/{way}/{name}\n")
                 if state in (*common.WRONG, "unknown"):
                     print(f"{state} with {way}: Nix {expected.out or expected.err[-200:]} now {result.out or result.err[-200:]}\n{text}")
+    if os.environ.get("STATES"):
+        with open(os.environ["STATES"], "w") as file:
+            file.writelines(lines)
     print(f"cells: {sum(states.values())} cases,", *(f"{state} {count} " for state, count in sorted(states.items())))
     is_test = answers["true"] and answers["false"] and tasks["8"] and tasks["small"] and not tasks["1"]
     if not is_test:

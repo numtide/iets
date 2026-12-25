@@ -1,47 +1,24 @@
-//! The host of the evaluator, if it is a library in another program. See `native/desk.c`.
+//! The host of the evaluator, if it is a library in another program.
 //!
 //! The functions in `asking` run on the thread of the host that waits for the evaluator. Any thread can call the other ones.
 
+mod desk;
 pub mod layout;
+mod processor;
+mod way_out;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::io::{Error, ErrorKind, Result};
-use std::sync::{Mutex, RwLock};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Mutex, RwLock};
 use std::thread::JoinHandle;
 
-use layout::{Functions, Object, Text};
-
-/// Functions that add something to a value of the caller. The first argument is its address.
-type Put = extern "C" fn(*mut u8, Text);
-type PutEntry = extern "C" fn(*mut u8, Text, u32);
-
-unsafe extern "C" {
-    fn native_open(
-        host: *const u8,
-        options: *const u8,
-        why: *mut u8,
-        room: usize,
-        start: extern "C" fn(&layout::Options, *mut u8, usize) -> i32,
-        join: extern "C" fn(),
-    ) -> *const u8;
-    fn native_functions(functions: *const Functions);
-    fn native_serve(failure: u64);
-    fn native_last_answer(text: *const u8, size: usize);
-    fn native_watch(thread: u32, limit: *mut usize);
-    fn native_was_stopped() -> i32;
-    fn native_end(text: *const u8, size: usize) -> !;
-    fn native_refuse(class: u32, text: *const u8, size: usize);
-    fn native_on_host(run: extern "C" fn(*mut u8), argument: *mut u8);
-    fn native_host_type(path: Text, out: *mut u32) -> u64;
-    fn native_host_read(path: Text, to: *mut u8, put: Put) -> u64;
-    fn native_host_list(path: Text, to: *mut u8, put: PutEntry) -> u64;
-    fn native_host_locate(path: Text, to: *mut u8, put: Put) -> u64;
-    fn native_host_references(path: Text, is_valid: *mut u32, to: *mut u8, put: Put) -> u64;
-    fn native_host_add(object: *const Object, to: *mut u8, put: extern "C" fn(*mut u8, Text));
-    fn native_host_need(path: Text);
-}
+pub use crate::fault::end;
+pub(crate) use desk::on_end;
+pub use desk::{serve, there, unwatch, watch, was_stopped};
+use layout::{Core, Host, Object, Options, Text};
 
 static HAS_HOST: AtomicBool = AtomicBool::new(false);
 
@@ -62,60 +39,27 @@ pub fn home() -> Vec<u8> {
     PLACES.read().expect("no panic").as_ref().map(|places| places.home.clone()).unwrap_or_default()
 }
 
-/// `stop` makes this limit of a thread very low. Then the thread asks `was_stopped`. The place stays until `unwatch`, and that
-/// of thread 0 until the end.
-pub fn watch(thread: u32, limit: *mut usize) {
-    unsafe { native_watch(thread, limit) }
-}
-
-pub fn unwatch(thread: u32) {
-    unsafe { native_watch(thread, std::ptr::null_mut()) }
-}
-
-/// Whether the host wants the end of the question that runs now.
-#[inline]
-pub fn was_stopped() -> bool {
-    unsafe { native_was_stopped() != 0 }
-}
-
-/// `eval_core_open`: `start` starts the thread that calls `serve`, after the tests of the versions and of the processor.
-pub fn open(host: *const u8, options: *const u8, why: *mut u8, room: usize, start: Start) -> *const u8 {
-    *START.write().expect("no panic") = Some(start);
-    unsafe { native_open(host, options, why, room, start_or_say_why, join) }
-}
-
-type Start = fn(&layout::Options) -> std::result::Result<JoinHandle<()>, String>;
-
-static START: RwLock<Option<Start>> = RwLock::new(None);
 static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
-extern "C" fn join() {
-    if let Some(thread) = THREAD.lock().expect("no panic").take() {
+/// `eval_core_open`: `start` starts the thread that calls `serve`, after the tests of the versions and of the processor.
+pub fn open(
+    host: &'static Host,
+    options: &Options,
+    start: fn(&Options) -> std::result::Result<JoinHandle<()>, String>,
+) -> std::result::Result<&'static Core, String> {
+    desk::open(host, options, |options| {
+        let thread = start(options)?;
+        *THREAD.lock().expect("no panic") = Some(thread);
+        Ok(())
+    })
+}
+
+fn join() {
+    let thread = THREAD.lock().map(|mut thread| thread.take());
+    if let Ok(Some(thread)) = thread {
         // A panic does not come here: it ends in `end`.
         let _ = thread.join();
     }
-}
-
-extern "C" fn start_or_say_why(options: &layout::Options, why: *mut u8, room: usize) -> i32 {
-    let start = START.read().expect("no panic").expect("`open` has set it");
-    let reason = match start(options) {
-        Ok(thread) => {
-            *THREAD.lock().expect("no panic") = Some(thread);
-            return 1;
-        }
-        Err(reason) => reason,
-    };
-    let size = reason.len().min(room - 1);
-    unsafe {
-        std::ptr::copy_nonoverlapping(reason.as_ptr(), why, size);
-        why.add(size).write(0);
-    }
-    0
-}
-
-/// Ends the evaluator. Without a host, this ends the process.
-pub fn end(text: &str) -> ! {
-    unsafe { native_end(text.as_ptr(), text.len()) }
 }
 
 /// Who can do what this evaluator cannot do.
@@ -130,15 +74,7 @@ pub enum Other {
 
 /// The questions from now on have no other answer than this.
 pub fn refuse(other: Other, why: &str) {
-    unsafe { native_refuse(other as u32, why.as_ptr(), why.len()) }
-}
-
-/// Answers questions until the end.
-pub fn serve(functions: &Functions) {
-    unsafe {
-        native_functions(functions);
-        native_serve(0);
-    }
+    desk::refuse(other as u32, why)
 }
 
 /// Tells the host that the evaluator has ended. After this, the thread uses nothing that belongs to the evaluator. `why` is not
@@ -146,7 +82,7 @@ pub fn serve(functions: &Functions) {
 pub fn last_answer(why: &str) {
     HAS_HOST.store(false, Relaxed);
     *places() = None;
-    unsafe { native_last_answer(why.as_ptr(), why.len()) }
+    desk::last_answer(why)
 }
 
 /// An error of the host is an `Error` with a number below 0.
@@ -158,19 +94,19 @@ fn checked(failure: u64) -> Result<()> {
     if failure == 0 { Ok(()) } else { Err(Error::from_raw_os_error(-(failure as i32))) }
 }
 
-fn address<T>(of: &mut T) -> *mut u8 {
+fn address<T>(of: &mut T) -> *mut c_void {
     std::ptr::from_mut(of).cast()
 }
 
-extern "C" fn put_bytes(to: *mut u8, part: Text) {
+extern "C" fn put_bytes(to: *mut c_void, part: Text) {
     unsafe { (*to.cast::<Vec<u8>>()).extend_from_slice(part.bytes()) }
 }
 
-extern "C" fn put_text(to: *mut u8, part: Text) {
+extern "C" fn put_text(to: *mut c_void, part: Text) {
     unsafe { (*to.cast::<Vec<Vec<u8>>>()).push(part.bytes().to_vec()) }
 }
 
-extern "C" fn put_entry(to: *mut u8, name: Text, kind: u32) {
+extern "C" fn put_entry(to: *mut c_void, name: Text, kind: u32) {
     unsafe { (*to.cast::<Vec<(Vec<u8>, i32)>>()).push((name.bytes().to_vec(), kind as i32)) }
 }
 
@@ -210,7 +146,7 @@ pub fn direct(path: &[u8]) -> Option<Cow<'_, [u8]>> {
 
 fn locate(folder: &[u8]) -> Option<Vec<u8>> {
     let mut found: Vec<Vec<u8>> = Vec::new();
-    let failure = unsafe { native_host_locate(Text::new(folder), address(&mut found), put_text) };
+    let failure = desk::any(|host| (host.locate)(host.own, Text::new(folder), address(&mut found), put_text));
     found.pop().filter(|_| failure == 0)
 }
 
@@ -220,18 +156,19 @@ pub fn forget_places() {
     }
 }
 
+/// `EC_UNKNOWN`
 const UNKNOWN: i32 = 6;
 
 /// An `ec_file_type`.
 pub fn kind(path: &[u8]) -> Result<i32> {
     let mut kind = 0;
-    checked(unsafe { native_host_type(Text::new(path), &mut kind) })?;
+    checked(desk::any(|host| (host.kind)(host.own, Text::new(path), &mut kind)))?;
     if kind == 0 { Err(ErrorKind::NotFound.into()) } else { Ok(kind as i32) }
 }
 
 pub fn read_all(path: &[u8]) -> Result<Vec<u8>> {
     let mut text: Vec<u8> = Vec::new();
-    checked(unsafe { native_host_read(Text::new(path), address(&mut text), put_bytes) })?;
+    checked(desk::any(|host| (host.read)(host.own, Text::new(path), address(&mut text), put_bytes)))?;
     Ok(text)
 }
 
@@ -248,7 +185,7 @@ pub fn read(path: &[u8], to: &mut [u8]) -> Result<usize> {
 /// already, so only one of an unknown type is asked for.
 pub fn list(path: &[u8]) -> Result<Vec<(Vec<u8>, i32)>> {
     let mut names: Vec<(Vec<u8>, i32)> = Vec::new();
-    checked(unsafe { native_host_list(Text::new(path), address(&mut names), put_entry) })?;
+    checked(desk::any(|host| (host.list)(host.own, Text::new(path), address(&mut names), put_entry)))?;
     for (name, kind) in names.iter_mut().filter(|(_, kind)| *kind == UNKNOWN) {
         *kind = self::kind(&[path, b"/", name].concat())?;
     }
@@ -258,7 +195,9 @@ pub fn list(path: &[u8]) -> Result<Vec<(Vec<u8>, i32)>> {
 /// The references of a store object, or `None` if it is not valid.
 pub fn references(path: &[u8]) -> Result<Option<Vec<Vec<u8>>>> {
     let (mut texts, mut is_valid): (Vec<Vec<u8>>, u32) = (Vec::new(), 0);
-    checked(unsafe { native_host_references(Text::new(path), &mut is_valid, address(&mut texts), put_text) })?;
+    checked(desk::any(|host| {
+        (host.references)(host.own, Text::new(path), &mut is_valid, address(&mut texts), put_text)
+    }))?;
     Ok((is_valid == 1).then_some(texts))
 }
 
@@ -303,7 +242,7 @@ pub fn add(path: &[u8], references: &[&[u8]], source: Source, is_early: bool) ->
         zero: 0,
     };
     let mut answers: Vec<Vec<u8>> = Vec::new();
-    unsafe { native_host_add(&object, address(&mut answers), put_text) }
+    desk::any(|host| (host.add)(host.own, &object, address(&mut answers), put_text));
     match answers.pop() {
         None => Given::Good,
         Some(path) if path.is_empty() => Given::TooEarly,
@@ -313,57 +252,14 @@ pub fn add(path: &[u8], references: &[&[u8]], source: Source, is_early: bool) ->
 
 /// Says that the evaluation needs an object that was early.
 pub fn need(path: &[u8]) {
-    unsafe { native_host_need(Text::new(path)) }
-}
-
-/// No `dyn`: Rattle prepares each type behind one when the program starts.
-struct Job {
-    run: fn(*mut u8),
-    state: *mut u8,
-}
-
-extern "C" fn run_job(job: *mut u8) {
-    let job = unsafe { &*job.cast::<Job>() };
-    (job.run)(job.state)
-}
-
-fn run_work<T, F: FnOnce() -> T>(state: *mut u8) {
-    let (work, result) = unsafe { &mut *state.cast::<(Option<F>, Option<T>)>() };
-    *result = work.take().map(|work| work());
-}
-
-/// Runs `work` on the asking thread, while this one waits. Only the main thread of the evaluator can call it.
-pub fn there<T, F: FnOnce() -> T>(work: F) -> T {
-    let mut state: (Option<F>, Option<T>) = (Some(work), None);
-    let mut job = Job { run: run_work::<T, F>, state: address(&mut state) };
-    unsafe { native_on_host(run_job, address(&mut job)) };
-    state.1.expect("the asking thread did the work")
+    desk::any(|host| (host.need)(host.own, Text::new(path)))
 }
 
 /// What only the asking thread can call: in `there`, or in one of `Functions` that says so. What an answer points to stays until
 /// the next call of `force`, `call`, `builtin` or `realise`.
 pub mod asking {
-    use super::layout::{Failure, MessageKind, Message, Ref, Text, Trace, Value};
-    use super::{Put, address, put_text};
-
-    unsafe extern "C" {
-        fn native_host_force(id: u64, pos: u64, depth: u32, out: *mut Value) -> u64;
-        fn native_host_call(id: u64, argument: *const Ref, pos: u64, depth: u32, out: *mut Value) -> u64;
-        fn native_host_look(id: u64) -> i32;
-        fn native_host_name(name: u32, out: *mut Text);
-        fn native_host_error(number: u64, out: *mut Failure);
-        fn native_host_message(message: *const Message);
-        fn native_host_builtin(
-            name: Text,
-            pos: u64,
-            arguments: *const Ref,
-            count: usize,
-            depth: u32,
-            out: *mut Value,
-        ) -> u64;
-        fn native_host_realise(text: Text, contexts: *const Text, count: usize, to: *mut u8, put: Put) -> u64;
-        fn native_host_place(pos: u64, to: *mut u8, put: Put, line: *mut u32, column: *mut u32);
-    }
+    use super::layout::{Failure, Message, MessageKind, Ref, Text, Trace, Value};
+    use super::{address, desk, put_text};
 
     /// The value, or the number of an error of the host.
     pub type Answer = Result<Value, u64>;
@@ -377,16 +273,16 @@ pub mod asking {
     }
 
     pub fn force(id: u64, pos: u64, depth: u32) -> Answer {
-        answer(|out| unsafe { native_host_force(id, pos, depth, out) })
+        answer(|out| desk::asking(|host| (host.values.force)(host.own, id, pos, depth, out)))
     }
 
     pub fn call(id: u64, argument: Ref, pos: u64, depth: u32) -> Answer {
-        answer(|out| unsafe { native_host_call(id, &argument, pos, depth, out) })
+        answer(|out| desk::asking(|host| (host.values.call)(host.own, id, &argument, pos, depth, out)))
     }
 
     pub fn builtin(name: &str, arguments: &[Ref], pos: u64, depth: u32) -> Answer {
-        let (name, count) = (Text::new(name.as_bytes()), arguments.len());
-        answer(|out| unsafe { native_host_builtin(name, pos, arguments.as_ptr(), count, depth, out) })
+        let (name, at, count) = (Text::new(name.as_bytes()), arguments.as_ptr(), arguments.len());
+        answer(|out| desk::asking(|host| (host.builtin)(host.own, name, pos, at, count, depth, out)))
     }
 
     /// The text with the paths of the outputs.
@@ -394,7 +290,7 @@ pub mod asking {
         let contexts: Vec<Text> = contexts.iter().map(|text| Text::new(text)).collect();
         let mut out: Vec<Vec<u8>> = Vec::new();
         let (at, count, to) = (contexts.as_ptr(), contexts.len(), address(&mut out));
-        match unsafe { native_host_realise(Text::new(text), at, count, to, put_text) } {
+        match desk::asking(|host| (host.realise)(host.own, Text::new(text), at, count, to, put_text)) {
             0 => Ok(out.pop().unwrap_or_default()),
             number => Err(number),
         }
@@ -402,33 +298,32 @@ pub mod asking {
 
     /// An `ec_state`.
     pub fn look(id: u64) -> i32 {
-        unsafe { native_host_look(id) }
+        desk::asking(|host| (host.values.look)(host.own, id))
     }
 
     pub fn name(name: u32) -> Vec<u8> {
-        let mut text = Text::default();
-        unsafe {
-            native_host_name(name, &mut text);
-            text.bytes().to_vec()
-        }
+        let text = desk::asking(|host| (host.values.name)(host.own, name));
+        // SAFETY: the name stays until the end.
+        unsafe { text.bytes() }.to_vec()
     }
 
     pub fn error(number: u64) -> Failure {
         let mut out = Failure::default();
-        unsafe { native_host_error(number, &mut out) };
+        desk::asking(|host| (host.values.error)(host.own, number, &mut out));
         out
     }
 
     pub fn message(kind: MessageKind, text: &[u8], pos: u64, traces: &[Trace]) {
         let (kind, text) = (kind as u32, Text::new(text));
         let (trace_count, traces) = (traces.len(), traces.as_ptr());
-        unsafe { native_host_message(&Message { kind, zero: 0, text, pos, trace_count, traces }) }
+        let message = Message { kind, zero: 0, text, pos, trace_count, traces };
+        desk::asking(|host| (host.message)(host.own, &message))
     }
 
     /// The file, the line and the column of a place of the host.
     pub fn place(pos: u64) -> Option<(Vec<u8>, u32, u32)> {
         let (mut path, mut line, mut column): (Vec<Vec<u8>>, u32, u32) = (Vec::new(), 0, 0);
-        unsafe { native_host_place(pos, address(&mut path), put_text, &mut line, &mut column) };
+        desk::asking(|host| (host.place)(host.own, pos, address(&mut path), put_text, &mut line, &mut column));
         Some((path.pop()?, line, column))
     }
 }

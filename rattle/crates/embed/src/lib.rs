@@ -1,4 +1,4 @@
-//! The start of the evaluator for a host. `eval_core.h` is the interface, and `native/desk.c` has the functions of `ec_core`.
+//! The start of the evaluator for a host. `eval_core.h` is the interface, and `native::host` has the functions of `ec_core`.
 
 use std::thread::{Builder, JoinHandle};
 
@@ -19,9 +19,28 @@ mod memory;
 #[global_allocator]
 static HEAP: memory::Memory = memory::Memory;
 
+/// # Safety
+/// As `eval_core.h` says: `host` and what `options` points to stay until `end`, and `why` has `room` bytes.
 #[unsafe(no_mangle)]
-pub extern "C" fn eval_core_open(host: *const u8, options: *const u8, why: *mut u8, room: usize) -> *const u8 {
-    host::open(host, options, why, room, start)
+pub unsafe extern "C" fn eval_core_open(
+    host: *const layout::Host,
+    options: *const layout::Options,
+    why: *mut u8,
+    room: usize,
+) -> *const layout::Core {
+    match host::open(unsafe { &*host }, unsafe { &*options }, start) {
+        Ok(core) => core,
+        Err(reason) => {
+            if let Some(most) = room.checked_sub(1) {
+                let size = reason.len().min(most);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(reason.as_ptr(), why, size);
+                    why.add(size).write(0);
+                }
+            }
+            std::ptr::null()
+        }
+    }
 }
 
 /// Starts the thread of the evaluator.
@@ -49,7 +68,6 @@ fn start(from: &layout::Options) -> Result<JoinHandle<()>, String> {
 
 fn options(from: &layout::Options) -> Options {
     let has = |flag: u32| from.flags & flag != 0;
-    let [urls, short_paths, absolute_paths] = from.lints.map(lint);
     let threads = threads(from);
     let [store_dir, _] = from.folders();
     Options {
@@ -60,9 +78,9 @@ fn options(from: &layout::Options) -> Options {
         show_trace: has(flag::SHOW_TRACE),
         abort_on_warn: has(flag::ABORT_ON_WARN),
         max_call_depth: from.max_call_depth,
-        lint_urls: urls,
-        lint_short_paths: short_paths,
-        lint_absolute_paths: absolute_paths,
+        lint_urls: lint(from.lint_urls),
+        lint_short_paths: lint(from.lint_short_paths),
+        lint_absolute_paths: lint(from.lint_absolute_paths),
         features: from.features(),
         store_dir,
         store: Reference::Dummy,

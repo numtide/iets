@@ -1,0 +1,284 @@
+//! A small host and a small evaluator, on both sides of the desk. It is a process of its own, because the end of the second
+//! evaluator is for ever.
+
+use std::ffi::c_void;
+use std::ptr::null_mut;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::SeqCst};
+use std::time::Duration;
+
+use native::host::layout::{Core, EC_VERSION, Failure, Functions, Host, Options, Question, Text, Value, Values, class, what};
+use native::host::layout::{Message, Object, Put, PutEntry, PutNumber, Ref};
+use native::host::{self, Given, Source, asking};
+
+const PLAIN: u64 = 1;
+const OF_HOST: u64 = 2;
+const WRONG: u64 = 3;
+const ENDLESS: u64 = 4;
+const QUICK: u64 = 5;
+const WILD: u64 = 6;
+const MISSING: u64 = 7;
+const NEW_OBJECTS: u64 = 8;
+
+static LIMIT: AtomicUsize = AtomicUsize::new(usize::MAX);
+static ASKED_INSIDE: AtomicU32 = AtomicU32::new(0);
+static NAMES: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+static NEEDED: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+fn number(number: i64) -> Value {
+    Value { number, ..Value::default() }
+}
+
+fn serve(question: &Question, is_nested: bool) -> u64 {
+    match question.id {
+        PLAIN => question.answer(number(if is_nested { 10 } else { 42 })),
+        OF_HOST => match host::there(|| asking::force(1, 0, question.depth)) {
+            Ok(value) => question.answer(number(value.number + 1)),
+            Err(failure) => return failure,
+        },
+        WRONG => return 5,
+        ENDLESS => {
+            while LIMIT.load(SeqCst) == usize::MAX {
+                std::hint::spin_loop();
+            }
+            assert!(host::was_stopped());
+            LIMIT.store(usize::MAX, SeqCst);
+            return 6;
+        }
+        MISSING => {
+            let kind = host::kind(b"/none").unwrap_err().kind();
+            question.answer(number((kind == std::io::ErrorKind::NotFound) as i64));
+        }
+        NEW_OBJECTS => {
+            let add = |path: &[u8], is_early| host::add(path, &[], Source::Flat(b"/source"), is_early);
+            assert!(matches!(add(b"/good", false), Given::Good));
+            assert!(matches!(add(b"/good", true), Given::TooEarly));
+            assert!(matches!(add(b"/old", false), Given::Changed(path) if path == b"/new"));
+            host::need(b"/good");
+            question.answer(number(3));
+        }
+        _ => {}
+    }
+    0
+}
+
+fn quick(question: &Question) -> bool {
+    if question.id == WILD {
+        // SAFETY: none. The handler has to end this evaluator, and not the process.
+        unsafe { std::ptr::without_provenance_mut::<u32>(0x1234).write_volatile(1) };
+    }
+    if question.id == QUICK {
+        question.answer(number(7));
+    }
+    question.id == QUICK
+}
+
+fn error(number: u64) -> Failure {
+    Failure { class: class::EVAL, text: Text::new(b"wrong"), pos: number, ..Failure::default() }
+}
+
+static FUNCTIONS: Functions = Functions {
+    serve,
+    quick,
+    look: |_| 1,
+    name: |_| Text::new(b"name"),
+    error,
+    source: |_| (Text::new(b"/file"), 3),
+    count: u64::from,
+    names: |names| NAMES.lock().unwrap().extend(names.iter().map(|name| unsafe { name.bytes() }.to_vec())),
+};
+
+fn start(_: &Options) -> Result<std::thread::JoinHandle<()>, String> {
+    Ok(std::thread::spawn(|| {
+        native::fault::use_signal_stack();
+        host::start(b"/nix/store", Vec::new());
+        host::watch(0, LIMIT.as_ptr());
+        host::serve(&FUNCTIONS);
+        host::last_answer("");
+    }))
+}
+
+/// `own` is the core that the host asks again.
+extern "C" fn host_force(own: *mut c_void, id: u64, _: u64, depth: u32, out: *mut Value) -> u64 {
+    // SAFETY: the test puts the address of this place into the table.
+    let core = unsafe { *own.cast::<*const Core>() };
+    ASKED_INSIDE.fetch_add(1, SeqCst);
+    unsafe { ((*core).values.force)(null_mut(), id, 0, depth, out) }
+}
+
+extern "C" fn no_call(_: *mut c_void, _: u64, _: *const Ref, _: u64, _: u32, _: *mut Value) -> u64 {
+    9
+}
+extern "C" fn no_look(_: *mut c_void, _: u64) -> i32 {
+    0
+}
+extern "C" fn no_name(_: *mut c_void, _: u32) -> Text {
+    Text::default()
+}
+extern "C" fn no_error(_: *mut c_void, _: u64, _: *mut Failure) {}
+extern "C" fn no_file(_: *mut c_void, _: Text, out: *mut u32) -> u64 {
+    // SAFETY: the evaluator has room for the answer.
+    unsafe { *out = 0 };
+    0
+}
+extern "C" fn no_text(_: *mut c_void, _: Text, _: *mut c_void, _: Put) -> u64 {
+    9
+}
+extern "C" fn no_list(_: *mut c_void, _: Text, _: *mut c_void, _: PutEntry) -> u64 {
+    9
+}
+extern "C" fn no_references(_: *mut c_void, _: Text, _: *mut u32, _: *mut c_void, _: Put) -> u64 {
+    9
+}
+extern "C" fn add_object(_: *mut c_void, object: *const Object, to: *mut c_void, put: Put) {
+    // SAFETY: the evaluator gives a whole object.
+    let object = unsafe { &*object };
+    if object.is_early != 0 {
+        put(to, Text::default());
+    } else if unsafe { object.path.bytes() } == b"/old" {
+        put(to, Text::new(b"/new"));
+    }
+}
+extern "C" fn need_object(_: *mut c_void, path: Text) {
+    // SAFETY: the evaluator has the bytes.
+    NEEDED.lock().unwrap().push(unsafe { path.bytes() }.to_vec());
+}
+extern "C" fn no_message(_: *mut c_void, _: *const Message) {}
+extern "C" fn no_builtin(_: *mut c_void, _: Text, _: u64, _: *const Ref, _: usize, _: u32, _: *mut Value) -> u64 {
+    9
+}
+extern "C" fn no_build(_: *mut c_void, _: Text, _: *const Text, _: usize, _: *mut c_void, _: Put) -> u64 {
+    9
+}
+extern "C" fn no_place(_: *mut c_void, _: u64, _: *mut c_void, _: Put, _: *mut u32, _: *mut u32) {}
+extern "C" fn no_source(_: *mut c_void, _: Text, _: u32, _: *mut Value) -> u64 {
+    9
+}
+
+fn a_host(core: *mut *const Core) -> &'static Host {
+    Box::leak(Box::new(Host {
+        version: EC_VERSION,
+        size: size_of::<Host>() as u32,
+        own: core.cast(),
+        values: Values { force: host_force, call: no_call, look: no_look, name: no_name, error: no_error },
+        kind: no_file,
+        read: no_text,
+        list: no_list,
+        locate: no_text,
+        references: no_references,
+        add: add_object,
+        need: need_object,
+        message: no_message,
+        builtin: no_builtin,
+        realise: no_build,
+        place: no_place,
+        file: no_source,
+    }))
+}
+
+fn options() -> Options {
+    // SAFETY: numbers, texts without bytes, and pointers to no items.
+    let mut options: Options = unsafe { std::mem::zeroed() };
+    options.version = EC_VERSION;
+    options.size = size_of::<Options>() as u32;
+    options
+}
+
+fn force(core: &Core, id: u64) -> Result<i64, u64> {
+    let mut out = Value::default();
+    match (core.values.force)(null_mut(), id, 0, 0, &mut out) {
+        0 => Ok(out.number),
+        failure => Err(failure),
+    }
+}
+
+fn failure(core: &Core, number: u64) -> (u32, String) {
+    let mut out = Failure::default();
+    (core.values.error)(null_mut(), number, &mut out);
+    (out.class, String::from_utf8_lossy(unsafe { out.text.bytes() }).into_owned())
+}
+
+extern "C" fn add_count(to: *mut c_void, name: Text, count: u64) {
+    // SAFETY: the test gives this list.
+    unsafe { (*to.cast::<Vec<(Vec<u8>, u64)>>()).push((name.bytes().to_vec(), count)) }
+}
+
+fn handler_of(signal: i32) -> usize {
+    // SAFETY: it only reads the handler.
+    unsafe {
+        let mut now: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(signal, std::ptr::null(), &mut now);
+        now.sa_sigaction
+    }
+}
+
+fn a_place() -> *mut *const Core {
+    std::ptr::from_mut(Box::leak(Box::new(std::ptr::null())))
+}
+
+#[test]
+fn asks_answers_stops_and_ends() {
+    assert_eq!(what::FORCE, 1);
+    let place = a_place();
+    let before = handler_of(libc::SIGSEGV);
+    let the_host = a_host(place);
+
+    let old = Options { version: EC_VERSION + 1, ..options() };
+    let reason = host::open(the_host, &old, start).err();
+    assert_eq!(reason.as_deref(), Some("the options have another version or size"));
+    let reason = host::open(the_host, &options(), |_| Err("no thread".to_string())).err();
+    assert_eq!(reason.as_deref(), Some("no thread"));
+
+    for _ in 0..3 {
+        let core = host::open(the_host, &options(), start).unwrap();
+        // SAFETY: the evaluator does not run.
+        unsafe { *place = core };
+        assert_eq!(host::open(the_host, &options(), start).err().as_deref(), Some("another evaluation of this process has the core"));
+        let of_core = handler_of(libc::SIGSEGV);
+        assert!(of_core != before && handler_of(libc::SIGILL) == of_core);
+        ASKED_INSIDE.store(0, SeqCst);
+        for _ in 0..2000 {
+            assert_eq!((force(core, PLAIN), force(core, QUICK)), (Ok(42), Ok(7)));
+            assert_eq!((force(core, OF_HOST), force(core, WRONG)), (Ok(11), Err(5)));
+        }
+        assert_eq!(ASKED_INSIDE.load(SeqCst), 2000);
+        assert_eq!(force(core, MISSING), Ok(1));
+        assert_eq!(failure(core, 5), (class::EVAL, "wrong".to_string()));
+        assert_eq!(unsafe { (core.values.name)(null_mut(), 1).bytes() }, b"name");
+        assert_eq!(force(core, NEW_OBJECTS), Ok(3));
+        (core.names)(null_mut(), [Text::new(b"a"), Text::new(b"b")].as_ptr(), 2);
+        (core.names)(null_mut(), std::ptr::null(), 0);
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                (core.stop)(null_mut());
+            });
+            assert_eq!(force(core, ENDLESS), Err(6));
+        });
+        assert_eq!(force(core, PLAIN), Ok(42));
+
+        let mut counts: Vec<(Vec<u8>, u64)> = Vec::new();
+        let put: PutNumber = add_count;
+        (core.statistics)(null_mut(), (&raw mut counts).cast(), put);
+        assert_eq!(counts[2], (b"nested".to_vec(), 2000));
+        assert_eq!((counts.len(), counts[7].1), (8, 4));
+        // SAFETY: the test sends no such signal. This host changes a handler while the core is there.
+        unsafe { libc::signal(libc::SIGILL, libc::SIG_IGN) };
+        (core.end)(null_mut());
+        assert_eq!((handler_of(libc::SIGSEGV), handler_of(libc::SIGILL)), (before, libc::SIG_IGN));
+    }
+    assert_eq!(*NAMES.lock().unwrap(), [b"a", b"b"].repeat(3));
+    assert_eq!(*NEEDED.lock().unwrap(), [b"/good"; 3]);
+
+    let core = host::open(the_host, &options(), start).unwrap();
+    assert_eq!(force(core, PLAIN), Ok(42));
+    assert_eq!(force(core, WILD), Err(1));
+    let (class, text) = failure(core, 1);
+    assert_eq!(class, class::DEAD);
+    assert!(text.starts_with("error: invalid memory access at 0x1234, from the code at 0x"), "{text}");
+    assert_eq!((force(core, PLAIN), force(core, QUICK)), (Err(1), Err(1)));
+    (core.end)(null_mut());
+    let reason = host::open(the_host, &options(), start).err();
+    assert_eq!(reason.as_deref(), Some("the core of this process has ended with an error"));
+}

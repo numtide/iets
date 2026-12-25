@@ -1,25 +1,51 @@
 //! Regions of address space, at an address that the program chooses.
 
 use std::io::{Error, Result};
-use std::ptr::without_provenance_mut;
+use std::ptr::{null_mut, without_provenance_mut};
 
-unsafe extern "C" {
-    fn native_reserve(at: usize, bytes: usize, huge_from: usize) -> i64;
-    fn native_discard(at: usize, bytes: usize) -> i32;
-    fn native_protect(at: usize, bytes: usize) -> i32;
-    fn native_populate(at: usize, bytes: usize);
-    fn native_small_pages(at: usize, bytes: usize);
-    fn native_area_end(at: usize, bytes: usize);
-}
+use libc::{MAP_ANONYMOUS, MAP_FAILED, MAP_FIXED_NOREPLACE, MAP_NORESERVE, MAP_PRIVATE, PROT_NONE, PROT_READ, PROT_WRITE};
 
 /// `reserve` without huge pages.
 pub const SMALL_PAGES: usize = usize::MAX;
 
-/// Reserves zeroed bytes at exactly `at`, which has to start a page, or anywhere if it is 0. Only touched pages take memory.
-/// From the byte `huge_from` on, a page is 2 MiB.
+/// After some GB, the kernel often has no free area of 2 MiB more. It then looks for one at each fault, and needs up to 12 s
+/// for 1 GB. Small pages always need 0.3 s.
+const HUGE_TO: usize = 2 << 30;
+const HUGE_PAGE: usize = 2 << 20;
+
+/// Reserves zeroed bytes at exactly `at`, which has to start a page, or anywhere if it is 0. Only touched pages take memory,
+/// and a core dump does not have them. From the byte `huge_from` to `HUGE_TO`, a page is 2 MiB.
 pub fn reserve(at: usize, bytes: usize, huge_from: usize) -> Result<*mut u8> {
-    let got = unsafe { native_reserve(at, bytes, huge_from) };
-    if got < 0 { Err(Error::from_raw_os_error(-got as i32)) } else { Ok(without_provenance_mut(got as usize)) }
+    let wanted = without_provenance_mut::<u8>(at);
+    let got = map_zeros(wanted, bytes, if at == 0 { 0 } else { MAP_FIXED_NOREPLACE })?;
+    if at != 0 && got != wanted {
+        // Linux before 4.17 takes the address as a hint.
+        // SAFETY: nobody knows this area yet.
+        unsafe { end_area(got, bytes) };
+        return Err(Error::from_raw_os_error(libc::EEXIST));
+    }
+    advise(got, bytes, libc::MADV_DONTDUMP);
+    let huge_to = bytes.min(HUGE_TO);
+    if huge_from < huge_to {
+        advise(got.wrapping_add(huge_from), huge_to - huge_from, libc::MADV_HUGEPAGE);
+    } else {
+        // Some systems give huge pages to all that do not refuse them.
+        use_small_pages(got, bytes);
+    }
+    Ok(got)
+}
+
+fn map_zeros(at: *mut u8, bytes: usize, more_flags: i32) -> Result<*mut u8> {
+    let flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | more_flags;
+    // SAFETY: without MAP_FIXED, no other area changes.
+    let got = unsafe { libc::mmap(at.cast(), bytes, PROT_READ | PROT_WRITE, flags, -1, 0) };
+    if got == MAP_FAILED { Err(Error::last_os_error()) } else { Ok(got.cast()) }
+}
+
+/// For advice that changes no byte. A kernel that does not know it still gives a correct program.
+fn advise(at: *const u8, bytes: usize, advice: i32) {
+    // SAFETY: see above.
+    unsafe { libc::madvise(at.cast_mut().cast(), bytes, advice) };
 }
 
 /// Gives the memory of these pages back. From now on they read as zero, or as the file that is mapped there.
@@ -27,18 +53,19 @@ pub fn reserve(at: usize, bytes: usize, huge_from: usize) -> Result<*mut u8> {
 /// # Safety
 /// They are the caller's region, and nobody needs what was written there.
 pub unsafe fn discard(at: *const u8, bytes: usize) -> Result<()> {
-    check(unsafe { native_discard(at.addr(), bytes) })
+    checked(unsafe { libc::madvise(at.cast_mut().cast(), bytes, libc::MADV_DONTNEED) })
 }
 
 /// Takes the memory for the pages of this part in one call, which is cheaper than a fault for each page. It changes no
 /// byte.
 pub fn populate(at: *const u8, bytes: usize) {
-    unsafe { native_populate(at.addr(), bytes) }
+    let before = at.addr() % 4096;
+    advise(at.wrapping_sub(before), bytes + before, libc::MADV_POPULATE_WRITE);
 }
 
 /// Takes a part of a region with huge pages out of them.
 pub fn use_small_pages(at: *const u8, bytes: usize) {
-    unsafe { native_small_pages(at.addr(), bytes) }
+    advise(at, bytes, libc::MADV_NOHUGEPAGE);
 }
 
 /// Makes each access to these pages a fault. `fault::guard` gives that fault a text.
@@ -46,7 +73,7 @@ pub fn use_small_pages(at: *const u8, bytes: usize) {
 /// # Safety
 /// As for `discard`.
 pub unsafe fn protect(at: *const u8, bytes: usize) -> Result<()> {
-    check(unsafe { native_protect(at.addr(), bytes) })
+    checked(unsafe { libc::mprotect(at.cast_mut().cast(), bytes, PROT_NONE) })
 }
 
 /// Gives the addresses back, too.
@@ -54,11 +81,35 @@ pub unsafe fn protect(at: *const u8, bytes: usize) -> Result<()> {
 /// # Safety
 /// As for `discard`, and nobody uses them any more.
 pub unsafe fn release(at: *const u8, bytes: usize) {
-    unsafe { native_area_end(at.addr(), bytes) }
+    unsafe { end_area(at.cast_mut(), bytes) }
 }
 
-fn check(error: i32) -> Result<()> {
-    if error == 0 { Ok(()) } else { Err(Error::from_raw_os_error(error)) }
+fn checked(status: i32) -> Result<()> {
+    if status == 0 { Ok(()) } else { Err(Error::last_os_error()) }
+}
+
+/// Zeroed pages for an allocator, or null.
+pub fn area(bytes: usize) -> *mut u8 {
+    let Ok(got) = map_zeros(null_mut(), bytes, 0) else { return null_mut() };
+    if bytes >= HUGE_PAGE {
+        use_small_pages(got, bytes);
+    }
+    got
+}
+
+/// The area can have another address then. If the result is null, the old one stays.
+///
+/// # Safety
+/// `at` is from `area` or from this function, and has `old` bytes.
+pub unsafe fn resize_area(at: *mut u8, old: usize, bytes: usize) -> *mut u8 {
+    let got = unsafe { libc::mremap(at.cast(), old, bytes, libc::MREMAP_MAYMOVE) };
+    if got == MAP_FAILED { null_mut() } else { got.cast() }
+}
+
+/// # Safety
+/// As for `resize_area`, and nobody uses the area after this.
+pub unsafe fn end_area(at: *mut u8, bytes: usize) {
+    unsafe { libc::munmap(at.cast(), bytes) };
 }
 
 #[cfg(test)]

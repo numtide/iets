@@ -2,7 +2,7 @@
 
 use std::io::Error;
 
-use native::files::{FileReader, HERE};
+use native::files::FileReader;
 use native::host;
 use native::sha256::Sha256;
 
@@ -152,7 +152,7 @@ impl Hash {
             return Ok(());
         };
         let mut reader = self.reader.take().unwrap_or_else(FileReader::new);
-        self.add_word(reader.read(HERE, &path)?);
+        self.add_word(reader.read(&path)?);
         self.reader = Some(reader);
         Ok(())
     }

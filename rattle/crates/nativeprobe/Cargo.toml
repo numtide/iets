@@ -7,6 +7,3 @@ publish.workspace = true
 
 [dependencies]
 native = { path = "../native" }
-
-[build-dependencies]
-cc = "1"

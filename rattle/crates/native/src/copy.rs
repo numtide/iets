@@ -1,16 +1,8 @@
 //! A copy of this process that does a part of its work. All memory that the part needs goes back to the system at its end.
 
-use std::fs::File;
-use std::io::{Error, Read, Result};
-use std::os::fd::{FromRawFd, IntoRawFd};
+use std::io::{Error, PipeReader, PipeWriter, Read, Result, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicUsize, Ordering};
-
-unsafe extern "C" {
-    fn native_copy(end: &mut i32) -> i64;
-    fn native_copy_has_messages() -> i32;
-    fn native_copy_answer(end: i32, text: *const u8, length: usize) -> !;
-    fn native_copy_is_good(copy: i64) -> i32;
-}
 
 pub enum Side {
     /// The process that called `start`.
@@ -20,12 +12,12 @@ pub enum Side {
 }
 
 pub struct Copy {
-    number: i64,
-    pipe: File,
+    number: libc::pid_t,
+    pipe: PipeReader,
 }
 
 pub struct Answer {
-    pipe: File,
+    pipe: PipeWriter,
 }
 
 static COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -35,15 +27,36 @@ pub fn count() -> usize {
     COUNT.load(Ordering::Relaxed)
 }
 
-/// No other thread may hold a lock that the copy needs.
+/// No other thread may hold a lock that the copy needs. The messages of the copy go to a file in memory.
 pub fn start() -> Result<Side> {
-    let mut end = 0;
-    let number = unsafe { native_copy(&mut end) };
-    if number < 0 {
-        return Err(Error::from_raw_os_error(-number as i32));
+    // SAFETY: the name has a zero at its end.
+    let messages = match unsafe { libc::memfd_create(c"messages".as_ptr(), libc::MFD_CLOEXEC) } {
+        ..0 => return Err(Error::last_os_error()),
+        // SAFETY: nobody else has this number.
+        number => unsafe { OwnedFd::from_raw_fd(number) },
+    };
+    let (reader, writer) = std::io::pipe()?;
+    let here = std::process::id();
+    // SAFETY: the caller has made sure that the locks are free.
+    match unsafe { libc::fork() } {
+        ..0 => Err(Error::last_os_error()),
+        0 => {
+            // SAFETY: these change only this process.
+            unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
+            let has_original = std::os::unix::process::parent_id() == here;
+            if !has_original || unsafe { libc::dup2(messages.as_raw_fd(), libc::STDERR_FILENO) } < 0 {
+                end(false)
+            }
+            Ok(Side::Copy(Answer { pipe: writer }))
+        }
+        number => Ok(Side::Original(Copy { number, pipe: reader })),
     }
-    let pipe = unsafe { File::from_raw_fd(end) };
-    Ok(if number == 0 { Side::Copy(Answer { pipe }) } else { Side::Original(Copy { number, pipe }) })
+}
+
+/// Ends the copy at once, without the functions that the original has registered for its own end.
+fn end(is_good: bool) -> ! {
+    // SAFETY: it does not return.
+    unsafe { libc::_exit(i32::from(!is_good)) }
 }
 
 impl Copy {
@@ -51,8 +64,7 @@ impl Copy {
     pub fn answer(mut self) -> Option<Vec<u8>> {
         let mut text = Vec::new();
         let read = self.pipe.read_to_end(&mut text);
-        let is_good = unsafe { native_copy_is_good(self.number) } != 0;
-        if !is_good || read.is_err() {
+        if !ended_well(self.number) || read.is_err() {
             return None;
         }
         COUNT.fetch_add(1, Ordering::Relaxed);
@@ -60,14 +72,26 @@ impl Copy {
     }
 }
 
+fn ended_well(copy: libc::pid_t) -> bool {
+    let mut status = 0;
+    // SAFETY: `status` is a place for a number.
+    while unsafe { libc::waitpid(copy, &mut status, 0) } < 0 {
+        if Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return false;
+        }
+    }
+    libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
+}
+
 impl Answer {
     /// Whether something was written to the standard error of the copy. Nobody sees these messages.
     pub fn has_messages(&self) -> bool {
-        unsafe { native_copy_has_messages() != 0 }
+        // SAFETY: it changes only the place of the next message, which is the end already.
+        unsafe { libc::lseek(libc::STDERR_FILENO, 0, libc::SEEK_END) != 0 }
     }
 
-    pub fn send(self, text: &[u8]) -> ! {
-        unsafe { native_copy_answer(self.pipe.into_raw_fd(), text.as_ptr(), text.len()) }
+    pub fn send(mut self, text: &[u8]) -> ! {
+        end(self.pipe.write_all(text).is_ok())
     }
 }
 

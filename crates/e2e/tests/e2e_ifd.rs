@@ -312,8 +312,66 @@ builtins.genList (i: import (drv "n${toString i}.nix" "echo ${toString i} > $out
     }
 }
 
-/// A link in an output that is read from the outputs cache is judged where it
-/// leads.
+/// A link in a path of the closure is judged where it leads, also on the first
+/// read under that path.
+#[test]
+fn a_link_out_of_the_closure_of_an_output_is_forbidden() {
+    let s = store!();
+    pure_fixture(&s);
+    let secret = s.write("secret.nix", "\"outside\"");
+    let tools = resolved("ln");
+    let make = format!(
+        "PATH={}; mkdir $out; ln -s {} $out/default.nix; ln -s {} $out/dir; echo 5 > $out/ok",
+        tools.parent().unwrap().display(),
+        secret.display(),
+        s.dir().display()
+    );
+    let read = |name: &str, expr: &str| {
+        let file = format!("pure/{name}.nix");
+        s.write(
+            &file,
+            &format!(
+                r#"let
+  drv = import ./drv.nix;
+  dep = drv "dep-{name}" "{make}";
+  out = drv "out-{name}" "echo ${{dep}} > $out";
+  # the context of `out` alone, so that its closure is what allows `at`
+  at = builtins.appendContext
+    (builtins.unsafeDiscardStringContext "${{dep}}")
+    (builtins.getContext "${{out}}");
+in {expr}
+"#
+            ),
+        );
+        eval(&s, &["--pure-eval", "--json", &file])
+    };
+    assert_eq!(
+        out(read("ok", r#"builtins.readFile "${at}/ok""#)),
+        r#""5\n""#
+    );
+    for (name, expr) in [
+        ("import", "import at"),
+        ("scoped", "builtins.scopedImport { } at"),
+        ("file", r#"builtins.readFile "${at}/default.nix""#),
+        ("below", r#"builtins.readFile "${at}/dir/secret.nix""#),
+        ("dir", r#"builtins.readDir "${at}/dir""#),
+        ("type", r#"builtins.readFileType "${at}/dir/secret.nix""#),
+        ("hash", r#"builtins.hashFile "sha256" "${at}/default.nix""#),
+        (
+            "path",
+            r#"builtins.path { path = "${at}/default.nix"; name = "x"; }"#,
+        ),
+    ] {
+        let o = read(name, expr);
+        let err = stderr(&o);
+        assert!(!o.status.success(), "{name}: {}", stdout(&o));
+        assert!(err.contains("is forbidden in pure"), "{name}: {err}");
+    }
+    let exists = r#"builtins.pathExists "${at}/dir/secret.nix""#;
+    assert_eq!(out(read("exists", exists)), "false");
+}
+
+/// The same holds for an output that is read from the outputs cache.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_link_out_of_a_copied_output_is_forbidden() {

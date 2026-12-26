@@ -30,12 +30,12 @@ builtins! {
 }
 
 fn attr_names(vm: &mut Vm, a: Args) -> Answer {
-    let set = vm.set_for(vm.arg(a, 0), "while evaluating the argument passed to builtins.attrNames")?;
+    let set = vm.whole_set_for(vm.arg(a, 0), "while evaluating the argument passed to builtins.attrNames")?;
     Ok(vm.names_by_name(set))
 }
 
 fn attr_values(vm: &mut Vm, a: Args) -> Answer {
-    let set = vm.set_for(vm.arg(a, 0), "while evaluating the argument passed to builtins.attrValues")?;
+    let set = vm.whole_set_for(vm.arg(a, 0), "while evaluating the argument passed to builtins.attrValues")?;
     Ok(vm.values_by_name(set))
 }
 
@@ -113,11 +113,12 @@ fn column_of_position(vm: &mut Vm, a: Args) -> Answer {
 }
 
 fn remove_attrs(vm: &mut Vm, a: Args) -> Answer {
-    let set = vm.set_for(vm.arg(a, 0), "while evaluating the first argument passed to builtins.removeAttrs")?;
+    let set = vm.whole_set_for(vm.arg(a, 0), "while evaluating the first argument passed to builtins.removeAttrs")?;
     let names = vm.list_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.removeAttrs")?;
     if let Some(made) = vm.without_again(set, names) {
         return Ok(made);
     }
+    vm.ask_time(20 * vm.length(names))?;
     let shape = vm.shape_of(set);
     let mut removed = vm.ops.words.take();
     for i in 0..vm.length(names) {
@@ -137,8 +138,8 @@ fn remove_attrs(vm: &mut Vm, a: Args) -> Answer {
 }
 
 fn intersect_attrs(vm: &mut Vm, a: Args) -> Answer {
-    let left = vm.set_for(vm.arg(a, 0), "while evaluating the first argument passed to builtins.intersectAttrs")?;
-    let right = vm.set_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.intersectAttrs")?;
+    let left = vm.whole_set_for(vm.arg(a, 0), "while evaluating the first argument passed to builtins.intersectAttrs")?;
+    let right = vm.whole_set_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.intersectAttrs")?;
     let shape = vm.shape_of(left);
     let mut entries = vm.ops.pairs.take();
     if vm.set_size(left) < vm.set_size(right) {
@@ -175,13 +176,14 @@ fn cat_attrs(vm: &mut Vm, a: Args) -> Answer {
         let set = vm.set_for(vm.heap.item(list, i), why)?;
         found.extend(vm.get(set, name));
     }
+    vm.ask_room(size_of_val(&found[..]))?;
     let made = vm.heap.list(&found);
     vm.ops.words.put(found);
     Ok(made)
 }
 
 fn map_attrs(vm: &mut Vm, a: Args) -> Answer {
-    let set = vm.set_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.mapAttrs")?;
+    let set = vm.whole_set_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.mapAttrs")?;
     Ok(vm.mapped(vm.arg(a, 0), set))
 }
 
@@ -204,6 +206,7 @@ fn list_to_attrs(vm: &mut Vm, a: Args) -> Answer {
         let origin = vm.origin_of(entry);
         origins = Some(if origins.is_none_or(|known| known == origin) { origin } else { NONE });
     }
+    vm.ask_names(named.len() as u32)?;
     named.sort_unstable_by_key(|&(name, i, _)| pair(name, i));
     named.dedup_by_key(|entry| entry.0);
     // Of a double name, only the first entry needs a value.
@@ -232,15 +235,16 @@ fn zip_attrs_with(vm: &mut Vm, a: Args) -> Answer {
     for i in 0..vm.length(list) {
         safe_point!(vm, Caller::Builtin(a), [f, list], [named]);
         let why = "while evaluating a value of the list passed as second argument to builtins.zipAttrsWith";
-        let set = vm.set_for(vm.heap.item(list, i), why)?;
+        let set = vm.whole_set_for(vm.heap.item(list, i), why)?;
         let shape = vm.shape_of(set);
         let first = named.len();
+        vm.ask_names(first as u32)?;
         named.extend(vm.shapes.names(shape).iter().map(|&name| (name, NULL)));
         for (entry, &cell) in named[first..].iter_mut().zip(vm.slots(set)) {
             entry.1 = cell;
         }
     }
-    Ok(grouped(vm, named, |vm, name, cells| vm.heap.app(f, &[sym_word(name), cells])))
+    grouped(vm, named, |vm, name, cells| vm.heap.app(f, &[sym_word(name), cells]))
 }
 
 #[cfg(test)]

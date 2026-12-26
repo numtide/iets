@@ -5,10 +5,19 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 
+use nixeval::ahead::{self, pace};
 use nixeval::sys;
 use nixeval::vm::Vm;
 
 const COUNTS: &[u8] = b"NIXEVAL_COUNTS";
+/// Measures `longest-work`, which makes the helpers slower.
+const PACE: &[u8] = b"NIXEVAL_PACE";
+
+pub fn start() {
+    if sys::env(PACE).is_some() {
+        pace::measure();
+    }
+}
 
 /// Adds lines in one step, because several programs can write to one file.
 pub fn note(lines: &str) {
@@ -24,10 +33,14 @@ pub fn note_work(vm: &Vm) {
     let team = &vm.par.team;
     let copies = native::copy::count();
     note(&format!(
-        "threads {}\ntasks {}\ncopies {copies}\ncollections {}\nreturns {}",
+        "threads {}\ntasks {}\ncopies {copies}\ncollections {}\nreturns {}\nlost {}\nasked {}\nlongest-work {}\nunasked {}",
         team.width(),
         team.taken(),
         vm.collections(),
-        vm.returns()
+        vm.returns(),
+        team.lost(),
+        vm.par.asked,
+        pace::longest(),
+        ahead::unasked(),
     ));
 }

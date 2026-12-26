@@ -9,6 +9,7 @@ mod sha512;
 use blocks::Blocks;
 use native::sha256::Sha256;
 
+use crate::ahead::must_end;
 use crate::error::{Class, Failed, Msg};
 use crate::lanes::digits16;
 use crate::lanes_text::append;
@@ -259,9 +260,16 @@ impl Hasher {
     }
 }
 
+/// If a helper has to end, the digest is wrong: see `ahead.rs`.
 pub fn hash(algo: Algo, bytes: &[u8]) -> Digest {
+    const PART: usize = 256 << 10;
     let mut hasher = Hasher::new(algo);
-    hasher.update(bytes);
+    for (i, part) in bytes.chunks(PART).enumerate() {
+        if i > 0 && must_end() {
+            break;
+        }
+        hasher.update(part);
+    }
     hasher.finish()
 }
 

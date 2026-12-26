@@ -5,12 +5,14 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::ops::Range;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use native::park::Parker;
 
 use super::{MAX_THREADS, Shared, WAITED, is_busy, owner_of};
+use crate::ahead::pace;
 use crate::heap::{Area, at, state};
 use crate::sys::Part;
 use crate::word::*;
@@ -77,11 +79,13 @@ pub struct Task {
     pub giver: Giver,
     /// How often a helper had to stop in the middle of the first cell.
     pub stops: u32,
+    /// The main thread sleeps until nobody has a part of this task: see `Team::ask`.
+    pub is_asked: bool,
 }
 
 impl Task {
     pub fn new(how: How, source: Word, cells: Range<u32>) -> Task {
-        Task { how, source, next: cells.start, end: cells.end, calls: 0, giver: Giver::default(), stops: 0 }
+        Task { how, source, next: cells.start, end: cells.end, calls: 0, giver: Giver::default(), stops: 0, is_asked: false }
     }
 }
 
@@ -96,8 +100,8 @@ pub enum Waited {
 struct Turns {
     /// The threads of the collector read it without the lock.
     width: AtomicU32,
-    /// How many more threads may run.
-    free: u32,
+    /// How many more threads may run. It is less than zero after the main thread has come back from `Team::ask`.
+    free: i32,
     /// The thunk that a thread waits for, or 0.
     waits: [Word; MAX_THREADS],
     /// Threads that can go on, but too many others run.
@@ -114,6 +118,10 @@ struct Turns {
     lost: u64,
     /// A bit for each thread with a new turn that still sleeps. See `Team::arrange`.
     woken: u64,
+    /// A bit for each helper that rests. See `Team::rest`.
+    resting: u64,
+    /// The main thread waits in `Team::ask`, and how many turns it gave for that.
+    lent: i32,
 }
 
 /// The cells that wait for a helper.
@@ -126,6 +134,21 @@ struct Queue {
     givers: [Option<Giver>; MAX_THREADS],
     /// The helpers may not work now, so `Signs::queued` is 0.
     is_closed: bool,
+    asked: Asked,
+}
+
+/// What became of the task of `Team::ask`.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Asked {
+    /// The helpers that have a cell of it.
+    pub running: u32,
+    /// The cells that nobody has taken.
+    pub waiting: u32,
+    /// The cells without a value after a helper had them, and those of them with an error that `tryEval` catches.
+    pub open: u32,
+    pub thrown: u32,
+    /// Nix perhaps does not come to the cells that are left: one has failed, or says that nobody needs the others.
+    pub is_decided: bool,
 }
 
 impl Queue {
@@ -136,10 +159,19 @@ impl Queue {
             taken: 0,
             givers: [None; MAX_THREADS],
             is_closed: false,
+            asked: Asked::default(),
         }
     }
 
+    /// Only a task of `Team::ask` comes before this one.
+    fn add_first(&mut self, task: Task) {
+        let place = self.tasks.front().is_some_and(|first| first.is_asked) as usize;
+        self.tasks.insert(place, task);
+    }
+
     fn show(&self, signs: &Signs) {
+        let is_asking = !self.is_closed && self.tasks.front().is_some_and(|task| task.is_asked);
+        signs.is_asking.store(is_asking, Ordering::SeqCst);
         signs.queued.swap(if self.is_closed { 0 } else { self.tasks.len() as u32 }, Ordering::SeqCst);
     }
 }
@@ -150,6 +182,12 @@ mod stop {
     pub const TASK: u32 = 1;
     /// All helpers end their tasks. Perhaps they go on with them later.
     pub const ALL: u32 = 2;
+    /// This helper ends its task, and somebody goes on with it later.
+    pub const LATER: u32 = 4;
+    /// This helper itself has ended what it does with a cell. See `ahead::give_up`.
+    pub const CELL: u32 = 8;
+    /// No reason to stop: `ahead::pace` measures, and the questions pay for that only then.
+    pub const PACE: u32 = 16;
 }
 
 /// After so many tasks that were too deep, the main thread goes on alone. In a chain of values that is nearly too deep for Nix,
@@ -173,6 +211,16 @@ struct Signs {
     pauses: AtomicU32,
     /// How many tasks ended because of `max-call-depth`.
     too_deep: AtomicU32,
+    /// More threads run than may.
+    is_over: AtomicBool,
+    /// A bit for each helper whose work the main thread may not wait for. See `Team::start_guess`.
+    guesses: AtomicU64,
+    /// The main thread sleeps in `Team::ask`, and nobody has taken some of the cells.
+    is_asking: AtomicBool,
+    /// A bit for each helper with a cell of `Team::ask`.
+    asked: AtomicU64,
+    /// The same bits, as soon as the main thread knows that it needs all these cells.
+    needed: AtomicU64,
     /// See `Team::set_room`.
     heap: AtomicUsize,
 }
@@ -211,7 +259,8 @@ impl Turns {
         // A thread that adds a task looks at `room` after that. So one of both sees what the other one did.
         self.show(signs);
         while self.free > 0 {
-            let next = match self.ready.pop_front() {
+            let asked = signs.is_asking.load(Ordering::SeqCst).then(|| self.idle.pop()).flatten();
+            let next = match asked.or_else(|| self.ready.pop_front()) {
                 None if signs.queued.load(Ordering::SeqCst) != 0 => self.idle.pop(),
                 next => next,
             };
@@ -229,8 +278,10 @@ impl Turns {
 
     fn show(&self, signs: &Signs) {
         let (has_idle, has_ready) = (!self.idle.is_empty(), !self.ready.is_empty());
-        signs.room.store(if has_idle { self.free } else { 0 }, Ordering::SeqCst);
-        signs.open.store(if has_idle || has_ready { 0 } else { self.free }, Ordering::SeqCst);
+        let free = self.free.max(0) as u32;
+        signs.room.store(if has_idle { free } else { 0 }, Ordering::SeqCst);
+        signs.open.store(if has_idle || has_ready { 0 } else { free }, Ordering::SeqCst);
+        signs.is_over.store(self.free < 0, Ordering::SeqCst);
         signs.ready.store(self.ready.len() as u32, Ordering::SeqCst);
     }
 
@@ -249,22 +300,43 @@ impl Turns {
         self.lost >> thread & 1 == 1
     }
 
-    /// Whether the owner of a thunk waits for `me`, directly or not, or has left.
-    fn is_cycle(&self, me: u32, mut thunk: Word) -> bool {
-        for _ in 0..MAX_THREADS {
-            let state = state_of(thunk);
-            if !is_busy(state) {
-                return false;
-            }
-            if owner_of(state) == me || self.is_lost(owner_of(state)) {
-                return true;
-            }
-            thunk = self.waits[owner_of(state) as usize];
-            if thunk == 0 {
-                return false;
-            }
+    /// Whether the owner of a thunk waits for `me`, directly or not, or cannot go on.
+    fn is_cycle(&self, me: u32, thunk: Word) -> bool {
+        self.owners(thunk).any(|owner| owner == me || self.is_lost(owner) || owner == 0 && self.lent > 0)
+    }
+
+    /// The thread that has a thunk, then the one that this thread waits for, and so on.
+    fn owners(&self, thunk: Word) -> impl Iterator<Item = u32> {
+        let mut thunk = thunk;
+        (0..MAX_THREADS).map_while(move |_| {
+            let state = state_of((thunk != 0).then_some(thunk)?);
+            is_busy(state).then(|| {
+                thunk = self.waits[owner_of(state) as usize];
+                owner_of(state)
+            })
+        })
+    }
+
+    /// Whether the main thread waits for this one and surely needs what it does. See `Signs::needed`.
+    fn has_waiting_main(&self, me: u32, signs: &Signs) -> bool {
+        let needed = signs.needed.load(Ordering::SeqCst);
+        let waits_for_me = |thread: u32| self.owners(self.waits[thread as usize]).any(|owner| owner == me);
+        waits_for_me(0) || threads_in(needed).any(|thread| thread == me || waits_for_me(thread))
+    }
+
+    /// Those who wait for a thunk of the main thread end their tasks, because it sleeps in `Team::ask`.
+    fn end_stuck(&mut self, signs: &Signs) {
+        let is_stuck = |&thread: &usize| self.owners(self.waits[thread]).any(|owner| owner == 0);
+        for thread in (1..MAX_THREADS).filter(is_stuck).collect::<Vec<_>>() {
+            signs.stops[thread].fetch_or(stop::LATER, Ordering::SeqCst);
+            forget_question(std::mem::take(&mut self.waits[thread]));
+            self.ready.push_back(thread as u32);
         }
-        false
+    }
+
+    /// A thread that rests looks again whether it may go on.
+    fn end_rests(&mut self) {
+        self.ready.extend(threads_in(std::mem::take(&mut self.resting)));
     }
 }
 
@@ -272,7 +344,7 @@ impl Team {
     pub fn new(settings: Settings) -> Team {
         let turns = Turns {
             width: AtomicU32::new(settings.width),
-            free: settings.width - 1,
+            free: settings.width as i32 - 1,
             waits: [0; MAX_THREADS],
             ready: VecDeque::new(),
             idle: Vec::new(),
@@ -281,6 +353,8 @@ impl Team {
             helpers: Vec::new(),
             lost: 0,
             woken: 0,
+            resting: 0,
+            lent: 0,
         };
         let signs = Signs {
             parkers: [const { Parker::new() }; MAX_THREADS],
@@ -291,6 +365,11 @@ impl Team {
             stops: [const { AtomicU32::new(0) }; MAX_THREADS],
             pauses: AtomicU32::new(0),
             too_deep: AtomicU32::new(0),
+            is_over: AtomicBool::new(false),
+            guesses: AtomicU64::new(0),
+            is_asking: AtomicBool::new(false),
+            asked: AtomicU64::new(0),
+            needed: AtomicU64::new(0),
             heap: AtomicUsize::new(usize::MAX),
         };
         super::set_on(settings.most > 1);
@@ -322,24 +401,46 @@ impl Team {
     /// Whether this helper has to end its task.
     #[inline(always)]
     pub fn must_stop(&self) -> bool {
-        self.own_stops() != 0
+        let stops = self.own_stops().load(Ordering::Relaxed);
+        stops != 0 && self.has_reason(stops)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn has_reason(&self, stops: u32) -> bool {
+        if stops & stop::PACE != 0 {
+            pace::note(true);
+        }
+        stops & !stop::PACE != 0
+    }
+
+    pub fn measure_pace(&self) {
+        self.own_stops().fetch_or(stop::PACE, Ordering::Relaxed);
     }
 
     #[inline(always)]
-    fn own_stops(&self) -> u32 {
-        self.signs.stops[self.me as usize].load(Ordering::Relaxed)
+    pub(crate) fn own_stops(&self) -> &AtomicU32 {
+        &self.signs.stops[self.me as usize]
     }
 
-    /// Makes this helper end its task.
-    pub fn stop_task(&self) {
-        self.signs.stops[self.me as usize].fetch_or(stop::TASK, Ordering::Relaxed);
+    /// Ends what this helper does until `start_cell`.
+    pub fn give_up(&self) {
+        self.own_stops().fetch_or(stop::CELL, Ordering::Relaxed);
     }
 
-    /// Whether the main thread waits for this one, directly or not.
+    pub fn start_cell(&self) {
+        self.own_stops().fetch_and(!stop::CELL, Ordering::Relaxed);
+    }
+
+    /// Helpers are of no use until the end of this evaluation.
+    pub fn need_no_help(&self) {
+        self.signs.too_deep.store(MOST_TOO_DEEP, Ordering::Relaxed);
+    }
+
+    /// Whether the main thread waits for this one, directly or not, and surely needs what it does.
     pub fn has_waiting_main(&self) -> bool {
         let _lock = self.turns.lock();
-        let thunk = self.turns.waits[0];
-        thunk != 0 && self.turns.is_cycle(self.me, thunk)
+        self.turns.has_waiting_main(self.me, &self.signs)
     }
 
     /// A task of this helper has come to `max-call-depth`.
@@ -378,6 +479,164 @@ impl Team {
         }
     }
 
+    /// Gives the cells of this task to the helpers before all others, and the turn of the main thread, too. The caller sleeps then
+    /// with `watch_asked` until `end_asked`.
+    pub fn ask(&mut self, task: Task, area: Area) {
+        let giver = Giver { thread: self.me, number: self.given };
+        self.given += 1;
+        {
+            let _lock = self.queue.lock();
+            self.queue.asked = Asked { waiting: task.end - task.next, ..Asked::default() };
+            self.queue.tasks.push_front(Task { giver, is_asked: true, ..task });
+            self.queue.show(&self.signs);
+        }
+        self.arrange(|turns, signs| {
+            turns.lent = 1;
+            turns.end_stuck(signs);
+            turns.release(signs, area);
+        });
+    }
+
+    /// One more helper can look at what the others did not take. False if there are too many.
+    pub fn lend_turn(&mut self) -> bool {
+        let most = self.settings.spare as i32;
+        self.arrange(|turns, signs| {
+            let can_lend = turns.lent < most;
+            if can_lend {
+                turns.lent += 1;
+                turns.free += 1;
+                turns.use_free(signs);
+            }
+            can_lend
+        })
+    }
+
+    /// Sleeps a short time, or until something has changed.
+    pub fn watch_asked(&mut self) -> Asked {
+        self.signs.parkers[0].sleep_for(Duration::from_millis(5));
+        let _lock = self.queue.lock();
+        self.queue.asked
+    }
+
+    /// Lets the helpers go on that have a cell of `ask`, if all of them rest or wait for one that rests.
+    pub fn need_asked(&mut self) {
+        self.arrange(|turns, signs| {
+            let asked = signs.asked.load(Ordering::SeqCst);
+            let rests = |thread: u32| turns.resting >> thread & 1 == 1;
+            let is_stuck = |thread: u32| rests(thread) || turns.owners(turns.waits[thread as usize]).any(rests);
+            if turns.resting != 0 && threads_in(asked).all(is_stuck) {
+                signs.needed.store(asked, Ordering::SeqCst);
+                turns.end_rests();
+                turns.use_free(signs);
+            }
+        });
+    }
+
+    /// Nobody needs the cells that are not done. The helpers stop soon.
+    pub fn end_asked(&mut self) {
+        self.signs.needed.store(0, Ordering::SeqCst);
+        let is_asked = |giver: Giver, given: u32| giver.thread == 0 && giver.number + 1 == given;
+        loop {
+            {
+                let _lock = self.queue.lock();
+                let queue = &mut *self.queue;
+                queue.tasks.retain(|task| !task.is_asked);
+                queue.show(&self.signs);
+                if queue.asked.running == 0 {
+                    break;
+                }
+                for (giver, stops) in queue.givers.iter().zip(&self.signs.stops) {
+                    if giver.is_some_and(|giver| is_asked(giver, self.given)) {
+                        stops.fetch_or(stop::TASK, Ordering::Relaxed);
+                    }
+                }
+            }
+            self.wake_all();
+            self.signs.parkers[0].sleep_for(Duration::from_millis(1));
+        }
+    }
+
+    /// The main thread goes on at once, also if too many others run. One of them sleeps at the end of its task.
+    pub fn take_turn_back(&mut self) -> Area {
+        let area = self.arrange(|turns, signs| {
+            turns.free -= std::mem::take(&mut turns.lent);
+            turns.show(signs);
+            turns.areas.pop().unwrap_or_default()
+        });
+        // Nobody wakes this thread now.
+        self.signs.parkers[0].clear();
+        area
+    }
+
+    /// For a helper that had a cell of `ask`.
+    pub fn answer_asked(&mut self, is_decided: bool, has_value: bool, is_thrown: bool) {
+        let _lock = self.queue.lock();
+        self.queue.givers[self.me as usize] = None;
+        self.signs.asked.fetch_and(!(1 << self.me), Ordering::SeqCst);
+        self.signs.needed.fetch_and(!(1 << self.me), Ordering::SeqCst);
+        let asked = &mut self.queue.asked;
+        asked.running -= 1;
+        asked.open += !has_value as u32;
+        asked.thrown += is_thrown as u32;
+        asked.is_decided |= is_decided;
+        self.signs.parkers[0].wake();
+    }
+
+    /// Whether more threads run than may, so that this one has to sleep.
+    pub fn is_over_width(&self) -> bool {
+        self.signs.is_over.load(Ordering::Relaxed)
+    }
+
+    /// From now on, this helper evaluates something that Nix perhaps does not evaluate, or not yet. So the main thread may not wait
+    /// for it. False if it waits already. Else, the caller gives the result to `end_guess`.
+    pub fn start_guess(&mut self) -> Option<bool> {
+        let bit = 1 << self.me;
+        let is_new = self.signs.guesses.fetch_or(bit, Ordering::SeqCst) & bit == 0;
+        let _lock = self.turns.lock();
+        if self.turns.has_waiting_main(self.me, &self.signs) {
+            self.end_guess(is_new);
+            return None;
+        }
+        Some(is_new)
+    }
+
+    pub fn end_guess(&mut self, is_new: bool) {
+        if is_new {
+            self.signs.guesses.fetch_and(!(1 << self.me), Ordering::SeqCst);
+        }
+    }
+
+    /// This helper sleeps a short time without a turn, and keeps its thunks. `area` returns with it.
+    pub fn rest(&mut self, area: &mut Area) {
+        const REST: Duration = Duration::from_millis(2);
+        let me = self.me;
+        self.arrange(|turns, signs| {
+            turns.resting |= 1 << me;
+            turns.release(signs, std::mem::take(area));
+        });
+        if self.signs.parkers[me as usize].sleep_for(REST) {
+            // The signal was for the new turn.
+            let _lock = self.turns.lock();
+            *area = self.turns.handed[me as usize].take().expect("a turn");
+            return;
+        }
+        let own = self.arrange(|turns, signs| {
+            if turns.resting >> me & 1 == 0 {
+                return None;
+            }
+            turns.resting &= !(1 << me);
+            if turns.free <= 0 {
+                turns.ready.push_back(me);
+                turns.show(signs);
+                return None;
+            }
+            turns.free -= 1;
+            turns.show(signs);
+            Some(turns.areas.pop().unwrap_or_default())
+        });
+        *area = own.unwrap_or_else(|| self.sleep().expect("a turn"));
+    }
+
     /// Changes who runs. The threads that get a turn wake up after the end of the lock, so that they do not wait for it.
     fn arrange<T>(&mut self, change: impl FnOnce(&mut Turns, &Signs) -> T) -> T {
         let (result, mut woken) = {
@@ -398,16 +657,26 @@ impl Team {
         self.signs.open.load(Ordering::Relaxed) != 0 && self.signs.queued.load(Ordering::Relaxed) != 0
     }
 
+    /// Whether the main thread sleeps, and nobody has taken some of the cells that it needs.
+    #[inline(always)]
+    pub fn is_asking(&self) -> bool {
+        self.signs.is_asking.load(Ordering::Relaxed)
+    }
+
     /// The number of a new helper, if one more is of use now. The caller starts it.
     pub fn needs_helper(&mut self) -> Option<u32> {
         let _lock = self.turns.lock();
         let turns = &mut *self.turns;
         let helpers = turns.helpers.len() as u32;
-        let is_enough =
-            !turns.idle.is_empty() || !turns.ready.is_empty() || self.signs.queued.load(Ordering::Relaxed) == 0;
+        let is_asking = self.signs.is_asking.load(Ordering::SeqCst);
+        let has_nobody = turns.idle.is_empty() && turns.ready.is_empty();
+        let has_tasks = self.signs.queued.load(Ordering::Relaxed) != 0;
         let width = turns.width.load(Ordering::Relaxed);
-        let most = width + self.settings.spare;
-        if helpers + 1 >= most || is_enough && helpers + 1 >= width {
+        let (is_needed, spare) = match is_asking {
+            true => (has_nobody && turns.free > 0, self.settings.spare * 2),
+            false => (helpers + 1 < width || has_nobody && has_tasks, self.settings.spare),
+        };
+        if !is_needed || helpers + 1 >= (width + spare).min(MAX_THREADS as u32) {
             return None;
         }
         turns.helpers.push(None);
@@ -424,7 +693,7 @@ impl Team {
     pub fn widen(&mut self) {
         let most = self.settings.most;
         self.arrange(|turns, signs| {
-            turns.free += most - turns.width.swap(most, Ordering::Relaxed);
+            turns.free += (most - turns.width.swap(most, Ordering::Relaxed)) as i32;
             turns.use_free(signs);
         });
     }
@@ -443,18 +712,18 @@ impl Team {
     pub fn push(&mut self, task: Task) {
         let giver = Giver { thread: self.me, number: self.given };
         self.given += 1;
-        self.queue_task(Task { giver, ..task }, VecDeque::push_back);
+        self.queue_task(Task { giver, ..task }, |queue, task| queue.tasks.push_back(task));
     }
 
     /// Gives the rest of a task back, which was the oldest one.
     pub fn give_back(&mut self, rest: Task) {
-        self.queue_task(rest, VecDeque::push_front);
+        self.queue_task(rest, Queue::add_first);
     }
 
-    fn queue_task(&mut self, task: Task, add: fn(&mut VecDeque<Task>, Task)) {
+    fn queue_task(&mut self, task: Task, add: fn(&mut Queue, Task)) {
         {
             let _lock = self.queue.lock();
-            add(&mut self.queue.tasks, task);
+            add(&mut self.queue, task);
             self.queue.show(&self.signs);
             if self.queue.is_closed {
                 return;
@@ -465,7 +734,7 @@ impl Team {
         }
         let parts = (task.end - task.next).div_ceil(self.settings.batch);
         self.arrange(|turns, signs| {
-            for _ in 0..parts.min(turns.free) {
+            for _ in 0..parts.min(turns.free.max(0) as u32) {
                 let Some(next) = turns.idle.pop() else { break };
                 turns.start(next);
             }
@@ -531,22 +800,35 @@ impl Team {
         if queue.is_closed {
             return None;
         }
-        let task = queue.tasks.pop_front()?;
+        let mut task = queue.tasks.pop_front()?;
+        if task.is_asked {
+            if task.next + 1 < task.end {
+                queue.tasks.push_front(Task { next: task.next + 1, ..task });
+                task.end = task.next + 1;
+            }
+            queue.asked.waiting -= 1;
+            queue.asked.running += 1;
+            self.signs.asked.fetch_or(1 << self.me, Ordering::SeqCst);
+        }
         queue.taken += 1;
         queue.givers[self.me as usize] = Some(task.giver);
-        self.signs.stops[self.me as usize].fetch_and(!stop::TASK, Ordering::Relaxed);
+        self.signs.stops[self.me as usize].fetch_and(stop::ALL | stop::PACE, Ordering::Relaxed);
         queue.show(&self.signs);
         Some(task)
     }
 
     /// Whether the helpers have to end their tasks now, but one of them can go on with each task later.
     pub fn is_pausing(&self) -> bool {
-        self.own_stops() & stop::ALL != 0 || !self.has_room()
+        self.own_stops().load(Ordering::Relaxed) & (stop::ALL | stop::LATER) != 0 || !self.has_room()
     }
 
-    /// Whether nobody goes on with the task of this helper. See `stop_task` and `drop_tasks`.
+    fn is_pause(&self) -> bool {
+        self.own_stops().load(Ordering::Relaxed) & stop::ALL != 0 || !self.has_room()
+    }
+
+    /// Whether nobody goes on with the task of this helper. See `drop_tasks`.
     pub fn is_task_over(&self) -> bool {
-        self.own_stops() & stop::TASK != 0
+        self.own_stops().load(Ordering::Relaxed) & stop::TASK != 0
     }
 
     /// Keeps the rest of a task while `is_pausing`.
@@ -555,8 +837,8 @@ impl Team {
         if self.is_task_over() {
             return;
         }
-        self.queue.tasks.push_front(rest);
-        self.queue.is_closed = self.is_pausing();
+        self.queue.add_first(rest);
+        self.queue.is_closed = self.is_pause();
         self.queue.show(&self.signs);
     }
 
@@ -564,7 +846,7 @@ impl Team {
     fn open(&mut self) {
         {
             let _lock = self.queue.lock();
-            self.queue.is_closed = self.is_pausing();
+            self.queue.is_closed = self.is_pause();
             self.queue.show(&self.signs);
             if self.queue.is_closed {
                 return;
@@ -622,13 +904,18 @@ impl Team {
         }
         let me = self.me;
         let needs_no_sleep = self.arrange(|turns, signs| {
-            if turns.is_cycle(me, thunk) {
+            let guesses = signs.guesses.load(Ordering::SeqCst);
+            let is_guess = guesses != 0 && turns.owners(thunk).any(|owner| guesses >> owner & 1 == 1);
+            if turns.is_cycle(me, thunk) || is_guess && (me == 0 || turns.has_waiting_main(me, signs)) {
                 return Some(Waited::Cycle);
             }
             if !ask_owner(thunk) {
                 return Some(Waited::Changed);
             }
             turns.waits[me as usize] = thunk;
+            if turns.resting != 0 {
+                turns.end_rests();
+            }
             turns.release(signs, std::mem::take(area));
             None
         });
@@ -677,6 +964,10 @@ impl Team {
         }
     }
 
+    pub fn lost(&self) -> u32 {
+        self.turns.lost.count_ones()
+    }
+
     pub fn has_lost(&self) -> bool {
         self.turns.lost != 0
     }
@@ -721,7 +1012,7 @@ impl Team {
         self.walked.clear();
     }
 
-    /// The main thread wants all helpers to end, but some can wait for a thunk of it.
+    /// The main thread wants helpers to end, but some wait for a thunk or rest.
     fn wake_all(&mut self) {
         self.arrange(|turns, signs| {
             for thread in 1..MAX_THREADS {
@@ -731,6 +1022,7 @@ impl Team {
                     turns.ready.push_back(thread as u32);
                 }
             }
+            turns.end_rests();
             turns.use_free(signs);
         });
     }
@@ -777,8 +1069,9 @@ impl Team {
     pub(crate) fn is_idle(&self) -> bool {
         let _lock = self.turns.lock();
         let turns = &*self.turns;
-        turns.free == turns.width.load(Ordering::Relaxed) - 1
+        turns.free == turns.width.load(Ordering::Relaxed) as i32 - 1
             && turns.ready.is_empty()
+            && turns.resting == 0
             && turns.waits.iter().all(|&thunk| thunk == 0)
     }
 
@@ -809,6 +1102,10 @@ impl Drop for Team {
             self.end();
         }
     }
+}
+
+fn threads_in(bits: u64) -> impl Iterator<Item = u32> {
+    (0..MAX_THREADS as u32).filter(move |thread| bits >> thread & 1 == 1)
 }
 
 fn state_of(thunk: Word) -> u32 {

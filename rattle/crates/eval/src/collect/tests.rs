@@ -228,7 +228,7 @@ fn an_old_view_keeps_a_new_owner() {
     let fence = vm.heap.new_border();
     let lower = vm.heap.take_area();
     vm.heap.set_area(crate::heap::Area::default());
-    assert!(vm.heap.keep_room(false));
+    assert!(vm.heap.take_parts(false));
     let bytes: Vec<u8> = (0..4000).map(|i| b'a' + (i % 23) as u8).collect();
     let numbers: Vec<Word> = (0..200).filter_map(small_int_word).collect();
     vm.heap.string(&[b'-'; 5000], 0);

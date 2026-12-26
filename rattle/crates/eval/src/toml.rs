@@ -34,7 +34,8 @@ impl Vm {
                 return self.fail(Class::Eval, Msg::new(START).shown(text).text(end));
             }
         };
-        self.toml_table(table).unwrap_or(ERR)
+        // The parser stops at the end if a helper has to end.
+        self.go_on_ahead().and_then(|()| self.toml_table(table)).unwrap_or(ERR)
     }
 
     fn toml_value(&mut self, content: Content) -> Result<Word, Failed> {
@@ -45,6 +46,7 @@ impl Vm {
             Content::Array(items) | Content::TableArray(items) => {
                 let mut values = Vec::with_capacity(items.len());
                 for item in items {
+                    self.go_on_ahead()?;
                     values.push(self.toml_value(item.content)?);
                 }
                 Ok(self.heap.list(&values))
@@ -55,8 +57,10 @@ impl Vm {
 
     fn toml_table(&mut self, table: Table) -> Result<Word, Failed> {
         let items = table.into_items(&self.syms);
+        self.ask_names(items.len() as u32)?;
         let mut entries = Vec::with_capacity(items.len());
         for (name, item) in items {
+            self.go_on_ahead()?;
             if self.syms.text(name).contains(&0) {
                 let name = self.syms.text(name).to_vec();
                 return Err(self.fail_nul_in_toml(&name));

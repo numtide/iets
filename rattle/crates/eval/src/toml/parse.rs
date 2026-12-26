@@ -5,6 +5,7 @@
 use super::problem::{Problem, Source};
 use super::syntax::{self, Scan};
 use super::table::{Addition, Content, Item, Parsed, Region, Table, TableKind, insert, table_of};
+use crate::ahead::Pace;
 use crate::run::MAX_NATIVE_DEPTH;
 use crate::vm::Vm;
 use crate::word::*;
@@ -16,6 +17,9 @@ pub struct Parser<'v, 't> {
     problems: Vec<Problem>,
     /// The number of open arrays and inline tables.
     depth: u32,
+    pace: Pace,
+    /// The place of the last `ask`.
+    asked: usize,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -54,7 +58,16 @@ impl<'v, 't> Parser<'v, 't> {
     /// `text` ends with a newline or a carriage return.
     pub fn new(vm: &'v mut Vm, text: &'t [u8]) -> Parser<'v, 't> {
         let at = if text.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 };
-        Parser { vm, source: Source { name: "fromTOML", text }, at, problems: Vec::new(), depth: 0 }
+        Parser { vm, source: Source { name: "fromTOML", text }, at, problems: Vec::new(), depth: 0, pace: Pace::default(), asked: 0 }
+    }
+
+    /// In a loop. If this helper has to end, the rest of the text is no longer there. See `ahead.rs`.
+    fn ask(&mut self) {
+        // An error can go back.
+        if !self.pace.goes_on(200 + 20 * self.at.abs_diff(self.asked)) {
+            self.at = self.source.text.len();
+        }
+        self.asked = self.at;
     }
 
     fn current(&self) -> u8 {
@@ -127,6 +140,7 @@ impl<'v, 't> Parser<'v, 't> {
             self.skip_to_table();
         }
         while !self.is_end() {
+            self.ask();
             self.skip_lines();
             if let Some((keys, region)) = self.table_name(Addition::TableItem) {
                 self.table(&mut root, Addition::TableItem, &keys, region);
@@ -253,6 +267,7 @@ impl<'v, 't> Parser<'v, 't> {
         let count = self.problems.len();
         let mut has_newline = true;
         while !self.is_end() {
+            self.ask();
             let start = self.at;
             has_newline |= self.skip_lines();
             if self.is_end() {
@@ -635,6 +650,7 @@ impl<'v, 't> Parser<'v, 't> {
         let mut has_comma = true;
         let mut failed = Vec::new();
         while !self.is_end() && self.current() != b']' {
+            self.ask();
             if !has_comma {
                 let title = "toml::parse_array: expected value-separator `,` or closing `]`";
                 return Err(self.problem(title, "here"));
@@ -683,6 +699,7 @@ impl<'v, 't> Parser<'v, 't> {
         self.skip_space();
         let (mut is_first, mut has_comma) = (true, false);
         while !self.is_end() {
+            self.ask();
             if self.current() == b'}' {
                 if has_comma {
                     let title = "toml::parse_inline_table: trailing comma is not allowed in TOML-v1.0.0)";

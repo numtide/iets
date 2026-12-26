@@ -1,4 +1,4 @@
-//! Other programs, with files for their input and output.
+//! Other programs, with files for their input and output, and the processor time of a thread.
 
 use std::ffi::OsStr;
 use std::fs::File;
@@ -7,6 +7,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 /// The environment of a program.
 pub struct Environment<'a> {
@@ -35,6 +36,18 @@ pub fn run(args: &[&[u8]], environment: Environment, input: Option<&[u8]>, outpu
     let status = command.status()?;
     // As a shell does it for a program that a signal ended.
     Ok(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
+}
+
+/// The processor time that this thread has used outside of the system. One page fault can take 300 ms in the system, if it has to make
+/// place for a large page.
+pub fn thread_time() -> Duration {
+    // SAFETY: numbers, and the call writes only this place.
+    let usage = unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        libc::getrusage(libc::RUSAGE_THREAD, &mut usage);
+        usage
+    };
+    Duration::new(usage.ru_utime.tv_sec as u64, usage.ru_utime.tv_usec as u32 * 1000)
 }
 
 #[cfg(test)]

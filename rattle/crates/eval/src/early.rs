@@ -150,6 +150,11 @@ impl Vm {
         self.early.new_span(Span { helper: self.par.me, start, end: self.early.size, height })
     }
 
+    /// The height of a span that nobody uses now.
+    pub(crate) fn early_height(&self, number: u32) -> u32 {
+        self.early.table.span(number).height
+    }
+
     /// The use of a value whose evaluation had this span. The result is the height.
     pub(crate) fn use_span(&mut self, number: u32) -> u32 {
         let span = self.early.table.span(number);

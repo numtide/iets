@@ -4,6 +4,7 @@
 //! control record that it removes, so a step holds only numbers. `report.rs` makes the text of Nix from them, and only if
 //! somebody reads the error.
 
+use crate::ahead::part_of_message;
 use crate::builtins::BUILTINS;
 use crate::builtins::host::is_nameless;
 use crate::colors::{MAGENTA, paint};
@@ -73,7 +74,7 @@ impl Msg {
 
     /// A part that is not the same in each message of this kind. Nix gives it a color.
     pub fn bytes(mut self, bytes: &[u8]) -> Msg {
-        paint(MAGENTA, &mut self.0, |out| out.extend_from_slice(bytes));
+        paint(MAGENTA, &mut self.0, |out| out.extend_from_slice(part_of_message(bytes)));
         self
     }
 

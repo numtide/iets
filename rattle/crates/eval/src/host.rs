@@ -228,7 +228,7 @@ impl Vm {
         }
         // For Nix, a call is a level of the depth before the function runs. Here it is one after that.
         self.set_calls_before(question.depth - (question.what == what::CALL) as u32);
-        self.heap.forget_lost_tasks();
+        crate::ahead::forget();
         self.host.passes += 1;
         let result = self.answer(question);
         let has_failed = result.is_err();

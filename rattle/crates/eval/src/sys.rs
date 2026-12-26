@@ -15,6 +15,7 @@ use native::files::{AFTER, Facts};
 use native::host;
 use native::vm::PAGE;
 
+use crate::ahead::{self, Pace};
 use crate::par::MAX_THREADS;
 use crate::sym::MOST;
 use crate::word::{BASE, Sym};
@@ -645,9 +646,10 @@ pub(crate) fn opaque(number: u32) -> u32 {
     number
 }
 
-/// Ends the process, because a table with a fixed size is full. No `tryEval` can catch this.
+/// Ends the process, because a table with a fixed size is full. No `tryEval` can catch this. A helper only ends itself.
 #[cold]
 pub fn exit_full(what: &str) -> ! {
+    crate::ahead::leave_if_helper();
     host::end(&format!("error: evaluator {what} is full\n"))
 }
 
@@ -1037,21 +1039,44 @@ pub(crate) fn read_with_facts(path: &[u8], to: &mut [u8]) -> Result<(usize, Fact
         return native::files::read_with_facts(&path, to, false);
     }
     let runs = lstat(path)? == FileKind::Regular { executable: true };
+    check_size_for_host(path)?;
     Ok((host::read(path, to)?, Facts { changed: 0, mode: if runs { OWNER_RUNS } else { 0 } }))
 }
 
 pub fn read_file(path: &[u8]) -> Result<Vec<u8>> {
-    let Some(path) = own_path(path) else { return host::read_all(path) };
+    let Some(path) = own_path(path) else { return read_all_by_host(path) };
     std::fs::read(path_of(&path))
 }
 
 const O_NONBLOCK: i32 = 0o4000;
 const EISDIR: i32 = 21;
 
+/// The size of a regular file, or 0 if only the host knows it. `None` if it is no file and no folder.
+pub fn size_to_read(path: &[u8]) -> Result<Option<usize>> {
+    let own = own_path(path);
+    let about = match std::fs::metadata(path_of(own.as_deref().unwrap_or(path))) {
+        // The host can have files that are not on the disk. All of them have a small size, or the host has them in the memory.
+        Err(_) if own.is_none() => return Ok((kind_of_host(host::kind(path)?) != FileKind::Other).then_some(0)),
+        about => about?,
+    };
+    Ok(if about.is_file() { Some(about.len() as usize) } else { about.is_dir().then_some(0) })
+}
+
+/// The host reads a whole file at once, and it does not tell the size before.
+fn check_size_for_host(path: &[u8]) -> Result<()> {
+    let is_fine = !ahead::is_helper() || size_to_read(path)?.is_some_and(ahead::may_make);
+    if is_fine { Ok(()) } else { Err(ErrorKind::Interrupted.into()) }
+}
+
+pub fn read_all_by_host(path: &[u8]) -> Result<Vec<u8>> {
+    check_size_for_host(path)?;
+    host::read_all(path)
+}
+
 /// A file as Nix reads its sources: the size in its status counts. This is 0 for a file in `/proc`. A file that is not regular
 /// gives the error of a folder.
 pub fn read_source(path: &[u8]) -> Result<Vec<u8>> {
-    let Some(path) = own_path(path) else { return host::read_all(path) };
+    let Some(path) = own_path(path) else { return read_all_by_host(path) };
     // The open of a pipe must not wait for a writer.
     let file = std::fs::File::options().read(true).custom_flags(O_NONBLOCK).open(path_of(&path))?;
     let about = file.metadata()?;
@@ -1080,13 +1105,22 @@ pub fn real_path(path: &[u8]) -> Result<Vec<u8>> {
     std::fs::canonicalize(path_of(path)).map(|path| path.into_os_string().into_vec())
 }
 
+/// Whether a read of a file will work, as far as its rights say.
+pub fn is_readable(path: &[u8], kind: FileKind) -> bool {
+    !matches!(kind, FileKind::Regular { .. }) || own_path(path).is_none_or(|path| native::files::is_readable(&path))
+}
+
 /// The names in a folder with their kinds, in no order.
 pub fn read_dir(path: &[u8]) -> Result<Vec<(Vec<u8>, FileKind)>> {
     let Some(path) = own_path(path) else {
         return Ok(host::list(path)?.into_iter().map(|(name, kind)| (name, kind_of_host(kind))).collect());
     };
     let mut entries = Vec::new();
+    let mut pace = Pace::default();
     for entry in std::fs::read_dir(path_of(&path))? {
+        if !pace.goes_on(300) {
+            return Err(ErrorKind::Interrupted.into());
+        }
         let entry = entry?;
         let kind = entry.file_type()?;
         let kind = if kind.is_file() {

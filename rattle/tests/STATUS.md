@@ -160,17 +160,18 @@ The file `known` has them. Each other difference makes `quick.sh` and `gate.sh` 
 - **Values that are too deep for a helper.** After 8 such values, nobody gives work to the helpers until the main thread has nothing
   more to do. Before, a chain of 3,300 derivations took more than 40 s with 4 threads. Now 5,000 take 0.3 s with 1 to 16 threads
   (`ways/chain-of-derivations`).
-- **A long comparison starts again.** Without a sequential order, nobody knows if `==` of sets that contain themselves ends.
-  So a comparison with very many pairs, after one that is different, starts again.
+- **Comparisons.** If the first difference of two sets is not known, helpers evaluate the pairs, and the main thread waits. If this does
+  not decide the result, the program starts again with one thread.
 - **Errors.** After an error, one thread evaluates again what failed, to find the first error of Nix with all its text.
-- **Work that nobody needs.** A helper gives up a task that takes more than 512 MB, or more than the main thread made, if the main
-  thread does not wait for it. The tasks that it gave away end, too. In `unneeded-doubling`, strings that double and that nobody
-  needs, 8 threads take 0.85 GB and one thread 0.69 GB; before the collector, 3.2 and 2.5 GB. With 16 threads and small tasks,
-  `unneeded-endless-memory` takes 3.0 GB, more than before the collector (2.6 GB): the tables of `genericClosure` are not in the
-  heap, and the first collection comes late. An endless recursion through many items (`cycle-of-items`) takes 4.9 to 5.7 GB with
-  8 threads, 0.7 GB with one, and 3.6 GB in Nix.
-- **A guess that never ends.** The program can evaluate a value before it knows that somebody needs it. It stops when the heap grows
-  too much. A loop that makes nothing in the heap, such as one that only counts, is not stopped.
+- **Work that nobody needs.** `ahead.rs` has the rule. All helpers together may be 64 MB and twice the memory of the main thread ahead of
+  it, but at most 1 GB. So after much useful work, the program can need up to 1 GB more than Nix for work that nobody needs.
+- **Work in another order.** At this limit, the helpers rest until the main thread has used what they made. If it needs other values
+  first, the program is as slow as with one thread. All of nixpkgs as JSON needed 21 s instead of 3.5 s in 8 of 19 runs, before the
+  helpers took the names in the order of the main thread. So a new walk over many cells has to offer them in its own order.
+- **Messages in an unknown order.** `deepSeq` of a set with several warnings starts again with one thread. With all of nixpkgs, this
+  takes 18 s with any number of threads.
+- **Very many tiny tasks.** With 2 to 8 threads, such a program can need 15 to 40 % more time than with one: the evaluator with several
+  threads is slower for each step, also if no helper works. Before, it was up to 9 times.
 - **Copies of the process** are only for a small `NIXEVAL_HEAP_STEP`, which the tests use. One thread goes back to an older heap
   now, which needs no second process.
 - **Small address spaces.** With `ulimit -v`, there is one thread, because each thread needs its own part of the addresses.
@@ -224,9 +225,9 @@ equal to the one of Nix. The limit is 1.3 times the peak of Nix with one thread 
 | `set-names-of-fold` | 13.75 s, 466 MB | 2.26 s, 252 MB | 2.27 s, 323 MB |
 | `set-updates` | 1.16 s, 545 MB | 2.10 s, 305 MB | 2.51 s, 385 MB |
 
-**`set-of-elements` and `list-equal` are slower with 8 threads than with one, and slower than Nix.** This is not the collector: they
-have very many tiny tasks. In `set-of-elements`, 85 % of the processor time are helpers that look for one, and `list-equal` is as slow
-without collections.
+**`set-of-elements` and `list-equal` were much slower with 8 threads than with one** when this table was made: they have very many tiny
+tasks. Now they need 5.1 and 2.0 s with 8 threads, and 5.0 and 1.8 s with one. Tasks that cost less than 10 µs, and cells that cost less
+than 0.25 µs, stay with the main thread (`par/costs.rs`).
 
 Large evaluations in one process, medians of 3 rounds, load average 1 to 4. "Without" is the same program with no collection. The JSON is
 equal to the one of Nix. This table is for `6b2bfcd2`; "Speed" has the numbers for `31c8cd66` and for Nix:
@@ -513,6 +514,6 @@ the same question again, and "edit" is a new `networking.hostName`.
 
 `design/PLAN2.md` and `design/DECISIONS.md` have the plan. These come from this merge:
 
-1. Fewer tiny tasks for the helpers.
+1. A faster evaluator for several threads: claims of thunks need an atomic change also if there is no helper.
 2. Less memory over the goal with 8 threads and with small tasks, so that `garbage` is good.
 3. Downloads, submodules, and a lock file in memory. They are the largest part that is missing.

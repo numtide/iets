@@ -8,6 +8,7 @@ mod text;
 
 use std::hash::{BuildHasher, Hasher as _};
 
+use crate::ahead::Pace;
 use crate::builtins::messages::{Level, Message};
 use crate::ctx::{Elem, Union, tag};
 use crate::error::{Class, Failed, Msg};
@@ -299,7 +300,13 @@ impl Vm {
         let out = self.syms.intern(b"out");
         draft.outputs.push(out);
         let shape = self.shape_of(attrs);
+        let (mut pace, mut asked) = (Pace::default(), 0);
         for k in 0..self.set_size(attrs) {
+            if self.is_helper() {
+                let size = draft.env.len() + draft.args.len() + draft.json.len();
+                self.go_at(&mut pace, 50 + (size - asked), size)?;
+                asked = size;
+            }
             let (key, cell) = self.nth_by_name(attrs, shape, k);
             if self.read_attribute(key, cell, draft).is_err() {
                 let msg =
@@ -356,7 +363,9 @@ impl Vm {
 
     fn read_args(&mut self, cell: Word, draft: &mut Draft) -> Result<(), Failed> {
         let args = self.need_list(cell)?;
+        let mut pace = Pace::default();
         for i in 0..self.length(args) {
+            self.go_at(&mut pace, 50, draft.args.len())?;
             if i > 0 {
                 draft.args.push(b',');
             }
@@ -448,12 +457,14 @@ impl Vm {
             }
             sym::OUTPUTS => {
                 let list = self.need_list(cell)?;
+                self.ask_time(50 * self.length(list))?;
                 let names = (0..self.length(list)).map(|i| self.need_symbol(self.heap.item(list, i)));
                 let names = names.collect::<Result<_, _>>()?;
                 self.set_outputs(names, &mut draft.outputs)?;
             }
             sym::REQUIRED_SYSTEM_FEATURES if self.has_feature("dynamic-derivations") => {
                 let list = self.need_list(cell)?;
+                self.ask_time(20 * self.length(list))?;
                 for i in 0..self.length(list) {
                     let name = self.need_string(self.heap.item(list, i))?;
                     draft.contexts.add(self.heap.context(name));

@@ -64,6 +64,7 @@ need. LIBRARY is `target/release/libnixcore.a` (`cargo build --release -p embed`
 | `nixpkgs.sh sample BIN` | `drvPath` of 725 names of nixpkgs |
 | `ways/run.sh check BIN [NAME..]` | programs for threads, copies and a collector, in each way of `ways/ways` |
 | `garbage/run.sh check BIN [NAME..]` | programs that make much garbage: the output, and a limit for the memory of each one |
+| `ahead/table.py check BIN [CASE..]` | work ahead: constructs that give cells to helpers, each with values that never end, fail or need much. See below |
 | `edits/run.sh BIN [REGEX]` | programs before and after a change of a file, a link, a variable, a repository or the cache |
 
 ## Slow tests
@@ -109,6 +110,23 @@ After a change of `collect*`, or a new field that keeps a word, also write a pro
 line "# often", if a collection has to come between two calls: then it also runs with one at each safe point.
 The random programs find less than half of the faults that somebody puts into the threads. So read each such change for races, too.
 
+## Work ahead
+
+Helpers evaluate values that Nix perhaps never needs. Nobody may see this: `../crates/eval/src/ahead.rs` has the rule. `ahead/table.py`
+makes a program for each construct (`==`, lists after an error, `toJSON`, options of a module) and each poison (an endless loop, a huge text,
+a slow regular expression, a pipe, a secret file). In the cases `never`, Nix does not need the poison. In `needed`, it does.
+
+- `check BIN [CASE..]` compares all output with Nix. The limits are the time of Nix and 0.5 s, and the memory of Nix and 300 MB.
+  `WAYS="1 2 8 small pauses"` are the numbers of threads, small tasks, and many collections. `SOME=yes` takes the short form.
+  `STORE=yes` gives each program a new store, for the small host.
+- `calls BIN [BUILTIN..]` gives large values to each builtin and operator. A helper has to ask often if it must end.
+- `pace BIN [CASE..]` shows the longest time between two questions, for each poison.
+- `ahead/cells.py BIN` asks in 2016 programs if a value is equal to itself. Only the order of Nix tells which names have one cell.
+  `SOME=yes` takes 224 of them.
+- `show CASE` prints a program, and `record NIX [CASE..]` writes the results of Nix.
+
+A new builtin needs an entry in `../crates/eval/src/builtins/limits.rs`. A new way to give work to helpers needs a construct in the table.
+
 ## States of a case
 
 | State | Meaning |
@@ -137,6 +155,9 @@ The random programs find less than half of the faults that somebody puts into th
 | `collections N` | runs of the collector |
 | `returns N` | how often the evaluator went back to an older heap between two results |
 | `kept N` | results that came from an earlier run |
+| `lost N` | how often a helper with no more room kept its cells |
+| `longest-work N` | only with `NIXEVAL_PACE=1`: the longest processor time of a helper between two questions, without the system, in µs |
+| `unasked N` | the same: how often an operation took more memory than it may without a question |
 
 A line that starts with `#` is for people. Without these counts, a setting that has no effect any more looks good. So a line of
 `ways/ways` can need `tasks>1000`, and `NEED='kept>20'` is for `edits/run.sh` and `random/edits.py`.

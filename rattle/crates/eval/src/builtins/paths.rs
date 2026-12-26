@@ -56,6 +56,7 @@ impl Vm {
         }
         let (mut text, mut contexts) = (Vec::new(), Union::default());
         self.coerce_with(value, Coerce::PLAIN, why, &mut text, &mut contexts)?;
+        self.ask_time(20 * text.len())?;
         if text.first() != Some(&b'/') {
             let msg = Msg::new("string '").bytes(&text).text("' doesn't represent an absolute path");
             let failed = self.failed(Class::Eval, msg);
@@ -82,7 +83,9 @@ impl Vm {
     /// The error of an operation with files. In a message, Nix names a file of a tree by the place of the tree, which only the
     /// host knows. So a host runs the builtin that failed again. This must be before any effect of the builtin.
     pub(crate) fn fail_read_by_host(&mut self, name: &str, args: &[Word]) -> Failed {
-        if !native::host::is_there() || !matches!(self.error.current.class, Class::Io | Class::Host) {
+        // The second pass asks. A pipe gives its text only one time.
+        let is_first = self.has_second_pass();
+        if is_first || !native::host::is_there() || !matches!(self.error.current.class, Class::Io | Class::Host) {
             return Failed;
         }
         let waiting = self.error.set_aside();

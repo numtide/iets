@@ -17,9 +17,6 @@ place ways/back/depth-of-a-chain
 place ways/back/error-of-caught-value
 place ways/pauses/depth-of-a-chain
 place ways/pauses/error-of-caught-value
-again ways/threads/one-warning
-again ways/race/one-warning
-again ways/pauses/one-warning
 exit edits/links-of-a-chain/edit
 exit edits/links-of-a-chain/edit-again
 place random/items

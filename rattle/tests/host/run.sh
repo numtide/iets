@@ -2,7 +2,7 @@
 # run.sh LIBRARY [PART..]    the evaluator behind eval_core.h, in a small program with the libraries of Nix 2.36.0
 # LIBRARY is libnixcore.a (cargo build --release -p embed).
 # The parts: open again stop dead fork questions memory unwritten changes pipes (modes of host.cc), `processors`: which ones of qemu are new
-# enough, and `language` and `workloads` of quick.sh.
+# enough, `language` and `workloads` of quick.sh, and `ahead`: the table of ../ahead with a new store for each program.
 # HOST=FOLDER (default $OUT/host) gets the program and the output of each part. ONE_PROCESSOR=yes gives each process only one.
 set -u
 . "$(dirname "$0")/../lib.sh"
@@ -11,7 +11,7 @@ OUT=${OUT:-$tests/../.build}
 HOST=${HOST:-$OUT/host}
 mkdir -p "$HOST"
 HOST=$(readlink -f "$HOST")
-[ $# -gt 0 ] || set -- open processors again stop dead fork questions memory unwritten changes pipes language workloads
+[ $# -gt 0 ] || set -- open processors again stop dead fork questions memory unwritten changes pipes language workloads ahead
 clean_env
 export HOME=$SCRATCH/home SLOWER RATTLE_HOME
 mkdir -p "$HOME"
@@ -53,6 +53,15 @@ suites() {
   [ "$found" -ge "$least" ] && return $code
 }
 
+table() {
+  local code found
+  rm -f "$HOST/log"
+  STORE=yes WAYS="2 8" "$(python_path)" "$tests/ahead/table.py" check "$HOST/nix-instantiate"; code=$?
+  found=$(grep -c ' core-crossed [1-9]' "$HOST/log")
+  [ "$found" -ge 10000 ] || { echo "the evaluator worked only $found times"; return 2; }
+  return $code
+}
+
 # The evaluator says no before it runs an instruction that is not there. OLD=yes: the library is a build for x86-64-v2.
 processors() {
   local qemu cpu want got code=0 good=(Haswell) old
@@ -75,6 +84,7 @@ for part; do
   case $part in
     language) suites 650 lang-nix semantics ;;
     workloads) suites 11 workloads ;;
+    ahead) table ;;
     processors) processors ;;
     again | fork) mode "$part" "$HOST/file.nix" ;;
     *) mode "$part" ;;

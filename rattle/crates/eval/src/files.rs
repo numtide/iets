@@ -4,6 +4,7 @@ use std::io::{ErrorKind, Result as IoResult};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::added::{Added, Adding, Located};
+use crate::ahead::MOST_CODE;
 use crate::builtins::messages::Level;
 use crate::check::CheckMode;
 use crate::ctx::{Elem, Union, tag};
@@ -240,13 +241,14 @@ impl Vm {
                 if let Some(&import) = self.files.imported.get(file) {
                     return Some(import);
                 }
-                if !self.files.importing.iter().any(|other| other == file) {
+                // One that is lost never ends its import.
+                if self.par.team.has_lost() || !self.files.importing.iter().any(|other| other == file) {
                     self.files.importing.push(file.to_vec());
                     return None;
                 }
                 self.files.ended_imports.load(Ordering::Relaxed)
             };
-            par::wait_until(|| self.files.ended_imports.load(Ordering::Relaxed) != ended);
+            par::wait_until(|| self.files.ended_imports.load(Ordering::Relaxed) != ended || self.par.team.has_lost());
         }
     }
 
@@ -424,7 +426,7 @@ impl Vm {
         let text = match self.access(path, true)? {
             Located::Disk(real) => {
                 let in_store = spath::split(&self.options.store_dir, &real).is_some();
-                self.leave_pipe_to_main(&real)?;
+                self.ask_to_read(&real, MOST_CODE)?;
                 match self.read_text(&real, in_store, true) {
                     Ok(text) => text,
                     Err(error) => {

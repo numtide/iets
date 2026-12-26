@@ -5,6 +5,7 @@ use std::ops::Range;
 use native::copy::{Answer, Side};
 
 use super::float_text;
+use crate::ahead::{Pace, SMALL};
 use crate::collect::{Caller, Results};
 use crate::ctx::Union;
 use crate::error::{Class, Failed, Msg, Place};
@@ -30,6 +31,9 @@ struct Writer<'w> {
     /// If the caller is known: the sets and lists that have a part that is not written, from the outermost one.
     open: Vec<Word>,
     results: Results,
+    pace: Pace,
+    /// The size of `out` at the last step of `pace`.
+    asked: usize,
 }
 
 /// When copies of this process write parts of the text. See `write_in_copy`.
@@ -85,6 +89,8 @@ impl<'w> Writer<'w> {
             caller,
             open: Vec::new(),
             results: Results::default(),
+            pace: Pace::default(),
+            asked: 0,
         }
     }
 
@@ -236,6 +242,7 @@ impl Vm {
     fn write_json(&mut self, cell: Word, copy: bool, at: Place, to: &mut Writer) -> Result<(), Failed> {
         if let Some(v) = self.heap.settled(cell)
             && let Some((text, context)) = self.heap.str(&self.syms, v)
+            && text.len() < SMALL
             && self.has_room_for_call()
         {
             to.string(text);
@@ -258,6 +265,9 @@ impl Vm {
             self.evaluated_for_json(cell, at)?
         };
         if let Some((text, context)) = self.heap.str(&self.syms, v) {
+            if text.len() >= SMALL {
+                return self.write_large_text(v, to);
+            }
             to.string(text);
             to.contexts.add(context);
             return Ok(());
@@ -288,6 +298,15 @@ impl Vm {
                 }
             },
         }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_large_text(&mut self, string: Word, to: &mut Writer) -> Result<(), Failed> {
+        self.ask_room(to.out.len() + self.text_of(string).len())?;
+        to.string(self.text_of(string));
+        to.contexts.add(self.heap.context(string));
         Ok(())
     }
 
@@ -354,6 +373,11 @@ impl Vm {
                 to.out.push(b',');
             }
             write(self, whole, i, to)?;
+            if self.is_helper() {
+                let size = to.out.len();
+                self.go_at(&mut to.pace, 20 + (size - to.asked), size)?;
+                to.asked = size;
+            }
             i += 1;
         }
         to.open.pop();
@@ -446,6 +470,7 @@ impl Vm {
             // Nix keeps the raw path if it comes from `__toString`.
             return self.write_json(v, copy && !called, at, to);
         }
+        self.ask_names_of(v)?;
         let shape = self.shape_of(v);
         let size = self.set_size(v) as usize;
         self.offer_slots(v, How::Json);

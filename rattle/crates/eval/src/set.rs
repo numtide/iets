@@ -10,6 +10,7 @@
 use std::mem::MaybeUninit;
 
 use crate::code::{Lit, op};
+use crate::error::Failed;
 use crate::heap::{SLOTS, at, copy_words, header, kind_at, word_of, write_pair};
 use crate::par;
 use crate::shape::{PlanId, Run};
@@ -590,9 +591,18 @@ impl Vm {
         if self.is_overlay(s) { unsafe { par::read(at(s).add(BOUND)) } } else { self.shapes.size(self.shape_word(s)) }
     }
 
+    /// See `ahead.rs`.
+    #[inline(always)]
+    pub(crate) fn ask_names_of(&mut self, s: Word) -> Result<(), Failed> {
+        if self.is_helper() && s != EMPTY_SET { self.ask_names(self.bound(s)) } else { Ok(()) }
+    }
+
     /// `a // b` for large sets.
     #[inline(never)]
     unsafe fn overlay(&mut self, a: Word, b: Word) -> Word {
+        if self.ask_names_of(a).is_err() || self.ask_names_of(b).is_err() {
+            return a;
+        }
         self.look_soon();
         let origin = self.overlay_origin(a, b);
         // `from_a` layers at the start are those of `a`, and `from_b` layers at the end are those of `b`.

@@ -1,12 +1,15 @@
 //! Work for the helper threads: cells that the main thread is about to force.
 
 use std::thread::Builder;
+use std::time::Instant;
 
 use native::near::Processors;
 
+use crate::ahead;
 use crate::collect::Held;
 use crate::error::{Class, Failed};
 use crate::heap::{at, read_shared, state};
+use crate::par::costs::{self, cost_of};
 use crate::par::{self, How, Task, Work};
 use crate::run::{Args, NATIVE_STACK};
 use crate::sym;
@@ -20,8 +23,13 @@ const MAX_LEVELS: u32 = 20;
 const FEW_ITEMS: usize = 4;
 /// Perhaps nobody needs a cell that no helper can end between two pauses.
 const MOST_STOPS: u32 = 8;
+/// A task that costs little is given away one time in so many. Then the thread knows if that is still right.
+const CHANCE: u32 = 512;
 /// A thread looks for a task so many times before it sleeps.
 const LOOKS: u32 = 400;
+const LARGE_SET: u32 = 1000;
+/// A helper looks at so many cells before it gives a task away. This takes less than 1 ms.
+const MOST_LOOKS: usize = 1 << 13;
 
 /// See `Vm::calls`.
 pub(crate) struct Calls {
@@ -73,54 +81,95 @@ impl Vm {
     #[inline(never)]
     fn waiting_slots(&mut self, set: Word, how: How) -> Option<Task> {
         let size = self.set_size(set);
-        self.waiting(set, size, how, |vm, i| vm.slot(set, i))
+        self.waiting(set, size, how, |vm, i| vm.slot_of(set, i, how))
+    }
+
+    /// The cells of a large set come in the order in which the main thread needs them. So it soon uses what a helper has made, and
+    /// the helpers do not come to their limit of memory. In a small set, that order would make a NixOS system 10 % slower: the main
+    /// thread meets the helpers at each cell.
+    #[inline(always)]
+    fn slot_of(&mut self, set: Word, i: u32, how: How) -> Word {
+        if how == How::Json && self.set_size(set) >= LARGE_SET {
+            let shape = self.shape_of(set);
+            return self.nth_by_name(set, shape, i).1;
+        }
+        self.slot(set, i)
     }
 
     /// The cells from the second one with work to the last one. The caller takes the first one.
     fn waiting(&mut self, source: Word, count: u32, how: How, cell: impl Fn(&mut Vm, u32) -> Word) -> Option<Task> {
-        let (mut found, mut next, mut end) = (0, 0, 0);
+        let (mut found, mut next, mut end, mut all) = (0, 0, 0, 0);
+        let mut looks = if self.is_helper() { MOST_LOOKS } else { usize::MAX };
         for i in 0..count {
+            if looks == 0 {
+                end = count;
+                break;
+            }
             let cell = cell(self, i);
-            if self.has_work(cell, how, 0) {
+            let cost = self.work_of(cell, how, 0, &mut looks);
+            if cost > 0 {
                 found += 1;
                 if found == 2 {
                     next = i;
                 }
+                if found > 1 {
+                    all = u32::saturating_add(all, cost);
+                }
                 end = i + 1;
             }
         }
-        (found > 1).then_some(Task::new(how, source, next..end))
+        (found > 1 && self.is_enough(all, found - 1)).then_some(Task::new(how, source, next..end))
     }
 
-    /// Whether a cell has work that nobody does yet. Most cells of a derivation have none.
-    fn has_work(&mut self, cell: Word, how: How, level: u32) -> bool {
+    /// Whether a task with this cost and so many cells is worth a question to another thread.
+    fn is_enough(&mut self, cost: u32, cells: u32) -> bool {
+        cost >= costs::LEAST.max(cells.saturating_mul(costs::LEAST_CELL)) || {
+            self.par.small += 1;
+            self.par.small.is_multiple_of(CHANCE)
+        }
+    }
+
+    /// The cost of the work of a cell that nobody does yet. Most cells of a derivation have none.
+    fn work_of(&mut self, cell: Word, how: How, level: u32, looks: &mut usize) -> u32 {
+        *looks = looks.saturating_sub(1);
         let mut value = cell;
         if is_thunk(cell) {
             // SAFETY: the address of a thunk.
             let (state, second) = unsafe { read_shared::<true>(at(cell)) };
             match state & 3 {
                 state::DONE => value = second,
-                state::BUSY => return false,
-                _ => return true,
+                state::BUSY => return 0,
+                _ => return self.heap.code_of(cell).map_or(costs::HIGH, cost_of),
             }
         }
         if how == How::Value || !is_obj(value) {
-            return false;
+            return 0;
         }
         if self.heap.is_list(value) {
-            return level > 1
-                || (0..self.length(value)).any(|i| self.has_work(self.heap.item(value, i), how, level + 1));
+            if level > 1 {
+                return costs::HIGH;
+            }
+            let mut all = 0;
+            for i in 0..self.length(value) {
+                all += self.work_of(self.heap.item(value, i), how, level + 1, looks);
+                if all >= costs::LEAST || *looks == 0 {
+                    break;
+                }
+            }
+            return all;
         }
         if !self.is_set(value) {
-            return false;
+            return 0;
         }
         if how == How::Deep {
-            return true;
+            return costs::HIGH;
         }
         match self.get(value, sym::OUT_PATH) {
             // It can be the set itself.
-            Some(path) => level > 1 || self.has_work(path, how, level + 1),
-            None => how == How::Json,
+            Some(_) if level > 1 => costs::HIGH,
+            Some(path) => self.work_of(path, how, level + 1, looks),
+            None if how == How::Json => costs::HIGH,
+            None => 0,
         }
     }
 
@@ -151,7 +200,11 @@ impl Vm {
     #[inline(never)]
     fn offer_calls(&mut self, function: Word, list: Word) -> Option<Word> {
         let count = self.length(list);
-        if count < 2 || is_builtin(function) {
+        if count < 2 || is_builtin(function) || self.is_helper() && count > MOST_LOOKS {
+            return None;
+        }
+        let cost = self.heap.code_of_function(function).map_or(costs::HIGH, cost_of);
+        if !self.is_enough(cost.saturating_mul(count as u32 - 1), count as u32 - 1) {
             return None;
         }
         let made = self.heap.list_of(count, |heap, i| heap.app(function, &[heap.item(list, i)]));
@@ -191,29 +244,36 @@ impl Vm {
     /// Without a new thread, the others do the work.
     #[cold]
     pub(crate) fn start_helpers(&mut self) {
-        while let Some(number) = self.par.team.needs_helper() {
-            if number == 1 {
-                let most = self.par.team.settings.most as usize;
-                self.par.near = Processors::near().filter(|near| near.count >= most);
-                self.note_first_helper();
-            }
-            let near = self.par.near;
-            self.code.share();
-            let Ok(vm) = self.for_helper(number) else { return };
-            let vm = Moved(Box::new(vm));
-            let body = move || {
-                let Moved(mut vm) = { vm };
-                native::fault::use_signal_stack();
-                vm.watch_limit();
-                if let Some(near) = near {
-                    near.stay();
-                }
-                vm.help();
-                native::host::unwatch(vm.par.me);
-            };
-            let Ok(thread) = Builder::new().stack_size(room_for(NATIVE_STACK)).spawn(body) else { return };
-            self.par.team.add_helper(number, thread);
+        while self.start_helper() {}
+    }
+
+    /// Starts one more helper if it is of use.
+    pub(crate) fn start_helper(&mut self) -> bool {
+        let Some(number) = self.par.team.needs_helper() else { return false };
+        if number == 1 {
+            let most = self.par.team.settings.most as usize;
+            self.par.near = Processors::near().filter(|near| near.count >= most);
+            self.note_first_helper();
+            self.note_first_helper_in_ranks();
         }
+        let near = self.par.near;
+        self.code.share();
+        let Ok(vm) = self.for_helper(number) else { return false };
+        let vm = Moved(Box::new(vm));
+        let body = move || {
+            let Moved(mut vm) = { vm };
+            native::fault::use_signal_stack();
+            vm.watch_limit();
+            vm.start_as_helper();
+            if let Some(near) = near {
+                near.stay();
+            }
+            vm.help();
+            native::host::unwatch(vm.par.me);
+        };
+        let Ok(thread) = Builder::new().stack_size(room_for(NATIVE_STACK)).spawn(body) else { return false };
+        self.par.team.add_helper(number, thread);
+        true
     }
 
     /// The life of a helper thread.
@@ -226,8 +286,13 @@ impl Vm {
                 if self.par.team.has_open_turn() {
                     self.start_helpers();
                 }
+                ahead::pace::note(true);
                 self.do_task(task);
-                if !self.par.team.has_ready() {
+                ahead::pace::note(false);
+                if self.par.team.is_over_width() {
+                    break;
+                }
+                if !self.par.team.has_ready() || self.par.team.is_asking() {
                     continue;
                 }
                 let area = self.take_area();
@@ -257,11 +322,12 @@ impl Vm {
     /// The cells of a task for this thread. The rest goes back to the queue, without the cells at both ends that need nobody.
     /// Most cells of a task are done when a helper comes to them, and this look at them needs no lock.
     fn part_of(&mut self, mut task: Task) -> Option<Task> {
-        if task.how == How::Work {
+        if task.how == How::Work || task.is_asked {
             return Some(task);
         }
-        task.next = (task.next..task.end).find(|&i| self.needs_help(&task, i))?;
-        while task.end > task.next + 1 && !self.needs_help(&task, task.end - 1) {
+        let mut looks = MOST_LOOKS;
+        task.next = (task.next..task.end).find(|&i| looks == 0 || self.needs_help(&task, i, &mut looks))?;
+        while looks > 0 && task.end > task.next + 1 && !self.needs_help(&task, task.end - 1, &mut looks) {
             task.end -= 1;
         }
         let end = task.end.min(task.next + self.par.team.settings.batch);
@@ -271,37 +337,48 @@ impl Vm {
         Some(Task { end, ..task })
     }
 
-    fn needs_help(&mut self, task: &Task, i: u32) -> bool {
+    fn needs_help(&mut self, task: &Task, i: u32, looks: &mut usize) -> bool {
         let cell = self.cell_of(task, i);
-        self.has_work(cell, task.how, 0)
+        self.work_of(cell, task.how, 0, looks) > 0
     }
 
     fn cell_of(&mut self, task: &Task, i: u32) -> Word {
         match self.is_set(task.source) {
-            true => self.slot(task.source, i),
+            true => self.slot_of(task.source, i, task.how),
             false => self.heap.item(task.source, i as usize),
         }
     }
 
     fn do_task(&mut self, task: Task) {
         if task.how == How::Work {
-            return self.par.team.do_work();
+            return ahead::for_others(|| self.par.team.do_work());
         }
         self.set_calls_before(task.calls);
         self.heap.start_task();
         let given = self.par.team.given();
+        if task.is_asked {
+            return self.do_asked(task, given);
+        }
+        let mut start = Instant::now();
         for i in task.next..task.end {
             if self.par.team.is_too_deep() {
                 break;
             }
+            self.par.team.start_cell();
             if self.par.team.must_stop() {
                 self.par.team.put_back(Task { next: i, ..task });
                 break;
             }
             self.par.start_task();
-            self.heap.start_cell();
             let cell = self.cell_of(&task, i);
+            let code = self.heap.code_of(cell);
             if self.is_running(cell) || self.help_with(cell, task.how, 0).is_ok() {
+                self.heap.start_task();
+                if let Some(code) = code {
+                    let now = Instant::now();
+                    costs::note_cost(code, now - start);
+                    start = now;
+                }
                 continue;
             }
             if self.error.current.class == Class::Recursion {
@@ -314,9 +391,27 @@ impl Vm {
             }
         }
         if self.par.team.is_task_over() {
-            self.heap.give_up_task();
             self.par.team.drop_tasks(given);
         }
+    }
+
+    /// The one cell of a task of `Vm::settle`.
+    fn do_asked(&mut self, task: Task, given: u32) {
+        self.par.start_task();
+        let cell = self.heap.item(task.source, task.next as usize);
+        let (is_decided, has_value, is_thrown) = match self.forced(cell) {
+            Ok(value) => {
+                self.note_ahead(cell);
+                (value == FALSE, true, false)
+            }
+            // Only the main thread can do it.
+            Err(Failed) if self.par.stopped => (false, false, false),
+            Err(Failed) => (true, false, self.error.current.class.is_caught()),
+        };
+        if self.par.team.is_task_over() {
+            self.par.team.drop_tasks(given);
+        }
+        self.par.team.answer_asked(is_decided, has_value, is_thrown);
     }
 
     /// The task has to wait in the middle of its cell `i`.
@@ -339,6 +434,7 @@ impl Vm {
 
     fn help_with(&mut self, cell: Word, how: How, level: u32) -> Result<(), Failed> {
         let value = self.forced(cell)?;
+        self.note_ahead(cell);
         if how == How::Value || level > MAX_LEVELS {
             return Ok(());
         }
@@ -374,6 +470,7 @@ impl Vm {
         if !self.is_new_walk(value, how) {
             return Ok(());
         }
+        self.ask_names_of(value)?;
         if let Some(task) = self.waiting_slots(value, how) {
             self.offer(task);
         }

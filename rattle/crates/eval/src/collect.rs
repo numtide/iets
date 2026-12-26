@@ -95,11 +95,12 @@ const NEXT_TRY: usize = 256;
 const POISON: u32 = 0xC0C0_C0C0;
 
 /// A safe point of native code between two steps of a loop: `safe_point!(vm, caller, [WORD..], [HELD..])`. The variables get the
-/// new words. See the rule above.
+/// new words. See the rule above. It also asks if this thread has to end: see `ahead.rs`.
 #[macro_export]
 macro_rules! safe_point {
     ($vm:expr, $caller:expr, [$($word:ident),*], [$($held:expr),*]) => {
         if $vm.heap.is_past_outer_limit() {
+            $vm.go_on_ahead()?;
             [$($word),*] = $vm.safe_point_now($caller, [$($word),*], &mut [$(&mut $held),*]);
         }
     };

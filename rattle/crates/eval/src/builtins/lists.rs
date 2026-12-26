@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use super::keys::Keys;
 use super::peeksort::peeksort;
 use super::{Answer, Args, BUILTINS, builtins};
+use crate::ahead::Pace;
 use crate::collect::Caller;
 use crate::error::{Class, Failed, Msg};
 use crate::lanes::equal_or_not_immediate;
@@ -77,7 +78,7 @@ fn map(vm: &mut Vm, a: Args) -> Answer {
     }
     let f = vm.need_function(vm.arg(a, 0));
     let f = vm.explain(f, "while evaluating the first argument passed to builtins.map")?;
-    Ok(vm.heap.list_of(vm.length(list), |heap, i| heap.app(f, &[heap.item(list, i)])))
+    vm.list_of(vm.length(list), |heap, i| heap.app(f, &[heap.item(list, i)]))
 }
 
 fn gen_list(vm: &mut Vm, a: Args) -> Answer {
@@ -87,13 +88,10 @@ fn gen_list(vm: &mut Vm, a: Args) -> Answer {
     };
     let f =
         vm.need(Vm::need_function, vm.arg(a, 0), "while evaluating the first argument passed to builtins.genList")?;
-    if !vm.may_make_items(n) {
-        return Err(Failed);
-    }
-    Ok(vm.heap.list_of(n, |heap, i| {
+    vm.list_of(n, |heap, i| {
         let index = heap.int(i as i64);
         heap.app(f, &[index])
-    }))
+    })
 }
 
 fn filter(vm: &mut Vm, a: Args) -> Answer {
@@ -115,14 +113,15 @@ fn filter(vm: &mut Vm, a: Args) -> Answer {
         }
     }
     let list = vm.arg(a, 1);
-    let made = if kept.len() == n { list } else { items_at(vm, list, &kept) };
+    let made = if kept.len() == n { list } else { items_at(vm, list, &kept)? };
     vm.ops.words.put(kept);
     Ok(made)
 }
 
 /// A list of some items of a list.
-fn items_at(vm: &mut Vm, list: Word, places: &[u32]) -> Word {
-    vm.heap.list_of(places.len(), |heap, i| heap.item(list, places[i] as usize))
+fn items_at(vm: &mut Vm, list: Word, places: &[u32]) -> Answer {
+    vm.ask_room(size_of_val(places))?;
+    Ok(vm.heap.list_of(places.len(), |heap, i| heap.item(list, places[i] as usize)))
 }
 
 fn elem(vm: &mut Vm, a: Args) -> Answer {
@@ -136,7 +135,8 @@ fn elem(vm: &mut Vm, a: Args) -> Answer {
             word = word_of_equal(vm, vm.arg(a, 0))?;
         }
         if let Some(word) = word {
-            i += others_before(&vm.heap.items(list).expect("a list")[i..], word);
+            // A helper asks at the safe point.
+            i += others_before(&vm.heap.items(list).expect("a list")[i..count.min(i + MOST_ITEMS)], word);
             if i == count {
                 break;
             }
@@ -157,6 +157,9 @@ fn elem(vm: &mut Vm, a: Args) -> Answer {
     }
     Ok(FALSE)
 }
+
+/// So many items take less than 1 ms.
+const MOST_ITEMS: usize = 1 << 20;
 
 /// The only immediate word that equals the value of a cell, or `HOLE` if there is none now. `None` if there can be more of them.
 fn word_of_equal(vm: &mut Vm, cell: Word) -> Result<Option<Word>, Failed> {
@@ -198,6 +201,10 @@ fn concat_lists(vm: &mut Vm, a: Args) -> Answer {
 
 /// One list that is not empty stays the same value. `lists` is a spare buffer.
 fn joined(vm: &mut Vm, lists: Vec<Word>) -> Answer {
+    if vm.is_helper() {
+        let count: usize = lists.iter().map(|&list| vm.length(list)).sum();
+        vm.ask_room((count + lists.len()) * size_of::<Word>())?;
+    }
     let mut filled = lists.iter().filter(|&&list| list != EMPTY_LIST);
     let made = match (filled.next(), filled.next()) {
         (None, _) => Ok(EMPTY_LIST),
@@ -320,6 +327,7 @@ fn sort(vm: &mut Vm, a: Args) -> Answer {
     let mut places: Vec<u32> = (0..count as u32).collect();
     if is_builtin(f) && BUILTINS[(f - FIRST_BUILTIN) as usize].name == "__lessThan" {
         peeksort(&mut places, |x, y| {
+            vm.go_on_ahead()?;
             let [x, y] = [x, y].map(|place| vm.heap.item(vm.arg(a, 1), place as usize));
             let (x, y) = (vm.forced(x)?, vm.forced(y)?);
             let is_less = vm.less(x, y);
@@ -334,7 +342,7 @@ fn sort(vm: &mut Vm, a: Args) -> Answer {
             vm.need(Vm::need_bool, result, why)
         })?;
     }
-    Ok(items_at(vm, vm.arg(a, 1), &places))
+    items_at(vm, vm.arg(a, 1), &places)
 }
 
 fn partition(vm: &mut Vm, a: Args) -> Answer {
@@ -349,7 +357,7 @@ fn partition(vm: &mut Vm, a: Args) -> Answer {
         if is_right { right.push(i as u32) } else { wrong.push(i as u32) }
     }
     let list = vm.arg(a, 1);
-    let entries = [(sym::RIGHT, items_at(vm, list, &right)), (sym::WRONG, items_at(vm, list, &wrong))];
+    let entries = [(sym::RIGHT, items_at(vm, list, &right)?), (sym::WRONG, items_at(vm, list, &wrong)?)];
     vm.ops.words.put(right);
     vm.ops.words.put(wrong);
     Ok(vm.set_from(&entries, 0))
@@ -364,11 +372,12 @@ fn group_by(vm: &mut Vm, a: Args) -> Answer {
         let name = vm.do_call(&calls, i)?;
         named.push((vm.need(Vm::need_name, name, GROUP_BY.result)?, vm.item_of(&calls, i)));
     }
-    Ok(grouped(vm, named, |_, _, group| group))
+    grouped(vm, named, |_, _, group| group)
 }
 
 /// The set that has for each name what `make` gives for the list of its items. `named` is a spare buffer.
-pub(super) fn grouped(vm: &mut Vm, mut named: Vec<(Sym, Word)>, make: impl Fn(&mut Vm, Sym, Word) -> Word) -> Word {
+pub(super) fn grouped(vm: &mut Vm, mut named: Vec<(Sym, Word)>, make: impl Fn(&mut Vm, Sym, Word) -> Word) -> Answer {
+    vm.ask_names(named.len() as u32)?;
     named.sort_by_key(|entry| entry.0);
     let mut groups = vm.ops.pairs.take();
     for group in named.chunk_by(|x, y| x.0 == y.0) {
@@ -378,7 +387,7 @@ pub(super) fn grouped(vm: &mut Vm, mut named: Vec<(Sym, Word)>, make: impl Fn(&m
     let set = vm.set_from(&groups, 0);
     vm.ops.pairs.put(named);
     vm.ops.pairs.put(groups);
-    set
+    Ok(set)
 }
 
 fn generic_closure(vm: &mut Vm, a: Args) -> Answer {
@@ -392,10 +401,12 @@ fn generic_closure(vm: &mut Vm, a: Args) -> Answer {
     let f = vm.attr_for(args, sym::OPERATOR, "in the attrset passed as argument to builtins.genericClosure")?;
     let why = "while evaluating the 'operator' attribute passed as argument to builtins.genericClosure";
     let mut f = vm.need(Vm::need_function, f, why)?;
+    vm.ask_room(vm.length(start) * size_of::<Word>())?;
     let mut waiting: VecDeque<Word> = vm.heap.items(start).expect("a list").iter().copied().collect();
-    let (mut found, mut keys) = (Vec::new(), Keys::default());
+    let (mut found, mut keys, mut pace) = (Vec::new(), Keys::default(), Pace::default());
     while !waiting.is_empty() {
         safe_point!(vm, Caller::Builtin(a), [f], [waiting, found, keys]);
+        vm.go_at(&mut pace, 100, (waiting.len() + 3 * found.len()) * size_of::<Word>())?;
         let element = waiting.pop_front().expect("an element");
         let Ok(key) = vm.need_set(element).and_then(|set| vm.need_attr(set, sym::KEY)) else {
             return Err(about_element(vm, "in genericClosure element ", element));
@@ -414,6 +425,7 @@ fn generic_closure(vm: &mut Vm, a: Args) -> Answer {
             ));
         }
     }
+    vm.ask_room(found.len() * size_of::<Word>())?;
     Ok(vm.heap.list(&found))
 }
 
@@ -424,6 +436,7 @@ fn add_next(vm: &mut Vm, f: Word, element: Word, waiting: &mut VecDeque<Word>) -
     for i in 0..vm.length(next) {
         let element = vm.heap.item(next, i);
         vm.forced(element)?;
+        vm.go_on_ahead()?;
         waiting.push_back(element);
     }
     Ok(())
@@ -439,6 +452,9 @@ fn about_element(vm: &mut Vm, text: impl Into<Msg>, element: Word) -> Failed {
 /// Says which element has the key that `key` cannot be compared with.
 #[cold]
 fn bad_key(vm: &mut Vm, keys: &Keys, key: Word, element: Word, found: &[Word]) -> Failed {
+    if vm.has_second_pass() {
+        return Failed;
+    }
     match vm.aside(|vm| keys.first_bad(vm, key)) {
         Some(other) => {
             about_element(vm, "with element ", found[other]);

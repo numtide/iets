@@ -81,6 +81,7 @@ impl Tree {
 
     fn add(&mut self, vm: &mut Vm, key: Word) -> Result<bool, Failed> {
         let (mut parent, mut side, mut next, mut below) = (NOBODY, 0, self.root, NOBODY);
+        vm.go_on_ahead()?;
         while next != NOBODY {
             parent = next;
             side = !vm.less(key, self.nodes[next as usize].key)? as usize;

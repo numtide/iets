@@ -34,7 +34,7 @@ impl Vm {
     /// stack, but behind its end, and both are wrong after the call. So is the frame.
     pub(crate) fn operands_eq(&mut self, a: Word, b: Word) -> Result<bool, Failed> {
         let is_deep = |v: Word| self.heap.is_list(v) || self.is_set(v);
-        if !is_obj(a) || !is_obj(b) || !is_deep(a) || !is_deep(b) {
+        if self.is_helper() || !is_obj(a) || !is_obj(b) || !is_deep(a) || !is_deep(b) {
             return self.value_eq(a, b);
         }
         self.with_operands(a, b, |vm, operands| {
@@ -69,18 +69,23 @@ impl Vm {
     #[inline(always)]
     pub(crate) fn next_sides(&mut self, sides: Sides) -> Sides {
         match sides.place {
-            Some((caller, operands)) if self.heap.is_past_outer_limit() => self.renewed_sides(caller, operands),
-            _ => sides,
+            // A deeper level can have moved them.
+            Some((caller, operands)) => {
+                if self.heap.is_past_outer_limit() {
+                    self.free_between_parts(caller);
+                }
+                Sides { a: self.arg(operands, 0), b: self.arg(operands, 1), place: sides.place }
+            }
+            None => sides,
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn renewed_sides(&mut self, caller: Caller, operands: Args) -> Sides {
-        let (mut running, mut pairs) = (std::mem::take(&mut self.ops.running), std::mem::take(&mut self.ops.pairs_eq));
-        safe_point!(self, caller, [], [running, pairs]);
-        (self.ops.running, self.ops.pairs_eq) = (running, pairs);
-        Sides { a: self.arg(operands, 0), b: self.arg(operands, 1), place: Some((caller, operands)) }
+    fn free_between_parts(&mut self, caller: Caller) {
+        let mut running = std::mem::take(&mut self.ops.running);
+        self.safe_point_now(caller, [], &mut [&mut running]);
+        self.ops.running = running;
     }
 
     /// `a < b` in the same way.

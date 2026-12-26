@@ -30,6 +30,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::ahead;
 use crate::by_word::ByWord;
 use crate::par::{self, Team};
 use crate::sym::Syms;
@@ -401,13 +402,9 @@ pub struct Heap {
     unsettled: u32,
     /// The bytes for objects and for thunks.
     rooms: (usize, usize),
-    /// The main thread stops if all threads have made so many bytes. See `start_guess`.
-    guess_limit: usize,
-    /// The result of `made` before this thread took the parts of all others.
-    made_before: usize,
-    /// The bytes of the parts that a helper took for its task, and those before the current cell of the task.
-    task_bytes: usize,
-    cell_start: usize,
+    /// The bytes of the parts that a helper took for the current cell of its task, and for those before.
+    cell_bytes: usize,
+    paused_bytes: usize,
     /// The bytes of the area for objects and of the one for thunks that have their memory, at the last collection.
     touched: [usize; 2],
     /// The frame of a file: no slots, no outer frame.
@@ -425,35 +422,14 @@ pub(crate) const FIRST_OBJECT: Word = (OBJECT_START / 8) as Word;
 /// These thunks do not exist, because the state of an application that runs looks like the word of one of them.
 pub(crate) const NO_THUNKS: u32 = 1 << 10;
 
-/// Each task of a helper may have so much memory.
-const LEAST_SHARE: usize = 512 << 20;
-/// The bytes of the parts that the main thread took.
-static MAIN_BYTES: AtomicUsize = AtomicUsize::new(0);
-/// The bytes of the parts for tasks that needed too much memory.
-static LOST_BYTES: AtomicUsize = AtomicUsize::new(0);
 /// See `Heap::take_paused_bytes`.
 static PAUSED_BYTES: AtomicUsize = AtomicUsize::new(0);
-/// The bytes that the collections have freed, without the ends of parts that nobody had used. Such an end can stay a part of the
-/// heap. So this number can be less than zero, and all sums with it wrap.
-static FREED_BYTES: AtomicUsize = AtomicUsize::new(0);
-
-/// The bytes of all parts that a thread has now.
-fn taken() -> usize {
-    Part::Objects.taken() + Part::Thunks.taken()
-}
-
-/// The bytes that all threads have made since the start. The parts that they have now count as full.
-fn made() -> usize {
-    taken().wrapping_add(FREED_BYTES.load(Ordering::Relaxed))
-}
 
 impl Heap {
     pub fn new() -> std::io::Result<Heap> {
         let region = Region::new()?;
-        MAIN_BYTES.store(0, Ordering::Relaxed);
-        LOST_BYTES.store(0, Ordering::Relaxed);
+        ahead::start();
         PAUSED_BYTES.store(0, Ordering::Relaxed);
-        FREED_BYTES.store(0, Ordering::Relaxed);
         let mut heap = Heap::empty(region.rooms());
         heap.region = Some(region);
         if !par::is_on() {
@@ -478,18 +454,6 @@ impl Heap {
         }
     }
 
-    /// For something that has no room. Perhaps nobody needs what a helper makes, so only the main thread ends the program.
-    #[cold]
-    #[inline(never)]
-    fn end(&mut self, what: &str) -> ! {
-        if let Some(team) = &mut self.team
-            && par::holds_no_lock()
-        {
-            team.leave();
-        }
-        sys::exit_full(what)
-    }
-
     fn empty(rooms: (usize, usize)) -> Heap {
         Heap {
             ends: Ends { objects: at(FIRST_OBJECT), thunks: at(FIRST_THUNK) },
@@ -507,10 +471,8 @@ impl Heap {
             team: None,
             unsettled: 3 | state::EARLY,
             rooms,
-            guess_limit: usize::MAX,
-            made_before: 0,
-            task_bytes: 0,
-            cell_start: 0,
+            cell_bytes: 0,
+            paused_bytes: 0,
             touched: [0; 2],
             root_frame: 0,
             counts: Counts::default(),
@@ -528,13 +490,8 @@ impl Heap {
     /// This thread goes on alone, with all the room that is left. `areas` are those of all other threads.
     pub(crate) fn join(&mut self, areas: Vec<Area>) {
         let own = self.take_area();
-        let mut unused = 0;
-        for area in areas.iter().chain([&own]) {
-            unused += area.objects.rest() + area.thunks.rest();
-            Heap::close(area.objects);
-        }
+        areas.iter().chain([&own]).for_each(|area| Heap::close(area.objects));
         (self.is_shared, self.watches) = (false, false);
-        self.made_before = made() - unused;
         self.take_all();
     }
 
@@ -565,11 +522,9 @@ impl Heap {
             Space::new(place)
         };
         let (objects, thunks) = (space(Part::Objects, self.ends.objects), space(Part::Thunks, self.ends.thunks));
-        let made = self.made_before + objects.rest() + thunks.rest();
         self.set_objects(objects);
         self.set_thunks(thunks);
         (self.is_shared, self.watches) = (true, true);
-        FREED_BYTES.store(made.wrapping_sub(taken()), Ordering::Relaxed);
     }
 
     /// The rest of a part that nobody uses becomes one dead text, because `collect.rs` goes from one object to the next. For
@@ -599,7 +554,7 @@ impl Heap {
     /// Gives the parts away. After this, the thread can make nothing before `set_area`.
     pub(crate) fn take_area(&mut self) -> Area {
         let area = Area {
-            objects: Space { next: self.ends.objects.addr(), limit: self.object_limit, end: self.object_end },
+            objects: Space { next: self.ends.objects.addr(), limit: self.own_object_limit(), end: self.object_end },
             thunks: Space { next: self.ends.thunks.addr(), limit: self.thunk_limit, end: self.thunk_end },
             caches: Caches::default(),
         };
@@ -612,12 +567,18 @@ impl Heap {
         self.set_thunks(area.thunks);
     }
 
+    /// Without the sign of `note_part`.
+    fn own_object_limit(&self) -> usize {
+        if self.team.is_none() { self.object_limit } else { self.object_end.saturating_sub(MARGIN) }
+    }
+
     fn set_objects(&mut self, space: Space) {
         self.ends.objects = sys::pointer(space.next) as *mut u32;
         (self.object_limit, self.object_end) = (space.limit, space.end);
         if !self.watches {
             // With several threads, the last look decides, also after the main thread has waited without its parts.
-            self.outer_limit = space.limit;
+            // A helper is always past it, so that it asks at each safe point if it has to end.
+            self.outer_limit = if self.team.is_none() { space.limit } else { 0 };
         }
     }
 
@@ -626,43 +587,31 @@ impl Heap {
         (self.thunk_limit, self.thunk_end) = (space.limit, space.end);
     }
 
-    /// Takes new parts if those of this thread are nearly full. This is the only place that looks at the limits of the heap
-    /// between two steps of an evaluation. False: there is no part for a helper, or the main thread is over the limit of a guess. So
-    /// the thread has to give up.
+    /// Whether the parts of this thread are nearly full.
     #[inline(always)]
-    pub(crate) fn keep_room(&mut self, is_helper: bool) -> bool {
-        if self.ends.objects.addr() <= self.object_limit && self.ends.thunks.addr() <= self.thunk_limit {
-            return true;
-        }
-        self.take_parts(is_helper)
+    pub(crate) fn needs_parts(&self) -> bool {
+        self.ends.objects.addr() > self.object_limit || self.ends.thunks.addr() > self.thunk_limit
     }
 
-    /// The main thread evaluates something now that Nix perhaps does not evaluate, and it may have no end. So it stops when it has
-    /// made more than everything before. `unused` is how much of the parts can be empty. The caller gives the result back to
-    /// `end_guess`.
-    pub(crate) fn start_guess(&mut self, unused: usize) -> usize {
-        const LEAST: usize = 256 << 20;
-        let limit = self.guess_limit.min(made() + made().max(LEAST) + unused);
-        std::mem::replace(&mut self.guess_limit, limit)
+    /// The bytes of the parts that a helper took for the cell of its task that it evaluates now.
+    pub(crate) fn cell_bytes(&self) -> usize {
+        self.cell_bytes
     }
 
-    pub(crate) fn end_guess(&mut self, before: usize) {
-        self.guess_limit = before;
+    /// For a helper, before the next cell. The result is `cell_bytes`.
+    pub(crate) fn start_cell(&mut self) -> usize {
+        self.paused_bytes += self.cell_bytes;
+        std::mem::take(&mut self.cell_bytes)
     }
 
-    /// For a helper, before it takes a task.
+    /// For a helper, before a task.
     pub(crate) fn start_task(&mut self) {
-        self.task_bytes = 0;
-        self.check_share();
+        (self.cell_bytes, self.paused_bytes) = (0, 0);
     }
 
-    pub(crate) fn start_cell(&mut self) {
-        self.cell_start = self.task_bytes;
-    }
-
-    /// A helper has to start again with its cell.
+    /// A helper has to start again with the cell of its task.
     pub(crate) fn lose_cell(&mut self) {
-        PAUSED_BYTES.fetch_add(self.task_bytes - self.cell_start, Ordering::Relaxed);
+        PAUSED_BYTES.fetch_add(self.cell_bytes + self.paused_bytes, Ordering::Relaxed);
     }
 
     /// The bytes of the parts for cells that ended early since the last call, because of a pause.
@@ -670,58 +619,28 @@ impl Heap {
         PAUSED_BYTES.swap(0, Ordering::Relaxed)
     }
 
-    /// For a new question of the host: what the tasks of the older ones lost counts no more.
-    pub(crate) fn forget_lost_tasks(&self) {
-        LOST_BYTES.store(0, Ordering::Relaxed);
-    }
-
-    fn check_share(&self) -> bool {
-        let is_over = self.is_over_share();
-        if is_over && let Some(team) = &self.team {
-            team.stop_task();
-        }
-        !is_over
-    }
-
-    /// The next tasks can need the same value, so they get less memory.
-    pub(crate) fn give_up_task(&mut self) {
-        if self.is_over_share() {
-            LOST_BYTES.fetch_add(self.task_bytes, Ordering::Relaxed);
-        }
-    }
-
-    /// Perhaps nobody needs the value of a task. So it may not take more memory than all that the main thread did, except if
-    /// the main thread waits for it.
-    fn is_over_share(&self) -> bool {
-        let share = MAIN_BYTES.load(Ordering::Relaxed).max(LEAST_SHARE);
-        let is_over = self.task_bytes + LOST_BYTES.load(Ordering::Relaxed) > share;
-        is_over && self.team.as_ref().is_some_and(|team| !team.has_waiting_main())
-    }
-
     fn note_part(&mut self, (start, end): (usize, usize)) {
         if self.team.is_none() {
-            MAIN_BYTES.fetch_add(end - start, Ordering::Relaxed);
+            ahead::note_used(end - start);
         } else {
-            self.task_bytes += end - start;
-            self.check_share();
+            self.cell_bytes += end - start;
+            ahead::note_made(end - start);
+            // `needs_parts` at the next step, also if the parts always end in the middle of a native operation.
+            self.object_limit = 0;
         }
     }
 
-    /// The last parts are for the main thread, and for what a helper makes before its next call of `keep_room`.
+    /// Takes new parts if those of this thread are nearly full. False: there is no part for a helper. The last ones are for the main
+    /// thread, and for what a helper makes before its next question.
     #[cold]
     #[inline(never)]
-    fn take_parts(&mut self, is_helper: bool) -> bool {
+    pub(crate) fn take_parts(&mut self, is_helper: bool) -> bool {
         const KEPT: usize = 16;
         let is_short = |part: Part, room: usize| part.taken() + KEPT * part.step() > room;
-        if self.team.as_ref().is_some_and(|team| !team.has_room()) {
-            return false;
-        }
         if is_helper && (is_short(Part::Objects, self.rooms.0) || is_short(Part::Thunks, self.rooms.1)) {
             return false;
         }
-        if if is_helper { !self.check_share() } else { made() > self.guess_limit } {
-            return false;
-        }
+        self.object_limit = self.own_object_limit();
         if self.ends.objects.addr() > self.object_limit {
             self.more_objects(0);
         }
@@ -738,17 +657,20 @@ impl Heap {
         if !par::is_on() && self.object_end != 0 {
             // All room is taken.
             if words * 4 + MARGIN > self.object_end.saturating_sub(self.ends.objects.addr()) {
-                self.end("heap");
+                sys::exit_full("heap");
             }
             return;
         }
         if (words * 4).max(MARGIN) > self.object_end.saturating_sub(self.ends.objects.addr()) {
+            if self.team.is_some() {
+                ahead::check_room(words * 4);
+            }
             let least = words * 4 + 8 * SMALL_WORDS;
             let old = Space { next: self.ends.objects.addr(), limit: 0, end: self.object_end };
             let is_first = self.team.is_some() && self.object_end == 0;
             let least = least.max(Part::Objects.usual_step(is_first));
             let more = old.more(Part::Objects, least, self.rooms.0, self.can_grow_from(self.object_end));
-            let (space, part) = more.unwrap_or_else(|| self.end("heap"));
+            let (space, part) = more.unwrap_or_else(|| sys::exit_full("heap"));
             if space.next != old.next {
                 Heap::close(old);
             }
@@ -781,7 +703,7 @@ impl Heap {
             let is_first = self.team.is_some() && self.thunk_end == 0;
             let least = least.max(Part::Thunks.usual_step(is_first));
             let more = old.more(Part::Thunks, least, self.rooms.1, self.can_grow_from(self.thunk_end));
-            let (space, part) = more.unwrap_or_else(|| self.end("heap"));
+            let (space, part) = more.unwrap_or_else(|| sys::exit_full("heap"));
             if is_first {
                 sys::start_small(part.0);
             }
@@ -825,6 +747,11 @@ impl Heap {
         }
         self.object_limit = self.ends.objects.addr().saturating_add(bytes).min(self.object_end - MARGIN);
         self.outer_limit = if outside_now { 0 } else { self.object_limit };
+    }
+
+    /// The bytes of the parts of this thread that have nothing in them yet.
+    pub(crate) fn rest(&self) -> usize {
+        self.object_end.saturating_sub(self.ends.objects.addr()) + self.thunk_end.saturating_sub(self.ends.thunks.addr())
     }
 
     /// Everything that exists lies before these words.
@@ -1109,6 +1036,29 @@ impl Heap {
         if state & 3 == state::CODE { Some(state >> 2) } else { None }
     }
 
+    /// A number for the code of a thunk that nobody has forced.
+    pub(crate) fn code_of(&self, cell: Word) -> Option<u32> {
+        // SAFETY: the address of a thunk.
+        let (state, second) = is_thunk(cell).then(|| unsafe { read_shared::<true>(at(cell)) })?;
+        match state & 3 {
+            state::CODE => Some(state >> 2),
+            state::APPLY => self.code_of_function(second),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn code_of_function(&self, function: Word) -> Option<u32> {
+        let mut function = self.done(function)?;
+        while let Some((inner, _)) = self.as_partial(function) {
+            function = inner;
+        }
+        match self.lambda(function) {
+            Some((body, _)) => Some(body),
+            None if is_builtin(function) => Some(!function),
+            None => None,
+        }
+    }
+
     /// The body of a thunk that runs. An application can run a second time inside of itself, and that one can have failed.
     pub(crate) fn busy_body(&self, thunk: Word) -> Option<BodyId> {
         let state = unsafe { par::read(at(thunk)) };
@@ -1219,7 +1169,7 @@ impl Heap {
 
     fn text_object(&mut self, kind: Kind, x: u32, len: usize, context: CtxId) -> (Word, &mut [u8]) {
         if len > u32::MAX as usize {
-            self.end("string");
+            sys::exit_full("string");
         }
         let object = self.alloc(text_words(len as u32));
         (word_of(object), unsafe { fill_text(object, header(kind, x), len, context) })
@@ -1419,7 +1369,7 @@ impl Heap {
     #[cold]
     fn new_long_list(&mut self, n: usize) -> (Word, *mut Word) {
         if n > u32::MAX as usize {
-            self.end("list");
+            sys::exit_full("list");
         }
         let object = self.alloc(2 + n);
         unsafe {

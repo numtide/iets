@@ -217,6 +217,9 @@ impl Vm {
     fn add_list(&mut self, list: Word, json: bool, key: &mut Key) -> Option<()> {
         let n = self.length(list);
         key.add_number(mark::LIST, n as u64);
+        if self.is_helper() {
+            self.ask_for_parts(n)?;
+        }
         for i in 0..n {
             self.add_cell(self.heap.item(list, i), json, key)?;
         }
@@ -239,6 +242,9 @@ impl Vm {
         }
         let shape = self.shape_of(set);
         let n = self.set_size(set);
+        if self.is_helper() {
+            self.ask_for_parts(n as usize)?;
+        }
         key.add_number(mark::SET, n as u64);
         for k in 0..n {
             let (name, cell) = self.nth_by_name(set, shape, k);
@@ -246,6 +252,11 @@ impl Vm {
             self.add_cell(cell, json, key)?;
         }
         Some(())
+    }
+
+    #[cold]
+    fn ask_for_parts(&mut self, count: usize) -> Option<()> {
+        self.go_on_ahead().and_then(|()| self.ask_time(20 * count)).ok()
     }
 
     #[inline(always)]
@@ -266,7 +277,7 @@ impl Vm {
             return add_text(text, key);
         }
         let seed = self.drvs.seed;
-        let hash_of = |text| {
+        let hash_of = |text: &[u8]| {
             let mut hash = Key(seed, FOLD_2);
             add_text(text, &mut hash).map(|()| (hash.0, hash.1))
         };
@@ -278,7 +289,8 @@ impl Vm {
                 hash
             }
             None => {
-                let hash = hash_of(text)?;
+                self.ask_room(text.len()).ok()?;
+                let hash = hash_of(self.text_of(string))?;
                 let hashes = &mut self.heap.by_word.hashes;
                 hashes.resize(SLOTS, Long::default());
                 hashes[slot] = Long { word: string, hash };

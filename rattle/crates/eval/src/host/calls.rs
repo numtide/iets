@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use native::host::asking::{self, Answer};
-use native::host::layout::{MessageKind, Text, Trace, state};
+use native::host::layout::{MessageKind, Text, Trace};
 use native::host::{self, there};
 
 use super::errors::HostError;
@@ -43,10 +43,6 @@ impl Log {
         self.unread.clear();
     }
 }
-
-/// Builtins that only give a value, or a derivation that nobody needs.
-const HARMLESS: [&str; 6] =
-    ["derivationStrict", "flakeRefToString", "getContext", "getEnv", "outputOf", "parseFlakeRef"];
 
 /// So many parts of two arguments are compared. After this, they are not the same.
 const MOST_PARTS: u32 = 100_000;
@@ -90,21 +86,17 @@ impl Vm {
     }
 
     /// The depth for a question to the host, if this thread can ask one now.
-    fn depth_to_ask(&mut self, has_effects: bool) -> Result<u32, Failed> {
-        self.need_main_for_host(has_effects)?;
+    fn depth_to_ask(&mut self) -> Result<u32, Failed> {
+        self.need_main_for_host()?;
         let depth = self.depth_now();
         // After `stop`, the depth can be wrong.
         if host::was_stopped() { Err(self.failed(Class::Interrupted, INTERRUPTED)) } else { Ok(depth) }
     }
 
     pub(crate) fn force_host(&mut self, value: u64) -> Result<Word, Failed> {
-        let has_value = !self.is_helper() && there(|| asking::look(value)) == state::DONE;
-        let was_in_doubt = self.par.is_in_doubt;
-        self.par.is_in_doubt &= !has_value;
-        let depth = self.depth_to_ask(true);
-        self.par.is_in_doubt = was_in_doubt;
+        let depth = self.depth_to_ask()?;
         // The call of `hostValue` is none for Nix.
-        let answer = self.ask_host(depth?.saturating_sub(1), |pos, depth| asking::force(value, pos, depth));
+        let answer = self.ask_host(depth.saturating_sub(1), |pos, depth| asking::force(value, pos, depth));
         self.answer_or_fail(answer)
     }
 
@@ -176,7 +168,7 @@ impl Vm {
     }
 
     fn ask_one_time(&mut self, name: &str, arguments: &[Word]) -> Result<Word, Failed> {
-        let depth = self.depth_to_ask(!HARMLESS.contains(&name))?;
+        let depth = self.depth_to_ask()?;
         if self.asks_again()
             && let Some(answer) = self.known_answer(name, arguments)?
         {
@@ -302,7 +294,7 @@ impl Vm {
 
     /// Lets the host make the outputs of a context. The result is the text with the paths of these.
     pub(crate) fn realise_by_host(&mut self, text: &[u8], context: CtxId) -> Result<Vec<u8>, Failed> {
-        self.depth_to_ask(true)?;
+        self.depth_to_ask()?;
         let contexts = self.context_texts(context);
         let key: Vec<Vec<u8>> = std::iter::once(text.to_vec()).chain(contexts.iter().cloned()).collect();
         // Nix asks for each use.
@@ -327,7 +319,7 @@ impl Vm {
         if let Some(&is_there) = self.host.stored.get(&path) {
             return Ok(is_there);
         }
-        self.depth_to_ask(false)?;
+        self.depth_to_ask()?;
         let context = [self.encoded_elem(Elem { item: path, tag: tag::PATH })];
         let is_there = there(|| asking::realise(b"", &context)).is_ok();
         if host::was_stopped() {

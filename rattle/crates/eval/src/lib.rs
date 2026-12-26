@@ -3,6 +3,7 @@
 //! `INTERFACES.md` in this folder tells which module does what.
 
 pub mod added;
+pub mod ahead;
 mod alias;
 mod assert;
 pub mod builtins;

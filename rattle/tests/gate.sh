@@ -25,8 +25,8 @@ library=${LIBRARY:-$CARGO_TARGET_DIR/release/libnixcore.a}
 mkdir -p "$GATE"
 
 parts=(build units quick library one-processor old-processor order one-thread four-threads eight-threads small-tasks collections slow nixpkgs hosts
-  repeat-server repeat-nixpkgs instructions limits scopes growth items heap checks threads tables packages edits systems fuzz fuzz-state files races
-  miri faults access)
+  repeat-server repeat-nixpkgs instructions limits scopes growth items heap checks threads tables packages edits systems ahead fuzz fuzz-state
+  files races miri faults access)
 # These run only if you name them.
 others=(scaling)
 
@@ -212,6 +212,13 @@ part_tables() { python "$tests/random/tables.py" "$SEED" 1000 "$bin"; }
 part_packages() { python "$tests/random/packages.py" "$SEED" 200 "$bin"; }
 part_edits() { python "$tests/random/edits.py" "$SEED" 800 "$bin"; }
 part_systems() { python "$tests/random/edits.py" nixos "$SEED" 80 "$bin"; }
+part_ahead() {
+  local code=0
+  python "$tests/ahead/table.py" check "$bin" || code=1
+  python "$tests/ahead/table.py" calls "$bin" || code=1
+  python "$tests/ahead/cells.py" "$bin" || code=1
+  return $code
+}
 part_fuzz() { "$tests/fuzz/run.sh" hunt "$SEED" 20000; }
 part_fuzz-state() { STATE=1 "$tests/fuzz/run.sh" hunt "$SEED" 20000; }
 # Damaged JSON, TOML, source and lock files, with the assertions of a debug build

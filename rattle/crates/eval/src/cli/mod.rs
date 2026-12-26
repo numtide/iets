@@ -50,6 +50,7 @@ fn print(text: &str) -> Result<(), Vec<u8>> {
 fn execute(command: &Command, mut options: Options, program: &str) -> Result<(), Vec<u8>> {
     let cannot = |what: &str, error: std::io::Error| format!("error: cannot {what}: {error}\n").into_bytes();
     let stdin = evaluation::read_stdin(command).map_err(|error| cannot("read the standard input", error))?;
+    counts::start();
     let mut written = 0;
     loop {
         let start = Evaluation::new(command, options.clone(), stdin.clone(), written);

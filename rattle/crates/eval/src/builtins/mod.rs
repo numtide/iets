@@ -8,6 +8,8 @@ pub(crate) mod basics;
 mod cases;
 pub(crate) mod host;
 mod keys;
+#[cfg(test)]
+mod limits;
 mod lists;
 pub mod messages;
 mod numbers;
@@ -259,6 +261,14 @@ impl Vm {
         self.explain(Err(failed), why)
     }
 
+    /// As `set_for`, for an operation with all names of the set.
+    #[inline(always)]
+    pub fn whole_set_for(&mut self, cell: Word, why: &str) -> Result<Word, Failed> {
+        let set = self.set_for(cell, why)?;
+        self.ask_names_of(set)?;
+        Ok(set)
+    }
+
     /// The string for a value. Nix gives the reason only for a value that has no text.
     pub fn text_for(&mut self, cell: Word, how: Coerce, why: &'static str) -> Result<Word, Failed> {
         self.coerced_for(cell, how, why)
@@ -348,6 +358,7 @@ impl Vm {
 
     pub fn need_plain_text(&mut self, cell: Word) -> Result<Vec<u8>, Failed> {
         let value = self.need_plain_string(cell)?;
+        self.ask_room(self.text_of(value).len())?;
         Ok(self.text_of(value).to_vec())
     }
 
@@ -358,6 +369,8 @@ impl Vm {
         if is_symbol(value) {
             return Ok(word_sym(value));
         }
+        let size = self.heap.text_of_object(value).len();
+        self.ask_room(size)?;
         Ok(self.syms.intern(self.heap.text_of_object(value)))
     }
 

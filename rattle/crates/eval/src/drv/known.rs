@@ -333,6 +333,7 @@ impl Vm {
         let mut seen: std::collections::HashSet<Sym> = open.iter().copied().collect();
         let mut all = Vec::new();
         while let Some(path) = open.pop() {
+            self.go_on_ahead()?;
             all.push(path);
             for reference in self.references_of(path)? {
                 if seen.insert(reference) {

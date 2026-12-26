@@ -19,6 +19,7 @@ use crate::heap::state;
 use crate::vm::Vm;
 use crate::word::*;
 
+pub mod costs;
 mod schedule;
 pub use schedule::*;
 
@@ -224,14 +225,29 @@ pub fn wait_idle(vm: &mut Vm) {
     vm.par.team.wait_idle();
 }
 
+/// How many different locks a thread can have at the same time.
+const MOST_LOCKS: usize = 8;
+
 thread_local! {
-    /// How many locks this thread has.
+    /// How many locks this thread has, and which ones, with those that it has several times.
     static LOCKS: Cell<u32> = const { Cell::new(0) };
+    static HELD: Cell<[*const Lock; MOST_LOCKS]> = const { Cell::new([std::ptr::null(); MOST_LOCKS]) };
 }
 
 /// Whether this thread has no lock now. Nobody waits for a thunk with one.
 pub fn holds_no_lock() -> bool {
     LOCKS.get() == 0
+}
+
+/// For a helper that never goes on: the others get all its locks. A table that is full ends before it changes something.
+pub(crate) fn leave_locks() {
+    for lock in HELD.get() {
+        // SAFETY: the tables live longer than the helpers.
+        if let Some(lock) = unsafe { lock.as_ref() } {
+            lock.depth.store(0, Ordering::Relaxed);
+            lock.owner.store(0, Ordering::Release);
+        }
+    }
 }
 
 /// Waits for something that another thread does soon, and that needs no thunk of this one.
@@ -362,13 +378,27 @@ impl Lock {
         while self.owner.compare_exchange(0, me + 1, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             wait_until(|| self.owner.load(Ordering::Relaxed) == 0);
         }
+        self.keep_place(std::ptr::null(), self);
+    }
+
+    /// For `leave_locks`.
+    fn keep_place(&self, before: *const Lock, after: *const Lock) {
+        HELD.with(|held| {
+            let held = held.as_ptr() as *mut *const Lock;
+            // SAFETY: the places of this thread.
+            let place = (0..MOST_LOCKS).map(|i| unsafe { &mut *held.add(i) }).find(|place| **place == before);
+            *place.expect("a place for a lock") = after;
+        });
     }
 
     fn try_lock(&self, me: u32) -> bool {
         let is_free = || self.owner.load(Ordering::Relaxed) == 0;
         let take = || self.owner.compare_exchange(0, me + 1, Ordering::SeqCst, Ordering::SeqCst);
         let is_mine = is_free() && take().is_ok();
-        LOCKS.set(LOCKS.get() + is_mine as u32);
+        if is_mine {
+            LOCKS.set(LOCKS.get() + 1);
+            self.keep_place(std::ptr::null(), self);
+        }
         is_mine
     }
 
@@ -381,6 +411,7 @@ impl Lock {
         LOCKS.set(LOCKS.get() - 1);
         let depth = self.depth.load(Ordering::Relaxed);
         if depth == 0 {
+            self.keep_place(self, std::ptr::null());
             self.owner.store(0, Ordering::Release);
         } else {
             self.depth.store(depth - 1, Ordering::Relaxed);

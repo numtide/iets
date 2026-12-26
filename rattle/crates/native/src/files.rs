@@ -20,11 +20,20 @@ pub struct Facts {
     pub mode: u32,
 }
 
+
 /// Whether this user can read and write a file or a folder.
 pub fn is_writable(path: &[u8]) -> bool {
+    has_rights(path, libc::R_OK | libc::W_OK)
+}
+
+pub fn is_readable(path: &[u8]) -> bool {
+    has_rights(path, libc::R_OK)
+}
+
+fn has_rights(path: &[u8], rights: i32) -> bool {
     let path = std::ffi::CString::new(path);
     // SAFETY: the text has a zero at its end.
-    path.is_ok_and(|path| unsafe { libc::access(path.as_ptr(), libc::R_OK | libc::W_OK) == 0 })
+    path.is_ok_and(|path| unsafe { libc::access(path.as_ptr(), rights) == 0 })
 }
 
 pub fn is_root() -> bool {

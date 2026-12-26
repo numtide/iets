@@ -10,7 +10,7 @@ ignores:
   - tests/**
 rule:
   kind: call_expression
-  regex: '^(HashMap|HashSet|RandomState)(::<.*>)?::(new|default|with_capacity)\('
+  regex: '^(HashMap|HashSet|RandomState)(::<.*>)?::(new|default|with_capacity|from|from_iter)\('
   all:
     - inside:
         any:

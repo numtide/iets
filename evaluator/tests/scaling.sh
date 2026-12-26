@@ -141,6 +141,7 @@ fi
 wrong() { echo "$*" >&2; exit 2; }
 [ $# != 0 ] || wrong "scaling.sh needs a program. The head of the file tells how to use it"
 bin=$(full_path "$1"); shift
+needs BASELINE
 iets=$(full_path "$BASELINE")
 is_part=${CPUS:+yes}
 clean_env

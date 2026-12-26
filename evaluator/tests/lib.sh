@@ -1,19 +1,26 @@
 # Shared by the test scripts. Source it.
 tests=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-RATTLE_HOME=${RATTLE_HOME:-$HOME/tmp/rattle}
-data=$RATTLE_HOME/base
 NIX_ORACLE=${NIX_ORACLE:-/nix/store/2k0k60h2bzva1ic8smphmppq7d5fi5s3-nix-2.36.0/bin/nix-instantiate}
 NIX_SRC=${NIX_SRC:-/nix/store/9dh9dsi2scbkmjylx00wh93si6jz8jdi-source}
 NIX_EVAL_JOBS=${NIX_EVAL_JOBS:-/nix/store/hjjzan43jl01m9x7vcqbnn8g612jlz4s-nix-eval-jobs-2.35.4/bin/nix-eval-jobs}
-BASELINE=${BASELINE:-$data/iets-rust-c3427aca}
-# Results of Nix that take long. They are made once, and are not in the repository.
-REFS=${REFS:-$RATTLE_HOME/refs}
+# Files that are not in the repository. The folder $NIXEVAL_DATA has all of them, and each has a variable of its own, too:
+# NIXPKGS, a source tree; PERF, the program; BASELINE, an iets; REFS, results of Nix that take long and are made once; TARGETS, private systems.
+# There is no default. A script that needs one of them and has none says "not run", and its status is 3.
+if [ -n "${NIXEVAL_DATA:-}" ]; then
+  NIXPKGS=${NIXPKGS:-$(cat "$NIXEVAL_DATA/base/nixpkgs-path")}
+  PERF=${PERF:-$(cat "$NIXEVAL_DATA/base/perf-path")}
+  BASELINE=${BASELINE:-$NIXEVAL_DATA/base/iets-rust-c3427aca}
+  REFS=${REFS:-$NIXEVAL_DATA/refs} TARGETS=${TARGETS:-$NIXEVAL_DATA/targets}
+fi
+export NIXPKGS=${NIXPKGS:-} PERF=${PERF:-} BASELINE=${BASELINE:-} REFS=${REFS:-} TARGETS=${TARGETS:-}
+needs() {
+  local name
+  for name; do [ -n "${!name}" ] || { echo "not run: set $name or NIXEVAL_DATA"; exit 3; }; done
+}
 JOBS=${JOBS:-6}
 # How many times longer a program may run than it needs, for one with a sanitizer.
 export SLOWER=${SLOWER:-1}
 
-nixpkgs_path() { echo "${NIXPKGS:-$(cat "$data/nixpkgs-path")}"; }
-perf_path() { echo "${PERF:-$(cat "$data/perf-path")}"; }
 python_path() { command -v python3 || echo /nix/store/b27pfnr0b9d0xqjfasrh6nr0lwpfp4zl-python3-3.14.10/bin/python3; }
 
 # A folder for all files of a run. The script that starts first makes it and removes it; the scripts that it starts use it, too.
@@ -59,7 +66,7 @@ END
 }
 
 # The names at the top of nixpkgs that Nix cannot evaluate, in quotes. `nixpkgs.sh BIN` makes the file.
-names_that_fail() { awk -F'\t' '$2 ~ /^error:/ {printf "\"%s\" ", $1}' "$REFS/$(basename "$(nixpkgs_path)").tsv"; }
+names_that_fail() { awk -F'\t' '$2 ~ /^error:/ {printf "\"%s\" ", $1}' "$REFS/$(basename "$NIXPKGS").tsv"; }
 
 # split N ITEM...    prints lines of at most N items, for xargs -L 1
 split() { local n=$1; shift; printf '%s\n' "$@" | xargs -n "$n"; }

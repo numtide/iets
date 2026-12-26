@@ -25,7 +25,7 @@ library=${LIBRARY:-$CARGO_TARGET_DIR/release/libnixcore.a}
 mkdir -p "$GATE"
 
 parts=(build units quick library one-processor old-processor order one-thread four-threads eight-threads small-tasks collections slow nixpkgs hosts
-  repeat-server repeat-nixpkgs instructions limits scopes growth items heap checks threads tables packages edits systems ahead fuzz fuzz-state
+  repeat-server repeat-nixpkgs instructions limits scopes growth items heap checks threads tables packages edits systems ahead front fuzz fuzz-state
   files races miri faults access)
 # These run only if you name them.
 others=(scaling)
@@ -84,11 +84,12 @@ part_order() {
 # workload NAME COMMAND..
 workload() {
   local name=$1; shift
-  (cd "$tests/../../bench/workloads" && NIX_PATH=nixpkgs=$(nixpkgs_path) NIX_REMOTE=dummy:// "$@" --eval --strict --json "$name.nix")
+  (cd "$tests/../../bench/workloads" && NIX_PATH=nixpkgs=$NIXPKGS NIX_REMOTE=dummy:// "$@" --eval --strict --json "$name.nix")
 }
 
 # has_threads N    a suite with a setting that does nothing proves nothing
 has_threads() {
+  needs NIXPKGS
   local counts=$GATE/threads.counts
   rm -f "$counts"
   NIXEVAL_WORKERS=$1 NIXEVAL_COUNTS=$counts workload nixos-server "$bin" >/dev/null
@@ -134,9 +135,10 @@ with_threads() {
   echo "with 1, 2, 4, 8 and 16 threads${bad:+, BAD with$bad}"
   [ -z "$bad" ]
 }
-part_nixpkgs() { with_threads "$tests/nixpkgs.sh" all "$bin"; }
+part_nixpkgs() { needs NIXPKGS REFS; with_threads "$tests/nixpkgs.sh" all "$bin"; }
 part_hosts() {
-  [ -s "${TARGETS:-$RATTLE_HOME/targets}/hosts.list" ] || not_run "there are no private flakes"
+  needs TARGETS
+  [ -s "$TARGETS/hosts.list" ] || not_run "there are no private flakes"
   with_threads "$tests/hosts.sh" "$bin"
 }
 
@@ -149,18 +151,19 @@ repeat() {
   [ "$(grep -c '^ok ' "$GATE/repeat")" = "$times" ]
 }
 part_repeat-server() { has_threads 16; NIXEVAL_WORKERS=16 repeat 100 "$tests/workloads.sh" "$bin" nixos-server; }
-part_repeat-nixpkgs() { has_threads 16; NIXEVAL_WORKERS=16 repeat 10 "$tests/nixpkgs.sh" all "$bin"; }
+part_repeat-nixpkgs() { needs REFS; has_threads 16; NIXEVAL_WORKERS=16 repeat 10 "$tests/nixpkgs.sh" all "$bin"; }
 
 # instructions BIN WORKLOAD    the smallest number of 5 runs, with one thread and a cache of checked files
 instructions() {
   for _ in 1 2 3 4 5; do
-    NIXEVAL_WORKERS=1 XDG_CACHE_HOME=$GATE/cache workload "$2" "$(perf_path)" stat -x, -e instructions:u "$1" 2>&1 >/dev/null |
+    NIXEVAL_WORKERS=1 XDG_CACHE_HOME=$GATE/cache workload "$2" "$PERF" stat -x, -e instructions:u "$1" 2>&1 >/dev/null |
       awk -F, '/instructions/ {print $1}'
   done | sort -n | head -1
 }
 # Compares with the numbers in instructions.txt, and with those of BEFORE. RECORD=yes writes the file.
 part_instructions() {
   local name new old worst=0 change numbers=$tests/instructions.txt from
+  needs NIXPKGS PERF
   mkdir -p "$GATE/cache"
   : >"$GATE/instructions.new"
   for name in nixpkgs-hello nixos-server nixos-plasma synthetic/{attrs,calls,derivations,strings}; do
@@ -187,7 +190,7 @@ part_instructions() {
 
 # Full areas of memory, and a system that gives no threads
 part_limits() {
-  "$root/crates/eval/limits.sh" "$bin" >"$GATE/limits.lines"; local code=$?
+  "$tests/limits.sh" "$bin" >"$GATE/limits.lines"; local code=$?
   cat "$GATE/limits.lines"
   echo "$(grep -c ': same$' "$GATE/limits.lines") of $(wc -l <"$GATE/limits.lines") lines are the same"
   return $code
@@ -213,11 +216,17 @@ part_packages() { python "$tests/random/packages.py" "$SEED" 200 "$bin"; }
 part_edits() { python "$tests/random/edits.py" "$SEED" 800 "$bin"; }
 part_systems() { python "$tests/random/edits.py" nixos "$SEED" 80 "$bin"; }
 part_ahead() {
+  needs NIXPKGS
   local code=0
   python "$tests/ahead/table.py" check "$bin" || code=1
   python "$tests/ahead/table.py" calls "$bin" || code=1
   python "$tests/ahead/cells.py" "$bin" || code=1
   return $code
+}
+# The parser and the checks against `nix-instantiate --parse`, and the parts of the front end against each other
+part_front() {
+  in_shell cargo build -q --release -j "$THREADS" -p frontprobe || return 1
+  "$tests/front/front.sh" "$CARGO_TARGET_DIR/release/frontprobe" check "$SEED"
 }
 part_fuzz() { "$tests/fuzz/run.sh" hunt "$SEED" 20000; }
 part_fuzz-state() { STATE=1 "$tests/fuzz/run.sh" hunt "$SEED" 20000; }
@@ -237,6 +246,7 @@ part_access() {
 
 # The time against the number of threads
 part_scaling() {
+  needs BASELINE NIXPKGS PERF REFS
   QUICK=yes "$tests/scaling.sh" "$bin" 2>&1 | tee "$GATE/scaling.lines"
   [ "${PIPESTATUS[0]}" = 0 ] || not_run "scaling.sh fails: $(tail -1 "$GATE/scaling.lines")"
   info "$(tail -1 "$GATE/scaling.lines")"

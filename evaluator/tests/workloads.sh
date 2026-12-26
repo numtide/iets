@@ -8,8 +8,8 @@ set -u
 clean_env
 results=$tests/workloads/results
 cd "$tests/../../bench/workloads"
-NIXPKGS=$(nixpkgs_path)
-export NIXPKGS NIX_PATH=nixpkgs=$NIXPKGS NIX_REMOTE=dummy://
+needs NIXPKGS
+export NIX_PATH=nixpkgs=$NIXPKGS NIX_REMOTE=dummy://
 all=(nixpkgs-hello nixos-minimal nixos-server nixos-plasma nixpkgs-intersect-lists synthetic/{attrs,calls,derivations,fixed-derivations,producer-inputs,strings})
 
 short() { if [ "$(wc -c <"$1")" -gt 200 ]; then sha256sum <"$1" | cut -d' ' -f1; else cat "$1"; fi; }

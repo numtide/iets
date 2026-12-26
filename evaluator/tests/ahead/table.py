@@ -629,7 +629,7 @@ def calls(program_path, chosen):
 
 def main(args):
     global NIXPKGS
-    NIXPKGS = os.environ.get("NIXPKGS") or open(f"{os.environ.get('RATTLE_HOME', os.path.expanduser('~/tmp/rattle'))}/base/nixpkgs-path").read().strip()
+    NIXPKGS = common.nixpkgs()
     match args:
         case ["check", program_path, *cases]:
             return check(program_path, cases)

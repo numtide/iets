@@ -1,8 +1,8 @@
 # Shared by bench.sh and scaling.sh, after lib.sh: the programs to evaluate, and one measured run.
-perf=$(perf_path)
+needs NIXPKGS PERF REFS
+perf=$PERF
 workloads=$tests/../../bench/workloads
-NIXPKGS=$(nixpkgs_path)
-export NIXPKGS NIX_PATH=nixpkgs=$NIXPKGS NIX_REMOTE=dummy://
+export NIX_PATH=nixpkgs=$NIXPKGS NIX_REMOTE=dummy://
 CPUS=${CPUS:-0-$(($(nproc --all) - 1))} FOREIGN=${FOREIGN:-25}
 work=$(scratch)
 lscpu -p=CPU,CORE,CACHE | awk -F'[,:]' '/^[0-9]/ {print $1, $2, $NF}' >"$work/topology"

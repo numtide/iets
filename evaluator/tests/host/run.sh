@@ -6,6 +6,7 @@
 # HOST=FOLDER (default $OUT/host) gets the program and the output of each part. ONE_PROCESSOR=yes gives each process only one.
 set -u
 . "$(dirname "$0")/../lib.sh"
+needs NIXPKGS
 library=$(readlink -f "$1"); shift
 OUT=${OUT:-$tests/../.build}
 HOST=${HOST:-$OUT/host}
@@ -13,7 +14,7 @@ mkdir -p "$HOST"
 HOST=$(readlink -f "$HOST")
 [ $# -gt 0 ] || set -- open processors again stop dead fork questions memory unwritten changes pipes language workloads ahead
 clean_env
-export HOME=$SCRATCH/home SLOWER RATTLE_HOME
+export HOME=$SCRATCH/home SLOWER
 mkdir -p "$HOME"
 
 "$tests/host/build.sh" "$library" "$HOST/host" >"$HOST/build.txt" 2>&1 || { grep -E 'error|undefined' "$HOST/build.txt" | head -20; exit 2; }
@@ -68,7 +69,7 @@ processors() {
   # Without BMI1 or LZCNT, the C library fails first.
   old=(Nehalem SandyBridge Haswell,-{avx2,bmi2,f16c,fma,movbe})
   [ -z "${OLD:-}" ] || { good=(Nehalem Haswell); old=(Conroe Nehalem,-popcnt); }
-  qemu=$("$(dirname "$NIX_ORACLE")/nix-build" "$(nixpkgs_path)" -A qemu-user --no-out-link)/bin/qemu-x86_64 || return
+  qemu=$("$(dirname "$NIX_ORACLE")/nix-build" "$NIXPKGS" -A qemu-user --no-out-link)/bin/qemu-x86_64 || return
   for cpu in "${good[@]}" "${old[@]}"; do
     case " ${good[*]} " in *" $cpu "*) want='good' ;; *) want='this processor is too old: *' ;; esac
     got=$(NIX_REMOTE=$(scratch) timeout -s KILL $((60 * SLOWER)) "$qemu" -cpu "$cpu" "$HOST/host" processor 2>&1 |

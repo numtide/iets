@@ -13,7 +13,7 @@ set -u
 . "$(dirname "$0")/lib.sh"
 clean_env
 export NIX_REMOTE=dummy://
-NIXPKGS=$(nixpkgs_path)
+needs NIXPKGS REFS
 export STATES=${STATES:-$SCRATCH/states}
 CHUNK=${CHUNK:-128}
 sample=$tests/nixpkgs/sample

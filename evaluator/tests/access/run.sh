@@ -17,9 +17,10 @@ ACCESS=$(realpath -m "${ACCESS:-$OUT/access}")
 STATES=${STATES:-$ACCESS/states}
 MODES=${MODES:-impure restrict restrict-uri path git repl}
 real=$(dirname "$NIX_ORACLE")
+needs NIXPKGS
 [ ! -e "$ACCESS" ] || { chmod -R u+w "$ACCESS"; rm -rf "$ACCESS"; }
 mkdir -p "$ACCESS"
-tools=$("$real/nix-build" "$here/tools.nix" --argstr nixpkgs "$(nixpkgs_path)" -o "$ACCESS/tools") || exit 2
+tools=$("$real/nix-build" "$here/tools.nix" --argstr nixpkgs "$NIXPKGS" -o "$ACCESS/tools") || exit 2
 
 # machine NAME PROGRAMS COMMAND..
 machine() {

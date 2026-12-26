@@ -23,18 +23,26 @@ part() {
   [[ " ${PARTS:-$name} " = *" $name "* ]] || return 0
   (
     STATES=$QUICK/$name.states nice -n 15 "$@" >"$QUICK/$name.txt" 2>&1; code=$?
-    # Status 1 is a difference. All others say that the part did not do its work.
+    # Status 1 is a difference, and 3 says that something is missing. All others say that the part did not do its work.
     if [ $code = 1 ] && [ -s "$QUICK/$name.states" ]; then
       grep -v '^ok ' "$QUICK/$name.states" | LC_ALL=C sort | LC_ALL=C comm -23 - "$known" >"$QUICK/$name.new"
       [ -s "$QUICK/$name.new" ] || code=0
     fi
-    printf '%-11s %-6s %s\n' "$name" "$([ $code = 0 ] && echo good || echo BAD)" "$(tail -1 "$QUICK/$name.txt")"
+    case $code in 0) word=good ;; 3) word="not run" ;; *) word=BAD ;; esac
+    printf '%-11s %-6s %s\n' "$name" "$word" "$(tail -1 "$QUICK/$name.txt")"
     [ ! -s "$QUICK/$name.new" ] || sed 's/^/    /' "$QUICK/$name.new" | head -"${LINES_MAX:-20}"
     exit $code
   ) &
 }
 
-finish() { local bad=0 job; for job in $(jobs -p); do wait "$job" || bad=1; done; return $bad; }
+finish() {
+  local bad=0 job
+  for job in $(jobs -p); do
+    wait "$job"
+    case $? in 0) ;; 3) [ $bad != 0 ] || bad=3 ;; *) bad=1 ;; esac
+  done
+  return $bad
+}
 
 in_shell() { (cd "$root" && nix develop "$root/.." -c "$@"); }
 

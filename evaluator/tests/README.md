@@ -1,7 +1,7 @@
 # Tests against Nix 2.36.0
 
-Each expected result comes from Nix 2.36.0, or from its test suite. The scripts need the paths in `lib.sh`; `RATTLE_HOME`
-(default `~/tmp/rattle`) has the baseline binary, the path of nixpkgs and the path of `perf`. The random tools need Python:
+Each expected result comes from Nix 2.36.0, or from its test suite. The scripts need the paths in `lib.sh`. The folder
+`NIXEVAL_DATA` has the baseline program, the path of nixpkgs and the path of `perf`. It has no default: a test without it says `not run`. The random tools need Python:
 `nix shell nixpkgs#python3`.
 
     quick.sh [BIN]          all quick suites, in about 15 seconds. Without BIN, it builds the program and runs the unit tests, too

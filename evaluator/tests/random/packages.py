@@ -42,24 +42,12 @@ FORMS = [
 
 def names():
     """(names of packages, names that fail in Nix)"""
-    path = f"{references()}/{os.path.basename(nixpkgs())}.tsv"
+    path = f"{common.references()}/{os.path.basename(common.nixpkgs())}.tsv"
     if not os.path.exists(path):
         sys.exit(f"there is no {path}: run nixpkgs.sh first")
     lines = [line.rstrip("\n").split("\t") for line in open(path)]
     good = [name for name, value in lines if value.startswith("/nix/store/") and value.endswith(".drv")]
     return good, [name for name, value in lines if value == "throw" or value.startswith("error:")]
-
-
-def home():
-    return os.environ.get("RATTLE_HOME", os.path.expanduser("~/tmp/rattle"))
-
-
-def references():
-    return os.environ.get("REFS", f"{home()}/refs")
-
-
-def nixpkgs():
-    return os.environ.get("NIXPKGS") or open(f"{home()}/base/nixpkgs-path").read().strip()
 
 
 def expression(seed, good, failing):
@@ -71,7 +59,7 @@ def expression(seed, good, failing):
 
 def evaluate(seed, text, binary, used):
     flags = ["--eval", "--strict", "--json", *(["--show-trace"] if seed % 2 else []), "-E", text]
-    variables = {"NIX_PATH": f"nixpkgs={nixpkgs()}"}
+    variables = {"NIX_PATH": f"nixpkgs={common.nixpkgs()}"}
     with common.Folder() as folder:
         expected = common.run([common.NIX, *flags], folder, variables)
         return expected, [(way, common.run([binary, *flags], folder, variables | way.variables(seed))) for way in used]

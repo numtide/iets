@@ -58,6 +58,7 @@ in
       ../evaluator/.cargo
       ../evaluator/crates
       ../evaluator/tests/fuzz
+      ../evaluator/tests/front
     ];
   };
   astGrep = sourceOf [

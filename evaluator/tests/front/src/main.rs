@@ -1,4 +1,4 @@
-//! Shows what the front end of the evaluator does with a text. `../front.sh` compares it with Nix.
+//! Shows what the front end of the evaluator does with a text. `front.sh` compares it with Nix.
 
 mod fuzz;
 

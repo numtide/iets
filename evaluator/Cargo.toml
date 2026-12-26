@@ -1,6 +1,6 @@
 # Its own workspace, apart from the one of iets.
 [workspace]
-members = ["crates/*", "tests/fuzz"]
+members = ["crates/*", "tests/fuzz", "tests/front"]
 resolver = "3"
 
 [workspace.package]

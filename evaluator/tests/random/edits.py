@@ -394,7 +394,7 @@ class System:
         self.random = programs.random.Random(f"system {seed}")
         self.folder = folder
         self.log = []
-        self.variables = {"NIX_PATH": f"nixpkgs={nixpkgs()}"}
+        self.variables = {"NIX_PATH": f"nixpkgs={common.nixpkgs()}"}
         self.lines = {i: self.random.randint(1, 99) for i in self.random.sample(range(len(LINES)), 8)}
         self.order = list(self.lines)
         self.extra = 1
@@ -439,11 +439,6 @@ class System:
         self.write()
 
 
-def nixpkgs():
-    home = os.environ.get("RATTLE_HOME", os.path.expanduser("~/tmp/rattle"))
-    return os.environ.get("NIXPKGS") or open(f"{home}/base/nixpkgs-path").read().strip()
-
-
 def test_system(seed, binary):
     results = []
     with common.Folder() as root:
@@ -481,6 +476,7 @@ def main(arguments):
     test = test_project
     if arguments[0] == "nixos":
         test, arguments = test_system, arguments[1:]
+        common.nixpkgs()
     first, count, binary = int(arguments[0]) * 100_000, int(arguments[1]), arguments[2]
     report, values = common.Report(), 0
     seeds = range(first, first + -(-count // EDITS))

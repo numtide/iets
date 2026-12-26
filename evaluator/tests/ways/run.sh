@@ -21,7 +21,7 @@ set -u
 mode=$1; bin=$(full_path "$2"); shift 2
 cd "$tests/ways"
 clean_env
-NIXPKGS=$(nixpkgs_path)
+needs NIXPKGS
 export NIX_REMOTE=dummy:// NIX_PATH=nixpkgs=$NIXPKGS
 ways=${WAYS:-$tests/ways/ways}
 

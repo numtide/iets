@@ -16,6 +16,7 @@ case $suite in
   iets | iets-batch) cd "$tests/../../tests" ;;
 esac
 # A result can have the hash of a path, so the folder is a part of the key.
+[ "$suite" != iets ] || needs REFS
 [ "$suite" != iets ] || export RESULTS=$REFS/lang-iets-$({ echo "$PWD $NIX_ORACLE"; find lang -type f -print0 | sort -z | xargs -0 sha256sum; } | sha256sum | cut -c1-32)
 
 # The name of the program is in the text about a wrong command line.

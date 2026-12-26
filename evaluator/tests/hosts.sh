@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # hosts.sh BIN [NUMBER..]    compares the systems of private flakes with Nix: the path of the system and all warnings
-# TARGETS=FOLDER (default $RATTLE_HOME/targets) has hosts.list with lines "nixos|darwin FLAKE NAME", the flakes src-FLAKE, and the
-# results of Nix ref/FLAKE.NAME.drv and ref/FLAKE.NAME.err. Without it, the status is 2.
+# TARGETS=FOLDER (default $NIXEVAL_DATA/targets) has hosts.list with lines "nixos|darwin FLAKE NAME", the flakes src-FLAKE, and the
+# results of Nix ref/FLAKE.NAME.drv and ref/FLAKE.NAME.err. Without it, the status is 3.
 #
 # Some inputs are Git repositories that Nix has fetched before: they come from the cache of the user, and nothing else does.
 #
@@ -11,10 +11,10 @@ set -u
 . "$(dirname "$0")/lib.sh"
 export GIT_CACHE=${GIT_CACHE:-$HOME/.cache/nix/gitv3}
 clean_env
-TARGETS=${TARGETS:-$RATTLE_HOME/targets}
-export NIXEVAL_SOURCES=${NIXEVAL_SOURCES:-$TARGETS/sources} TARGETS
+needs TARGETS
+export NIXEVAL_SOURCES=${NIXEVAL_SOURCES:-$TARGETS/sources}
 export STATES=${STATES:-$SCRATCH/states}
-[ -s "$TARGETS/hosts.list" ] || { echo "hosts: there is no $TARGETS/hosts.list"; exit 2; }
+[ -s "$TARGETS/hosts.list" ] || { echo "not run: there is no $TARGETS/hosts.list"; exit 3; }
 bin=$(full_path "$1"); shift
 export OUTPUT=${OUTPUT:-$(scratch)}
 

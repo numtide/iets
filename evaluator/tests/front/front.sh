@@ -5,23 +5,21 @@
 #   trees [EVERY]      the text of `--parse` for each .nix file of nixpkgs, or for one of EVERY files
 #   agree              the parts of the front end with each other, for each .nix file of nixpkgs
 #   fuzz SEED COUNT [--pipes]    changed files of nixpkgs and changed cases, also with `agree`
-#   record             reads expressions, one on each line, and prints them with the answers of Nix, for src/cases/front.txt
+#   check SEED         all of these, with a part of nixpkgs and 6,000 changed files. The gate runs it
+#   record             reads expressions, one on each line, and prints them with the answers of Nix, for crates/eval/src/cases/front.txt
 #
-# NIX: `nix-instantiate` 2.36.0. NIX_SOURCE: its source tree. NIXPKGS: the files. THREADS: 6.
+# lib.sh says where the files are. THREADS: 6.
 set -euo pipefail
-here=$(cd "$(dirname "$0")" && pwd)
+. "$(dirname "$0")/../lib.sh"
 export bin NIX NIX_GLOBALS EXTRA
 bin=$(realpath "$1") mode=$2
 shift 2
-NIX=${NIX:-/nix/store/2k0k60h2bzva1ic8smphmppq7d5fi5s3-nix-2.36.0/bin/nix-instantiate}
-NIX_SOURCE=${NIX_SOURCE:-/nix/store/9dh9dsi2scbkmjylx00wh93si6jz8jdi-source}
-work=${OUT:-$here/../../.build}/front
+NIX=$NIX_ORACLE
+work=${OUT:-$tests/../.build}/front
 mkdir -p "$work"
 NIX_GLOBALS=$work/globals EXTRA=
 
-nixpkgs_files() {
-  find "${NIXPKGS:-$(cat "${RATTLE_HOME:-$HOME/tmp/rattle}/base/nixpkgs-path")}" -name '*.nix' -type f "$@" | sort
-}
+nixpkgs_files() { needs NIXPKGS; find "$NIXPKGS" -name '*.nix' -type f "$@" | sort; }
 
 parallel() { nice -n 15 xargs -d '\n' -P "${THREADS:-6}" -n "$1" bash -c "$2" -; }
 
@@ -36,7 +34,7 @@ ask() { parallel 100 'for name; do "$NIX" $EXTRA --parse "$name" > "${name%.nix}
 
 suite() {
   mkdir -p "$work/suite"
-  install -m 644 "$NIX_SOURCE"/tests/functional/lang/parse-{okay,fail}-*.nix "$work/suite/"
+  install -m 644 "$NIX_SRC"/tests/functional/lang/parse-{okay,fail}-*.nix "$work/suite/"
   printf '%s\n' "$work"/suite/*.nix | ask
   "$bin" compare "$work"/suite/*.nix
 }
@@ -53,12 +51,29 @@ fuzz() {
   mkdir -p "$folder/cases"
   [ -z "${3:-}" ] || EXTRA="--extra-experimental-features pipe-operators"
   awk -v folder="$folder/cases" '/^> / { file = folder "/" NR ".nix"; printf "%s", substr($0, 3) > file; close(file) }' \
-    "$here/src/cases/front.txt"
+    "$tests/../crates/eval/src/cases/front.txt"
   { nixpkgs_files -size -3k | awk 'NR % 31 == 0'; printf '%s\n' "$folder"/cases/*.nix; } |
     xargs "$bin" change "$1" "$2" "$folder"
   seq -f "$folder/%.0f.nix" 0 "$last" | ask
-  seq -f "$folder/%.0f.nix" 0 "$last" | xargs -n 1000 "$bin" ${3:-} compare | grep -v '^0 of' || true
-  seq -f "$folder/%.0f.nix" 0 "$last" | xargs -n 1000 "$bin" ${3:-} agree | grep -v "too hard for" || true
+  seq -f "$folder/%.0f.nix" 0 "$last" | xargs -n 1000 "$bin" ${3:-} compare
+  seq -f "$folder/%.0f.nix" 0 "$last" | xargs -n 1000 "$bin" ${3:-} agree | grep -v ': too hard for'
+}
+
+check() {
+  needs NIXPKGS
+  local out=$work/check.txt files bad
+  {
+    suite
+    trees 40
+    nixpkgs_files | awk 'NR % 8 == 0' | xargs -n 5000 "$bin" agree
+    fuzz "$1" 3000
+    fuzz "$1" 3000 --pipes
+  } >"$out" || { cat "$out"; return 1; }
+  files=$(awk '/ files are different$/ {n += $3} /same trees/ {n += $1} / files, .* too hard/ {n += $1} END {print n + 0}' "$out")
+  bad=$(grep -E '^/.*: |^1 different: |^/[^ ]*$' "$out" | grep -vc 'too hard for quick.rs' || true)
+  grep -v ': too hard for quick.rs$' "$out"
+  echo "front: $files files, $bad differences"
+  [ "$files" -gt 15000 ] && [ "$bad" = 0 ]
 }
 
 record() {
@@ -72,7 +87,7 @@ record() {
 }
 
 case $mode in
-  suite | trees | fuzz | record) "$mode" "$@" ;;
+  suite | trees | fuzz | check | record) "$mode" "$@" ;;
   agree) nixpkgs_files | xargs -n 5000 "$bin" agree ;;
   *) sed -n '/^# front.sh/,/^set/s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
 esac

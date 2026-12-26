@@ -1,6 +1,6 @@
 //! The text of a float as nlohmann/json 3.12.0 writes it. Its digits are not always the shortest ones.
 //!
-//! Adapted from its MIT-licensed `to_chars.hpp`, an implementation of Grisu2.
+//! Adapted from its `to_chars.hpp`, an implementation of Grisu2. The license is MIT: see LICENSE.MIT.
 //! Copyright (c) 2009 Florian Loitsch and 2013-2025 Niels Lohmann.
 
 pub fn float_text(value: f64) -> String {

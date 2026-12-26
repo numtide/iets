@@ -22,6 +22,7 @@
 set -u
 . "$(dirname "$0")/lib.sh"
 bin=$(full_path "$1"); shift
+needs BASELINE
 iets=$(full_path "$BASELINE")
 clean_env
 . "$tests/measure.sh"

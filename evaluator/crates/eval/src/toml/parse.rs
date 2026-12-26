@@ -1,6 +1,6 @@
 //! The parser of toml11 4.4.0: its checks and its way to go on after an error, because a message has all errors.
 //!
-//! Adapted from its MIT-licensed `parser.hpp` and `skip.hpp`. Copyright (c) 2017-now Toru Niina.
+//! Adapted from its `parser.hpp` and `skip.hpp`. Copyright (c) 2017-now Toru Niina. The license is MIT: see LICENSE.MIT.
 
 use super::problem::{Problem, Source};
 use super::syntax::{self, Scan};

@@ -29,6 +29,25 @@ WITHOUT_SETTINGS = {"edits": "edits"}
 Result = collections.namedtuple("Result", "code out err counts")
 
 
+def outside(name, place, read):
+    """A file or a folder that is not in the repository. lib.sh has the list. There is no default."""
+    folder = os.environ.get("NIXEVAL_DATA")
+    if found := os.environ.get(name):
+        return found
+    if not folder:
+        print(f"not run: set {name} or NIXEVAL_DATA")
+        sys.exit(3)
+    return open(f"{folder}/{place}").read().strip() if read else f"{folder}/{place}"
+
+
+def nixpkgs():
+    return outside("NIXPKGS", "base/nixpkgs-path", True)
+
+
+def references():
+    return outside("REFS", "refs", False)
+
+
 def environment(folder):
     """No setting of the user, and a cache that is empty. The settings NIXEVAL_* say how to test."""
     names = {name: value for name, value in os.environ.items() if name in ("PATH", "TMPDIR") or name.startswith("NIXEVAL_")}

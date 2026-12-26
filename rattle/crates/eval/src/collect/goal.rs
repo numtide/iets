@@ -164,7 +164,9 @@ impl Vm {
         let (ends, full, tables) = (self.heap.end_words(), self.collector.full, self.new_tables());
         let goal = &self.collector.goal;
         let least = if is_outside { goal.low } else { goal.bytes };
-        let most_tables = (bytes_before(self.collector.settled) / 4 + goal.tables / 2).max(LEAST_TABLES);
+        // With several threads, the main one takes more of the heap between two looks.
+        let least_tables = if par::is_on() { LEAST_TABLES / 4 * 3 } else { LEAST_TABLES };
+        let most_tables = (bytes_before(self.collector.settled) / 4 + goal.tables / 2).max(least_tables);
         bytes_before(ends) + tables >= least
             || tables >= most_tables
             || ends.objects >= full.objects

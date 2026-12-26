@@ -239,7 +239,11 @@ impl Area {
     /// So many regions have to move before this one can.
     pub fn regions_before(&self, regions: &[Region], region: usize) -> usize {
         let Region { start, ref to, .. } = regions[region];
-        if to.is_empty() || to.start == start { 0 } else { region.min((to.end.min(start) - 1) / (REGION * BLOCK_UNITS) + 1) }
+        if to.is_empty() || to.start == start {
+            0
+        } else {
+            region.min((to.end.min(start) - 1) / (REGION * BLOCK_UNITS) + 1)
+        }
     }
 
     /// Calls `run` for all live units of what starts in a region: where some of them follow each other, where they go, and how

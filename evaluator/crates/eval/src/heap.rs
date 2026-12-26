@@ -768,7 +768,8 @@ impl Heap {
 
     /// The bytes of the parts of this thread that have nothing in them yet.
     pub(crate) fn rest(&self) -> usize {
-        self.object_end.saturating_sub(self.ends.objects.addr()) + self.thunk_end.saturating_sub(self.ends.thunks.addr())
+        self.object_end.saturating_sub(self.ends.objects.addr())
+            + self.thunk_end.saturating_sub(self.ends.thunks.addr())
     }
 
     /// Everything that exists lies before these words.

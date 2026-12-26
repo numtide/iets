@@ -17,7 +17,7 @@ use std::thread::JoinHandle;
 
 pub use crate::fault::{end, end_by_fault};
 pub(crate) use desk::{on_end, on_fault};
-pub use desk::{serve, there, unwatch, watch, was_stopped};
+pub use desk::{serve, there, unwatch, was_stopped, watch};
 use layout::{Core, Host, Object, Options, Text};
 
 static HAS_HOST: AtomicBool = AtomicBool::new(false);

@@ -9,7 +9,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
 
-use native::host::layout::{Core, EC_VERSION, Failure, Functions, Host, Options, Question, Text, Value, Values, class, what};
+use native::host::layout::{
+    Core, EC_VERSION, Failure, Functions, Host, Options, Question, Text, Value, Values, class, what,
+};
 use native::host::layout::{Message, Object, Put, PutEntry, PutNumber, Ref};
 use native::host::{self, Given, Source, asking};
 
@@ -254,7 +256,10 @@ fn a_fault_leaves_one_line() {
     }
     let output = in_a_child("a_fault_leaves_one_line");
     let text = String::from_utf8(output.stderr).unwrap();
-    assert!(text.starts_with("warning: a fault ended the fast evaluator: invalid memory access at 0x1234, from"), "{text}");
+    assert!(
+        text.starts_with("warning: a fault ended the fast evaluator: invalid memory access at 0x1234, from"),
+        "{text}"
+    );
     assert_eq!((text.lines().count(), output.status.code()), (1, Some(0)));
 }
 
@@ -275,7 +280,10 @@ fn asks_answers_stops_and_ends() {
         let core = host::open(the_host, &options(), start).unwrap();
         // SAFETY: the evaluator does not run.
         unsafe { *place = core };
-        assert_eq!(host::open(the_host, &options(), start).err().as_deref(), Some("another evaluation of this process has the core"));
+        assert_eq!(
+            host::open(the_host, &options(), start).err().as_deref(),
+            Some("another evaluation of this process has the core")
+        );
         let of_core = handler_of(libc::SIGSEGV);
         assert!(of_core != before && handler_of(libc::SIGILL) == of_core);
         ASKED_INSIDE.store(0, SeqCst);

@@ -118,7 +118,8 @@ struct Room {
 
 const OBJECTS: Room = Room { bytes: THUNK_START - OBJECT_START, share: 5, percent: 80, has_huge_pages: true };
 const THUNKS: Room = Room { bytes: 8 << 30, share: 10, percent: 45, has_huge_pages: true };
-const TEXTS: Room = Room { bytes: if cfg!(miri) { 16 << 20 } else { 8 << 30 }, share: 8, percent: 100, has_huge_pages: false };
+const TEXTS: Room =
+    Room { bytes: if cfg!(miri) { 16 << 20 } else { 8 << 30 }, share: 8, percent: 100, has_huge_pages: false };
 
 /// See `limit_memory`.
 static MOST_BYTES: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -1165,7 +1166,8 @@ mod tests {
         let (_lock, heap) = crate::testing::heap();
         let room = heap.rooms().0;
         let take = || Part::Objects.take(1, room).expect("a part");
-        let words = |(start, end)| unsafe { std::slice::from_raw_parts_mut(pointer(start) as *mut u64, (end - start) / 8) };
+        let words =
+            |(start, end)| unsafe { std::slice::from_raw_parts_mut(pointer(start) as *mut u64, (end - start) / 8) };
         Part::Objects.free_after(START);
         let first = take();
         assert_eq!(first.0, Part::Objects.first() + START);

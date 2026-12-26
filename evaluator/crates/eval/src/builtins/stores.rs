@@ -64,7 +64,8 @@ fn hash_file(vm: &mut Vm, a: Args) -> Answer {
     let algo = vm.need(Vm::need_plain_text, vm.arg(a, 0), why)?;
     let algo = vm.need_algo(&algo)?;
     let path = vm.need_file_path(vm.arg(a, 1))?;
-    let text = vm.file_text(&path).map_err(|_| vm.fail_text_by_host(&path, "hashFile", &[vm.arg(a, 0), vm.arg(a, 1)]))?;
+    let text =
+        vm.file_text(&path).map_err(|_| vm.fail_text_by_host(&path, "hashFile", &[vm.arg(a, 0), vm.arg(a, 1)]))?;
     let digest = hash::hash(algo, &text);
     Ok(vm.heap.string(digest.base16().as_bytes(), 0))
 }
@@ -177,7 +178,8 @@ fn get_context(vm: &mut Vm, a: Args) -> Answer {
 fn append_context(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the first argument passed to builtins.appendContext";
     let text = vm.need(Vm::need_string, vm.arg(a, 0), why)?;
-    let more = vm.whole_set_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.appendContext")?;
+    let more =
+        vm.whole_set_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.appendContext")?;
     for (path, _) in vm.entries(more) {
         if spath::is_store_path(&vm.options.store_dir, vm.syms.text(path)) && vm.is_missing_object(path)? {
             return vm.host_builtin("appendContext", &[text, more]);

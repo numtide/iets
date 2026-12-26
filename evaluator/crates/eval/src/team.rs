@@ -628,7 +628,8 @@ mod tests {
         assert_eq!(eval_with_threads(4, function), eval(function));
         // The main thread knows the order until there are helpers. For Nix, `a` and `b` are two cells.
         for body in ["builtins.elem a [ b ]", "[ a ] == [ b ]", "{ x = a; } == { x = b; }"] {
-            let function = format!("let {WORK} a = b; b = x: x; in builtins.deepSeq (builtins.genList work 50) ({body})");
+            let function =
+                format!("let {WORK} a = b; b = x: x; in builtins.deepSeq (builtins.genList work 50) ({body})");
             assert_eq!((eval_with_threads(4, &function), eval(&function)), ("false".into(), "false".into()), "{body}");
         }
     }

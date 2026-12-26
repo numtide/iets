@@ -123,7 +123,8 @@ fn count_used() {
 fn has_share(cell: usize, more: usize) -> bool {
     let is_fine = || {
         let used = USED.load(Ordering::Relaxed);
-        cell + more <= CELL_AHEAD + used && MADE.load(Ordering::Relaxed) + more <= (ALL_AHEAD + 2 * used).min(MOST_AHEAD)
+        cell + more <= CELL_AHEAD + used
+            && MADE.load(Ordering::Relaxed) + more <= (ALL_AHEAD + 2 * used).min(MOST_AHEAD)
     };
     is_fine() || {
         count_used();
@@ -474,7 +475,11 @@ impl Vm {
             }
             // Then each caller needs the order of Nix, whatever the other cells are.
             let needs_order = asked.open > 1 && asked.open > asked.thrown;
-            if left == 0 || needs_order || native::host::was_stopped() || decided.is_some_and(|decided| now - decided > most) {
+            if left == 0
+                || needs_order
+                || native::host::was_stopped()
+                || decided.is_some_and(|decided| now - decided > most)
+            {
                 break asked.thrown;
             }
             if decided.is_some() {

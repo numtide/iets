@@ -30,9 +30,11 @@ const MAIN: &str = "trace traceVerbose warn hostValue hostFunction hostBuiltin1 
 
 #[test]
 fn each_builtin_has_a_limit() {
-    let known: Vec<&str> = [FIXED, ONE_PASS, LOOP, FILE, MAIN].iter().flat_map(|names| names.split_whitespace()).collect();
+    let known: Vec<&str> =
+        [FIXED, ONE_PASS, LOOP, FILE, MAIN].iter().flat_map(|names| names.split_whitespace()).collect();
     let all: Vec<&str> = BUILTINS.iter().map(|builtin| super::short_name(builtin.name)).collect();
-    let missing: Vec<&&str> = all.iter().filter(|name| known.iter().filter(|other| other == name).count() != 1).collect();
+    let missing: Vec<&&str> =
+        all.iter().filter(|name| known.iter().filter(|other| other == name).count() != 1).collect();
     assert!(missing.is_empty(), "without a limit, or with two: {missing:?}");
     let unknown: Vec<&&str> = known.iter().filter(|name| !all.contains(name)).collect();
     assert!(unknown.is_empty(), "no builtins: {unknown:?}");

@@ -2,12 +2,11 @@
 
 mod blocks;
 
-pub use blocks::{is_fast, make_portable};
 use blocks::{BLOCK, add, add_to_both};
+pub use blocks::{is_fast, make_portable};
 
-const START: [u32; 8] = [
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-];
+const START: [u32; 8] =
+    [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
 
 pub type Digest = [u8; 32];
 

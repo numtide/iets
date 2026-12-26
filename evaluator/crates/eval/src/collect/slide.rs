@@ -115,7 +115,9 @@ impl Slide {
     /// Gives all words their new values, and moves the objects and the thunks.
     pub unsafe fn move_all(&self, shapes: &Shapes, crew: Crew) {
         let table = Unchanged(shapes);
-        move_area(&self.objects, &self.object_regions, crew, |w| unsafe { self.object(table.shapes(), at(w)).div_ceil(2) });
+        move_area(&self.objects, &self.object_regions, crew, |w| unsafe {
+            self.object(table.shapes(), at(w)).div_ceil(2)
+        });
         move_area(&self.thunks, &self.thunk_regions, crew, |w| unsafe { self.thunk(at(w)) });
     }
 

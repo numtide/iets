@@ -44,8 +44,15 @@ impl Vm {
 
     /// The error, then its trace from the inside out.
     pub(crate) fn error_lines(&mut self, full: bool) -> Vec<Line> {
-        let mut lines =
-            Lines { full, lines: vec![], waiting: vec![], named: vec![], definitions: vec![], names: vec![], function: None };
+        let mut lines = Lines {
+            full,
+            lines: vec![],
+            waiting: vec![],
+            named: vec![],
+            definitions: vec![],
+            names: vec![],
+            function: None,
+        };
         let error = self.error.current.clone();
         lines.add(self, error.msg.as_bytes(), error.at);
         for step in self.error.steps() {

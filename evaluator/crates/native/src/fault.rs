@@ -199,7 +199,8 @@ pub(crate) fn report(text: &str) {
     let bytes = b"warning: a fault ended the fast evaluator: ".iter().chain(text.as_bytes());
     let mut line = [b'\n'; 512];
     let most = line.len() - 1;
-    let size = line[..most].iter_mut().zip(bytes).map(|(to, &byte)| *to = if byte == b'\n' { b' ' } else { byte }).count();
+    let size =
+        line[..most].iter_mut().zip(bytes).map(|(to, &byte)| *to = if byte == b'\n' { b' ' } else { byte }).count();
     write(&line[..=size]);
 }
 

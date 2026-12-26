@@ -268,7 +268,8 @@ fn a_word_that_nobody_renewed_is_found() {
 fn a_failed_thunk_gets_its_recipe_back() {
     use crate::heap::{read_pair, state, write_pair};
     let (_lock, mut vm) = vm_with(Options::default());
-    let expression = b"let garbage = builtins.genList (i: i) 300; numbers = map (i: i * builtins.length garbage) [ 1 2 3 ];
+    let expression =
+        b"let garbage = builtins.genList (i: i) 300; numbers = map (i: i * builtins.length garbage) [ 1 2 3 ];
         in builtins.seq (builtins.deepSeq numbers garbage) [ (map (i: i + 1) numbers) ]";
     let cell = vm.eval_text(expression, b"/");
     let list = vm.forced(cell).expect("a list");

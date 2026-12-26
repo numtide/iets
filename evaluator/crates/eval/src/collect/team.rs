@@ -153,9 +153,7 @@ impl<T> Pool<T> {
             return first;
         }
         loop {
-            par::wait_until(|| {
-                self.waiting_parts.load(Ordering::Relaxed) != 0 || self.is_over.load(Ordering::Relaxed)
-            });
+            par::wait_until(|| self.waiting_parts.load(Ordering::Relaxed) != 0 || self.is_over.load(Ordering::Relaxed));
             if self.is_over.load(Ordering::Relaxed) {
                 return None;
             }

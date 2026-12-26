@@ -8,8 +8,8 @@
 //! For a short time, two copies can exist: a strict last argument runs with the `fp` of its caller, and the control record
 //! below it still has the old address. This is safe, because a slot is filled once, and the old copy stays below `sp`.
 
-use std::sync::atomic::{AtomicPtr, Ordering};
 use std::hint::cold_path;
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::builtins::{BUILTINS, Last};
 use crate::code::{self, Body, Code, desc, op};
@@ -169,7 +169,9 @@ impl Machine {
         let records = pointer(stacks.control) as *mut Record;
         // `mmap` gives zeros, and the replacement for Miri does not.
         #[cfg(miri)]
-        unsafe { records.write_bytes(0, 1 << 12) };
+        unsafe {
+            records.write_bytes(0, 1 << 12)
+        };
         Machine {
             sp: pointer(stacks.operands) as *mut u32,
             cs: records,

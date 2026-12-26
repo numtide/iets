@@ -46,7 +46,6 @@ impl Group {
     pub fn is_large(self) -> bool {
         self.len >= MANY_SLOTS
     }
-
 }
 
 /// What a body has when it goes on at an address.

@@ -66,7 +66,8 @@ impl Vm {
 
     /// A derivation that is not in the store yet has its options read again, to write it.
     pub(super) fn check_written(&mut self, draft: &Draft, inputs: &Inputs, drv: Sym) -> Checked {
-        if self.options.read_only || draft.options.is_empty() && draft.graph.is_none() || self.is_silent(draft, inputs) {
+        if self.options.read_only || draft.options.is_empty() && draft.graph.is_none() || self.is_silent(draft, inputs)
+        {
             return Ok(());
         }
         let is_there = if native::host::is_there() {

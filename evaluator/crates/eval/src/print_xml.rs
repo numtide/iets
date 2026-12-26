@@ -32,7 +32,17 @@ impl Vm {
     pub fn print_xml(&mut self, v: Word, how: Xml, out: &mut Vec<u8>, c: &mut Union) -> Result<(), Failed> {
         out.extend_from_slice(b"<?xml version='1.0' encoding='utf-8'?>\n");
         let at = error::Place::Unknown;
-        let mut writer = Writer { vm: self, how, out, contexts: c, depth: 0, at, seen: HashSet::new(), pace: Pace::default(), asked: 0 };
+        let mut writer = Writer {
+            vm: self,
+            how,
+            out,
+            contexts: c,
+            depth: 0,
+            at,
+            seen: HashSet::new(),
+            pace: Pace::default(),
+            asked: 0,
+        };
         writer.element("expr", &[], |writer| writer.value(v))
     }
 }

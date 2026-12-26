@@ -20,7 +20,6 @@ pub struct Facts {
     pub mode: u32,
 }
 
-
 /// Whether this user can read and write a file or a folder.
 pub fn is_writable(path: &[u8]) -> bool {
     has_rights(path, libc::R_OK | libc::W_OK)

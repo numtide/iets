@@ -58,7 +58,15 @@ impl<'v, 't> Parser<'v, 't> {
     /// `text` ends with a newline or a carriage return.
     pub fn new(vm: &'v mut Vm, text: &'t [u8]) -> Parser<'v, 't> {
         let at = if text.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 };
-        Parser { vm, source: Source { name: "fromTOML", text }, at, problems: Vec::new(), depth: 0, pace: Pace::default(), asked: 0 }
+        Parser {
+            vm,
+            source: Source { name: "fromTOML", text },
+            at,
+            problems: Vec::new(),
+            depth: 0,
+            pace: Pace::default(),
+            asked: 0,
+        }
     }
 
     /// In a loop. If this helper has to end, the rest of the text is no longer there. See `ahead.rs`.

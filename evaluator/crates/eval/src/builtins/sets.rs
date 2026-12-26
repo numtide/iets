@@ -138,8 +138,10 @@ fn remove_attrs(vm: &mut Vm, a: Args) -> Answer {
 }
 
 fn intersect_attrs(vm: &mut Vm, a: Args) -> Answer {
-    let left = vm.whole_set_for(vm.arg(a, 0), "while evaluating the first argument passed to builtins.intersectAttrs")?;
-    let right = vm.whole_set_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.intersectAttrs")?;
+    let left =
+        vm.whole_set_for(vm.arg(a, 0), "while evaluating the first argument passed to builtins.intersectAttrs")?;
+    let right =
+        vm.whole_set_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.intersectAttrs")?;
     let shape = vm.shape_of(left);
     let mut entries = vm.ops.pairs.take();
     if vm.set_size(left) < vm.set_size(right) {

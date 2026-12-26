@@ -8,7 +8,9 @@ pub fn sleep(word: &AtomicU32, value: u32, most: Option<Duration>) -> bool {
     let most = most.map(|most| libc::timespec { tv_sec: most.as_secs() as i64, tv_nsec: most.subsec_nanos().into() });
     let most = most.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
     // SAFETY: the word and the time stay until the end of the call.
-    let status = unsafe { libc::syscall(libc::SYS_futex, word.as_ptr(), libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG, value, most) };
+    let status = unsafe {
+        libc::syscall(libc::SYS_futex, word.as_ptr(), libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG, value, most)
+    };
     status != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ETIMEDOUT)
 }
 

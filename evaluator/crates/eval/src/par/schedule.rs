@@ -85,7 +85,16 @@ pub struct Task {
 
 impl Task {
     pub fn new(how: How, source: Word, cells: Range<u32>) -> Task {
-        Task { how, source, next: cells.start, end: cells.end, calls: 0, giver: Giver::default(), stops: 0, is_asked: false }
+        Task {
+            how,
+            source,
+            next: cells.start,
+            end: cells.end,
+            calls: 0,
+            giver: Giver::default(),
+            stops: 0,
+            is_asked: false,
+        }
     }
 }
 

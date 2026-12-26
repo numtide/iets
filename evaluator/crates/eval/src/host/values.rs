@@ -208,8 +208,11 @@ impl Vm {
     /// The origin of a set whose names have these places.
     fn origin_in_host(&mut self, places: HashMap<Sym, u64>) -> OriginId {
         let is_of_host = |place: &u64| place & layout::HOST_POS != 0;
-        let places: HashMap<Sym, u32> =
-            places.into_iter().filter(|(_, place)| is_of_host(place)).map(|(name, place)| (name, place as u32)).collect();
+        let places: HashMap<Sym, u32> = places
+            .into_iter()
+            .filter(|(_, place)| is_of_host(place))
+            .map(|(name, place)| (name, place as u32))
+            .collect();
         if places.is_empty() {
             return 0;
         }

@@ -140,7 +140,11 @@ impl Vm {
     /// whose references are absent.
     pub(crate) fn expect_used(&mut self, path: Sym) {
         if !self.is_helper() && self.is_kept_by_host(path) {
-            debug_assert!(false, "a value was used without `use_early`: {}", String::from_utf8_lossy(self.syms.text(path)));
+            debug_assert!(
+                false,
+                "a value was used without `use_early`: {}",
+                String::from_utf8_lossy(self.syms.text(path))
+            );
             self.need_object(path);
         }
     }

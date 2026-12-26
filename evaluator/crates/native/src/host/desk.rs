@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, A
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::layout::{Core, EC_VERSION, Failure, Functions, Host, Options, PutNumber, Question, Ref, Text, Value, Values};
+use super::layout::{
+    Core, EC_VERSION, Failure, Functions, Host, Options, PutNumber, Question, Ref, Text, Value, Values,
+};
 use super::layout::{class, items, state, what};
 use super::way_out;
 use crate::{fault, futex};

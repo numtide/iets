@@ -245,8 +245,13 @@ impl Vm {
             let Some((_, i)) = order.known.pop() else { break };
             first.push(i as usize);
         }
-        let mut others: Vec<usize> =
-            order.unknown.iter().map(|entry| entry.1).chain(late.iter().map(|entry| entry.1)).map(|i| i as usize).collect();
+        let mut others: Vec<usize> = order
+            .unknown
+            .iter()
+            .map(|entry| entry.1)
+            .chain(late.iter().map(|entry| entry.1))
+            .map(|i| i as usize)
+            .collect();
         if others.len() == 1 {
             first.append(&mut others);
         }

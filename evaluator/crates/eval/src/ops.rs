@@ -1048,7 +1048,11 @@ impl Vm {
             let inner = Peeled { value, called: true, at: Place::Attribute(origin, sym::TO_STRING) };
             let result = self.keeping(origin, |vm| vm.nested_at(from.at, |vm| vm.peeled_more(inner, then)));
             return result.map_err(|_| {
-                self.trace_origin(origin, sym::TO_STRING, while_using("using", "the result of the `__toString` attribute"))
+                self.trace_origin(
+                    origin,
+                    sym::TO_STRING,
+                    while_using("using", "the result of the `__toString` attribute"),
+                )
             });
         }
         if let Some(cell) = self.get_known(v, sym::OUT_PATH) {
@@ -1058,8 +1062,9 @@ impl Vm {
             };
             let inner = Peeled { value, at: Place::Attribute(origin, sym::OUT_PATH), ..from };
             let result = self.keeping(origin, |vm| vm.nested_at(from.at, |vm| vm.peeled_more(inner, then)));
-            return result
-                .map_err(|_| self.trace_origin(origin, sym::OUT_PATH, while_using("using", "the `outPath` attribute")));
+            return result.map_err(|_| {
+                self.trace_origin(origin, sym::OUT_PATH, while_using("using", "the `outPath` attribute"))
+            });
         }
         then(self, from)
     }
@@ -1393,7 +1398,11 @@ impl Vm {
         for &i in &slots {
             let cell = self.slot(set, i);
             let mut parts = MOST_PARTS;
-            cells.push(if self.is_all_done(cell, &mut parts) { TRUE } else { self.thunk_ahead("aheadIsDeep", &[cell]) });
+            cells.push(if self.is_all_done(cell, &mut parts) {
+                TRUE
+            } else {
+                self.thunk_ahead("aheadIsDeep", &[cell])
+            });
         }
         let open = self.settle(&cells).places;
         if open.len() > 1 {
@@ -1418,7 +1427,13 @@ impl Vm {
     /// Whether everything in a cell has a value, if that is not more than so many parts.
     fn is_all_done(&mut self, cell: Word, parts: &mut u32) -> bool {
         let Some(value) = self.heap.done(cell) else { return false };
-        let count = if self.heap.is_list(value) { self.length(value) } else if self.is_set(value) { self.set_size(value) as usize } else { 0 };
+        let count = if self.heap.is_list(value) {
+            self.length(value)
+        } else if self.is_set(value) {
+            self.set_size(value) as usize
+        } else {
+            0
+        };
         *parts = parts.saturating_sub(1 + count as u32);
         *parts > 0
             && (0..count).all(|i| {

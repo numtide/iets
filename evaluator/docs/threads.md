@@ -60,7 +60,8 @@ checks it, and `builtins/limits.rs` says for each builtin what limits it.
 - Before a large text, list or buffer: `vm.ask_room(bytes)?`. Before a set of any size: `vm.ask_names(count)?`. Before the read of a file:
   `vm.ask_to_read(path, most)?`. For the main thread, each of these costs one comparison.
 - The main thread forces nothing out of the order of Nix, also not to know the result of `==` sooner. `vm.settle(&cells)` lets the helpers
-  evaluate the cells, and the main thread only reads what is there. If this gives no answer, it needs the order.
+  evaluate the cells, and the main thread only reads what is there. If this gives no answer, it needs the order. A helper may not ask the
+  host. So the main thread asks for the references that helpers needed, and they try again.
 - A guess is something that a helper evaluates and Nix perhaps not, inside of a value that Nix needs: `vm.guess(|vm| ..)`. The main thread does
   not wait for it, and makes no guess.
 - All helpers together may be 64 MB and twice the memory of the main thread ahead of it, but at most 1 GB. At this limit, they rest.

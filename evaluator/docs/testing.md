@@ -49,7 +49,8 @@ need. LIBRARY is `target/release/libnixcore.a` (`cargo build --release -p embed`
 - `language` and `workloads` are suites of `quick.sh`. They are good only if the log says that the evaluator did the work.
 - `ONE_PROCESSOR=yes host/run.sh` gives each process one processor. Then the evaluator has one thread and checks each file first.
 - The other parts are for what only a library has: a stop in each kind of loop, a copy of the process, many starts and ends in one
-  process, a full heap, the price of a small question, and a processor that is too old (with `qemu-user`).
+  process, a full heap, full tables, the price of a small question, helpers that need an answer of the host (`stored`), and a
+  processor that is too old (with `qemu-user`).
 - `host/known` has the differences that only the library has.
 
 ## Suites of `quick.sh`

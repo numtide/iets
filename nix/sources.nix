@@ -51,13 +51,13 @@ in
     ]
   );
   core = fs.toSource {
-    root = ../rattle;
+    root = ../evaluator;
     fileset = fs.unions [
-      ../rattle/Cargo.toml
-      ../rattle/Cargo.lock
-      ../rattle/.cargo
-      ../rattle/crates
-      ../rattle/tests/fuzz
+      ../evaluator/Cargo.toml
+      ../evaluator/Cargo.lock
+      ../evaluator/.cargo
+      ../evaluator/crates
+      ../evaluator/tests/fuzz
     ];
   };
   astGrep = sourceOf [

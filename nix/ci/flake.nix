@@ -9,7 +9,7 @@
   inputs.nix-pbt.flake = false;
   inputs.hercules-ci-effects.url = "github:hercules-ci/hercules-ci-effects";
   inputs.hercules-ci-effects.inputs.nixpkgs.follows = "nixpkgs";
-  # the nightly Rust of rattle/tests/sanitize.sh; a revision has one toolchain
+  # the nightly Rust of evaluator/tests/sanitize.sh; a revision has one toolchain
   inputs.fenix.url = "github:nix-community/fenix/757b2ac18143970ba45009f8d809ea76bcc59f10";
   inputs.fenix.inputs.nixpkgs.follows = "nixpkgs";
   inputs.fenix.inputs.rust-analyzer-src.follows = "";

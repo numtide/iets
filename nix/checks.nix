@@ -138,7 +138,7 @@ in
 # catches a missing per-arch cfg
 // lib.optionalAttrs (stdenv.hostPlatform.system == "x86_64-linux") {
   cross-riscv64 = ietsRiscv64;
-  # rattle/tests/gate.sh has the tests that need Nix, nixpkgs or a minute of time
+  # evaluator/tests/gate.sh has the tests that need Nix, nixpkgs or a minute of time
   core-test = craneLib.cargoTest (
     dev
     // {

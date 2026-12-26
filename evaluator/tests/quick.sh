@@ -17,6 +17,8 @@ mkdir -p "$QUICK"
 rm -f "$QUICK"/*.{txt,states,new}
 start=$SECONDS
 
+# `jobs -p` does not list a job that has ended.
+jobs=()
 # part NAME COMMAND..    runs in the background
 part() {
   local name=$1; shift
@@ -33,11 +35,12 @@ part() {
     [ ! -s "$QUICK/$name.new" ] || sed 's/^/    /' "$QUICK/$name.new" | head -"${LINES_MAX:-20}"
     exit $code
   ) &
+  jobs+=($!)
 }
 
 finish() {
   local bad=0 job
-  for job in $(jobs -p); do
+  for job in "${jobs[@]}"; do
     wait "$job"
     case $? in 0) ;; 3) [ $bad != 0 ] || bad=3 ;; *) bad=1 ;; esac
   done
@@ -80,9 +83,9 @@ part workloads "$tests/workloads.sh" "$bin"
 part nixpkgs "$tests/nixpkgs.sh" sample "$bin"
 part cells env SOME=yes "$(python_path)" "$tests/ahead/cells.py" "$bin"
 # It compares times, so nothing else of this script may run beside it.
-for job in $(jobs -p); do tail --pid="$job" -f /dev/null; done
+for job in "${jobs[@]}"; do tail --pid="$job" -f /dev/null; done
 part ahead env SOME=yes WAYS=8 "$(python_path)" "$tests/ahead/table.py" check "$bin"
-[ "$(jobs -p)" ] || { echo "there is no part $PARTS"; exit 2; }
+[ ${#jobs[@]} != 0 ] || { echo "there is no part $PARTS"; exit 2; }
 finish; bad=$?
 
 all_states() { cat "$1"/*.states 2>/dev/null | LC_ALL=C sort; }

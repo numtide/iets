@@ -326,7 +326,13 @@ impl Vm {
     /// Before a native operation makes something with so many bytes. `Err`: this thread may not do it.
     #[inline(always)]
     pub(crate) fn ask_room(&mut self, bytes: usize) -> Result<(), Failed> {
-        if bytes < SMALL || !self.is_helper() { Ok(()) } else { self.ask(bytes) }
+        if bytes < SMALL { Ok(()) } else { self.ask_large(bytes) }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ask_large(&mut self, bytes: usize) -> Result<(), Failed> {
+        if self.is_helper() { self.ask(bytes) } else { Ok(()) }
     }
 
     /// Before a read of a file, with links in the path. A pipe can wait for ever for its writer, and a helper reads no large file.
@@ -346,7 +352,13 @@ impl Vm {
     /// Before an operation with a set of so many names. `Err`: this thread may not do it.
     #[inline(always)]
     pub(crate) fn ask_names(&mut self, names: u32) -> Result<(), Failed> {
-        if names > MOST_NAMES && self.is_helper() { Err(self.give_up()) } else { Ok(()) }
+        if names > MOST_NAMES { self.ask_many_names() } else { Ok(()) }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ask_many_names(&mut self) -> Result<(), Failed> {
+        if self.is_helper() { Err(self.give_up()) } else { Ok(()) }
     }
 
     /// `Heap::list_of` for a list of any length, with one new thunk or number for each item.

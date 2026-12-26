@@ -509,9 +509,10 @@ fn valid_kind(
 }
 
 fn hashes_to(path: &Path, method: IngestionMethod, hash: &Hash) -> bool {
+    let readers = Session::current().settings().nar_readers;
     let got = match method {
         IngestionMethod::Recursive => {
-            nar::nar_hash_filtered(path, hash.algo, &mut |_, _| true).map(|(h, _)| h)
+            nar::nar_hash_all(path, hash.algo, readers, &mut |_, _| {}).map(|(h, _)| h)
         }
         IngestionMethod::Flat | IngestionMethod::Text => {
             if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {

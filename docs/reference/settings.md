@@ -13,7 +13,8 @@ files and the `--iets-option` flag once, at startup.
 A variable with a **File** entry is also an `iets.toml` key, under the
 kebab-case name given. The variable wins over the file: the file is your
 configuration, the environment is the override. The tuning knobs
-(`IETS_SPIN`, `IETS_SPINNERS`, `IETS_HANDOFF`, `IETS_FANOUT`) and the
+(`IETS_SPIN`, `IETS_SPINNERS`, `IETS_HANDOFF`, `IETS_FANOUT`,
+`IETS_NAR_READERS`) and the
 statistics knobs exist only as variables.
 
 In the file, a setting has its TOML type: `cache = false`, `workers = 4`,
@@ -36,6 +37,7 @@ prints cover every worker.
 | `IETS_SPINNERS` | | usize | workers / 4, at least 1 | Idle workers that may search for work at once. |
 | `IETS_HANDOFF` | | usize | 8 | Queued tasks per awake worker that justify waking a sleeper. |
 | `IETS_FANOUT` | | u32 bitmask | 7 | Strict-demand fan-out: 1 deep walks, 2 coercions, 4 list builtins. |
+| `IETS_NAR_READERS` | | usize | 8, or 0 on one CPU | Threads that read files while a source tree of 512 entries or more is hashed. `0` reads them one by one on the thread that hashes, which takes less CPU time and memory. |
 | `IETS_PAR_STATS` | | level | 0 | 1 prints the scheduler summary, 2 adds the sample timeline and the file table. |
 | `IETS_STATS` | | level | 0 | 1 prints allocation counts and bytes per object kind, RSS and mimalloc's `mi_stats_print`; 2 adds the memory census — histograms, duplicates, objects never read — on a binary built with `--features stats2`. The hooks are compiled out otherwise. The counters are the sum over every worker's arena. Setting this turns the fold on, at about 0.1 % of instructions. |
 | `IETS_STATS_FORMAT` | | `json` or `plain` | `plain` | `json` writes the object in JSON, `plain` writes space-separated `key=value` fields. |

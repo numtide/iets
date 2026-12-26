@@ -10,3 +10,4 @@ pub mod json;
 pub mod nar;
 pub mod path;
 pub mod resolve;
+mod treehash;

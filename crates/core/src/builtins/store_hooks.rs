@@ -40,7 +40,9 @@ use crate::lint::{LintId, purity};
 use crate::source::scm;
 use crate::store::hash::{HashAlgo, Hasher};
 use crate::store::locate::references_in;
-use crate::store::nar::{FileType, PathFilter, dump_path, dump_string, nar_hash_filtered};
+use crate::store::nar::{
+    FileType, PathFilter, dump_path, dump_string, nar_hash_all, nar_hash_filtered,
+};
 use crate::store::path::{StorePath, split_store_path};
 use crate::store::source::{SourceOrigin, Src, SrcPath};
 use crate::trace::{self, Kind, Obs};
@@ -852,8 +854,15 @@ pub fn copy_path_to_store(
                 }
                 keep
             };
-            let (hash, nar_size) =
-                nar_hash_filtered(&local, HashAlgo::Sha256, &mut filter).map_err(copy_err)?;
+            let readers = ev.session().settings().nar_readers;
+            let (hash, nar_size) = if accepted.is_none() {
+                nar_hash_all(&local, HashAlgo::Sha256, readers, &mut |p, t| {
+                    filter(p, t);
+                })
+            } else {
+                nar_hash_filtered(&local, HashAlgo::Sha256, readers, &mut filter)
+            }
+            .map_err(copy_err)?;
             let digest = trace::hash_to_digest(&hash);
             match accepted.as_deref() {
                 Some(set) => ev.trace().tree_external(&local, digest, set, fp),

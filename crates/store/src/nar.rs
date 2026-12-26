@@ -6,6 +6,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 
 use super::hash::{Hash, HashAlgo, Hasher};
+use super::treehash::{Visit, hash_tree, knobs};
 
 /// The Nix type name passed to `builtins.filterSource` filters (primops.cc:fileTypeToString).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -459,22 +460,31 @@ pub fn dump_string(contents: &[u8], sink: &mut dyn Write) -> io::Result<()> {
 pub fn nar_hash_filtered(
     path: &Path,
     algo: HashAlgo,
+    readers: Option<usize>,
     filter: &mut PathFilter<'_>,
 ) -> io::Result<(Hash, u64)> {
-    let mut h = Hasher::new(algo);
-    dump_path(path, &mut h, filter)?;
-    let size = h.bytes_written();
-    Ok((h.finish(), size))
+    hash_tree(path, algo, Visit::Filter(filter), knobs(readers))
+}
+
+/// `nar_hash_filtered` for a caller that keeps every entry: `see` is told
+/// each one, in NAR order, and the enumeration runs ahead of the walk.
+pub fn nar_hash_all(
+    path: &Path,
+    algo: HashAlgo,
+    readers: Option<usize>,
+    see: &mut dyn FnMut(&Path, FileType),
+) -> io::Result<(Hash, u64)> {
+    hash_tree(path, algo, Visit::All(see), knobs(readers))
 }
 
 /// `nix hash path PATH`: sha256 of the NAR of `path`.
 pub fn nar_hash(path: &Path) -> io::Result<Hash> {
-    Ok(nar_hash_filtered(path, HashAlgo::Sha256, &mut |_, _| true)?.0)
+    Ok(nar_hash_all(path, HashAlgo::Sha256, None, &mut |_, _| {})?.0)
 }
 
 /// `nix-store --dump PATH | wc -c`.
 pub fn nar_size(path: &Path) -> io::Result<u64> {
-    Ok(nar_hash_filtered(path, HashAlgo::Sha256, &mut |_, _| true)?.1)
+    Ok(nar_hash_all(path, HashAlgo::Sha256, None, &mut |_, _| {})?.1)
 }
 
 /// Mirrors store-api.cc:hashPath for Flat ingestion: hash of the file bytes.
@@ -1001,7 +1011,7 @@ pub mod tests {
     #[rstest]
     fn filter_sees_types_and_paths(tree: Tree) {
         let mut seen = Vec::new();
-        let (_, _) = nar_hash_filtered(&tree, HashAlgo::Sha256, &mut |p, t| {
+        let (_, _) = nar_hash_filtered(&tree, HashAlgo::Sha256, None, &mut |p, t| {
             seen.push((p.strip_prefix(&tree).unwrap().to_path_buf(), t));
             true
         })

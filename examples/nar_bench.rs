@@ -25,7 +25,7 @@ fn die(msg: &str) -> ! {
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.len() < 2 {
-        die("usage: nar_bench <hash|flat|dump|parse|restore> <path> [runs]");
+        die("usage: nar_bench <hash|filtered|flat|dump|parse|restore> <path> [runs]");
     }
     let op = args[0].as_str();
     let path = Path::new(&args[1]);
@@ -40,12 +40,17 @@ fn main() {
         let t = Instant::now();
         bytes = match op {
             "hash" => {
-                let (h, size) = nar::nar_hash_filtered(path, HashAlgo::Sha256, &mut |_, _| true)
+                let (h, size) = nar::nar_hash_all(path, HashAlgo::Sha256, None, &mut |_, _| {})
                     .unwrap_or_else(|e| die(&format!("{e}")));
                 if i == 0 {
                     println!("# {} {}", h.to_sri(), size);
                 }
                 size
+            }
+            "filtered" => {
+                nar::nar_hash_filtered(path, HashAlgo::Sha256, None, &mut |_, _| true)
+                    .unwrap_or_else(|e| die(&format!("{e}")))
+                    .1
             }
             "flat" => {
                 let h =

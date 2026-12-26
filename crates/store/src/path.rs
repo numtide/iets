@@ -652,7 +652,7 @@ mod tests {
     // nix-instantiate --eval -E '"${builtins.filterSource (p: t: baseNameOf p != "sub") ./tree}"'
     #[rstest]
     fn filter_source(tree: Tree) {
-        let (h, _) = nar_hash_filtered(&tree, HashAlgo::Sha256, &mut |p, _| {
+        let (h, _) = nar_hash_filtered(&tree, HashAlgo::Sha256, None, &mut |p, _| {
             p.file_name().unwrap() != "sub"
         })
         .unwrap();

@@ -90,7 +90,11 @@ The evaluator:
   a path are and the origin each source came from. `nar.rs` is the whole
   NAR codec. Its reader follows nix-community/go-nix PR #123: one buffered
   window per side, token groups matched as fixed byte strings, and no
-  allocation per entry. `hash_derivation_modulo` drops the `children` of
+  allocation per entry. `treehash.rs` hashes a tree on disk: the calling
+  thread walks it in NAR order and calls the filter, a pool reads the files
+  (and, without a filter, lists directories ahead of the walk), and one
+  thread hashes. A tree under 512 entries starts no thread.
+  `hash_derivation_modulo` drops the `children` of
   each input, as derivations.cc does, so a dependency on a dynamic
   derivation's output is not in the modulo hash. No one can see this: the
   producer's text-addressed output has no path, so it and every consumer

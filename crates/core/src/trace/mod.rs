@@ -29,6 +29,7 @@ use std::{fs, io, mem};
 
 use crate::cachefs;
 use crate::git;
+use crate::session::Session;
 use crate::source::scm;
 use crate::store::hash::{Hash, HashAlgo};
 use crate::store::nar::{self, FileType};
@@ -1038,7 +1039,8 @@ fn tree_rehash_with(
         fp.entry(p, t, keep);
         keep
     };
-    let (h, _) = nar::nar_hash_filtered(root, HashAlgo::Sha256, &mut filter)?;
+    let readers = Session::current().settings().nar_readers;
+    let (h, _) = nar::nar_hash_filtered(root, HashAlgo::Sha256, readers, &mut filter)?;
     let newest = fp.newest;
     let (stat_hash, seen_hash) = if cache_cutoff.is_some() {
         fp.finish_for_cache()
@@ -1177,7 +1179,7 @@ mod tests {
                 fp.entry(p, t, keep);
                 keep
             };
-            nar::nar_hash_filtered(&dir, HashAlgo::Sha256, &mut filter).unwrap();
+            nar::nar_hash_filtered(&dir, HashAlgo::Sha256, None, &mut filter).unwrap();
             assert_eq!(
                 fp.finish().unwrap(),
                 tree_fingerprint(&dir, accepted.as_ref()).unwrap()

@@ -83,6 +83,9 @@ pub struct Settings {
     pub handoff: usize,
     /// `IETS_FANOUT` bitmask: 1 deep, 2 coerce, 4 list builtins.
     pub fanout: u32,
+    /// `IETS_NAR_READERS`: threads that read a source tree while it is
+    /// hashed. `None` asks the machine, 0 reads on the thread that hashes.
+    pub nar_readers: Option<usize>,
     /// `IETS_PAR_STATS`: 1 the summary line, 2 adds the timeline.
     pub par_stats: u8,
     /// `IETS_STATS`: 1 the evaluator counters, 2 adds the memory census.
@@ -394,6 +397,7 @@ impl Settings {
             spinners: env.num("IETS_SPINNERS")?,
             handoff: env.num("IETS_HANDOFF")?.unwrap_or(8),
             fanout: env.num("IETS_FANOUT")?.unwrap_or(7),
+            nar_readers: env.num("IETS_NAR_READERS")?,
             par_stats: env.level("IETS_PAR_STATS"),
             stats: env.level("IETS_STATS"),
             stats_format,

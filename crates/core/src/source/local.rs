@@ -8,6 +8,7 @@
 //! consulted. The SCM records its own observations and the copied file set
 //! is a `Tree` observation, so the tracing cache follows the tree.
 
+use crate::session::Session;
 use crate::sys::fs::mtime_secs;
 use crate::sys::{self, OsStrExt};
 use std::collections::HashSet;
@@ -103,23 +104,21 @@ fn is_store_path_of(dir: &Path, hash: &Hash) -> bool {
 /// entry in the tree, so the newest `lstat` mtime comes from its filter callback instead of a
 /// second recursive `read_dir`.
 fn dump_and_max_mtime(dir: &Path, fp: &mut Option<TreeFp>) -> io::Result<(Hash, u64, i64)> {
+    let readers = Session::current().settings().nar_readers;
     if let Some(fp) = fp {
-        let mut filter = |p: &Path, t| {
-            fp.entry(p, t, true);
-            true
-        };
-        let (hash, nar_size) = nar::nar_hash_filtered(dir, HashAlgo::Sha256, &mut filter)?;
+        let (hash, nar_size) = nar::nar_hash_all(dir, HashAlgo::Sha256, readers, &mut |p, t| {
+            fp.entry(p, t, true)
+        })?;
         return Ok((hash, nar_size, fp.newest()));
     }
 
     let mut mtime = mtime_secs(&fs::symlink_metadata(dir)?);
-    let mut filter = |p: &Path, _| {
+    let mut see = |p: &Path, _| {
         if let Ok(st) = fs::symlink_metadata(p) {
             mtime = mtime.max(mtime_secs(&st));
         }
-        true
     };
-    let (hash, nar_size) = nar::nar_hash_filtered(dir, HashAlgo::Sha256, &mut filter)?;
+    let (hash, nar_size) = nar::nar_hash_all(dir, HashAlgo::Sha256, readers, &mut see)?;
     Ok((hash, nar_size, mtime))
 }
 
@@ -425,8 +424,9 @@ pub fn workdir(
         }
         keep
     };
-    let (hash, nar_size) =
-        nar::nar_hash_filtered(root, HashAlgo::Sha256, &mut filter).map_err(|e| {
+    let readers = ev.session().settings().nar_readers;
+    let (hash, nar_size) = nar::nar_hash_filtered(root, HashAlgo::Sha256, readers, &mut filter)
+        .map_err(|e| {
             Error::boxed(
                 ErrorKind::Io,
                 format!("copying '{}' to the store: {e}", root.display()),

@@ -508,7 +508,8 @@ mod tests {
                 fp.entry(p, kind, keep);
                 keep
             };
-            let (nar, _) = nar::nar_hash_filtered(root, HashAlgo::Sha256, &mut select).unwrap();
+            let (nar, _) =
+                nar::nar_hash_filtered(root, HashAlgo::Sha256, None, &mut select).unwrap();
             let hash = hash_to_digest(&nar);
             if external {
                 trace.tree_external(root, hash, accepted.unwrap(), Some(fp));

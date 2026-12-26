@@ -55,7 +55,7 @@ fn serve(question: &Question, is_nested: bool) -> u64 {
             question.answer(number((kind == std::io::ErrorKind::NotFound) as i64));
         }
         NEW_OBJECTS => {
-            let add = |path: &[u8], is_early| host::add(path, &[], Source::Flat(b"/source"), is_early);
+            let add = |path: &[u8], is_early| host::add(path, &[], Source::Flat(b"/source", None), is_early);
             assert!(matches!(add(b"/good", false), Given::Good));
             assert!(matches!(add(b"/good", true), Given::TooEarly));
             assert!(matches!(add(b"/old", false), Given::Changed(path) if path == b"/new"));
@@ -133,6 +133,9 @@ extern "C" fn no_file(_: *mut c_void, _: Text, out: *mut u32) -> u64 {
 extern "C" fn no_text(_: *mut c_void, _: Text, _: *mut c_void, _: Put) -> u64 {
     9
 }
+extern "C" fn no_content(_: *mut c_void, _: Text, _: u64, _: *mut u64, _: *mut c_void, _: Put) -> u64 {
+    9
+}
 extern "C" fn no_list(_: *mut c_void, _: Text, _: *mut c_void, _: PutEntry) -> u64 {
     9
 }
@@ -171,7 +174,7 @@ fn a_host(core: *mut *const Core) -> &'static Host {
         own: core.cast(),
         values: Values { force: host_force, call: no_call, look: no_look, name: no_name, error: no_error },
         kind: no_file,
-        read: no_text,
+        read: no_content,
         list: no_list,
         locate: no_text,
         references: no_references,

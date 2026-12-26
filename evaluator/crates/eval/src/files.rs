@@ -4,7 +4,7 @@ use std::io::{ErrorKind, Result as IoResult};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::added::{Added, Adding, Located};
-use crate::ahead::MOST_CODE;
+use crate::ahead::{MOST_CODE, must_end};
 use crate::builtins::messages::Level;
 use crate::check::CheckMode;
 use crate::ctx::{Elem, Union, tag};
@@ -377,6 +377,10 @@ impl Vm {
 
     #[cold]
     pub(crate) fn fail_syntax(&mut self, file: FileId, error: SyntaxError) -> Failed {
+        if must_end() {
+            self.stop();
+            return Failed;
+        }
         let mut msg = error.msg;
         if let Some(byte) = error.other {
             let (line, column) = self.line_col(Pos { file, byte });

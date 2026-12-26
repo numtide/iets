@@ -11,11 +11,12 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use native::files::{AFTER, Facts};
+use native::files::{AFTER, Facts, FileReader};
 use native::host;
 use native::vm::PAGE;
 
 use crate::ahead::{self, Pace};
+use crate::hash::{Algo, Digest, Hasher};
 use crate::par::MAX_THREADS;
 use crate::sym::MOST;
 use crate::word::{BASE, Sym};
@@ -1095,9 +1096,31 @@ fn check_size_for_host(path: &[u8]) -> Result<()> {
     if is_fine { Ok(()) } else { Err(ErrorKind::Interrupted.into()) }
 }
 
-pub fn read_all_by_host(path: &[u8]) -> Result<Vec<u8>> {
+fn read_all_by_host(path: &[u8]) -> Result<Vec<u8>> {
     check_size_for_host(path)?;
     host::read_all(path)
+}
+
+/// Gives the size of a file and a part of it, again and again. A file without bytes has one part. It has the rules of
+/// `read_source`.
+pub(crate) fn read_parts(path: &[u8], reader: &mut Option<FileReader>, to: &mut dyn FnMut(usize, &[u8])) -> Result<()> {
+    let Some(path) = own_path(path) else {
+        check_size_for_host(path)?;
+        return host::read_parts(path, usize::MAX, to).map(drop);
+    };
+    reader.get_or_insert_with(FileReader::new).read(&path, to)
+}
+
+/// The digest of the bytes of a file, and their number. If a helper has to end, the digest is wrong: see `ahead.rs`.
+pub(crate) fn hash_file(path: &[u8], algo: Algo) -> Result<(Digest, u64)> {
+    let (mut hasher, mut bytes) = (Hasher::new(algo), 0);
+    read_parts(path, &mut None, &mut |size, part| {
+        bytes = size as u64;
+        if !ahead::must_end() {
+            hasher.update(part);
+        }
+    })?;
+    Ok((hasher.finish(), bytes))
 }
 
 /// A file as Nix reads its sources: the size in its status counts. This is 0 for a file in `/proc`. A file that is not regular

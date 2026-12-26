@@ -126,6 +126,14 @@ ENDLESS = {
     "network-tar": 'builtins.fetchTarball "http://127.0.0.1:1/x"',
     "build": 'builtins.readFile (drv { name = "built"; })',
 }
+# Files with many names in one place of the grammar. A pattern can have 65,535.
+SOURCES = {
+    "set": (100000, "{", "n{0} = [ {0} ];", "}"),
+    "pattern": (65000, "{", "n{0},", "... }: 1"),
+    "inherit": (100000, "x: { inherit (x)", "n{0}", "; }"),
+    "list": (400000, "x: [", "x", "]"),
+}
+ENDLESS |= {f"import-large-{name}": f"import ./large-{name}.nix" for name in SOURCES}
 # 60 lists or sets, but 2 ^ 60 items for an operation that walks through all of them.
 NESTED = "let l = x: builtins.foldl' (l: y: [ l l ]) [ x ] (genList (y: y) 60); s = builtins.foldl' (s: y: { a = s; b = s; }) { } (genList (y: y) 60); in "
 ENDLESS |= {
@@ -300,6 +308,13 @@ def key(case):
     return f"never/{construct}" if kind == "never" else case
 
 
+def sources(times):
+    return {
+        f"large-{name}.nix": "\n".join([start, *(part.replace("{0}", str(i)) for i in range(times * count)), end])
+        for name, (count, start, part, end) in SOURCES.items()
+    }
+
+
 def make_folder(cases):
     folder = tempfile.mkdtemp(prefix="ahead-")
     os.makedirs(f"{folder}/folder/sub")
@@ -310,6 +325,7 @@ def make_folder(cases):
         with open(f"{folder}/{name}", "w") as file:
             file.truncate(64 << 30)
     texts = {"secret": "the secret\n", "wrong.nix": "{ a = ; }\n"}
+    texts |= sources(1)
     for case in cases:
         text, files, _ = program(case)
         texts |= files | {f"{case.replace('/', '-')}.nix": text}
@@ -579,6 +595,13 @@ OPERATORS = {
     "derivation-structured": 'one (a: (derivation { name = "x"; system = "s"; builder = "/b"; __structuredAttrs = true; inherit a; }).drvPath)',
     "convert": 'one (a: builtins.convertHash { hash = a; hashAlgo = "sha256"; toHashFormat = "base16"; })',
 }
+# Without the large values, because a helper would do something else first.
+IMPORT = """\
+let
+  warm = builtins.deepSeq (builtins.genList (i: builtins.stringLength (toString i)) 1000) 0;
+  wait = builtins.foldl' (a: i: a + i) 0 (builtins.genList (i: i) 9000000);
+in builtins.seq warm [ (builtins.seq wait (throw "first")) (import ../large-FORM.nix) ]
+"""
 # In µs of processor time without the system. The rule is 1 ms, but the values here are larger than those of real programs. An operation
 # without a question needs some 100 ms with them.
 MOST_US = 100000
@@ -595,15 +618,21 @@ def calls(program_path, chosen):
         if name not in VALUES:
             count = "three" if name in THREE else "two" if name in TWO else "one"
             texts[name] = f"{count} builtins.{name}"
+    programs = {name: CALLS.replace("CALLS", text) for name, text in texts.items()}
+    programs |= {f"import-large-{name}": IMPORT.replace("FORM", name) for name in SOURCES}
     folder = tempfile.mkdtemp(prefix="ahead-")
+    for name, text in sources(10).items():
+        with open(f"{folder}/{name}", "w") as file:
+            file.write(text)
 
     def one(name):
         own = tempfile.mkdtemp(prefix="call-", dir=folder)
         with open(f"{own}/call.nix", "w") as file:
-            file.write(CALLS.replace("CALLS", texts[name]))
+            file.write(programs[name])
         env = common.environment(own) | WAYS["8"] | {"NIXEVAL_COUNTS": f"{own}/counts", "NIXEVAL_PACE": "1"}
         with open(f"{own}/err", "wb") as err:
-            command = [program_path, "--eval", "--readonly-mode", "--strict", "./call.nix"]
+            # As inside of Nix: the thread that imports a file checks it.
+            command = [program_path, "--eval", "--readonly-mode", "--check", "import", "--strict", "./call.nix"]
             process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=err, stderr=err, env=env, cwd=own, process_group=0)
             code, used = wait(process, time.monotonic() + 60)
         counts = common.read_counts(f"{own}/counts")
@@ -611,7 +640,7 @@ def calls(program_path, chosen):
         return name, counts if is_right else None, used.ru_maxrss >> 10
 
     bad, times = 0, []
-    for name, counts, mb in common.in_parallel(one, chosen or list(texts)):
+    for name, counts, mb in common.in_parallel(one, chosen or list(programs)):
         times.append(counts["longest-work"] if counts else 0)
         if counts is None:
             print(f"crash {name}")

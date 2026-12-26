@@ -20,7 +20,7 @@ use crate::store::{Store, Trouble};
 use crate::sys::{self, FileKind};
 use crate::vm::Vm;
 use crate::word::*;
-use native::host::{Given, Source};
+use native::host::{Given, Source, Valid};
 
 /// The files of a tree that a filter kept, as paths that start with the slash of its root.
 pub(crate) type Kept = Option<Arc<HashSet<Vec<u8>>>>;
@@ -74,6 +74,8 @@ pub struct Added {
     wanted: Vec<Vec<u8>>,
     /// Those that the host does not have now. Only the main thread can change that, so helpers use it while this thread waits.
     absent: Vec<Vec<u8>>,
+    /// See `Vm::is_only_shown`.
+    shown: HashSet<Vec<u8>>,
     /// Behind a lock of its own, as an answer can take 20 ms.
     store: Mutex<Store>,
     /// Folders without the links in them.
@@ -126,6 +128,7 @@ impl Added {
             stored: HashMap::default(),
             wanted: Vec::new(),
             absent: Vec::new(),
+            shown: HashSet::default(),
             store: Mutex::default(),
             folders: HashMap::default(),
             sources: HashMap::default(),
@@ -137,6 +140,7 @@ impl Added {
     pub(crate) fn forget_files(&mut self) {
         self.objects.clear();
         self.stored.clear();
+        self.shown.clear();
         self.folders.clear();
     }
 
@@ -435,15 +439,29 @@ impl Vm {
     }
 
     pub fn file_text(&mut self, path: &[u8]) -> Result<Cow<'static, [u8]>, Failed> {
+        self.read_file(path, |file| sys::read_source(file).map(Cow::Owned), Cow::Borrowed)
+    }
+
+    pub(crate) fn file_digest(&mut self, path: &[u8], algo: Algo) -> Result<Digest, Failed> {
+        let digest =
+            self.read_file(path, |file| sys::hash_file(file, algo).map(|(digest, _)| digest), |text| hash(algo, text))?;
+        self.go_on_ahead()?;
+        Ok(digest)
+    }
+
+    /// `read` gets the path on the disk, and `known` gets the text of a file that is only in memory.
+    fn read_file<T>(
+        &mut self,
+        path: &[u8],
+        read: impl FnOnce(&[u8]) -> std::io::Result<T>,
+        known: impl FnOnce(&'static [u8]) -> T,
+    ) -> Result<T, Failed> {
         match self.access_to_read(path)? {
             Located::Disk(real) => {
                 self.ask_to_read(&real, MOST_AT_ONCE)?;
-                match sys::read_source(&real) {
-                    Ok(text) => Ok(text.into()),
-                    Err(error) => Err(self.fail_read("opening", path, error)),
-                }
+                read(&real).map_err(|error| self.fail_read("opening", path, error))
             }
-            Located::Text(text) => Ok(text.into()),
+            Located::Text(text) => Ok(known(text)),
             Located::Names(_) => Err(self.fail_in_memory(path, "is not a regular file")),
             Located::Nothing => Err(self.fail_absent(path)),
         }
@@ -465,6 +483,7 @@ impl Vm {
             }
             Located::Nothing => return Err(self.fail_absent(path)),
         };
+        self.ask_to_list(&real)?;
         let mut files = match sys::read_dir(&real) {
             Ok(files) => files,
             Err(error) => return Err(self.fail_read("opening directory", path, error)),
@@ -474,6 +493,12 @@ impl Vm {
             files.retain(|(name, _)| is_kept(&kept, &[&rest[..], b"/", name].concat()));
         }
         Ok(files)
+    }
+
+    /// Before a list of the store or a copy of it: only after the evaluation before it, the store has all of its new objects.
+    fn ask_to_list(&mut self, path: &[u8]) -> Result<(), Failed> {
+        let is_store = self.options.store_dir.strip_prefix(path).is_some_and(|rest| matches!(rest, [] | [b'/', ..]));
+        if self.is_helper() && (is_store || path == b"/") { self.need_main() } else { Ok(()) }
     }
 
     fn kept_below(&self, path: &[u8]) -> (Kept, Vec<u8>) {
@@ -493,11 +518,15 @@ impl Vm {
     }
 
     #[cold]
-    pub(crate) fn fail_read(&mut self, doing: &str, path: &[u8], error: std::io::Error) -> Failed {
+    pub(crate) fn fail_read(&mut self, doing: &str, path: &[u8], mut error: std::io::Error) -> Failed {
         let Ok(path) = self.resolved(path, true) else {
             self.trace_reading(path);
             return Failed;
         };
+        match self.failure_of_copy(doing, &path) {
+            Ok(of_copy) => error = of_copy.unwrap_or(error),
+            Err(failed) => return failed,
+        }
         if let Some(number) = native::host::number_of(&error) {
             if !self.is_helper() {
                 self.note_unread(&path, number);
@@ -515,6 +544,19 @@ impl Vm {
         self.failed(Class::Io, msg)
     }
 
+    /// The error for the copy of a file in the store of the host. The core reads the source, and the error names that.
+    fn failure_of_copy(&mut self, doing: &str, path: &[u8]) -> Result<Option<std::io::Error>, Failed> {
+        let is_there = native::host::is_there() && !self.options.read_only;
+        if !is_there || !matches!(self.locate(path), Located::Disk(real) if *real != *path) {
+            return Ok(None);
+        }
+        self.need_main()?;
+        Ok(match doing {
+            "opening directory" => sys::read_dir(path).err(),
+            _ => sys::hash_file(path, Algo::Sha256).err(),
+        })
+    }
+
     /// Whether the store has the object. With `--readonly-mode`, it does not get a derivation of this evaluation.
     pub(crate) fn is_valid(&mut self, path: Sym) -> Result<bool, Failed> {
         let is_new = self.is_added(path) || !self.options.read_only && self.is_made(path);
@@ -524,6 +566,12 @@ impl Vm {
     /// Whether only the host can make the object valid, which Nix does in `ensurePath`: it gets it from another store.
     pub(crate) fn is_missing_object(&mut self, path: Sym) -> Result<bool, Failed> {
         Ok(native::host::is_there() && !self.options.read_only && !self.is_valid(path)?)
+    }
+
+    /// Whether the store does not have this valid object. It can have it since the last question.
+    pub(crate) fn is_only_shown(&self, path: Sym) -> bool {
+        let _lock = self.files.lock();
+        !self.options.read_only && self.files.added.shown.contains(self.syms.text(path))
     }
 
     /// Whether the store had the object before this evaluation.
@@ -580,28 +628,30 @@ impl Vm {
                 }
                 self.go_on_ahead()?;
                 let object = Object::Text { text, references: adding.references };
-                return self.add_object(&adding, &digest, object);
+                return self.add_object(&adding, &digest, object, None);
             }
             Located::Names(names) => return self.add_own_folder(path, names, adding),
             Located::Nothing if adding.method != Method::Nar => return Err(self.fail_absent(path)),
             Located::Nothing => return Err(self.fail_no_path(path)),
         };
         let mut kept = None;
+        let size;
         let digest = if adding.method == Method::Nar {
+            self.ask_to_list(&source)?;
             let (tree, new_kept) = self.hash_tree(path, &source, adding.filter)?;
-            kept = new_kept;
-            tree
+            (kept, size) = (new_kept, tree.size);
+            tree.digest
         } else {
             self.ask_to_read(&source, MOST_AT_ONCE)?;
-            match sys::read_source(&source) {
-                Ok(text) => hash(Algo::Sha256, &text),
-                Err(error) => return Err(self.fail_read("opening", path, error)),
-            }
+            let (digest, bytes) =
+                sys::hash_file(&source, Algo::Sha256).map_err(|error| self.fail_read("opening", path, error))?;
+            size = bytes;
+            digest
         };
         // After a sign to end, a digest is wrong.
         self.go_on_ahead()?;
         let object = Object::Tree { source: source.into_owned(), kept, references: adding.references };
-        self.add_object(&adding, &digest, object)
+        self.add_object(&adding, &digest, object, Some(size))
     }
 
     fn add_own_folder(&mut self, path: &[u8], names: &[&'static [u8]], adding: Adding) -> Result<Sym, Failed> {
@@ -624,16 +674,17 @@ impl Vm {
             }
         }
         let digest = nar_hash_of_files(&kept, &texts);
-        self.add_object(&adding, &digest, Object::Texts { names: kept.leak(), texts, references: adding.references })
+        let object = Object::Texts { names: kept.leak(), texts, references: adding.references };
+        self.add_object(&adding, &digest, object, None)
     }
 
-    fn hash_tree(&mut self, path: &[u8], source: &[u8], filter: Word) -> Result<(Digest, Kept), Failed> {
+    fn hash_tree(&mut self, path: &[u8], source: &[u8], filter: Word) -> Result<(Tree, Kept), Failed> {
         let (hidden, rest) = self.kept_below(path);
         let kept = (filter != NONE || hidden.is_some()).then(HashSet::default);
         let mut files = Files { vm: self, path, source, hidden, rest: &rest, filter, kept, is_ahead: false };
         let tree = files.hash();
         let kept = files.kept.map(Arc::new);
-        Ok((tree?.digest, kept))
+        Ok((tree?, kept))
     }
 
     /// The hash of a folder, or of those of its files that are `kept`.
@@ -662,19 +713,26 @@ impl Vm {
         sym_word(self.syms.intern(name))
     }
 
-    fn add_object(&mut self, adding: &Adding, digest: &Digest, object: Object) -> Result<Sym, Failed> {
+    fn add_object(
+        &mut self,
+        adding: &Adding,
+        digest: &Digest,
+        object: Object,
+        size: Option<u64>,
+    ) -> Result<Sym, Failed> {
         let mut path = self.fixed_path(adding.name, adding.method, digest, adding.references)?;
         let mut item = self.syms.intern(&path);
         if native::host::is_there() {
             let references: Vec<Sym> = self.ctxs.elems(object.references()).iter().map(|elem| elem.item).collect();
             let names = object.kept_names();
+            let sum = size.map(|size| (*digest.bytes.first_chunk().expect("a SHA-256"), size));
             item = match &object {
                 Object::Text { text, .. } => self.give_to_host(item, &references, Source::Text(text))?,
                 Object::Tree { source, .. } if adding.method == Method::Flat => {
-                    self.give_to_host(item, &references, Source::Flat(source))?
+                    self.give_to_host(item, &references, Source::Flat(source, sum))?
                 }
                 Object::Tree { source, .. } => {
-                    self.give_to_host(item, &references, Source::Tree(source, names.as_deref()))?
+                    self.give_to_host(item, &references, Source::Tree(source, names.as_deref(), sum))?
                 }
                 Object::Texts { .. } => item,
             };
@@ -717,7 +775,7 @@ impl Vm {
     ) -> Result<(), Failed> {
         if native::host::is_there() {
             let references: Vec<Sym> = self.ctxs.elems(references).iter().map(|elem| elem.item).collect();
-            let source = if method == Method::Flat { Source::Flat(path) } else { Source::Tree(path, None) };
+            let source = if method == Method::Flat { Source::Flat(path, None) } else { Source::Tree(path, None, None) };
             self.give_to_host(item, &references, source)?;
         }
         Ok(())
@@ -853,8 +911,16 @@ impl Vm {
         }
         let mut said = Vec::new();
         let answer = if native::host::is_there() {
-            native::host::references(path)
-                .map_err(|error| Trouble::Host(native::host::number_of(&error).expect("an error of the host")))
+            match native::host::references(path) {
+                Ok(valid) => Ok(valid.map(|Valid { references, is_only_shown }| {
+                    if is_only_shown {
+                        let _lock = self.files.lock();
+                        self.files.added.shown.insert(path.to_vec());
+                    }
+                    references
+                })),
+                Err(error) => Err(Trouble::Host(native::host::number_of(&error).expect("an error of the host"))),
+            }
         } else {
             let mut store = self.files.added.store.lock().unwrap_or_else(PoisonError::into_inner);
             store.references(&self.options.store, path, &mut said)

@@ -584,6 +584,11 @@ impl Vm {
                     }
                     record::RETURN => self.add_waiting(top.pc, top.fp, None),
                     record::BUILTIN => {
+                        if let Some(text) = self.error.library_text()
+                            && BUILTINS[(top.kind >> 8) as usize].name == "__toJSON"
+                        {
+                            self.fail_json_library(&text);
+                        }
                         self.error.add(Step::Argument(top.kind >> 8));
                         self.add_waiting(top.pc, top.fp, None);
                     }

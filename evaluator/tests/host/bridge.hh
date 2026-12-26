@@ -186,7 +186,7 @@ struct Bridge
                     *out = s ? typeOf(*s) : EC_MISSING;
                 });
             },
-            .read = [](void * self, ec_text path, void * to, ec_put put) {
+            .read = [](void * self, ec_text path, uint64_t most, uint64_t * size, void * to, ec_put put) {
                 auto & c = of(self);
                 c.counts["read"]++;
                 if (view(path).ends_with(getEnv("BRIDGE_ABORTS").value_or("//"))) abort();
@@ -194,7 +194,9 @@ struct Bridge
                     CanonPath p(view(path));
                     auto s = c.state.rootFS->maybeLstat(p);
                     auto t = s && s->type == SourceAccessor::tSymlink ? c.state.rootFS->readLink(p) : c.state.rootFS->readFile(p);
-                    put(to, text(t));
+                    *size = t.size();
+                    if (t.size() > most) return;
+                    for (size_t i = 0; i < t.size(); i += 1000) put(to, text(std::string_view(t).substr(i, 1000)));
                 });
             },
             .list = [](void * self, ec_text path, void * to, ec_put_entry put) {
@@ -223,7 +225,7 @@ struct Bridge
                 return c.guarded([&] {
                     auto p = c.state.store->parseStorePath(view(path));
                     if (c.state.storeFS->getMount(CanonPath(view(path)))) {
-                        *valid = 1;
+                        *valid = c.state.settings.isReadOnly() || c.state.store->isValidPath(p) ? 1 : 2;
                         return;
                     }
                     *valid = c.state.store->isValidPath(p);
@@ -560,6 +562,7 @@ struct Bridge
         std::lock_guard l(addLock);
         std::string name(view(o.path));
         if (!added.insert(name).second) writeFull(2, fmt("BRIDGE: '%s' came two times\n", name));
+        checkSum(o);
         if (o.is_early) {
             Early object{o.kind, o.is_filtered, std::string(view(o.text)), std::string(view(o.source)), {}, {}};
             for (size_t i = 0; i < o.reference_count; i++) object.references.emplace_back(view(o.references[i]));
@@ -568,6 +571,19 @@ struct Bridge
             return std::nullopt;
         }
         return write(o);
+    }
+
+    /// `builtins.path` with a hash gives an object that nobody has read.
+    void checkSum(const ec_object & o)
+    {
+        if (o.source_hash.size == 0) return;
+        SourcePath source{state.rootFS, CanonPath(view(o.source))};
+        HashSink sink(HashAlgorithm::SHA256);
+        if (o.kind == EC_TREE && !o.is_filtered) source.dumpPath(sink);
+        if (o.kind == EC_FLAT) source.accessor->readFile(source.path, sink);
+        auto [hash, size] = sink.finish();
+        if (!o.is_filtered && (size != o.source_size || std::string_view((const char *) hash.hash, 32) != view(o.source_hash)))
+            writeFull(2, fmt("BRIDGE: another sum for '%s'\n", view(o.path)));
     }
 
     std::optional<StorePath> write(const ec_object & o)

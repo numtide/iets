@@ -222,6 +222,7 @@ impl Vm {
             if shared.are_fine(&text)[0] {
                 return Ok(());
             }
+            self.go_on_ahead()?;
             let [text] = text;
             return self.check_now(text, extra, &shared);
         }
@@ -275,6 +276,7 @@ impl Vm {
             self.print_warnings(text.file, &reading.warnings);
         }
         self.go_on()?;
+        self.go_on_ahead()?;
         if reading.result.is_err() {
             let error = self.error_of(&text);
             return Err(self.fail_syntax(text.file, error));

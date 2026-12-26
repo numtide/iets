@@ -1,0 +1,10 @@
+! error:
+!        … while calling the 'toJSON' builtin
+!          at /pwd/json-text-not-utf8-in-derivation.nix:5:1:
+!             4| in
+!             5| builtins.toJSON d.outPath
+!              | ^
+!             6|
+! 
+!        error: JSON serialization error: [json.exception.type_error.316] incomplete UTF-8 string; last byte: 0xC3
+= 1

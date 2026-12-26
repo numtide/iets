@@ -1,6 +1,7 @@
 //! The message of a failed `assert`. For `assert a == b`, Nix evaluates `a` and `b` again and tells where they differ:
 //! `ExprAssert::eval` and `assertEqValues` in N/eval.cc.
 
+use crate::ahead::for_others;
 use crate::code::{Assert, Late};
 use crate::error::{Class, Failed, Msg, Place, Step};
 use crate::files::File;
@@ -58,7 +59,8 @@ impl Vm {
 
     fn tree_of(&mut self, file: File, part: Span) -> Option<Tree> {
         let mut tree = Tree::new();
-        parse_at_to_show(file.text, part, &mut self.syms, file.dir, &mut tree).ok().map(|()| tree)
+        // `sides` has no end for a part that a helper did not read.
+        for_others(|| parse_at_to_show(file.text, part, &mut self.syms, file.dir, &mut tree)).ok().map(|()| tree)
     }
 
     /// Both sides of an `==` at `operator`. The tree has no parentheses, so this function looks for those around the whole.

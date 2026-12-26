@@ -2,6 +2,7 @@
 //!
 //! It gives the tokens outside of strings and paths. The parser reads the inside of those itself.
 
+use crate::ahead::{is_helper, must_end};
 use crate::scan::{self, Tables, next_in, next_not_in, tables, two_classes};
 use crate::sym::{self, Syms};
 use crate::vm::Lint;
@@ -239,12 +240,45 @@ pub struct Lexer<'t> {
     /// Where the next token starts, or space before it.
     pub next: usize,
     /// No path and no URI starts before this byte. So the parts of `a.b.c` do not read the same text again.
-    pub(crate) plain: usize,
+    pub(crate) plain: u32,
+    /// Where the next question of a helper comes: see `Lexer::go_on`. 0 if the text is cut.
+    ask: u32,
 }
+
+/// A helper asks after so many bytes if it has to end. This takes less than 1 ms.
+pub(crate) const ASK_BYTES: usize = 4096;
 
 impl<'t> Lexer<'t> {
     pub fn new(text: &'t [u8], start: usize) -> Lexer<'t> {
-        Lexer { text, next: start, plain: start }
+        Lexer { text, next: start, plain: start as u32, ask: u32::MAX }
+    }
+
+    /// After this, `go_on` ends the text if this thread is a helper that has to end. Then `is_cut` says so.
+    pub(crate) fn asks(self) -> Lexer<'t> {
+        // 0 is for a text that is cut.
+        Lexer { ask: if is_helper() { self.next.max(1) as u32 } else { u32::MAX }, ..self }
+    }
+
+    pub(crate) fn is_cut(&self) -> bool {
+        self.ask == 0
+    }
+
+    /// Each part of a grammar rule that can come again and again calls this.
+    #[inline(always)]
+    pub(crate) fn go_on(&mut self) {
+        if self.next >= self.ask as usize {
+            self.ask();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ask(&mut self) {
+        if self.is_cut() || must_end() {
+            (self.ask, self.next) = (0, self.text.len());
+        } else {
+            self.ask = (self.next + ASK_BYTES) as u32;
+        }
     }
 
     /// The byte at an index, or 0 after the end.
@@ -416,14 +450,14 @@ impl<'t> Lexer<'t> {
     /// The path or the URI that starts with a word.
     #[inline(always)]
     fn longer_word(&mut self, at: usize, end: usize) -> Option<(Tok, usize)> {
-        let can_be = at >= self.plain && matches!(self.byte(end), b'/' | b'.' | b'+' | b':');
+        let can_be = at >= self.plain as usize && matches!(self.byte(end), b'/' | b'.' | b'+' | b':');
         if can_be { self.path_or_uri(at) } else { None }
     }
 
     #[inline(never)]
     fn scan_other(&mut self, at: usize, first: u8) -> (Tok, usize) {
         if is_class(first, class::PATH) || matches!(first, b'/' | b'~') {
-            if at >= self.plain
+            if at >= self.plain as usize
                 && let Some(found) = self.path_or_uri(at)
             {
                 return found;
@@ -448,7 +482,7 @@ impl<'t> Lexer<'t> {
             b'/' => self.path_end(stop).map(|end| (Tok::Path, end)),
             b':' => self.uri_end(at).map(|end| (Tok::Uri, end)),
             _ => {
-                self.plain = stop;
+                self.plain = stop as u32;
                 None
             }
         }

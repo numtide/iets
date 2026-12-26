@@ -1,0 +1,19 @@
+! error:
+!        … while evaluating the attribute 'na'
+!          at /pwd/waits-for-an-open-cell.nix:10:68:
+!             9|   endless = i: split "[^b]*[^c]*[^d]*e" text;
+!            10|   set = names: value: listToAttrs (map (name: { name = "n${name}"; value = value name; }) names);
+!              |                                                                    ^
+!            11| in
+! 
+!        … while calling the 'seq' builtin
+!          at /pwd/waits-for-an-open-cell.nix:12:71:
+!            11| in
+!            12| seq text (helpers (set [ "a" "b" "c" "d" ] (name: if name == "a" then seq (busy 1000000) (throw "first") else endless 0)))
+!              |                                                                       ^
+!            13|
+! 
+!        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+! 
+!        error: first
+= 1

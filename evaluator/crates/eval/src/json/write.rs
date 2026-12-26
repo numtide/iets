@@ -231,10 +231,19 @@ impl Vm {
         let start = writer.out.len();
         let written = self.write_json(v, copy, at, &mut writer);
         self.end_results(&mut writer.results);
-        written.inspect_err(|_| writer.out.truncate(start))?;
+        if written.is_err() {
+            writer.out.truncate(start);
+            // Nix catches each exception of the library here, also one from a derivation.
+            let Some(text) = self.error.library_text() else { return written };
+            return Err(self.fail_json_library(&text));
+        }
         let Some((text, end)) = writer.problem else { return Ok(()) };
         writer.out.truncate(end);
         Err(self.failed(Class::Eval, Msg::new("JSON serialization error: ").shown(text)))
+    }
+
+    pub(crate) fn fail_json_library(&mut self, text: &[u8]) -> Failed {
+        self.failed(Class::Eval, Msg::new("JSON serialization error: ").bytes(text))
     }
 
     /// `at` is the attribute that has the value.

@@ -516,6 +516,11 @@ impl Errors {
         self.is_caught = None;
     }
 
+    /// What the JSON library says, if it made the current error.
+    pub(crate) fn library_text(&self) -> Option<Vec<u8>> {
+        (self.current.class == Class::Library).then(|| self.current.msg.as_bytes().to_vec())
+    }
+
     /// The steps of the current error. The first one is the nearest to the error.
     pub fn steps(&self) -> Vec<Step> {
         if self.current.class == Class::Library {

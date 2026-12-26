@@ -2,6 +2,7 @@
 //!
 //! One pass with 32-byte compares makes them, and then a question costs a few instructions.
 
+use crate::ahead::must_end;
 use crate::lanes_scan::two_classes;
 use crate::lex::{WORDS, wide};
 
@@ -17,6 +18,8 @@ pub struct Runs {
     start: usize,
     words: [u8; ROOM],
     spaces: [u8; ROOM],
+    /// This is a helper that has to end.
+    pub is_over: bool,
 }
 
 /// The bits from this one on. At least `SURE` of them belong to the text.
@@ -33,10 +36,11 @@ fn ones(bits: &[u8; ROOM], at: usize) -> usize {
 
 impl Runs {
     pub fn new() -> Runs {
-        Runs { start: 0, words: [0; ROOM], spaces: [0; ROOM] }
+        Runs { start: 0, words: [0; ROOM], spaces: [0; ROOM], is_over: false }
     }
 
     pub fn begin(&mut self, text: &[u8]) {
+        self.is_over = false;
         self.fill(text, 0);
     }
 
@@ -113,6 +117,7 @@ impl Runs {
     /// Makes the bits of the part that starts near this byte.
     #[inline(never)]
     fn fill(&mut self, text: &[u8], at: usize) {
+        self.is_over |= must_end();
         self.start = at - at % 64;
         let rest = &text[self.start.min(text.len())..];
         let (blocks, end) = rest.as_chunks::<32>();

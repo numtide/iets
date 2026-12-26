@@ -79,6 +79,7 @@ need. LIBRARY is `target/release/libnixcore.a` (`cargo build --release -p embed`
 | `nixpkgs.sh BIN [SET]` | each name of nixpkgs, or of a set such as `python3Packages` |
 | `hosts.sh BIN` | the systems of private flakes. Its report has only numbers |
 | `random/programs.py SEED COUNT BIN..` | programs about scopes and frames |
+| `random/regexes.py SEED COUNT BIN` | regular expressions with many loops, alternatives and groups, with `match` and `split` |
 | `random/growth.py SEED COUNT BIN` | programs that make texts and lists longer and shorter, from new and from older values |
 | `random/items.py SEED COUNT BIN` | programs with many items that share values, in each way: random borders of a collector, too |
 | `random/heap.py SEED COUNT BIN` | programs with all kinds of objects, in the ways of `random/heap.ways`: collections in many places. Also for a debug build, with `LIMIT=120` |
@@ -124,7 +125,7 @@ a slow regular expression, a pipe, a secret file). In the cases `never`, Nix doe
 - `check BIN [CASE..]` compares all output with Nix. The limits are the time of Nix and 0.5 s, and the memory of Nix and 300 MB.
   `WAYS="1 2 8 small pauses"` are the numbers of threads, small tasks, and many collections. `SOME=yes` takes the short form.
   `STORE=yes` gives each program a new store, for the small host.
-- `calls BIN [BUILTIN..]` gives large values to each builtin and operator. A helper has to ask often if it must end.
+- `calls BIN [BUILTIN..]` gives large values to each builtin and operator, and large files to `import`. A helper has to ask often if it must end.
 - `pace BIN [CASE..]` shows the longest time between two questions, for each poison.
 - `ahead/cells.py BIN` asks in 2016 programs if a value is equal to itself. Only the order of Nix tells which names have one cell.
   `SOME=yes` takes 224 of them.

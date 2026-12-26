@@ -1,6 +1,7 @@
 //! MD5, RFC 1321.
 
 use super::blocks::{Rounds, words};
+use crate::sys::opaque;
 
 const SHIFTS: [[u32; 4]; 4] = [[7, 12, 17, 22], [5, 9, 14, 20], [4, 11, 16, 23], [6, 10, 15, 21]];
 
@@ -24,24 +25,40 @@ impl Md5 {
     }
 }
 
+/// Four steps at a time, so that no value moves from one variable to another.
+#[inline(always)]
+fn rounds<const N: usize>(state: &mut [u32; 4], word: impl Fn(usize) -> u32, mix: impl Fn(u32, u32, u32, u32) -> u32) {
+    let [mut a, mut b, mut c, mut d] = *state;
+    let step = |i: usize, a: u32, b: u32, c: u32, d: u32| {
+        let sum = a.wrapping_add(SINES[16 * N + i]).wrapping_add(word(i));
+        mix(b, c, d, sum).rotate_left(SHIFTS[N][i % 4]).wrapping_add(b)
+    };
+    for i in [0, 4, 8, 12] {
+        a = step(i, a, b, c, d);
+        d = step(i + 1, d, a, b, c);
+        c = step(i + 2, c, d, a, b);
+        b = step(i + 3, b, c, d, a);
+    }
+    *state = [a, b, c, d];
+}
+
 impl Rounds<64> for Md5 {
     const LENGTH_BYTES: usize = 8;
     const BIG_ENDIAN: bool = false;
 
     fn block(&mut self, block: &[u8; 64]) {
         let m = words(block, u32::from_le_bytes);
-        let [mut a, mut b, mut c, mut d] = self.0;
-        for i in 0..64 {
-            let (f, k) = match i / 16 {
-                0 => (b & c | !b & d, i),
-                1 => (d & b | !d & c, (5 * i + 1) % 16),
-                2 => (b ^ c ^ d, (3 * i + 5) % 16),
-                _ => (c ^ (b | !d), 7 * i % 16),
-            };
-            let sum = a.wrapping_add(f).wrapping_add(SINES[i]).wrapping_add(m[k]);
-            (a, d, c, b) = (d, c, b, b.wrapping_add(sum.rotate_left(SHIFTS[i / 16][i % 4])));
-        }
-        for (state, add) in self.0.iter_mut().zip([a, b, c, d]) {
+        let mut state = self.0;
+        // `opaque` keeps the order of the sums: only the last term of each waits for the step before.
+        rounds::<0>(&mut state, |i| m[i], |b, c, d, sum| opaque(sum.wrapping_add(!b & d)).wrapping_add(b & c));
+        rounds::<1>(
+            &mut state,
+            |i| m[(5 * i + 1) % 16],
+            |b, c, d, sum| opaque(sum.wrapping_add(!d & c)).wrapping_add(d & b),
+        );
+        rounds::<2>(&mut state, |i| m[(3 * i + 5) % 16], |b, c, d, sum| sum.wrapping_add(b ^ opaque(c ^ d)));
+        rounds::<3>(&mut state, |i| m[7 * i % 16], |b, c, d, sum| sum.wrapping_add(c ^ (b | opaque(!d))));
+        for (state, add) in self.0.iter_mut().zip(state) {
             *state = state.wrapping_add(add);
         }
     }

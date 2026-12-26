@@ -1,6 +1,7 @@
 //! Questions to the host: its values, its functions, its builtins, builds and messages.
 
 use std::collections::HashMap;
+use std::time::Instant;
 
 use native::host::asking::{self, Answer};
 use native::host::layout::{MessageKind, Text, Trace};
@@ -58,12 +59,15 @@ fn place_of_record(of: &Record) -> Option<(u32, bool)> {
 impl Vm {
     /// Asks on the asking thread, and copies the answer there.
     fn ask_host(&mut self, depth: u32, ask: impl FnOnce(u64, u32) -> Answer) -> Result<Word, HostError> {
+        self.say_held();
         let pos = self.place_that_asks();
         let before = std::mem::replace(&mut self.host.depth, depth);
+        let start = Instant::now();
         let answer = there(|| match ask(pos, depth) {
             Ok(value) => Ok(self.value_of_host(&value)),
             Err(number) => Err(HostError::new(number)),
         });
+        self.par.started += start.elapsed();
         self.host.depth = before;
         answer.map(|value| self.value_or_strange(value).unwrap_or(ERR))
     }
@@ -302,7 +306,9 @@ impl Vm {
         let answer = match known {
             Some(answer) => answer,
             None => {
+                let start = Instant::now();
                 let answer = there(|| asking::realise(text, &contexts));
+                self.par.started += start.elapsed();
                 self.host.calls.realised.insert(key, answer.clone());
                 answer
             }

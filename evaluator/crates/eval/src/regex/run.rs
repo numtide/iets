@@ -6,17 +6,18 @@
 //! - `match_all` takes the first way that reaches the end of the text.
 //! - A repeated part starts at most two times at the same position. The groups of an earlier round stay.
 
-use std::collections::HashMap;
-
 use super::Regex;
 use super::program::{First, Op, Program};
 use crate::ahead::{self, Pace};
+use crate::maps::HashMap;
 
 const UNSET: usize = usize::MAX;
 
 /// After this many steps, the matcher remembers which states it has finished, so that no expression needs very long.
-const STEPS_WITHOUT_MEMORY: u32 = 1 << 18;
-const STEPS_WITHOUT_QUESTION: u32 = 1 << 12;
+const STEPS_WITHOUT_MEMORY: u64 = 1 << 18;
+const STEPS_WITHOUT_QUESTION: u64 = 1 << 12;
+/// With more states, the matcher forgets all of them. They need about 1600 MB.
+const MOST_FINISHED: usize = (1 << 25) / 8 * 7;
 
 /// The way that is tried when the current one ends.
 enum Way {
@@ -35,6 +36,17 @@ enum Way {
 /// The operation, the position, and two bits for each `Limit`: how often its part started here.
 type State = (u32, usize, u128);
 
+struct Limits {
+    steps_without_memory: u64,
+    most_finished: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits { steps_without_memory: STEPS_WITHOUT_MEMORY, most_finished: MOST_FINISHED }
+    }
+}
+
 /// The memory for a match. It is used again for the next one.
 #[derive(Default)]
 pub struct Matcher {
@@ -44,12 +56,14 @@ pub struct Matcher {
     matches: u32,
     /// Of each finished state: whether it led to a match.
     finished: HashMap<State, bool>,
+    /// `STEPS_WITHOUT_MEMORY` and `MOST_FINISHED`, but for a test.
+    limits: Limits,
     /// The end of the best match and its registers.
     end: usize,
     best: Vec<usize>,
     pub start: usize,
     /// The steps of the last `run`.
-    steps: u32,
+    steps: u64,
     pace: Pace,
 }
 
@@ -118,7 +132,7 @@ impl Matcher {
     }
 
     /// Returns the number of steps.
-    fn follow(&mut self, program: &Program, text: &[u8], mode: Mode) -> u32 {
+    fn follow(&mut self, program: &Program, text: &[u8], mode: Mode) -> u64 {
         let (mut op, mut at) = (0, self.start);
         let mut steps = 0;
         let mut next_question = STEPS_WITHOUT_MEMORY / 4;
@@ -131,7 +145,10 @@ impl Matcher {
                     return steps;
                 }
             }
-            if steps > STEPS_WITHOUT_MEMORY && is_fork(program.ops[op as usize]) && self.is_finished(program, op, at) {
+            if steps > self.limits.steps_without_memory
+                && is_fork(program.ops[op as usize])
+                && self.is_finished(program, op, at)
+            {
                 match self.next_way(program, text, mode) {
                     Some(next) => (op, at) = next,
                     None => return steps,
@@ -173,7 +190,7 @@ impl Matcher {
                 Op::Run(run) => {
                     let part = &program.runs[run as usize];
                     let len = text[at..].iter().take_while(|&&c| part.bytes[c as usize]).count();
-                    steps += (len / 32) as u32;
+                    steps += (len / 32) as u64;
                     let low = at + part.least;
                     if at + len < low {
                         false
@@ -223,7 +240,7 @@ impl Matcher {
             self.end = at;
             self.best.clone_from(&self.registers);
         }
-        self.matches += 1;
+        self.matches = self.matches.wrapping_add(1).max(1);
         at == text.len()
     }
 
@@ -245,6 +262,9 @@ impl Matcher {
                 }
                 Way::Fewer { .. } | Way::ShorterRun { .. } => {}
                 Way::Finished { state, matches } => {
+                    if self.finished.len() >= self.limits.most_finished {
+                        self.finished.clear();
+                    }
                     self.finished.insert(state, matches != self.matches);
                 }
             }
@@ -261,7 +281,7 @@ impl Matcher {
         let started = |&known: &usize| if known >> 1 == at { 1 + (known & 1) as u128 } else { 0 };
         let state = (op, at, limits.iter().fold(0, |all, known| all << 2 | started(known)));
         if let Some(&led_to_match) = self.finished.get(&state) {
-            self.matches += led_to_match as u32;
+            self.matches = self.matches.wrapping_add(led_to_match as u32);
             return true;
         }
         self.ways.push(Way::Finished { state, matches: self.matches });
@@ -276,4 +296,62 @@ fn is_fork(op: Op) -> bool {
 fn take(found: bool, at: &mut usize) -> bool {
     *at += found as usize;
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::Random;
+
+    fn expression(random: &mut Random, depth: u32, out: &mut String) {
+        for _ in 0..1 + random.below(3) {
+            if depth > 0 && random.below(2) == 0 {
+                out.push('(');
+                expression(random, depth - 1, out);
+                if random.below(2) == 0 {
+                    out.push('|');
+                    expression(random, depth - 1, out);
+                }
+                out.push(')');
+            } else {
+                out.push_str(["a", "b", "ab", "[ab]", "."][random.below(5) as usize]);
+            }
+            out.push_str(["", "*", "+", "?", "*", "{1,3}", "{0,2}"][random.below(7) as usize]);
+        }
+    }
+
+    #[test]
+    fn what_the_matcher_remembers_changes_no_match() {
+        let limits = [(1 << 13, usize::MAX), (0, usize::MAX), (50, usize::MAX)];
+        let mut matchers = limits.map(|(steps_without_memory, most_finished)| Matcher {
+            limits: Limits { steps_without_memory, most_finished },
+            ..Matcher::default()
+        });
+        let random = &mut Random::new(1);
+        let mut found = 0;
+        for _ in 0..20_000 {
+            let mut text = String::new();
+            expression(random, 2, &mut text);
+            let regex = Regex::new(text.as_bytes()).unwrap_or_else(|_| panic!("a good expression: {text}"));
+            let subject: Vec<u8> = (0..random.below(9)).map(|_| b"aab"[random.below(3) as usize]).collect();
+            for is_whole in [false, true] {
+                let results = matchers.each_mut().map(|matcher| {
+                    let is_match = if is_whole {
+                        matcher.match_all(&regex, &subject)
+                    } else {
+                        matcher.find(&regex, &subject, 0, false)
+                    };
+                    is_match.then(|| {
+                        let groups: Vec<_> = (0..regex.groups()).map(|group| matcher.group(group)).collect();
+                        (matcher.start, matcher.end(), groups)
+                    })
+                });
+                found += results[0].is_some() as u32;
+                for (result, limit) in results.iter().zip(limits) {
+                    assert_eq!(*result, results[0], "{text} with {:?}, {limit:?}", String::from_utf8_lossy(&subject));
+                }
+            }
+        }
+        assert!(found > 10_000, "{found} matches");
+    }
 }

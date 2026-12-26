@@ -60,11 +60,15 @@ What a helper evaluates is perhaps never needed. Nobody may see this: no failure
 checks it, and `builtins/limits.rs` says for each builtin what limits it.
 
 - A loop in native code has a `Pace` and calls `vm.go_at(&mut pace, cost, bytes)?`, or `vm.go_on_ahead()?` if a step is not small.
+- The front end has no `Vm`. A loop of the parser calls `lexer.go_on()`, `exact.rs` has a `Pace`, and `quick.rs` looks at `runs.is_over`. What
+  other threads need too, such as late code, runs in `for_others`: this work cannot stop.
 - Before a large text, list or buffer: `vm.ask_room(bytes)?`. Before a set of any size: `vm.ask_names(count)?`. Before the read of a file:
   `vm.ask_to_read(path, most)?`. For the main thread, each of these costs one comparison.
 - The main thread forces nothing out of the order of Nix, also not to know the result of `==` sooner. `vm.settle(&cells)` lets the helpers
   evaluate the cells, and the main thread only reads what is there. If this gives no answer, it needs the order. A helper may not ask the
   host. So the main thread asks for the references that helpers needed, and they try again.
+- `settle` waits without an end only if each cell that is left has a helper that works, and Nix surely needs the cell. A helper that rests, that
+  waits for a turn, or whose cell waits for a guess or for an open cell of the main thread does not count.
 - A guess is something that a helper evaluates and Nix perhaps not, inside of a value that Nix needs: `vm.guess(|vm| ..)`. The main thread does
   not wait for it, and makes no guess.
 - All helpers together may be 64 MB and twice the memory of the main thread ahead of it, but at most 1 GB. At this limit, they rest.

@@ -11,6 +11,7 @@ the tests.
 
 import collections
 import concurrent.futures
+import contextlib
 import glob
 import os
 import queue
@@ -91,6 +92,19 @@ def fault(seed):
     return path, number, line, choice.choice(list(faults_of(line)))
 
 
+def end_session(leader):
+    """Many tools give each program a process group of its own, but the session stays the same."""
+    found = True
+    while found:
+        found = False
+        for number in filter(str.isdigit, os.listdir("/proc")):
+            with contextlib.suppress(OSError):
+                state, _, _, session = open(f"/proc/{number}/stat").read().rpartition(")")[2].split()[:4]
+                if int(session) == leader and state != "Z":
+                    os.kill(int(number), signal.SIGKILL)
+                    found = True
+
+
 def run(command, folder, seconds, **variables):
     """(exit status, output). A test that starts programs ends with all of them."""
     with tempfile.TemporaryFile() as output:
@@ -101,10 +115,7 @@ def run(command, folder, seconds, **variables):
             code = process.wait(seconds)
         except subprocess.TimeoutExpired:
             code = "time"
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        end_session(process.pid)
         process.wait()
         output.seek(0)
         return code, output.read().decode(errors="replace")

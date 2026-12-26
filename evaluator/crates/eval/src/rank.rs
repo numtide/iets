@@ -13,6 +13,7 @@ use std::collections::BinaryHeap;
 use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
 
+use crate::ahead::for_others;
 use crate::error::Failed;
 use crate::exact;
 use crate::maps::{HashMap, HashSet};
@@ -567,7 +568,8 @@ impl Vm {
             return Rc::clone(names);
         }
         let dialect = self.dialect();
-        let made = exact::read(self.files.text(file), dialect, &mut self.syms, &[]).made;
+        // The table needs all of them.
+        let made = for_others(|| exact::read(self.files.text(file), dialect, &mut self.syms, &[])).made;
         self.ranks.keep_names(file, made);
         self.names_of_file(file)
     }

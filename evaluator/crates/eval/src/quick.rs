@@ -351,7 +351,7 @@ impl Reader<'_> {
     fn is_path_or_uri(&mut self, at: usize) -> bool {
         let mut lexer = Lexer::new(self.text, at);
         let found = lexer.path_or_uri(at).is_some();
-        self.plain = lexer.plain;
+        self.plain = lexer.plain as usize;
         found
     }
 
@@ -531,7 +531,7 @@ impl Reader<'_> {
                 let default = self.after(p.at + 1);
                 p = self.expr(default);
             }
-            if p.byte != b',' {
+            if p.byte != b',' || self.tables.runs.is_over {
                 return p;
             }
             p = self.after(p.at + 1);
@@ -642,6 +642,9 @@ impl Reader<'_> {
                 start::OTHER => self.other(p),
                 _ => return p,
             };
+            if self.tables.runs.is_over {
+                return self.stop();
+            }
             if next.at == p.at {
                 return p;
             }
@@ -718,9 +721,9 @@ impl Reader<'_> {
     #[inline(never)]
     fn token(&mut self, at: usize) -> (Tok, usize) {
         let mut lexer = Lexer::new(self.text, at);
-        lexer.plain = self.plain;
+        lexer.plain = self.plain as u32;
         let found = lexer.scan(at);
-        self.plain = lexer.plain;
+        self.plain = lexer.plain as usize;
         found
     }
 
@@ -732,7 +735,7 @@ impl Reader<'_> {
     fn path(&mut self, mut p: Place) -> Place {
         loop {
             p = self.path_name(p);
-            if p.byte != b'.' || !self.is_dot(p.at) {
+            if p.byte != b'.' || !self.is_dot(p.at) || self.tables.runs.is_over {
                 return p;
             }
             p = self.after(p.at + 1);
@@ -865,13 +868,13 @@ impl Reader<'_> {
                 }
             }
             let path = self.tables.path.len();
-            while p.byte == b'.' {
+            while p.byte == b'.' && !self.tables.runs.is_over {
                 p = self.after(p.at + 1);
                 let name;
                 (name, p) = self.attribute_name(p);
                 self.tables.path.push(name);
             }
-            if p.byte != b'=' || self.tables.names.is_full() {
+            if p.byte != b'=' || self.tables.names.is_full() || self.tables.runs.is_over {
                 return (last, self.stop());
             }
             if RECURSIVE && name != DYNAMIC {
@@ -955,7 +958,7 @@ impl Reader<'_> {
         while p.byte != b';' {
             let name;
             (name, p) = self.attribute_name(p);
-            if name == DYNAMIC || !self.tables.names.is_sure(name) {
+            if name == DYNAMIC || !self.tables.names.is_sure(name) || self.tables.runs.is_over {
                 return (last, self.stop());
             }
             if !has_source && self.withs == 0 && !self.tables.names.is_defined(name) {
@@ -1027,7 +1030,7 @@ impl Reader<'_> {
     fn interpolated(&mut self, at: usize) -> usize {
         let first = self.after(at);
         let end = self.expr(first);
-        if end.byte == b'}' { end.at + 1 } else { self.stop().at }
+        if end.byte == b'}' && !self.tables.runs.is_over { end.at + 1 } else { self.stop().at }
     }
 
     /// `"…"`, with the steps of `skip::walk`.

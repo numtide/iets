@@ -4,7 +4,7 @@
 use crate::testing::{eval_as_program, many};
 use crate::vm::Options;
 
-const FILES: [(&str, &str); 17] = [
+const FILES: [(&str, &str); 18] = [
     ("basics", include_str!("../cases/basics.txt")),
     ("numbers", include_str!("../cases/numbers.txt")),
     ("lists", include_str!("../cases/lists.txt")),
@@ -22,6 +22,7 @@ const FILES: [(&str, &str); 17] = [
     ("state", include_str!("../cases/state.txt")),
     ("argument_order", include_str!("../cases/argument_order.txt")),
     ("toml_order", include_str!("../cases/toml_order.txt")),
+    ("pure", include_str!("../cases/pure.txt")),
 ];
 
 const PRELUDE: &str = include_str!("../cases/prelude.txt");
@@ -87,6 +88,7 @@ fn check(files: &[(&str, &str)], threads: u32) {
                     options.features.push(feature.to_string());
                 }
             }
+            options.pure = expression.contains("#pure");
             let strict = !expression.contains("#lazy");
             let result = (expected(result), eval_as_program(options, &complete(expression), strict));
             if !is_same(&result.1, &result.0) {

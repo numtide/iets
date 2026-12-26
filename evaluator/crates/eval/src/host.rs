@@ -11,6 +11,7 @@ mod values;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicPtr, Ordering};
+use std::time::Instant;
 
 use native::host::layout::{self, Failure, Functions, Question, Text, state, what};
 use native::host::{self, Other};
@@ -232,6 +233,7 @@ impl Vm {
         // For Nix, a call is a level of the depth before the function runs. Here it is one after that.
         self.set_calls_before(question.depth - (question.what == what::CALL) as u32);
         crate::ahead::forget();
+        self.par.started = Instant::now();
         self.host.passes += 1;
         let result = self.answer(question);
         let has_failed = result.is_err();
@@ -349,7 +351,15 @@ impl Vm {
                 let result = self.called(question.id as Word, &[argument]);
                 result.inspect_err(|_| self.error.set_step(Step::Called(asker)))
             }
-            _ => self.forced(question.id as Word).inspect_err(|_| self.error.set_step(Step::Applied(asker))),
+            _ => {
+                let cell = question.id as Word;
+                self.forced(cell).inspect_err(|_| {
+                    self.error.set_step(Step::Applied(asker));
+                    if self.error.cycle == cell && self.runs(cell) {
+                        self.error.current.at = asker;
+                    }
+                })
+            }
         }
     }
 

@@ -80,9 +80,11 @@ pub fn compile(text: &[u8]) -> Result<Program, Error> {
     program.first = program.first(0, true);
     let elsewhere = program.first(0, false);
     program.only_at_start = !elsewhere.can_be_empty && !elsewhere.bytes.contains(&true);
-    for i in 0..program.ops.len() {
+    // The last one first: a walk ends at a run whose `next` is known.
+    let mut seen = vec![usize::MAX; program.ops.len()];
+    for i in (0..program.ops.len()).rev() {
         if let Op::Run(run) = program.ops[i] {
-            program.runs[run as usize].next = program.first(i + 1, true);
+            program.runs[run as usize].next = program.first_after(i + 1, true, &mut seen, i);
         }
     }
     Ok(program)
@@ -223,11 +225,15 @@ impl Program {
 
     /// How a match of the operations from `at` on can start. `at_start`: also at the start of the text.
     fn first(&self, at: usize, at_start: bool) -> First {
+        self.first_after(at, at_start, &mut vec![usize::MAX; self.ops.len()], self.ops.len())
+    }
+
+    /// The runs after `known` have their `next`, for `at_start`. An entry of `seen` with this number is not new.
+    fn first_after(&self, at: usize, at_start: bool, seen: &mut [usize], known: usize) -> First {
         let First { mut bytes, mut can_be_empty } = First::new();
-        let mut seen = vec![false; self.ops.len()];
         let mut waiting = vec![at];
         while let Some(at) = waiting.pop() {
-            if std::mem::replace(&mut seen[at], true) {
+            if std::mem::replace(&mut seen[at], known) == known {
                 continue;
             }
             match self.ops[at] {
@@ -237,7 +243,10 @@ impl Program {
                 Op::Run(run) => {
                     let run = &self.runs[run as usize];
                     add_bytes(&mut bytes, &run.bytes);
-                    if run.least == 0 {
+                    if run.least == 0 && at > known {
+                        add_bytes(&mut bytes, &run.next.bytes);
+                        can_be_empty |= run.next.can_be_empty;
+                    } else if run.least == 0 {
                         waiting.push(at + 1);
                     }
                 }

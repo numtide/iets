@@ -98,10 +98,6 @@ fn address<T>(of: &mut T) -> *mut c_void {
     std::ptr::from_mut(of).cast()
 }
 
-extern "C" fn put_bytes(to: *mut c_void, part: Text) {
-    unsafe { (*to.cast::<Vec<u8>>()).extend_from_slice(part.bytes()) }
-}
-
 extern "C" fn put_text(to: *mut c_void, part: Text) {
     unsafe { (*to.cast::<Vec<Vec<u8>>>()).push(part.bytes().to_vec()) }
 }
@@ -166,19 +162,51 @@ pub fn kind(path: &[u8]) -> Result<i32> {
     if kind == 0 { Err(ErrorKind::NotFound.into()) } else { Ok(kind as i32) }
 }
 
+/// Gives the size of a file and a part of it, again and again. A file without bytes has one part, and a file with more than
+/// `most` bytes has none. Returns the size.
+pub fn read_parts(path: &[u8], most: usize, to: &mut dyn FnMut(usize, &[u8])) -> Result<usize> {
+    struct Parts<'t> {
+        size: u64,
+        count: usize,
+        to: &'t mut dyn FnMut(usize, &[u8]),
+    }
+    extern "C" fn put(parts: *mut c_void, part: Text) {
+        // SAFETY: the host calls it only while `read_parts` waits, on the same thread.
+        let parts = unsafe { &mut *parts.cast::<Parts>() };
+        parts.count += 1;
+        (parts.to)(parts.size as usize, unsafe { part.bytes() });
+    }
+    let mut parts = Parts { size: 0, count: 0, to };
+    let all = &raw mut parts;
+    // SAFETY: it is a field of `parts`.
+    let size = unsafe { &raw mut (*all).size };
+    checked(desk::any(|host| (host.read)(host.own, Text::new(path), most as u64, size, all.cast(), put)))?;
+    let size = parts.size as usize;
+    if parts.count == 0 && size <= most {
+        (parts.to)(size, b"");
+    }
+    Ok(size)
+}
+
 pub fn read_all(path: &[u8]) -> Result<Vec<u8>> {
     let mut text: Vec<u8> = Vec::new();
-    checked(desk::any(|host| (host.read)(host.own, Text::new(path), address(&mut text), put_bytes)))?;
-    Ok(text)
+    let mut has_room = true;
+    read_parts(path, usize::MAX, &mut |size, part| {
+        has_room = has_room && (text.capacity() >= size || text.try_reserve_exact(size).is_ok());
+        if has_room {
+            text.extend_from_slice(part);
+        }
+    })?;
+    if has_room { Ok(text) } else { Err(ErrorKind::OutOfMemory.into()) }
 }
 
 /// The size of the file. If it is over the length of `to`, the bytes are not there.
 pub fn read(path: &[u8], to: &mut [u8]) -> Result<usize> {
-    let text = read_all(path)?;
-    if let Some(room) = to.get_mut(..text.len()) {
-        room.copy_from_slice(&text);
-    }
-    Ok(text.len())
+    let mut at = 0;
+    read_parts(path, to.len(), &mut |_, part| {
+        to[at..at + part.len()].copy_from_slice(part);
+        at += part.len();
+    })
 }
 
 /// The names in a folder with an `ec_file_type`. A regular file can be executable: only `kind` tells it. A file can be away
@@ -192,13 +220,20 @@ pub fn list(path: &[u8]) -> Result<Vec<(Vec<u8>, i32)>> {
     Ok(names)
 }
 
-/// The references of a store object, or `None` if it is not valid.
-pub fn references(path: &[u8]) -> Result<Option<Vec<Vec<u8>>>> {
+/// A store object that is valid for the host.
+pub struct Valid {
+    pub references: Vec<Vec<u8>>,
+    /// The host shows it, but the store does not have it.
+    pub is_only_shown: bool,
+}
+
+/// `None` if the store object is not valid.
+pub fn references(path: &[u8]) -> Result<Option<Valid>> {
     let (mut texts, mut is_valid): (Vec<Vec<u8>>, u32) = (Vec::new(), 0);
     checked(desk::any(|host| {
         (host.references)(host.own, Text::new(path), &mut is_valid, address(&mut texts), put_text)
     }))?;
-    Ok((is_valid == 1).then_some(texts))
+    Ok((is_valid != 0).then_some(Valid { references: texts, is_only_shown: is_valid == 2 }))
 }
 
 /// What a new store object is.
@@ -206,9 +241,12 @@ pub enum Source<'s> {
     Derivation(&'s [u8]),
     Text(&'s [u8]),
     /// A path, and the files that a filter kept.
-    Tree(&'s [u8], Option<&'s [&'s [u8]]>),
-    Flat(&'s [u8]),
+    Tree(&'s [u8], Option<&'s [&'s [u8]]>, Sum),
+    Flat(&'s [u8], Sum),
 }
+
+/// The SHA-256 of a source and the number of bytes that went into it. `None`: nobody read it.
+pub type Sum = Option<([u8; 32], u64)>;
 
 pub enum Given {
     Good,
@@ -221,11 +259,11 @@ pub enum Given {
 /// Gives a new store object to the host. With `is_early`, the evaluation perhaps does not need it: see `need`.
 pub fn add(path: &[u8], references: &[&[u8]], source: Source, is_early: bool) -> Given {
     let texts = |texts: &[&[u8]]| -> Vec<Text> { texts.iter().map(|text| Text::new(text)).collect() };
-    let (kind, text, source, kept) = match source {
-        Source::Derivation(text) => (1, text, &b""[..], None),
-        Source::Text(text) => (2, text, &b""[..], None),
-        Source::Tree(source, kept) => (3, &b""[..], source, kept),
-        Source::Flat(source) => (4, &b""[..], source, None),
+    let (kind, text, source, kept, sum) = match source {
+        Source::Derivation(text) => (1, text, &b""[..], None, None),
+        Source::Text(text) => (2, text, &b""[..], None, None),
+        Source::Tree(source, kept, sum) => (3, &b""[..], source, kept, sum),
+        Source::Flat(source, sum) => (4, &b""[..], source, None, sum),
     };
     let (references, names) = (texts(references), texts(kept.unwrap_or(&[])));
     let object = Object {
@@ -240,6 +278,8 @@ pub fn add(path: &[u8], references: &[&[u8]], source: Source, is_early: bool) ->
         kept: names.as_ptr(),
         is_early: is_early as u32,
         zero: 0,
+        source_size: sum.map_or(0, |(_, size)| size),
+        source_hash: Text::new(sum.as_ref().map_or(&[], |(hash, _)| hash)),
     };
     let mut answers: Vec<Vec<u8>> = Vec::new();
     desk::any(|host| (host.add)(host.own, &object, address(&mut answers), put_text));

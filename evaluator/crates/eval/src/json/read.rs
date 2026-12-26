@@ -294,7 +294,7 @@ impl Reader<'_> {
         }
         let msg = Msg::from(start).text("syntax error while parsing ").text(context).text(" - ");
         let msg = match token {
-            Token::Bad => msg.text(&self.problem).text("; last read: '").bytes(&self.last_read()).text("'"),
+            Token::Bad => msg.text(&self.problem).text("; last read: '").plain(&self.last_read()).text("'"),
             _ => msg.text("unexpected ").text(token.name()),
         };
         if expected.is_empty() { msg } else { msg.text("; expected ").text(expected) }
@@ -429,7 +429,7 @@ impl Vm {
             }
             Token::Float(f) if !f.is_finite() => {
                 let msg = Msg::new("[json.exception.out_of_range.406] number overflow parsing '");
-                return Err(self.fail_json(msg.bytes(&reader.last_read()).text("'")));
+                return Err(self.fail_json(msg.plain(&reader.last_read()).text("'")));
             }
             Token::Float(f) => self.heap.float(f),
             Token::Bad => return Err(self.fail_json(reader.message(*token, "value", ""))),

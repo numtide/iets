@@ -1,0 +1,17 @@
+! error:
+!        … while evaluating the attribute '"${("x" + d)}"'
+!          at /pwd/text-of-a-name-at-the-end.nix:2:26:
+!             1| # --strict | the text of a dynamic name at the end of a file
+!             2| let d = { }; a.b = 1; in a."x${d}"
+!              |                          ^
+!             3|
+! 
+!        … while evaluating a path segment
+!          at /pwd/text-of-a-name-at-the-end.nix:2:30:
+!             1| # --strict | the text of a dynamic name at the end of a file
+!             2| let d = { }; a.b = 1; in a."x${d}"
+!              |                              ^
+!             3|
+! 
+!        error: cannot coerce a set to a string: { }
+= 1

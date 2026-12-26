@@ -809,7 +809,8 @@ unsafe fn place_layer(all: &[Sym], names: &[Sym], cells: *const Word, slots: *mu
 mod tests {
     use super::*;
     use crate::heap::state;
-    use crate::testing::{Random, check_heap, eval, vm};
+    use crate::testing::{Random, check_heap, eval, many, vm, vm_with};
+    use crate::vm::Options;
     use std::collections::BTreeMap;
 
     /// The index of an expected cell in `Models::cells`.
@@ -1166,5 +1167,32 @@ mod tests {
             eval(&format!("builtins.foldl' ({all} ({numbers})) 0 (({make}) {{ steps = 300; seed = {seed}; }})"))
         };
         assert_eq!([1, 2, 3].map(sum), ["19802", "714443", "695285"]);
+    }
+
+    #[test]
+    fn two_threads_that_fill_a_hole_have_one_cell() {
+        let (_lock, mut vm) = vm_with(Options { threads: many(2), ..Options::default() });
+        let set = vm.eval_text(b"builtins.mapAttrs (name: value: [ value ]) { a = 1; b = 2; c = 3; }", b"/");
+        let set = vm.forced(set).expect("a set");
+        // SAFETY: a set with these slots. Two threads can both see the hole, and both come here.
+        let (hole, first, second) = unsafe {
+            let slot = at(set).add(SLOTS + 1);
+            (slot.read(), vm.fill_hole(set, 1), vm.fill_hole(set, 1))
+        };
+        assert_eq!((hole, second, vm.slot(set, 1)), (HOLE, first, first));
+    }
+
+    #[test]
+    fn the_words_after_a_new_set_are_clean() {
+        let (_lock, mut vm) = vm();
+        for size in 1..40 {
+            let set = |start: usize| (0..size).map(|i| format!("a{} = {i}; ", start + 2 * i)).collect::<String>();
+            let text = format!("{{ {}}} // {{ {}}}", set(0), set(size / 2 * 2 + 1));
+            let cell = vm.eval_text(text.as_bytes(), b"/");
+            vm.forced(cell).expect("a set");
+            // SAFETY: the end of a part of the heap.
+            let after = unsafe { at(vm.heap.own_ends().objects).cast::<[u32; 8]>().read() };
+            assert_eq!(after, [0; 8], "{size}");
+        }
     }
 }

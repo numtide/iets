@@ -20,6 +20,13 @@ pub struct SyntaxError {
     pub other: Option<u32>,
 }
 
+impl SyntaxError {
+    /// A helper has to end, or the program starts again. Nobody sees it.
+    pub(crate) fn nothing() -> SyntaxError {
+        SyntaxError { byte: NONE, msg: Msg::default(), other: None }
+    }
+}
+
 pub type NodeId = u32;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -447,9 +454,13 @@ fn run(
 ) -> std::result::Result<(), SyntaxError> {
     tree.clear();
     let token = Token { kind: Tok::Eof, at: 0, end: 0, sym: 0 };
-    let mut parser = Parser { lexer, token, syms, dir, late, keep_parts, tree };
+    let mut parser = Parser { lexer: lexer.asks(), token, syms, dir, late, keep_parts, tree };
     parser.advance();
-    if let Ok(root) = parser.expr()
+    let root = parser.expr();
+    if parser.lexer.is_cut() {
+        return Err(SyntaxError::nothing());
+    }
+    if let Ok(root) = root
         && is_end(&parser.token)
     {
         parser.tree.root = root;
@@ -652,6 +663,7 @@ impl<'t> Parser<'t> {
     fn formals(&mut self) -> Result<(Vec<Formal>, bool)> {
         let mut formals = Vec::new();
         while self.token.kind != Tok::BraceClose {
+            self.lexer.go_on();
             if self.token.kind == Tok::Ellipsis {
                 self.advance();
                 return Ok((formals, true));
@@ -790,6 +802,7 @@ impl<'t> Parser<'t> {
     }
 
     fn selection(&mut self) -> Result<NodeId> {
+        self.lexer.go_on();
         let at = self.token.at;
         let value = self.simple()?;
         if self.token.kind == Tok::Dot {
@@ -817,6 +830,7 @@ impl<'t> Parser<'t> {
     fn path(&mut self) -> Result<u32> {
         let at = self.push_extra(&[0]);
         while self.token.kind == Tok::Id {
+            self.lexer.go_on();
             self.tree.extra.push(self.token.sym);
             self.advance();
             if self.token.kind != Tok::Dot {
@@ -960,6 +974,7 @@ impl<'t> Parser<'t> {
             && !self.continues_selection(end as usize)
         {
             let start = self.token.at + 1;
+            self.lexer.go_on();
             self.lexer.next = end as usize;
             self.advance();
             return Ok(self.node(NodeKind::Late, start, start, end - 1));
@@ -1007,7 +1022,7 @@ impl<'t> Parser<'t> {
             return Ok(());
         }
         let saved = (self.lexer, self.token);
-        self.lexer = Lexer::new(self.lexer.text, node.a as usize);
+        self.lexer = Lexer::new(self.lexer.text, node.a as usize).asks();
         self.advance();
         let value = self.expr()?;
         if self.token.at != node.b {
@@ -1056,6 +1071,7 @@ impl<'t> Parser<'t> {
     fn bindings(&mut self, end: Tok) -> Result<u32> {
         let set = self.new_set();
         while self.token.kind != end {
+            self.lexer.go_on();
             if self.token.kind == Tok::Inherit {
                 self.inherit(set)?;
                 continue;
@@ -1087,6 +1103,7 @@ impl<'t> Parser<'t> {
             source = self.tree.add_source(set, value, at);
         }
         while self.token.kind != Tok::Semicolon {
+            self.lexer.go_on();
             let at = self.token.at;
             let name = self.attribute_name()?;
             if name & DYNAMIC != 0 || self.tree.find(set, name).is_some() {

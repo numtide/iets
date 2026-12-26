@@ -9,7 +9,7 @@ mod text;
 use std::hash::{BuildHasher, Hasher as _};
 
 use crate::ahead::Pace;
-use crate::builtins::messages::{Level, Message};
+use crate::builtins::messages::{Level, Message, quietly};
 use crate::ctx::{Elem, Union, tag};
 use crate::error::{Class, Failed, Msg};
 use crate::escape::{escape_from, write_escaped};
@@ -18,6 +18,7 @@ use crate::lanes_text::append;
 use crate::maps::HashMap;
 use crate::ops::Coerce;
 use crate::par::How;
+use crate::pos::Pos;
 use crate::spath::{self, Method, NameError, check_name};
 use crate::sym;
 use crate::table::clear_buffer;
@@ -25,7 +26,7 @@ use crate::vm::Vm;
 use crate::word::*;
 
 pub(crate) use content::Long;
-use known::Known;
+use known::{Inputs, Known};
 use options::{BUILDER_RPC, is_option};
 
 /// The fields of `Vm` for this module.
@@ -52,6 +53,14 @@ pub(crate) struct Drafts {
     texts: [Vec<u8>; 2],
     /// How many warnings this thread gave about options.
     pub(crate) warnings: u64,
+    pub(crate) held: Vec<Held>,
+}
+
+/// A warning about an attribute. It waits, because the host gives it again if it makes the derivation. See `say_held`.
+pub(crate) struct Held {
+    doing: Msg,
+    msg: Msg,
+    at: Option<Pos>,
 }
 
 /// A derivation while its attributes are read.
@@ -270,7 +279,20 @@ impl Vm {
         draft.attrs = attrs;
         draft.name.extend_from_slice(self.text_of(name));
         let warnings = self.drafts.warnings;
-        let result = self.read_attributes(attrs, &mut draft).and_then(|()| self.new_derivation(&mut draft));
+        let held = self.drafts.held.len();
+        let read = self.read_attributes(attrs, &mut draft).and_then(|()| self.inputs_of(draft.context));
+        let is_for_host = read
+            .as_ref()
+            .is_ok_and(|inputs| self.gives_features_to_host() && (inputs.is_for_host || draft.uses_features()));
+        if is_for_host {
+            self.drafts.held.truncate(held);
+        } else {
+            self.say_held();
+        }
+        let result = read.and_then(|inputs| match is_for_host {
+            true => Ok(FOR_HOST),
+            false => self.new_derivation(&mut draft, &inputs),
+        });
         match result {
             Ok(FOR_HOST) => {
                 self.drafts.spare.push(draft);
@@ -491,10 +513,20 @@ impl Vm {
     }
 
     fn warn_about(&mut self, draft: &Draft, key: Sym, msg: impl Into<Msg>) {
-        if self.may_print() {
+        if self.may_print_later() {
             let at = self.attr_place(self.origin_of(draft.attrs), key);
             let doing = Msg::new("while evaluating derivation '").bytes(&draft.name).text("'");
-            self.say(Message::WarningWhile(doing.as_bytes(), msg.into().as_bytes(), at));
+            self.drafts.held.push(Held { doing, msg: msg.into(), at });
+        }
+    }
+
+    /// Everything that gives a message calls this first, for the order of the messages.
+    #[inline]
+    pub(crate) fn say_held(&mut self) {
+        if !self.drafts.held.is_empty() {
+            for Held { doing, msg, at } in std::mem::take(&mut self.drafts.held) {
+                self.say(Message::WarningWhile(doing.as_bytes(), msg.as_bytes(), at));
+            }
         }
     }
 
@@ -596,32 +628,34 @@ impl Vm {
         let Some(attrs) = self.drvs.known.get(drv).map(|record| record.attrs).filter(|&attrs| attrs != NONE) else {
             return Ok(None);
         };
+        quietly(|| self.make_text_again(attrs)).map(Some)
+    }
+
+    fn make_text_again(&mut self, attrs: Word) -> Result<Vec<u8>, Failed> {
         let name = self.get(attrs, sym::NAME).map_or(ERR, |name| self.force(name));
         let mut draft = Draft { attrs, name: self.text_of(name).to_vec(), ..Draft::default() };
-        self.read_attributes(attrs, &mut draft)?;
+        let held = self.drafts.held.len();
+        let read = self.read_attributes(attrs, &mut draft);
+        self.drafts.held.truncate(held);
+        read?;
         let inputs = self.inputs_of(draft.context)?;
         let outputs = self.outputs_of(&draft)?;
         let (mut text, mut other) = (Vec::new(), Vec::new());
         self.write_with(&draft, &inputs, outputs, &mut text, &mut other)?;
-        Ok(Some(text))
+        Ok(text)
     }
 
-    /// The result, or `FOR_HOST`.
-    fn new_derivation(&mut self, draft: &mut Draft) -> Result<Word, Failed> {
-        let inputs = self.inputs_of(draft.context)?;
-        if self.gives_features_to_host() && (inputs.is_for_host || draft.uses_features()) {
-            return Ok(FOR_HOST);
-        }
+    fn new_derivation(&mut self, draft: &mut Draft, inputs: &Inputs) -> Result<Word, Failed> {
         self.check_draft(draft)?;
         let outputs = self.outputs_of(draft)?;
         // Nix does not read the options of the other kinds here.
         if matches!(outputs, Outputs::Deferred) {
-            self.check_options(draft, &inputs)?;
+            self.check_options(draft, inputs)?;
         }
         if let Some(problem) = draft.json_problem.take() {
             return Err(self.failed(Class::Library, problem));
         }
-        let made = self.write_derivation(draft, &inputs, outputs)?;
+        let made = self.write_derivation(draft, inputs, outputs)?;
         let _lock = self.drvs.lock();
         self.drvs.count += 1;
         Ok(made)

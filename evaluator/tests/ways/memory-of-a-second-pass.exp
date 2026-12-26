@@ -1,0 +1,17 @@
+! error:
+!        … while calling the 'deepSeq' builtin
+!          at /pwd/memory-of-a-second-pass.nix:16:1:
+!            15| in
+!            16| helpers (throw "result ${toString (garbage 100000)}")
+!              | ^
+!            17|
+! 
+!        … while calling the 'throw' builtin
+!          at /pwd/memory-of-a-second-pass.nix:16:10:
+!            15| in
+!            16| helpers (throw "result ${toString (garbage 100000)}")
+!              |          ^
+!            17|
+! 
+!        error: result 5049900000000
+= 1

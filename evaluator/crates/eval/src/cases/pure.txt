@@ -1,0 +1,632 @@
+A pure evaluation: which arguments each builtin evaluates, and in which order, before it says that something is not allowed.
+> builtins.abort (builtins.trace "1" null) #pure
+~ trace: 1
+… while evaluating the error message passed to builtins.abort
+! cannot coerce null to a string: null
+> (builtins.tryEval (builtins.abort (throw "x"))).success #pure
+= false
+> builtins.throw (builtins.trace "1" null) #pure
+~ trace: 1
+… while evaluating the error message passed to builtin.throw
+! cannot coerce null to a string: null
+> (builtins.tryEval (builtins.throw (throw "x"))).success #pure
+= false
+> builtins.addErrorContext (builtins.trace "1" null) (builtins.trace "2" null) #pure
+= null
+~ trace: 2
+> (builtins.tryEval (builtins.addErrorContext (throw "x") (throw "x"))).success #pure
+= false
+> builtins.tryEval (builtins.trace "1" null) #pure
+= { success = true; value = null; }
+~ trace: 1
+> (builtins.tryEval (builtins.tryEval (throw "x"))).success #pure
+= true
+> builtins.seq (builtins.trace "1" null) (builtins.trace "2" null) #pure
+= null
+~ trace: 1
+~ trace: 2
+> (builtins.tryEval (builtins.seq (throw "x") (throw "x"))).success #pure
+= false
+> builtins.deepSeq (builtins.trace "1" null) (builtins.trace "2" null) #pure
+= null
+~ trace: 1
+~ trace: 2
+> (builtins.tryEval (builtins.deepSeq (throw "x") (throw "x"))).success #pure
+= false
+> builtins.trace (builtins.trace "1" null) (builtins.trace "2" null) #pure
+= null
+~ trace: 1
+~ trace: null
+~ trace: 2
+> (builtins.tryEval (builtins.trace (throw "x") (throw "x"))).success #pure
+= false
+> builtins.warn (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 1
+… while evaluating the first argument; the message passed to builtins.warn
+! expected a string but found null: null
+> (builtins.tryEval (builtins.warn (throw "x") (throw "x"))).success #pure
+= false
+> builtins.traceVerbose (builtins.trace "1" null) (builtins.trace "2" null) #pure
+= null
+~ trace: 2
+> (builtins.tryEval (builtins.traceVerbose (throw "x") (throw "x"))).success #pure
+= false
+> builtins.typeOf (builtins.trace "1" null) #pure
+= "null"
+~ trace: 1
+> (builtins.tryEval (builtins.typeOf (throw "x"))).success #pure
+= false
+> builtins.isNull (builtins.trace "1" null) #pure
+= true
+~ trace: 1
+> (builtins.tryEval (builtins.isNull (throw "x"))).success #pure
+= false
+> builtins.isFunction (builtins.trace "1" null) #pure
+= false
+~ trace: 1
+> (builtins.tryEval (builtins.isFunction (throw "x"))).success #pure
+= false
+> builtins.isInt (builtins.trace "1" null) #pure
+= false
+~ trace: 1
+> (builtins.tryEval (builtins.isInt (throw "x"))).success #pure
+= false
+> builtins.isFloat (builtins.trace "1" null) #pure
+= false
+~ trace: 1
+> (builtins.tryEval (builtins.isFloat (throw "x"))).success #pure
+= false
+> builtins.isString (builtins.trace "1" null) #pure
+= false
+~ trace: 1
+> (builtins.tryEval (builtins.isString (throw "x"))).success #pure
+= false
+> builtins.isBool (builtins.trace "1" null) #pure
+= false
+~ trace: 1
+> (builtins.tryEval (builtins.isBool (throw "x"))).success #pure
+= false
+> builtins.isPath (builtins.trace "1" null) #pure
+= false
+~ trace: 1
+> (builtins.tryEval (builtins.isPath (throw "x"))).success #pure
+= false
+> builtins.isAttrs (builtins.trace "1" null) #pure
+= false
+~ trace: 1
+> (builtins.tryEval (builtins.isAttrs (throw "x"))).success #pure
+= false
+> builtins.isList (builtins.trace "1" null) #pure
+= false
+~ trace: 1
+> (builtins.tryEval (builtins.isList (throw "x"))).success #pure
+= false
+> builtins.functionArgs (builtins.trace "1" null) #pure
+~ trace: 1
+! 'functionArgs' requires a function
+> (builtins.tryEval (builtins.functionArgs (throw "x"))).success #pure
+= false
+> builtins.genericClosure (builtins.trace "1" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to builtins.genericClosure
+! expected a set but found null: null
+> (builtins.tryEval (builtins.genericClosure (throw "x"))).success #pure
+= false
+> builtins.elemAt (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 2
+… while evaluating the second argument passed to 'builtins.elemAt'
+! expected an integer but found null: null
+> (builtins.tryEval (builtins.elemAt (throw "x") (throw "x"))).success #pure
+= false
+> builtins.head (builtins.trace "1" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to 'builtins.head'
+! expected a list but found null: null
+> (builtins.tryEval (builtins.head (throw "x"))).success #pure
+= false
+> builtins.tail (builtins.trace "1" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to 'builtins.tail'
+! expected a list but found null: null
+> (builtins.tryEval (builtins.tail (throw "x"))).success #pure
+= false
+> map (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 2
+… while evaluating the second argument passed to builtins.map
+! expected a list but found null: null
+> (builtins.tryEval (map (throw "x") (throw "x"))).success #pure
+= false
+> builtins.filter (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 2
+… while evaluating the second argument passed to builtins.filter
+! expected a list but found null: null
+> (builtins.tryEval (builtins.filter (throw "x") (throw "x"))).success #pure
+= false
+> builtins.elem (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 2
+… while evaluating the second argument passed to builtins.elem
+! expected a list but found null: null
+> (builtins.tryEval (builtins.elem (throw "x") (throw "x"))).success #pure
+= false
+> builtins.concatLists (builtins.trace "1" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to builtins.concatLists
+! expected a list but found null: null
+> (builtins.tryEval (builtins.concatLists (throw "x"))).success #pure
+= false
+> builtins.length (builtins.trace "1" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to builtins.length
+! expected a list but found null: null
+> (builtins.tryEval (builtins.length (throw "x"))).success #pure
+= false
+> builtins.any (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to builtins.any
+! expected a function but found null: null
+> (builtins.tryEval (builtins.any (throw "x") (throw "x"))).success #pure
+= false
+> builtins.all (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to builtins.all
+! expected a function but found null: null
+> (builtins.tryEval (builtins.all (throw "x") (throw "x"))).success #pure
+= false
+> builtins.genList (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 2
+… while evaluating the second argument passed to builtins.genList
+! expected an integer but found null: null
+> (builtins.tryEval (builtins.genList (throw "x") (throw "x"))).success #pure
+= false
+> builtins.sort (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 2
+… while evaluating the second argument passed to builtins.sort
+! expected a list but found null: null
+> (builtins.tryEval (builtins.sort (throw "x") (throw "x"))).success #pure
+= false
+> builtins.partition (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to builtins.partition
+! expected a function but found null: null
+> (builtins.tryEval (builtins.partition (throw "x") (throw "x"))).success #pure
+= false
+> builtins.groupBy (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to builtins.groupBy
+! expected a function but found null: null
+> (builtins.tryEval (builtins.groupBy (throw "x") (throw "x"))).success #pure
+= false
+> builtins.concatMap (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to builtins.concatMap
+! expected a function but found null: null
+> (builtins.tryEval (builtins.concatMap (throw "x") (throw "x"))).success #pure
+= false
+> builtins.ceil (builtins.trace "1" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to builtins.ceil
+! expected a float but found null: null
+> (builtins.tryEval (builtins.ceil (throw "x"))).success #pure
+= false
+> builtins.floor (builtins.trace "1" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to builtins.floor
+! expected a float but found null: null
+> (builtins.tryEval (builtins.floor (throw "x"))).success #pure
+= false
+> builtins.add (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 1
+~ trace: 2
+… while evaluating the first argument of the addition
+! expected an integer but found null: null
+> (builtins.tryEval (builtins.add (throw "x") (throw "x"))).success #pure
+= false
+> builtins.sub (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 1
+~ trace: 2
+… while evaluating the first argument of the subtraction
+! expected an integer but found null: null
+> (builtins.tryEval (builtins.sub (throw "x") (throw "x"))).success #pure
+= false
+> builtins.mul (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 1
+~ trace: 2
+… while evaluating the first argument of the multiplication
+! expected an integer but found null: null
+> (builtins.tryEval (builtins.mul (throw "x") (throw "x"))).success #pure
+= false
+> builtins.div (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 1
+~ trace: 2
+… while evaluating the second operand of the division
+! expected a float but found null: null
+> (builtins.tryEval (builtins.div (throw "x") (throw "x"))).success #pure
+= false
+> builtins.bitAnd (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to builtins.bitAnd
+! expected an integer but found null: null
+> (builtins.tryEval (builtins.bitAnd (throw "x") (throw "x"))).success #pure
+= false
+> builtins.bitOr (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to builtins.bitOr
+! expected an integer but found null: null
+> (builtins.tryEval (builtins.bitOr (throw "x") (throw "x"))).success #pure
+= false
+> builtins.bitXor (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to builtins.bitXor
+! expected an integer but found null: null
+> (builtins.tryEval (builtins.bitXor (throw "x") (throw "x"))).success #pure
+= false
+> builtins.lessThan (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 1
+~ trace: 2
+! cannot compare null with null; values of that type are incomparable (values are null and null)
+> (builtins.tryEval (builtins.lessThan (throw "x") (throw "x"))).success #pure
+= false
+> builtins.import (builtins.trace "1" null) #pure
+~ trace: 1
+… while realising the context of a path
+! cannot coerce null to a string: null
+> (builtins.tryEval (builtins.import (throw "x"))).success #pure
+= false
+> builtins.scopedImport (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 2
+… while realising the context of a path
+! cannot coerce null to a string: null
+> (builtins.tryEval (builtins.scopedImport (throw "x") (throw "x"))).success #pure
+= false
+> builtins.findFile (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to builtins.findFile
+! expected a list but found null: null
+> (builtins.tryEval (builtins.findFile (throw "x") (throw "x"))).success #pure
+= false
+> builtins.pathExists (builtins.trace "1" null) #pure
+~ trace: 1
+… while realising the context of a path
+! cannot coerce null to a string: null
+> (builtins.tryEval (builtins.pathExists (throw "x"))).success #pure
+= false
+> builtins.readFile (builtins.trace "1" null) #pure
+~ trace: 1
+… while realising the context of a path
+! cannot coerce null to a string: null
+> (builtins.tryEval (builtins.readFile (throw "x"))).success #pure
+= false
+> builtins.readFileType (builtins.trace "1" null) #pure
+~ trace: 1
+… while realising the context of a path
+! cannot coerce null to a string: null
+> (builtins.tryEval (builtins.readFileType (throw "x"))).success #pure
+= false
+> builtins.readDir (builtins.trace "1" null) #pure
+~ trace: 1
+… while realising the context of a path
+! cannot coerce null to a string: null
+> (builtins.tryEval (builtins.readDir (throw "x"))).success #pure
+= false
+> builtins.baseNameOf (builtins.trace "1" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to builtins.baseNameOf
+! cannot coerce null to a string: null
+> (builtins.tryEval (builtins.baseNameOf (throw "x"))).success #pure
+= false
+> builtins.dirOf (builtins.trace "1" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to 'builtins.dirOf'
+! cannot coerce null to a string: null
+> (builtins.tryEval (builtins.dirOf (throw "x"))).success #pure
+= false
+> builtins.toPath (builtins.trace "1" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to builtins.toPath
+! cannot coerce null to a string: null
+> (builtins.tryEval (builtins.toPath (throw "x"))).success #pure
+= false
+> builtins.path (builtins.trace "1" null) #pure
+~ trace: 1
+… while evaluating the argument passed to 'builtins.path'
+! expected a set but found null: null
+> (builtins.tryEval (builtins.path (throw "x"))).success #pure
+= false
+> builtins.filterSource (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 2
+… while evaluating the second argument (the path to filter) passed to 'builtins.filterSource'
+! cannot coerce null to a string: null
+> (builtins.tryEval (builtins.filterSource (throw "x") (throw "x"))).success #pure
+= false
+> builtins.toFile (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to builtins.toFile
+! expected a string but found null: null
+> (builtins.tryEval (builtins.toFile (throw "x") (throw "x"))).success #pure
+= false
+> builtins.storePath (builtins.trace "1" null) #pure
+! 'builtins.storePath' is not allowed in pure evaluation mode
+> (builtins.tryEval (builtins.storePath (throw "x"))).success #pure
+… while selecting an attribute
+! 'builtins.storePath' is not allowed in pure evaluation mode
+> builtins.getEnv (builtins.trace "1" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to builtins.getEnv
+! expected a string but found null: null
+> (builtins.tryEval (builtins.getEnv (throw "x"))).success #pure
+= false
+> builtins.attrNames (builtins.trace "1" null) #pure
+~ trace: 1
+… while evaluating the argument passed to builtins.attrNames
+! expected a set but found null: null
+> (builtins.tryEval (builtins.attrNames (throw "x"))).success #pure
+= false
+> builtins.attrValues (builtins.trace "1" null) #pure
+~ trace: 1
+… while evaluating the argument passed to builtins.attrValues
+! expected a set but found null: null
+> (builtins.tryEval (builtins.attrValues (throw "x"))).success #pure
+= false
+> builtins.getAttr (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to builtins.getAttr
+! expected a string but found null: null
+> (builtins.tryEval (builtins.getAttr (throw "x") (throw "x"))).success #pure
+= false
+> builtins.unsafeGetAttrPos (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to builtins.unsafeGetAttrPos
+! expected a string but found null: null
+> (builtins.tryEval (builtins.unsafeGetAttrPos (throw "x") (throw "x"))).success #pure
+= false
+> builtins.hasAttr (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to builtins.hasAttr
+! expected a string but found null: null
+> (builtins.tryEval (builtins.hasAttr (throw "x") (throw "x"))).success #pure
+= false
+> builtins.removeAttrs (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to builtins.removeAttrs
+! expected a set but found null: null
+> (builtins.tryEval (builtins.removeAttrs (throw "x") (throw "x"))).success #pure
+= false
+> builtins.listToAttrs (builtins.trace "1" null) #pure
+~ trace: 1
+… while evaluating the argument passed to builtins.listToAttrs
+! expected a list but found null: null
+> (builtins.tryEval (builtins.listToAttrs (throw "x"))).success #pure
+= false
+> builtins.intersectAttrs (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to builtins.intersectAttrs
+! expected a set but found null: null
+> (builtins.tryEval (builtins.intersectAttrs (throw "x") (throw "x"))).success #pure
+= false
+> builtins.catAttrs (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to builtins.catAttrs
+! expected a string but found null: null
+> (builtins.tryEval (builtins.catAttrs (throw "x") (throw "x"))).success #pure
+= false
+> builtins.mapAttrs (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 2
+… while evaluating the second argument passed to builtins.mapAttrs
+! expected a set but found null: null
+> (builtins.tryEval (builtins.mapAttrs (throw "x") (throw "x"))).success #pure
+= false
+> builtins.zipAttrsWith (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to builtins.zipAttrsWith
+! expected a function but found null: null
+> (builtins.tryEval (builtins.zipAttrsWith (throw "x") (throw "x"))).success #pure
+= false
+> builtins.derivationStrict (builtins.trace "1" null) #pure
+~ trace: 1
+… while evaluating the argument passed to builtins.derivationStrict
+! expected a set but found null: null
+> (builtins.tryEval (builtins.derivationStrict (throw "x"))).success #pure
+= false
+> builtins.placeholder (builtins.trace "1" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to builtins.placeholder
+! expected a string but found null: null
+> (builtins.tryEval (builtins.placeholder (throw "x"))).success #pure
+= false
+> builtins.hashString (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to builtins.hashString
+! expected a string but found null: null
+> (builtins.tryEval (builtins.hashString (throw "x") (throw "x"))).success #pure
+= false
+> builtins.hashFile (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to builtins.hashFile
+! expected a string but found null: null
+> (builtins.tryEval (builtins.hashFile (throw "x") (throw "x"))).success #pure
+= false
+> builtins.convertHash (builtins.trace "1" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to builtins.convertHash
+! expected a set but found null: null
+> (builtins.tryEval (builtins.convertHash (throw "x"))).success #pure
+= false
+> builtins.unsafeDiscardStringContext (builtins.trace "1" null) #pure
+~ trace: 1
+… while evaluating the argument passed to builtins.unsafeDiscardStringContext
+! cannot coerce null to a string: null
+> (builtins.tryEval (builtins.unsafeDiscardStringContext (throw "x"))).success #pure
+= false
+> builtins.hasContext (builtins.trace "1" null) #pure
+~ trace: 1
+… while evaluating the argument passed to builtins.hasContext
+! expected a string but found null: null
+> (builtins.tryEval (builtins.hasContext (throw "x"))).success #pure
+= false
+> builtins.getContext (builtins.trace "1" null) #pure
+~ trace: 1
+… while evaluating the argument passed to builtins.getContext
+! expected a string but found null: null
+> (builtins.tryEval (builtins.getContext (throw "x"))).success #pure
+= false
+> builtins.appendContext (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to builtins.appendContext
+! expected a string but found null: null
+> (builtins.tryEval (builtins.appendContext (throw "x") (throw "x"))).success #pure
+= false
+> builtins.unsafeDiscardOutputDependency (builtins.trace "1" null) #pure
+~ trace: 1
+… while evaluating the argument passed to builtins.unsafeDiscardOutputDependency
+! cannot coerce null to a string: null
+> (builtins.tryEval (builtins.unsafeDiscardOutputDependency (throw "x"))).success #pure
+= false
+> builtins.addDrvOutputDependencies (builtins.trace "1" null) #pure
+~ trace: 1
+… while evaluating the argument passed to builtins.addDrvOutputDependencies
+! cannot coerce null to a string: null
+> (builtins.tryEval (builtins.addDrvOutputDependencies (throw "x"))).success #pure
+= false
+> builtins.fetchurl (builtins.trace "1" null) #pure
+~ trace: 1
+… while evaluating the url we should fetch
+! expected a string but found null: null
+> (builtins.tryEval (builtins.fetchurl (throw "x"))).success #pure
+= false
+> builtins.fetchTarball (builtins.trace "1" null) #pure
+~ trace: 1
+… while evaluating the url we should fetch
+! expected a string but found null: null
+> (builtins.tryEval (builtins.fetchTarball (throw "x"))).success #pure
+= false
+> builtins.fetchGit (builtins.trace "1" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to 'fetchGit'
+! cannot coerce null to a string: null
+> (builtins.tryEval (builtins.fetchGit (throw "x"))).success #pure
+= false
+> builtins.getFlake (builtins.trace "1" null) #pure
+~ trace: 1
+… while evaluating the argument passed to builtins.getFlake
+! expected a string but found null: null
+> (builtins.tryEval (builtins.getFlake (throw "x"))).success #pure
+= false
+> builtins.parseFlakeRef (builtins.trace "1" null) #pure
+~ trace: 1
+… while evaluating the argument passed to builtins.parseFlakeRef
+! expected a string but found null: null
+> (builtins.tryEval (builtins.parseFlakeRef (throw "x"))).success #pure
+= false
+> builtins.flakeRefToString (builtins.trace "1" null) #pure
+~ trace: 1
+… while evaluating the argument passed to builtins.flakeRefToString
+! expected a set but found null: null
+> (builtins.tryEval (builtins.flakeRefToString (throw "x"))).success #pure
+= false
+> builtins.toString (builtins.trace "1" null) #pure
+= ""
+~ trace: 1
+> (builtins.tryEval (builtins.toString (throw "x"))).success #pure
+= false
+> builtins.substring (builtins.trace "1" null) (builtins.trace "2" null) (builtins.trace "3" null) #pure
+~ trace: 1
+… while evaluating the first argument (the start offset) passed to builtins.substring
+! expected an integer but found null: null
+> (builtins.tryEval (builtins.substring (throw "x") (throw "x") (throw "x"))).success #pure
+= false
+> builtins.stringLength (builtins.trace "1" null) #pure
+~ trace: 1
+… while evaluating the argument passed to builtins.stringLength
+! cannot coerce null to a string: null
+> (builtins.tryEval (builtins.stringLength (throw "x"))).success #pure
+= false
+> builtins.concatStringsSep (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 1
+… while evaluating the first argument (the separator string) passed to builtins.concatStringsSep
+! expected a string but found null: null
+> (builtins.tryEval (builtins.concatStringsSep (throw "x") (throw "x"))).success #pure
+= false
+> builtins.replaceStrings (builtins.trace "1" null) (builtins.trace "2" null) (builtins.trace "3" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to builtins.replaceStrings
+! expected a list but found null: null
+> (builtins.tryEval (builtins.replaceStrings (throw "x") (throw "x") (throw "x"))).success #pure
+= false
+> builtins.match (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to builtins.match
+! expected a string but found null: null
+> (builtins.tryEval (builtins.match (throw "x") (throw "x"))).success #pure
+= false
+> builtins.split (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to builtins.split
+! expected a string but found null: null
+> (builtins.tryEval (builtins.split (throw "x") (throw "x"))).success #pure
+= false
+> builtins.parseDrvName (builtins.trace "1" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to builtins.parseDrvName
+! expected a string but found null: null
+> (builtins.tryEval (builtins.parseDrvName (throw "x"))).success #pure
+= false
+> builtins.compareVersions (builtins.trace "1" null) (builtins.trace "2" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to builtins.compareVersions
+! expected a string but found null: null
+> (builtins.tryEval (builtins.compareVersions (throw "x") (throw "x"))).success #pure
+= false
+> builtins.splitVersion (builtins.trace "1" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to builtins.splitVersion
+! expected a string but found null: null
+> (builtins.tryEval (builtins.splitVersion (throw "x"))).success #pure
+= false
+> builtins.toXML (builtins.trace "1" null) #pure
+= "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n  <null />\n</expr>\n"
+~ trace: 1
+> (builtins.tryEval (builtins.toXML (throw "x"))).success #pure
+= false
+> builtins.toJSON (builtins.trace "1" null) #pure
+= "null"
+~ trace: 1
+> (builtins.tryEval (builtins.toJSON (throw "x"))).success #pure
+= false
+> builtins.fromJSON (builtins.trace "1" null) #pure
+~ trace: 1
+… while evaluating the first argument passed to builtins.fromJSON
+! expected a string but found null: null
+> (builtins.tryEval (builtins.fromJSON (throw "x"))).success #pure
+= false
+> builtins.fromTOML (builtins.trace "1" null) #pure
+~ trace: 1
+… while evaluating the argument passed to builtins.fromTOML
+! expected a string but found null: null
+> (builtins.tryEval (builtins.fromTOML (throw "x"))).success #pure
+= false
+> builtins.storePath "${builtins.storeDir}/00000000000000000000000000000000-a" #pure
+! 'builtins.storePath' is not allowed in pure evaluation mode
+> builtins.storePath (builtins.toFile "a" "b") #pure
+! 'builtins.storePath' is not allowed in pure evaluation mode
+> builtins.getEnv "CASE_ENV" #pure
+= ""
+> builtins ? currentSystem || builtins ? currentTime #pure
+= false
+> builtins.readFile /etc/passwd #pure
+! access to absolute path '/etc/passwd' is forbidden in pure evaluation mode (use '--impure' to override)
+> builtins.pathExists /etc/passwd #pure
+= false
+> builtins.fetchurl "http://localhost/a" #pure
+! in pure evaluation mode, 'fetchurl' requires a 'sha256' argument
+> builtins.fetchTarball "http://localhost/a" #pure
+! in pure evaluation mode, 'fetchTarball' requires a 'sha256' argument
+> builtins.fetchGit "/nonexistent" #pure
+! in pure evaluation mode, 'fetchGit' doesn't fetch unlocked input 'git+file:///nonexistent?exportIgnore=1'
+> builtins.nixPath #pure
+= [ ]
+> <nixpkgs> #pure
+! cannot look up '<nixpkgs>' in pure evaluation mode (use '--impure' to override)
+> builtins.findFile [ ] "a" #pure
+! cannot look up '<a>' in pure evaluation mode (use '--impure' to override)
+> import /etc/passwd #pure
+! access to absolute path '/etc/passwd' is forbidden in pure evaluation mode (use '--impure' to override)

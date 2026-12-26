@@ -244,7 +244,7 @@ impl Names {
         self.is_full
     }
 
-    /// The place of a name. If the table is full after that, the numbers of later names are wrong.
+    /// The place of a name. If the table is full after that, all numbers are wrong.
     #[inline(always)]
     pub fn number(&mut self, text: &[u8], at: usize, end: usize, key: Key) -> Name {
         let mut place = (key.hash() >> 32) as usize & self.mask;
@@ -275,14 +275,15 @@ impl Names {
 
     #[inline(never)]
     fn add(&mut self, place: usize, text: &[u8], at: usize, end: usize, key: Key) -> Name {
-        // One place stays free, because the search ends there.
-        if self.count < self.mask {
-            self.count += 1;
-            self.is_full = self.count * 4 > self.mask * 3;
-            let name = &text[at..end];
-            let is_known = self.is_global(key, name) || self.extra.iter().any(|extra| extra == name);
-            self.entries[place] = Entry { key, defined: is_known as u32, seen_in: 0, at: at as u32, end: end as u32 };
+        if self.count * 4 > self.mask * 3 {
+            // Without places that are free, a search takes too long.
+            self.entries[..=self.mask].fill(UNUSED);
+            (self.count, self.is_full) = (0, true);
         }
+        self.count += 1;
+        let name = &text[at..end];
+        let is_known = self.is_global(key, name) || self.extra.iter().any(|extra| extra == name);
+        self.entries[place] = Entry { key, defined: is_known as u32, seen_in: 0, at: at as u32, end: end as u32 };
         place as Name
     }
 
@@ -298,7 +299,8 @@ impl Names {
 
     #[inline(always)]
     pub fn undefine(&mut self, name: Name) {
-        self.entries[name as usize].defined -= 1;
+        let defined = &mut self.entries[name as usize].defined;
+        *defined = defined.wrapping_sub(1);
     }
 
     #[inline(always)]
@@ -369,7 +371,11 @@ mod tests {
         let mut names = Names::new(std::iter::empty());
         names.begin(64, &[]);
         let texts: Vec<String> = (0..100).map(|i| format!("n{i}")).collect();
-        texts.iter().for_each(|name| _ = number(&mut names, name, name));
+        for name in &texts {
+            number(&mut names, name, name);
+            // Else each search looks at all places.
+            assert!(names.entries.iter().filter(|entry| entry.key == UNUSED.key).count() >= 15, "{name}");
+        }
         assert!(names.is_full());
         names.begin(256, &[]);
         texts.iter().for_each(|name| _ = number(&mut names, name, name));

@@ -160,6 +160,15 @@ pub struct Asked {
     pub is_decided: bool,
 }
 
+/// How the helpers go on that have a cell of `Team::ask`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Progress {
+    /// None of them waits for a turn.
+    pub has_turns: bool,
+    /// None of them makes a guess. So each one ends if Nix does.
+    pub is_sure: bool,
+}
+
 impl Queue {
     fn new() -> Queue {
         Queue {
@@ -258,8 +267,13 @@ impl Turns {
         self.woken |= 1 << thread;
     }
 
-    /// The caller gives its turn away.
+    /// The caller gives its turn away. A thread that the main thread waits for gets it, also if more threads run than may: the
+    /// others perhaps never end.
     fn release(&mut self, signs: &Signs, area: Area) {
+        if let Some(next) = self.take_needed() {
+            self.hand(next, area);
+            return self.show(signs);
+        }
         self.free += 1;
         self.areas.push(area);
         self.use_free(signs);
@@ -271,7 +285,7 @@ impl Turns {
         self.show(signs);
         while self.free > 0 {
             let asked = signs.is_asking.load(Ordering::SeqCst).then(|| self.idle.pop()).flatten();
-            let next = match asked.or_else(|| self.ready.pop_front()) {
+            let next = match asked.or_else(|| self.take_ready(signs)) {
                 None if signs.queued.load(Ordering::SeqCst) != 0 => self.idle.pop(),
                 next => next,
             };
@@ -279,6 +293,24 @@ impl Turns {
             self.start(next);
         }
         self.show(signs);
+    }
+
+    /// Takes the thread out of `ready` that has to run before the main thread can go on.
+    fn take_needed(&mut self) -> Option<u32> {
+        let last = self.owners(self.waits[0]).last()?;
+        let place = self.ready.iter().position(|&thread| thread == last)?;
+        self.ready.remove(place)
+    }
+
+    /// Takes the next thread out of `ready`. Those that the main thread waits for come first.
+    fn take_ready(&mut self, signs: &Signs) -> Option<u32> {
+        let asked = signs.asked.load(Ordering::SeqCst);
+        let is_first = |&thread: &u32| {
+            let waits_for_it = |other: u32| self.owners(self.waits[other as usize]).any(|owner| owner == thread);
+            thread == 0 || waits_for_it(0) || threads_in(asked).any(|other| other == thread || waits_for_it(other))
+        };
+        let place = if self.ready.len() < 2 { 0 } else { self.ready.iter().position(is_first).unwrap_or(0) };
+        self.ready.remove(place)
     }
 
     fn start(&mut self, thread: u32) {
@@ -531,18 +563,29 @@ impl Team {
         self.queue.asked
     }
 
-    /// Lets the helpers go on that have a cell of `ask`, if all of them rest or wait for one that rests.
-    pub fn need_asked(&mut self) {
+    /// Looks at the helpers that have a cell of `ask`. Those that rest, or wait for one that rests, go on if no other one works
+    /// or if `is_late`.
+    pub fn look_at_asked(&mut self, is_late: bool) -> Progress {
         self.arrange(|turns, signs| {
             let asked = signs.asked.load(Ordering::SeqCst);
-            let rests = |thread: u32| turns.resting >> thread & 1 == 1;
-            let is_stuck = |thread: u32| rests(thread) || turns.owners(turns.waits[thread as usize]).any(rests);
-            if turns.resting != 0 && threads_in(asked).all(is_stuck) {
+            let guesses = signs.guesses.load(Ordering::SeqCst);
+            let needs = |thread: u32, bits: u64| {
+                bits >> thread & 1 == 1
+                    || turns.owners(turns.waits[thread as usize]).any(|owner| bits >> owner & 1 == 1)
+            };
+            let rests = |thread: u32| needs(thread, turns.resting);
+            let ready = turns.ready.iter().fold(0, |bits, thread| bits | 1 << thread);
+            let progress = Progress {
+                has_turns: !threads_in(asked).any(|thread| needs(thread, ready)),
+                is_sure: !threads_in(asked).any(|thread| needs(thread, guesses)),
+            };
+            if turns.resting != 0 && (is_late && threads_in(asked).any(rests) || threads_in(asked).all(rests)) {
                 signs.needed.store(asked, Ordering::SeqCst);
                 turns.end_rests();
                 turns.use_free(signs);
             }
-        });
+            progress
+        })
     }
 
     /// Nobody needs the cells that are not done. The helpers stop soon.
@@ -565,6 +608,15 @@ impl Team {
                 }
             }
             self.wake_all();
+            // Each needs a turn to end, and those that run perhaps never give one.
+            self.arrange(|turns, signs| {
+                let asked = signs.asked.load(Ordering::SeqCst);
+                let (ending, others) =
+                    turns.ready.iter().partition::<VecDeque<u32>, _>(|&&next| asked >> next & 1 == 1);
+                turns.ready = others;
+                ending.into_iter().for_each(|next| turns.start(next));
+                turns.show(signs);
+            });
             self.signs.parkers[0].sleep_for(Duration::from_millis(1));
         }
     }
@@ -623,10 +675,17 @@ impl Team {
     pub fn rest(&mut self, area: &mut Area) {
         const REST: Duration = Duration::from_millis(2);
         let me = self.me;
-        self.arrange(|turns, signs| {
-            turns.resting |= 1 << me;
-            turns.release(signs, std::mem::take(area));
+        let is_needed = self.arrange(|turns, signs| {
+            let is_needed = turns.has_waiting_main(me, signs);
+            if !is_needed {
+                turns.resting |= 1 << me;
+                turns.release(signs, std::mem::take(area));
+            }
+            is_needed
         });
+        if is_needed {
+            return;
+        }
         if self.signs.parkers[me as usize].sleep_for(REST) {
             // The signal was for the new turn.
             let _lock = self.turns.lock();
@@ -897,7 +956,7 @@ impl Team {
     pub fn give_way(&mut self, area: Area) -> Option<Area> {
         let me = self.me;
         let kept = self.arrange(|turns, signs| {
-            let Some(next) = turns.ready.pop_front() else { return Some(area) };
+            let Some(next) = turns.take_ready(signs) else { return Some(area) };
             turns.hand(next, area);
             turns.idle.push(me);
             turns.show(signs);
@@ -938,7 +997,8 @@ impl Team {
         })
     }
 
-    /// Wakes the threads that wait for this thunk, which is not busy now. The main thread gets a turn first.
+    /// Wakes the threads that wait for this thunk, which is not busy now. The main thread gets a turn first, or the one that it
+    /// waits for.
     #[cold]
     #[inline(never)]
     pub fn wake_waiters(&mut self, thunk: Word, area: &mut Area) {
@@ -946,14 +1006,14 @@ impl Team {
         let is_replaced = self.arrange(|turns, signs| {
             turns.end_waits(|waited| waited == thunk);
             turns.use_free(signs);
-            let needs_turn = turns.ready.front() == Some(&0);
-            if needs_turn {
-                turns.ready.pop_front();
-                turns.hand(0, std::mem::take(area));
+            let is_main_ready = turns.ready.front() == Some(&0);
+            let next = if is_main_ready { turns.ready.pop_front() } else { turns.take_needed() };
+            if let Some(next) = next {
+                turns.hand(next, std::mem::take(area));
                 turns.ready.push_front(me);
                 turns.show(signs);
             }
-            needs_turn
+            next.is_some()
         });
         if is_replaced {
             *area = self.sleep().expect("no helper waits when all of them end");
@@ -1207,14 +1267,67 @@ mod tests {
         assert_eq!(left, [(3, 1)]);
     }
 
+    fn owned(vm: &mut crate::vm::Vm, owner: u32) -> Word {
+        let thunk = vm.heap.thunk(1, 0);
+        unsafe { *at(thunk) = 1 << 2 | state::BUSY | owner << super::super::OWNER_SHIFT };
+        thunk
+    }
+
+    #[test]
+    fn a_thread_for_the_main_thread_gets_the_next_turn() {
+        let (_lock, mut vm) = vm_with(Options { threads: many(4), ..Options::default() });
+        let (first, second) = (owned(&mut vm, 1), owned(&mut vm, 2));
+        let team = &mut vm.par.team;
+        let (turns, signs) = (&mut *team.turns, &*team.signs);
+        let free = turns.free;
+        // Others run and never end, and too many of them do.
+        (turns.waits[0], turns.waits[1], turns.free) = (first, second, -1);
+        turns.ready.extend([3, 2]);
+        turns.release(signs, Area::default());
+        assert_eq!((turns.free, turns.woken, &turns.ready), (-1, 1 << 2, &VecDeque::from([3])));
+        // The same for a thread with a cell of `ask`.
+        turns.waits[0] = 0;
+        turns.ready = VecDeque::from([3, 1, 2]);
+        signs.asked.store(1 << 1, Ordering::SeqCst);
+        assert_eq!(
+            [turns.take_ready(signs), turns.take_ready(signs), turns.take_ready(signs)],
+            [Some(1), Some(2), Some(3)]
+        );
+        signs.asked.store(0, Ordering::SeqCst);
+        (turns.waits[1], turns.woken, turns.free) = (0, 0, free);
+        turns.handed[2] = None;
+    }
+
+    #[test]
+    fn the_main_thread_knows_how_its_helpers_go_on() {
+        let (_lock, mut vm) = vm_with(Options { threads: many(4), ..Options::default() });
+        let second = owned(&mut vm, 2);
+        let team = &mut vm.par.team;
+        let free = team.turns.free;
+        let progress = |has_turns, is_sure| Progress { has_turns, is_sure };
+        team.signs.asked.store(1 << 1, Ordering::SeqCst);
+        team.turns.waits[1] = second;
+        assert_eq!(team.look_at_asked(true), progress(true, true));
+        team.signs.guesses.store(1 << 2, Ordering::SeqCst);
+        assert_eq!(team.look_at_asked(true), progress(true, false));
+        team.signs.guesses.store(0, Ordering::SeqCst);
+        (team.turns.free, team.turns.resting) = (0, 1 << 2 | 1 << 3);
+        team.turns.waits[1] = 0;
+        team.look_at_asked(true);
+        assert_eq!(team.turns.resting, 1 << 2 | 1 << 3);
+        team.turns.waits[1] = second;
+        team.look_at_asked(false);
+        assert_eq!((team.turns.resting, team.signs.needed.load(Ordering::SeqCst)), (0, 1 << 1));
+        assert_eq!(team.look_at_asked(true), progress(false, true));
+        team.turns.ready.clear();
+        (team.turns.waits[1], team.turns.free) = (0, free);
+        team.signs.asked.store(0, Ordering::SeqCst);
+        team.signs.needed.store(0, Ordering::SeqCst);
+    }
+
     #[test]
     fn a_thunk_of_a_waiting_or_lost_thread_is_a_cycle() {
         let (_lock, mut vm) = vm_with(Options { threads: many(4), ..Options::default() });
-        let owned = |vm: &mut crate::vm::Vm, owner: u32| {
-            let thunk = vm.heap.thunk(1, 0);
-            unsafe { *at(thunk) = 1 << 2 | state::BUSY | owner << super::super::OWNER_SHIFT };
-            thunk
-        };
         let (first, second, third) = (owned(&mut vm, 1), owned(&mut vm, 2), owned(&mut vm, 3));
         let turns = &mut *vm.par.team.turns;
         assert!(!turns.is_cycle(0, first));

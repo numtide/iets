@@ -1,0 +1,19 @@
+! error:
+!        … while calling the 'seq' builtin
+!          at /pwd/waits-for-one-that-rests.nix:15:1:
+!            14| in
+!            15| seq text (helpers (deepSeq (set [ "a" "b" "c" ] value) 1))
+!              | ^
+!            16|
+! 
+!        … while calling the 'deepSeq' builtin
+!          at /pwd/waits-for-one-that-rests.nix:15:11:
+!            14| in
+!            15| seq text (helpers (deepSeq (set [ "a" "b" "c" ] value) 1))
+!              |           ^
+!            16|
+! 
+!        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+! 
+!        error: first
+= 1

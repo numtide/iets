@@ -28,7 +28,7 @@ pub fn measure(way: &str, root: &str, list: &str) {
                 };
                 paths.iter().map(read).sum()
             }
-            "reader" => paths.iter().map(|path| touch(reader.read(path.as_bytes()).unwrap())).sum(),
+            "reader" => paths.iter().map(|path| touch_parts(&mut reader, path)).sum(),
             "threads" => with_threads(&paths, 4),
             "map" => paths.iter().map(|path| map(path, unmap)).sum(),
             "keep-map" => paths.iter().map(|path| map(path, |_| ())).sum(),
@@ -45,6 +45,12 @@ pub fn measure(way: &str, root: &str, list: &str) {
 /// Reads one byte in each cache line, as little work as a user of the text can do.
 fn touch(bytes: &[u8]) -> u64 {
     bytes.iter().step_by(64).map(|byte| u64::from(*byte)).sum()
+}
+
+fn touch_parts(reader: &mut FileReader, path: &str) -> u64 {
+    let mut sum = 0;
+    reader.read(path.as_bytes(), &mut |_, part| sum += touch(part)).unwrap();
+    sum
 }
 
 fn map(path: &str, then: fn(&'static [u8])) -> u64 {
@@ -83,7 +89,7 @@ fn with_threads(paths: &[String], threads: usize) -> u64 {
         for part in paths.chunks(paths.len().div_ceil(threads)) {
             running.push(scope.spawn(move || {
                 let mut reader = FileReader::new();
-                part.iter().map(|path| touch(reader.read(path.as_bytes()).unwrap())).sum::<u64>()
+                part.iter().map(|path| touch_parts(&mut reader, path)).sum::<u64>()
             }));
         }
         running.into_iter().map(|thread| thread.join().unwrap()).sum()

@@ -5,6 +5,7 @@
 //!
 //! The same text and the same scope must give the same code, because `recompile` depends on it.
 
+use crate::ahead::{Pace, for_others};
 use crate::code::desc::Desc;
 use crate::code::*;
 use crate::depth::MAX_OPERATORS;
@@ -213,6 +214,7 @@ struct Gen<'v> {
     error: Option<SyntaxError>,
     /// An operation got a number above `MAX_ARG`, so nobody may run this code.
     is_too_large: bool,
+    pace: Pace,
 }
 
 /// More bodies than a unit has.
@@ -275,7 +277,7 @@ impl Vm {
         if self.code.bodies.len() < par::MAX_BODIES - MOST_IN_UNIT || self.need_order().is_ok() {
             return Ok(());
         }
-        Err(SyntaxError { byte: NONE, msg: Msg::default(), other: None })
+        Err(SyntaxError::nothing())
     }
 
     /// The address of the code of a late value, if another thread has made it.
@@ -292,7 +294,8 @@ impl Vm {
         let unit = self.code.units.get(number);
         let mut look = Some(look);
         self.in_block(|vm, now| {
-            let made = vm.generate(&unit.of, Some(Box::new(Trail::new(number, &unit, now))));
+            let trail = Box::new(Trail::new(number, &unit, now));
+            let made = for_others(|| vm.generate(&unit.of, Some(trail)));
             if vm.code.is_over() {
                 return UnitSource::default();
             }
@@ -410,6 +413,7 @@ impl Vm {
             operators: 0,
             error: None,
             is_too_large: false,
+            pace: Pace::default(),
         };
         let made = make(&mut r#gen).and_then(|made| r#gen.check_size().map(|()| made));
         let Gen { words, error, trail, .. } = r#gen;
@@ -514,6 +518,23 @@ impl Gen<'_> {
     fn fail(&mut self, at: u32, msg: impl Into<Msg>) -> Bad {
         self.error = Some(SyntaxError { byte: at, msg: msg.into(), other: None });
         Bad
+    }
+
+    /// Before part `i` of something that can be large.
+    #[inline(always)]
+    fn go_on(&mut self, i: usize) -> Result<()> {
+        const NS: usize = 200;
+        const PARTS: usize = 64;
+        if !i.is_multiple_of(PARTS) || self.pace.goes_on(if i == 0 { NS } else { PARTS * NS }) {
+            return Ok(());
+        }
+        self.give_up()
+    }
+
+    #[cold]
+    fn give_up(&mut self) -> Result<()> {
+        self.error = Some(SyntaxError::nothing());
+        Err(Bad)
     }
 
     #[inline(always)]
@@ -802,6 +823,7 @@ impl Gen<'_> {
     /// Adds the descriptors of the items of a list.
     fn items(&mut self, node: Node, to: &mut Vec<u32>) -> Result<()> {
         for i in 0..node.b {
+            self.go_on(i as usize)?;
             to.push(self.desc(self.tree.extra[(node.a + i) as usize])?);
         }
         Ok(())
@@ -1073,6 +1095,7 @@ impl Gen<'_> {
         let tree = self.tree;
         let mut entries = self.state.pairs.take();
         for binding in tree.bindings_of(set).filter(|binding| binding.name & DYNAMIC == 0) {
+            self.go_on(entries.len())?;
             let descriptor = match binding.kind {
                 BindingKind::InheritedFrom => self.inherited(binding.value, binding.name, binding.at),
                 _ => self.named_desc(binding.value, binding.name)?,
@@ -1159,6 +1182,7 @@ impl Gen<'_> {
         }
         let mut descs = self.state.descs.take();
         for (binding, outer) in names {
+            self.go_on(descs.len())?;
             let descriptor = match binding.kind {
                 BindingKind::Inherited => outer,
                 BindingKind::InheritedFrom => self.inherited(binding.value, binding.name, binding.at),

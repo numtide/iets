@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use crate::builtins::internal_builtin;
 use crate::error::Failed;
 use crate::heap::{Heap, at, state};
-use crate::par::{self, How, Task, Team};
+use crate::par::{self, How, Progress, Task, Team};
 use crate::sys::{self, Part};
 use crate::vm::Vm;
 use crate::word::*;
@@ -424,8 +424,8 @@ impl Vm {
     /// Lets the helpers evaluate cells whose order the main thread does not know. A cell with the value `false` says that Nix
     /// perhaps needs no other one.
     ///
-    /// The main thread sleeps meanwhile. It does not wait without an end for a cell that Nix perhaps does not need, but as long as
-    /// no cell has failed or is `false`, Nix needs all of them.
+    /// The main thread sleeps meanwhile. It waits without an end only if each cell that is left has a helper that works, and Nix
+    /// surely needs it: no cell has failed or is `false`, or can still do so in the main thread.
     pub(crate) fn settle(&mut self, cells: &[Word]) -> Open {
         let open = self.settle_together(cells);
         self.end_asking_store();
@@ -466,14 +466,14 @@ impl Vm {
         self.par.asked += 1;
         let list = self.heap.list(cells);
         let calls = self.active_calls();
-        // Nobody can make a pause now.
-        self.par.team.set_room(usize::MAX);
+        self.let_helpers_use_for_asked();
         let area = self.take_area();
         self.par.team.ask(Task { calls, ..Task::new(How::Value, list, 0..cells.len() as u32) }, area);
         let start = Instant::now();
-        let most = LEAST_WAIT.max(self.par.started.elapsed());
+        let started = self.par.started;
+        let patience = |since: Instant| LEAST_WAIT.max(since - started);
         let mut decided = is_decided.then_some(start);
-        let (mut left, mut changed) = (cells.len() as u32, start);
+        let (mut left, mut answered, mut changed) = (cells.len() as u32, start, start);
         let thrown = loop {
             if self.par.team.is_asking() {
                 self.start_helper();
@@ -481,7 +481,7 @@ impl Vm {
             let asked = self.par.team.watch_asked();
             let now = Instant::now();
             if asked.running + asked.waiting < left {
-                (left, changed) = (asked.running + asked.waiting, now);
+                (left, answered, changed) = (asked.running + asked.waiting, now, now);
             }
             if asked.is_decided && decided.is_none() {
                 decided = Some(now);
@@ -491,20 +491,21 @@ impl Vm {
             if left == 0
                 || needs_order
                 || native::host::was_stopped()
-                || decided.is_some_and(|decided| now - decided > most)
+                || decided.is_some_and(|decided| now - decided > patience(start))
             {
                 break asked.thrown;
             }
             if decided.is_some() {
                 continue;
             }
-            if asked.waiting == 0 {
-                self.par.team.need_asked();
-            } else if now - changed > NEXT_TURN && !self.par.team.lend_turn() {
-                if now - changed > most {
-                    break asked.thrown;
-                }
-            } else if now - changed > NEXT_TURN {
+            let is_late = now - changed > NEXT_TURN;
+            let Progress { has_turns, is_sure } = self.par.team.look_at_asked(now - answered > NEXT_TURN);
+            let is_blocked = is_late && (asked.waiting > 0 || !has_turns) && !self.par.team.lend_turn();
+            // An open cell can fail when the main thread evaluates it.
+            if (is_blocked || !is_sure || asked.open > 0) && now - answered > patience(answered) {
+                break asked.thrown;
+            }
+            if is_late && !is_blocked {
                 changed = now;
             }
         };
@@ -529,5 +530,24 @@ impl Vm {
     /// The thunk of a builtin of this module.
     pub(crate) fn thunk_ahead(&mut self, name: &str, arguments: &[Word]) -> Word {
         self.heap.app(internal_builtin(name), arguments)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::vm;
+
+    #[test]
+    fn helpers_have_a_small_part_of_the_memory() {
+        let (_lock, _vm) = vm();
+        forget();
+        assert!(has_share(CELL_AHEAD, 0) && !has_share(CELL_AHEAD, 1));
+        MADE.store(ALL_AHEAD, Ordering::Relaxed);
+        assert!(has_share(0, 0) && !has_share(0, 1));
+        USED.store(MOST_AHEAD, Ordering::Relaxed);
+        MADE.store(MOST_AHEAD, Ordering::Relaxed);
+        assert!(has_share(0, 0) && !has_share(0, 1));
+        forget();
     }
 }

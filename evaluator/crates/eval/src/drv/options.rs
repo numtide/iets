@@ -43,7 +43,15 @@ struct Reader<'v> {
     vm: &'v mut Vm,
     values: Word,
     inputs: &'v Inputs,
-    is_trial: bool,
+    on_warning: OnWarning,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum OnWarning {
+    Say,
+    Drop,
+    /// A trial fails in place of a warning.
+    Fail,
 }
 
 type Checked = Result<(), Failed>;
@@ -70,12 +78,13 @@ impl Vm {
         {
             return Ok(());
         }
-        let is_there = if native::host::is_there() {
-            self.is_stored(drv)?
+        // The store of the host reads them too, and gives the warnings then.
+        let (is_there, on_warning) = if native::host::is_there() {
+            (self.is_stored(drv)?, OnWarning::Drop)
         } else {
-            Path::new(OsStr::from_bytes(self.syms.text(drv))).exists()
+            (Path::new(OsStr::from_bytes(self.syms.text(drv))).exists(), OnWarning::Say)
         };
-        if !is_there && self.read_options(draft, inputs, false).is_err() {
+        if !is_there && self.read_options(draft, inputs, on_warning).is_err() {
             let msg = Msg::new("while checking derivation '").bytes(self.syms.text(drv)).text("'");
             self.trace(msg, None);
             return Err(Failed);
@@ -85,7 +94,7 @@ impl Vm {
 
     /// Whether another reading of the options gives no message. Then nobody has to ask the store for the derivation.
     fn is_silent(&mut self, draft: &Draft, inputs: &Inputs) -> bool {
-        let is_silent = self.read_options(draft, inputs, true).is_ok();
+        let is_silent = self.read_options(draft, inputs, OnWarning::Fail).is_ok();
         if !is_silent {
             self.error.forget();
         }
@@ -93,7 +102,7 @@ impl Vm {
     }
 
     pub(super) fn check_options(&mut self, draft: &Draft, inputs: &Inputs) -> Checked {
-        if self.read_options(draft, inputs, false)? {
+        if self.read_options(draft, inputs, OnWarning::Say)? {
             let msg = "derivation uses the 'builder-rpc-v0' feature, which may only be used with content-addressing \
                        derivations";
             return Err(self.failed(Class::Eval, msg));
@@ -101,16 +110,16 @@ impl Vm {
         Ok(())
     }
 
-    /// Whether the builder needs the feature `BUILDER_RPC`. A trial fails in place of a warning.
-    fn read_options(&mut self, draft: &Draft, inputs: &Inputs, is_trial: bool) -> Result<bool, Failed> {
+    /// Whether the builder needs the feature `BUILDER_RPC`.
+    fn read_options(&mut self, draft: &Draft, inputs: &Inputs, on_warning: OnWarning) -> Result<bool, Failed> {
         if draft.options.is_empty() {
             if let Some(graph) = &draft.graph {
-                Reader { vm: self, values: EMPTY_SET, inputs, is_trial }.graph_of_words(graph)?;
+                Reader { vm: self, values: EMPTY_SET, inputs, on_warning }.graph_of_words(graph)?;
             }
             return Ok(draft.needs_rpc);
         }
         let values = self.from_any_json(&draft.options);
-        let mut reader = Reader { vm: self, values, inputs, is_trial };
+        let mut reader = Reader { vm: self, values, inputs, on_warning };
         reader.check()?;
         Ok(reader.has_system_feature(BUILDER_RPC))
     }
@@ -125,7 +134,8 @@ impl Reader<'_> {
         })?;
         self.option("exportReferencesGraph", |reader, value| match reader.vm.json_type(value) {
             "object" => reader.each_value(value, |reader, _, paths| reader.graph_paths(paths)),
-            _ if reader.is_trial => Err(Failed),
+            _ if reader.on_warning == OnWarning::Fail => Err(Failed),
+            _ if reader.on_warning == OnWarning::Drop => Ok(()),
             _ => {
                 reader.vm.drafts.warnings += 1;
                 reader.vm.warn("'exportReferencesGraph' in structured attrs is not a JSON object, ignoring");

@@ -40,7 +40,7 @@ pub fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
-/// After each text, `FileReader` and `map` keep this many readable bytes, for code that reads whole lanes.
+/// After each text, `map` keeps this many readable bytes, for code that reads whole lanes.
 pub const AFTER: usize = 32;
 
 /// Nix refuses each file that isn't regular with one text, so all of them get the error of a folder.
@@ -75,25 +75,33 @@ pub fn read_with_facts(path: &[u8], to: &mut [u8], follow: bool) -> Result<(usiz
     Ok((size, Facts { changed: about.mtime(), mode: about.mode() }))
 }
 
-/// Holds the text of the file that it read last.
+/// Reads files of any size with little memory.
 pub struct FileReader {
     buffer: Vec<u8>,
 }
 
 impl FileReader {
+    const PART: usize = 256 << 10;
+
     pub fn new() -> FileReader {
-        FileReader { buffer: vec![0; 256 << 10] }
+        FileReader { buffer: vec![0; Self::PART + LEAST_PAGE] }
     }
 
-    pub fn read(&mut self, path: &[u8]) -> Result<&[u8]> {
+    /// Gives the size of the file and a part of it, again and again. A file without bytes has one part.
+    pub fn read(&mut self, path: &[u8], to: &mut dyn FnMut(usize, &[u8])) -> Result<()> {
+        let (mut file, about) = open(path, true)?;
+        let size = about.len() as usize;
+        // See `read_into`.
+        let start = self.buffer.as_ptr().addr().wrapping_neg() % LEAST_PAGE;
+        let mut left = size;
         loop {
-            let start = self.buffer.as_ptr().addr().wrapping_neg() % LEAST_PAGE;
-            let end = self.buffer.len() - AFTER;
-            let size = read_into(path, &mut self.buffer[start..end])?;
-            if size <= end - start {
-                return Ok(&self.buffer[start..start + size]);
+            let part = &mut self.buffer[start..start + left.min(Self::PART)];
+            file.read_exact(part)?;
+            to(size, part);
+            left -= part.len();
+            if left == 0 {
+                return Ok(());
             }
-            self.buffer = vec![0; size.max(2 * self.buffer.len()) + LEAST_PAGE + AFTER];
         }
     }
 }
@@ -127,12 +135,28 @@ mod tests {
     use super::*;
     use std::io::ErrorKind;
 
+    fn text_of(reader: &mut FileReader, path: &str) -> Result<Vec<u8>> {
+        let mut text = Vec::new();
+        reader.read(path.as_bytes(), &mut |size, part| {
+            assert!(part.len() <= size && part.len() <= FileReader::PART);
+            text.extend_from_slice(part);
+        })?;
+        Ok(text)
+    }
+
     #[test]
     fn reads_what_std_reads() {
         let mut reader = FileReader::new();
         let own = std::env::current_exe().unwrap();
         let path = own.to_str().unwrap();
-        assert!(reader.read(path.as_bytes()).unwrap() == std::fs::read(path).unwrap(), "{path}");
+        assert!(text_of(&mut reader, path).unwrap() == std::fs::read(path).unwrap(), "{path}");
+        let path = format!("/tmp/native-read-{}", std::process::id());
+        for size in [0, 1, FileReader::PART - 1, FileReader::PART, FileReader::PART + 1, 2 * FileReader::PART] {
+            let bytes: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(text_of(&mut reader, &path).unwrap() == bytes, "{size}");
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// The status of such a file has no size, and Nix reads as many bytes as the status says.
@@ -140,14 +164,14 @@ mod tests {
     fn files_without_a_size_are_empty() {
         let mut reader = FileReader::new();
         for path in ["/proc/self/cmdline", "/proc/filesystems"] {
-            assert_eq!(reader.read(path.as_bytes()).unwrap(), b"", "{path}");
+            assert_eq!(text_of(&mut reader, path).unwrap(), b"", "{path}");
         }
     }
 
     /// `/sys/kernel/uevent_seqnum` is shorter than the page that its status gives.
     #[test]
     fn a_short_file_is_an_error() {
-        let error = FileReader::new().read(b"/sys/kernel/uevent_seqnum").unwrap_err();
+        let error = text_of(&mut FileReader::new(), "/sys/kernel/uevent_seqnum").unwrap_err();
         assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
     }
 
@@ -170,7 +194,7 @@ mod tests {
         assert_eq!(link.raw_os_error(), Some(40));
         let mut reader = FileReader::new();
         for (path, error) in [("/", 21), ("/dev/null", 21), ("/dev/zero", 21), ("/none", 2), ("/a\0b", 22)] {
-            assert_eq!(reader.read(path.as_bytes()).unwrap_err().raw_os_error(), Some(error));
+            assert_eq!(text_of(&mut reader, path).unwrap_err().raw_os_error(), Some(error));
         }
         assert_eq!(unsafe { map(b"/none") }.unwrap_err().raw_os_error(), Some(2));
     }

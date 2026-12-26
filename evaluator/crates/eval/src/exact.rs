@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use crate::ahead::Pace;
 use crate::error::Msg;
 use crate::grammar::*;
 use crate::json::nul_message;
@@ -20,6 +21,9 @@ use crate::sym::Syms;
 use crate::table::Table;
 use crate::vm::Lint;
 use crate::word::{NONE, Sym};
+
+/// What a token or a node costs, at most.
+const NS: usize = 200;
 
 /// The actions of ../grammar/nix.y.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -307,10 +311,12 @@ struct Tokens<'t> {
     marks: Table<u32>,
     seen_marks: usize,
     skips_are_right: bool,
+    pace: Pace,
 }
 
 impl Tokens<'_> {
     fn next(&mut self) -> Result<Token, SyntaxError> {
+        self.pace.goes_on(NS).then_some(()).ok_or_else(SyntaxError::nothing)?;
         let token = match self.modes.last().copied().unwrap_or(Mode::Code) {
             Mode::Code => self.code()?,
             Mode::String => self.string()?,
@@ -655,6 +661,7 @@ impl<'t> Exact<'t> {
             marks: Table::default(),
             seen_marks: 0,
             skips_are_right: true,
+            pace: Pace::default(),
         };
         let (nodes, stack, warnings, made) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         Exact { tokens, syms, nodes, stack, warnings, made, docs: None }
@@ -1179,7 +1186,9 @@ impl<'t> Exact<'t> {
         base.iter().for_each(|&name| defined[name as usize] += 1);
         let mut withs = 0u32;
         let mut steps = vec![Step::Visit(root)];
+        let mut pace = Pace::default();
         while let Some(step) = steps.pop() {
+            pace.goes_on(NS).then_some(()).ok_or_else(SyntaxError::nothing)?;
             match step {
                 Step::Visit(node) => self.visit(node, &mut defined, &mut steps),
                 Step::VisitOuter(name, at) if defined[name as usize] < 2 && withs == 0 => {

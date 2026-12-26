@@ -24,8 +24,9 @@ translates values, calls and errors.
 - An error is data: class, text, position, traces. Nix throws its own exception of the same class. An error of Nix comes back by its number.
 - The evaluator never prints. `message` gets each text on the asking thread, in the order of Nix.
 - `add` gets each object for the store one time, references first. The writer thread of the bridge writes them, and Nix waits for it after
-  each question.
-- Builtins with effects (`fetch*`, `getFlake`, `exec`, plugins) go to Nix by name (`ec_host.builtin`), builds to `ec_host.realise`. They must not run
+  each question. If the store cannot take an object, the evaluation that made it fails. A later one fails only if it needs this object.
+- `read` gives a file in parts, so `hashFile` and a copy of a source need no memory for the whole file.
+- Builtins with effects (`fetch*`, `getFlake`, plugins) go to Nix by name (`ec_host.builtin`), builds to `ec_host.realise`. They must not run
   two times: the evaluator keeps their answers and their failures.
 - The options have the list of builtins of this Nix. A builtin that is not in the list does not exist, also for `builtins ? x`.
 
@@ -41,9 +42,10 @@ session (`EC_DEAD`).
 
 ## What stays in Nix
 
-Nix evaluates without this library for: `--debugger`, `-vv`, profilers, `NIX_SHOW_STATS`, the settings for lints, a second `EvalState` in the same process, an
-experimental feature that the library does not know, a processor without AVX2, a small address space (`ulimit -v`), and
-`NIX_EVAL_CORE=off`. A derivation that uses content addresses, or a feature like that, is made by Nix.
+Nix evaluates without this library for: `--debugger`, `-vv`, profilers, `NIX_SHOW_STATS`, the settings for lints, a second `EvalState` in the
+same process, `allow-unsafe-native-code-during-evaluation` (after a new start, `exec` would run its program again), an experimental feature that
+the library does not know, a processor without AVX2, a small address space (`ulimit -v`), and `NIX_EVAL_CORE=off`. A derivation that uses
+content addresses, or a feature like that, is made by Nix.
 
 `_NIX_EVAL_CORE_LOG=FILE` says if the library did the work: `on`, `off: REASON`, or `again without the core: REASON`. **A comparison proves
 nothing without this log.** `nix-instantiate --eval FILE` evaluates FILE with Nix itself: use `-E 'import FILE'`.
@@ -90,10 +92,11 @@ thread or without the library, if nobody could see the first part. Otherwise it 
 
 ## Open
 
-- Collections with a host. The interface needs version 4 for that (a plan exists). These places need a change first: `HostState`, `calls::Log` and
+- Collections with a host. The interface needs a new version for that (a plan exists). These places need a change first: `HostState`, `calls::Log` and
   `host::Known` have words that `move_tables` does not renew. The number of a span (`SPAN` in `height.rs`) looks like the word of an object. `attrs` of
   a derivation can be `NONE` after a collection. `host.errors[].raised` are numbers of errors that `Errors::free_unused` does not know.
-- If the evaluator gives the whole evaluation back to Nix, Nix opens a named pipe a second time.
+- If the evaluator gives the whole evaluation back to Nix, Nix opens a named pipe a second time. A new start also runs a builtin of a plugin again.
+- A failed derivation has two times the same warning, if one of its attributes prints a trace and an input needs an experimental feature.
 - An error in a flake in a Git repository shows the store path of a file, and Nix shows its place in the repository (`tests/access/known`).
 - After `fork`, the child cannot use a value that the parent imported.
 

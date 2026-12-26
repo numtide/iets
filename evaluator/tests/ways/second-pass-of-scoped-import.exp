@@ -1,0 +1,19 @@
+! error:
+!        … while calling the 'scopedImport' builtin
+!          at /pwd/second-pass-of-scoped-import.nix:4:1:
+!             3| # fails
+!             4| builtins.scopedImport { q = 1; } ./files/fails-late.nix
+!              | ^
+!             5|
+! 
+!        … while calling the 'deepSeq' builtin
+!          at /pwd/files/fails-late.nix:5:1:
+!             4| in
+!             5| builtins.deepSeq items (throw "x${toString (builtins.length (builtins.sort (a: b: g a < g b) (map (x: x.a) items)))}")
+!              | ^
+!             6|
+! 
+!        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+! 
+!        error: x20
+= 1

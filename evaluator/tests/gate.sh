@@ -199,7 +199,12 @@ part_limits() {
 
 part_scopes() { python "$tests/random/programs.py" "$SEED" 3000 "$bin" "$bin:all"; }
 part_growth() { python "$tests/random/growth.py" "$SEED" 1000 "$bin"; }
-part_items() { python "$tests/random/items.py" "$SEED" 3000 "$bin"; }
+part_items() {
+  local code=0
+  python "$tests/random/items.py" "$SEED" 3000 "$bin" || code=$?
+  LIMIT=${LIMIT:-10} python "$tests/random/regexes.py" "$SEED" 600 "$bin" || code=$?
+  return $code
+}
 part_heap() { python "$tests/random/heap.py" "$SEED" 3000 "$bin"; }
 # A debug build checks each word of the heap and of the tables after a collection. It is slow.
 part_checks() {

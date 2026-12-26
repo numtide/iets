@@ -32,7 +32,7 @@ builtins! {
     "__path" 1 Value path;
     "__filterSource" 2 Value filter_source;
     "__toFile" 2 Cell to_file;
-    "__storePath" 1 Value store_path;
+    "__storePath" 1 Cell store_path;
     "__getEnv" 1 Value get_env;
 }
 

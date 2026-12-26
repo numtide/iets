@@ -64,9 +64,9 @@ fn hash_file(vm: &mut Vm, a: Args) -> Answer {
     let algo = vm.need(Vm::need_plain_text, vm.arg(a, 0), why)?;
     let algo = vm.need_algo(&algo)?;
     let path = vm.need_file_path(vm.arg(a, 1))?;
-    let text =
-        vm.file_text(&path).map_err(|_| vm.fail_text_by_host(&path, "hashFile", &[vm.arg(a, 0), vm.arg(a, 1)]))?;
-    let digest = hash::hash(algo, &text);
+    let digest = vm
+        .file_digest(&path, algo)
+        .map_err(|_| vm.fail_text_by_host(&path, "hashFile", &[vm.arg(a, 0), vm.arg(a, 1)]))?;
     Ok(vm.heap.string(digest.base16().as_bytes(), 0))
 }
 
@@ -181,7 +181,8 @@ fn append_context(vm: &mut Vm, a: Args) -> Answer {
     let more =
         vm.whole_set_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.appendContext")?;
     for (path, _) in vm.entries(more) {
-        if spath::is_store_path(&vm.options.store_dir, vm.syms.text(path)) && vm.is_missing_object(path)? {
+        let is_object = spath::is_store_path(&vm.options.store_dir, vm.syms.text(path));
+        if is_object && (vm.is_missing_object(path)? || vm.is_only_shown(path)) {
             return vm.host_builtin("appendContext", &[text, more]);
         }
     }
@@ -252,7 +253,7 @@ fn has_flag(vm: &mut Vm, info: Word, name: Sym) -> Result<bool, Failed> {
 }
 
 fn not_a_derivation(vm: &mut Vm, what: &str, path: Sym, at: Place) -> Failed {
-    let msg = Msg::new("tried to add ").shown(what).text(" context of ").bytes(&vm.quoted_name(path));
+    let msg = Msg::new("tried to add ").text(what).text(" context of ").bytes(&vm.quoted_name(path));
     let failed = vm.failed(Class::Eval, msg.text(", which is not a derivation, to a string"));
     vm.error.set_place(at);
     failed

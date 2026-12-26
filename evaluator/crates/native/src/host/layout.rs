@@ -2,7 +2,7 @@
 
 use std::ffi::c_void;
 
-pub const EC_VERSION: u32 = 3;
+pub const EC_VERSION: u32 = 4;
 
 /// `ec_text`
 #[repr(C)]
@@ -283,6 +283,8 @@ pub struct Object {
     pub kept: *const Text,
     pub is_early: u32,
     pub zero: u32,
+    pub source_size: u64,
+    pub source_hash: Text,
 }
 
 /// `ec_flag`
@@ -374,7 +376,7 @@ pub struct Host {
     pub own: *mut c_void,
     pub values: Values,
     pub kind: extern "C" fn(*mut c_void, Text, *mut u32) -> u64,
-    pub read: extern "C" fn(*mut c_void, Text, *mut c_void, Put) -> u64,
+    pub read: extern "C" fn(*mut c_void, Text, u64, *mut u64, *mut c_void, Put) -> u64,
     pub list: extern "C" fn(*mut c_void, Text, *mut c_void, PutEntry) -> u64,
     pub locate: extern "C" fn(*mut c_void, Text, *mut c_void, Put) -> u64,
     pub references: extern "C" fn(*mut c_void, Text, *mut u32, *mut c_void, Put) -> u64,

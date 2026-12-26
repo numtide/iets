@@ -52,6 +52,15 @@ impl Vm {
         crate::sys::set_heap_goal(bytes, self.par.team.width().max(1) as usize);
     }
 
+    /// The limit during `Vm::settle`, where nobody can make a pause. If the heap is near its goal already, there is also some
+    /// room.
+    pub(crate) fn let_helpers_use_for_asked(&mut self) {
+        let taken = Part::Objects.taken() + Part::Thunks.taken();
+        let goal = self.collector.goal.bytes;
+        let most = (goal + goal / 16).max(taken + FIRST_GOAL / 4);
+        self.par.team.set_room(if self.collector.is_off { usize::MAX } else { most });
+    }
+
     /// The same limit as before `Vm::settle`.
     pub(crate) fn let_helpers_use_again(&mut self) {
         if !self.collector.is_off {

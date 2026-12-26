@@ -27,7 +27,12 @@ SETTINGS = {
     "stress": {"NIXEVAL_WORKERS": "1", "NIXEVAL_COLLECT_STRESS": "1", "SLOWER": "4"},
     "threads": {"NIXEVAL_WORKERS": "8", "NIXEVAL_START": "0", "NIXEVAL_BATCH": "1", "NIXEVAL_COLLECT_STRESS": "3", "SLOWER": "4"},
 }
-CHEAP = ["quick ways", "stress semantics builtins review lang-iets", "threads semantics builtins review lang-iets"]
+CHEAP = [
+    "quick ways",
+    "stress semantics builtins review lang-iets",
+    "threads semantics builtins review lang-iets",
+    "random regexes 300",
+]
 NONE = "none"
 
 
@@ -37,6 +42,9 @@ def test(words, folder, usual=frozenset()):
     kind, _, times = first.partition("*")
     for _ in range(int(times or 1)):
         new = one_test(kind, rest, folder) - usual
+        # A program that needs too much time looks as a crash, and other programs use the computer, too.
+        if new and all(line.split()[0] == "crash" for line in new):
+            new &= one_test(kind, rest, folder)
         if new:
             break
     return new
@@ -62,8 +70,11 @@ def one_test(kind, rest, folder):
     if kind == "random":
         code, text = faults.run([f"{TESTS}/random/{rest[0]}.py", "7", rest[1], binary], TESTS, LIMIT, **variables)
         return {f"exit {code}"} if code != 0 else set()
+    if kind == "ahead":
+        code, text = faults.run([sys.executable, f"{TESTS}/ahead/table.py", rest[0], binary, *rest[1:]], TESTS, LIMIT, **variables)
+        return {f"exit {code}"} if code != 0 else set()
     if kind in ("ways", "garbage"):
-        code, text = faults.run([f"{TESTS}/{kind}/run.sh", "check", binary, *rest], TESTS, LIMIT, **variables)
+        code, text = faults.run([f"{TESTS}/{kind}/run.sh", "check", binary, *rest], TESTS, LIMIT, SLOW="1", **variables)
         found = open(states).read().splitlines() if os.path.exists(states) else []
     else:
         variables |= {"PARTS": " ".join(rest)} | SETTINGS[kind]

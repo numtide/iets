@@ -106,18 +106,24 @@ impl Sha512 {
     }
 }
 
-fn schedule(block: &[u8; 128]) -> [u64; 80] {
-    let mut w = [0; 80];
-    for (word, bytes) in w.iter_mut().zip(block.as_chunks::<8>().0) {
-        *word = u64::from_be_bytes(*bytes);
-    }
-    for i in 16..80 {
-        let (x, y) = (w[i - 15], w[i - 2]);
-        let s0 = x.rotate_right(1) ^ x.rotate_right(8) ^ x >> 7;
-        let s1 = y.rotate_right(19) ^ y.rotate_right(61) ^ y >> 6;
-        w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
-    }
-    w
+/// One round. No value moves from one variable to another: the next round has other names for them.
+#[inline(always)]
+fn round([a, b, c, d, e, f, g, h]: [&mut u64; 8], add: u64) {
+    let s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
+    let t1 = h.wrapping_add(add).wrapping_add(*e & *f).wrapping_add(!*e & *g).wrapping_add(s1);
+    let s0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
+    *d = d.wrapping_add(t1);
+    *h = t1.wrapping_add(*c & *b).wrapping_add(*a & (*b ^ *c)).wrapping_add(s0);
+}
+
+/// The next word of the message schedule, in the place of the word that is 16 before it.
+#[inline(always)]
+fn schedule(w: &mut [u64; 16], i: usize) -> u64 {
+    let (x, y) = (w[(i + 1) % 16], w[(i + 14) % 16]);
+    let s0 = x.rotate_right(1) ^ x.rotate_right(8) ^ x >> 7;
+    let s1 = y.rotate_right(19) ^ y.rotate_right(61) ^ y >> 6;
+    w[i] = w[i].wrapping_add(s0).wrapping_add(w[(i + 9) % 16]).wrapping_add(s1);
+    w[i]
 }
 
 impl Rounds<128> for Sha512 {
@@ -125,14 +131,32 @@ impl Rounds<128> for Sha512 {
     const BIG_ENDIAN: bool = true;
 
     fn block(&mut self, block: &[u8; 128]) {
+        let mut w = [0; 16];
+        for (word, bytes) in w.iter_mut().zip(block.as_chunks::<8>().0) {
+            *word = u64::from_be_bytes(*bytes);
+        }
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.0;
-        for (word, root) in schedule(block).into_iter().zip(ROOTS) {
-            let s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
-            let choice = e & f ^ !e & g;
-            let t1 = h.wrapping_add(s1).wrapping_add(choice).wrapping_add(root).wrapping_add(word);
-            let s0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
-            let t2 = s0.wrapping_add(a & b ^ a & c ^ b & c);
-            (h, g, f, e, d, c, b, a) = (g, f, e, d.wrapping_add(t1), c, b, a, t1.wrapping_add(t2));
+        macro_rules! rounds {
+            ($add:expr; $($i:literal)*) => {$({
+                let add: u64 = $add($i);
+                let (a, b, c, d, e, f, g, h) = (&mut a, &mut b, &mut c, &mut d, &mut e, &mut f, &mut g, &mut h);
+                let v = match $i % 8 {
+                    0 => [a, b, c, d, e, f, g, h],
+                    1 => [h, a, b, c, d, e, f, g],
+                    2 => [g, h, a, b, c, d, e, f],
+                    3 => [f, g, h, a, b, c, d, e],
+                    4 => [e, f, g, h, a, b, c, d],
+                    5 => [d, e, f, g, h, a, b, c],
+                    6 => [c, d, e, f, g, h, a, b],
+                    _ => [b, c, d, e, f, g, h, a],
+                };
+                round(v, add);
+            })*};
+        }
+        let (first, others) = ROOTS.as_chunks::<16>().0.split_first().expect("80 of them");
+        rounds!(|i: usize| first[i].wrapping_add(w[i]); 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
+        for roots in others {
+            rounds!(|i: usize| roots[i].wrapping_add(schedule(&mut w, i)); 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
         }
         for (state, add) in self.0.iter_mut().zip([a, b, c, d, e, f, g, h]) {
             *state = state.wrapping_add(add);

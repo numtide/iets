@@ -487,3 +487,26 @@ struct Moved(Box<Vm>);
 
 // SAFETY: nobody else has it. `par.rs` has the rules for what it shares.
 unsafe impl Send for Moved {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{many, vm_with};
+    use crate::vm::Options;
+
+    #[test]
+    fn a_stopped_task_goes_on_with_the_same_cell() {
+        let (_lock, mut vm) = vm_with(Options { threads: many(2), ..Options::default() });
+        vm.par.team.push(Task::new(How::Value, 1, 0..5));
+        let task = vm.par.team.take().expect("a task");
+        vm.put_rest_back(&task, 2);
+        let mut places = Vec::new();
+        while let Some(rest) = vm.par.team.take() {
+            places.push((rest.next, rest.stops));
+            vm.put_rest_back(&rest, rest.next);
+        }
+        let same = |cell| (1..MOST_STOPS).map(move |stops| (cell, stops));
+        let first = |cell| same(cell).chain([(cell + 1, 0)]);
+        assert_eq!(places, first(2).chain(first(3)).chain(same(4)).collect::<Vec<_>>());
+    }
+}

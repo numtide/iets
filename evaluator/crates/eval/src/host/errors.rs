@@ -6,6 +6,8 @@ use native::host::layout::{Failure, Text, Trace, class};
 use super::{ASKER_FILE, Vm, number_of_place, place_of_number};
 use crate::builtins::basics::ABORTED_BY_WARNING;
 use crate::error::{Class, EvalError, Failed, Msg, Place, TOO_MANY_CALLS};
+use crate::pos::Pos;
+use crate::word::Word;
 
 /// The errors of `native::host::desk` have the numbers below this one.
 const FIRST_NUMBER: u64 = 2;
@@ -15,6 +17,8 @@ pub(super) struct Kept {
     failure: Failure,
     /// The number of the error in `Errors`.
     raised: u32,
+    /// See `Errors::cycle`.
+    cycle: Word,
     /// `failure` points into these. They do not change.
     _texts: Vec<Vec<u8>>,
     _traces: Vec<Trace>,
@@ -28,6 +32,7 @@ pub(super) struct HostError {
     class: u32,
     /// The number of the error that this evaluator made, or 0.
     origin: u64,
+    pos: u64,
     /// The outermost first.
     traces: Vec<(Vec<u8>, u64, bool)>,
 }
@@ -37,7 +42,7 @@ impl HostError {
     pub(super) fn new(number: u64) -> HostError {
         let failure = asking::error(number);
         let traces = if failure.origin == 0 { Vec::new() } else { failure.traces() };
-        HostError { number, class: failure.class, origin: failure.origin, traces }
+        HostError { number, class: failure.class, origin: failure.origin, pos: failure.pos, traces }
     }
 
     /// Whether it comes from a value of this evaluator.
@@ -120,6 +125,7 @@ impl Vm {
         self.host.errors.push(Kept {
             failure,
             raised,
+            cycle: self.error.cycle,
             _texts: texts,
             _traces: traces,
             _similar: similar,
@@ -157,12 +163,18 @@ impl Vm {
             };
             return self.failed(class, error.number.to_string());
         }
-        let raised = self.host.errors[(error.origin - FIRST_NUMBER) as usize].raised;
+        let Kept { raised, cycle, .. } = self.host.errors[(error.origin - FIRST_NUMBER) as usize];
         self.error.repeat(raised);
+        self.error.cycle = cycle;
+        let of_host = |pos| place_of_number(pos).filter(|at| at.file != ASKER_FILE);
+        if matches!(self.error.current.at, Place::Source(Pos { file: ASKER_FILE, .. }))
+            && let Some(at) = of_host(error.pos)
+        {
+            self.error.current.at = Place::Source(at);
+        }
         for (text, pos, always) in error.traces.into_iter().rev() {
             // Only the host knew where it asked.
-            let at = place_of_number(pos).filter(|at| at.file != ASKER_FILE);
-            let at = at.map_or(Place::Unknown, Place::Source);
+            let at = of_host(pos).map_or(Place::Unknown, Place::Source);
             if always {
                 self.trace_always_at(Msg::from(text), at);
             } else {

@@ -12,7 +12,7 @@ use crate::files::STATUS;
 use crate::hash::Digest;
 use crate::par::Work;
 use crate::pipe::Ahead;
-use crate::sys::{self, FileKind, OWNER_RUNS, STORE_TIME, own_path};
+use crate::sys::{self, FileKind, OWNER_RUNS, STORE_TIME};
 use crate::vm::Vm;
 
 #[derive(Debug)]
@@ -71,6 +71,8 @@ pub struct Tree {
     pub digest: Digest,
     /// The time of the last change of any file in it, in seconds since 1970.
     pub newest: i64,
+    /// Of the archive.
+    pub size: u64,
 }
 
 const MAGIC: &[u8] = b"nix-archive-1";
@@ -95,16 +97,16 @@ pub fn nar_hash(path: &[u8], buffer: &mut Vec<u8>, guide: &mut dyn Guide) -> Res
         let (hash, last) = ahead.finish().ok_or(NarError::Late)?;
         (archive.hash, newest) = (hash, newest.max(last));
     }
-    let digest = archive.finish(buffer);
+    let (digest, size) = archive.finish(buffer);
     walked?;
-    Ok(Tree { digest, newest })
+    Ok(Tree { digest, newest, size })
 }
 
 /// The hash of a tree that is one file.
 pub fn nar_hash_of_text(text: &[u8]) -> Digest {
     let mut archive = Archive::new(Vec::new());
     archive.words(&[MAGIC, b"(", b"type", b"regular", b"contents", text, b")"]);
-    archive.finish(&mut Vec::new())
+    archive.finish(&mut Vec::new()).0
 }
 
 /// The hash of a folder that has only files. The names are in order.
@@ -116,21 +118,23 @@ pub fn nar_hash_of_files(names: &[&[u8]], texts: &[&[u8]]) -> Digest {
         archive.words(&[b"type", b"regular", b"contents", text, b")", b")"]);
     }
     archive.words(&[b")"]);
-    archive.finish(&mut Vec::new())
+    archive.finish(&mut Vec::new()).0
 }
 
 /// The hash of an archive until now.
 pub(crate) struct Hash {
     sum: Sha256,
+    size: u64,
     reader: Option<FileReader>,
 }
 
 impl Hash {
     fn new() -> Hash {
-        Hash { sum: Sha256::new(), reader: None }
+        Hash { sum: Sha256::new(), size: 0, reader: None }
     }
 
     pub fn add(&mut self, text: &[u8]) {
+        self.size += text.len() as u64;
         self.sum.update(text);
     }
 
@@ -138,7 +142,11 @@ impl Hash {
     fn add_word(&mut self, word: &[u8]) {
         self.add(&(word.len() as u64).to_le_bytes());
         self.add(word);
-        self.add(&[0; 8][..padded(word.len()) - word.len()]);
+        self.pad(word.len());
+    }
+
+    fn pad(&mut self, size: usize) {
+        self.add(&[0; 8][..padded(size) - size]);
     }
 
     /// Adds the text of a file of any size.
@@ -147,13 +155,16 @@ impl Hash {
             self.add_word(file.text);
             return Ok(());
         }
-        let Some(path) = own_path(path) else {
-            self.add_word(&sys::read_all_by_host(path)?);
-            return Ok(());
-        };
-        let mut reader = self.reader.take().unwrap_or_else(FileReader::new);
-        self.add_word(reader.read(&path)?);
-        self.reader = Some(reader);
+        let mut reader = self.reader.take();
+        let mut whole = None;
+        sys::read_parts(path, &mut reader, &mut |size, part| {
+            if whole.replace(size).is_none() {
+                self.add(&(size as u64).to_le_bytes());
+            }
+            self.add(part);
+        })?;
+        self.reader = reader;
+        self.pad(whole.unwrap_or(0));
         Ok(())
     }
 }
@@ -254,10 +265,10 @@ impl Archive {
     }
 
     /// Gives the buffer back, too.
-    fn finish(mut self, buffer: &mut Vec<u8>) -> Digest {
+    fn finish(mut self, buffer: &mut Vec<u8>) -> (Digest, u64) {
         self.flush();
         *buffer = self.text.bytes;
-        Digest::of_sha256(self.hash.sum.finish())
+        (Digest::of_sha256(self.hash.sum.finish()), self.hash.size)
     }
 
     fn flush(&mut self) {

@@ -302,7 +302,8 @@ impl Vm {
 
     /// Everything in the heap stays for ever.
     pub(crate) fn keep_all(&mut self) {
-        self.collector.floor = self.heap.ends_at_start::<true>().words();
+        let is_shared = self.heap.is_shared();
+        self.collector.floor = if is_shared { self.heap.ends_at_start::<true>().words() } else { self.heap.own_ends() };
         self.collector.floor_births = self.births();
     }
 

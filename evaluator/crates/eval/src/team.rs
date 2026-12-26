@@ -52,6 +52,7 @@ pub struct Par {
     pub(crate) has_forgotten: bool,
     /// How many cells were given away before there were helpers.
     pub(crate) offered: u32,
+    /// The start of the evaluation. It moves on when the host works.
     pub(crate) started: Instant,
     /// How many tasks were too small for another thread.
     pub small: u32,
@@ -347,8 +348,9 @@ impl Vm {
         swap(&mut self.sets, &mut caches.sets);
         swap(&mut self.parser, &mut caches.parser);
         swap(&mut self.drafts, &mut caches.drafts);
-        // This is no cache.
+        // These are no caches.
         swap(&mut self.drafts.warnings, &mut caches.drafts.warnings);
+        swap(&mut self.drafts.held, &mut caches.drafts.held);
         swap(&mut self.ops.buffer, &mut caches.buffer);
     }
 
@@ -513,6 +515,15 @@ impl Vm {
     /// Whether the evaluation can write a text to stderr now. All texts come through here. If this thread is stopped after a
     /// `false`, the text comes later: from the main thread, or after a new start.
     pub(crate) fn may_print(&mut self) -> bool {
+        let may_print = self.may_print_later();
+        if may_print {
+            self.say_held();
+        }
+        may_print
+    }
+
+    /// The same for a text that waits.
+    pub(crate) fn may_print_later(&mut self) -> bool {
         if self.par.is_second {
             // The first pass has written all texts up to the error.
             self.par.needs_order |= self.par.has_new_texts;
@@ -558,6 +569,7 @@ impl Vm {
         self.error.forget();
         self.par.stopped = false;
         self.par.is_second = true;
+        self.look_later();
         true
     }
 }
@@ -565,6 +577,7 @@ impl Vm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sys::Part;
     use crate::testing::{eval, eval_and_count, eval_as, eval_as_program, eval_deep, eval_with_threads, many, vm_with};
     use crate::vm::Options;
 
@@ -770,5 +783,21 @@ mod tests {
         assert_eq!((&open[..2], vm.par.asked), (&[0, 1][..], 1));
         assert!(open.len() > 900, "{} cells are open", open.len());
         par::wait_idle(&mut vm);
+    }
+
+    #[test]
+    fn one_thread_alone_has_clean_words_after_its_end() {
+        let (_lock, mut vm) = vm_with(Options { threads: many(2), ..Options::default() });
+        let text = "builtins.deepSeq (builtins.genList (i: [ i ]) 2000) (throw \"x\")";
+        let cell = vm.eval_text(text.as_bytes(), b"/");
+        assert!(vm.forced(cell).is_err());
+        par::wait_idle(&mut vm);
+        // An earlier collection leaves such words in the parts that nobody has now.
+        let end = (Part::Objects.first() + Part::Objects.taken()) as *mut [u32; 8];
+        // SAFETY: the heap has room there, and no thread uses it.
+        unsafe { end.write([7; 8]) };
+        Part::Objects.note_old(end as usize + size_of_val(unsafe { &*end }));
+        assert!(vm.go_alone());
+        assert_eq!(unsafe { (end.read(), at(vm.heap.own_ends().objects).cast::<[u32; 8]>()) }, ([0; 8], end));
     }
 }

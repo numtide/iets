@@ -26,7 +26,7 @@ extern "C" {
 
 /* It changes with each change of this file. Each side compares `version` and `size` of the tables of the other side for
  * equality. If one is different, there is no core. */
-#define EC_VERSION 3
+#define EC_VERSION 4
 
 typedef struct ec_text {
   const char *data;
@@ -165,7 +165,7 @@ typedef struct ec_error {
   uint32_t status;       /* exit status, 1 if nobody set it */
   uint32_t is_from_expression;
   uint32_t zero;
-  /* Not 0: the receiver made this error, and this is its number. Then only `traces` has a meaning. */
+  /* Not 0: the receiver made this error, and this is its number. Then only `traces` and `pos` have a meaning. */
   ec_failure origin;
   ec_text text;          /* without "error: " and without colors of its own, except those that Nix puts into it */
   ec_pos pos;
@@ -237,6 +237,8 @@ typedef struct ec_object {
   const ec_text *kept;
   uint32_t is_early;     /* the core works ahead, and perhaps nothing needs this object. The host writes it after `need` */
   uint32_t zero;
+  uint64_t source_size;  /* of a source that the core has read: the bytes of its archive or of the file */
+  ec_text source_hash;   /* and their SHA-256, 32 bytes. Empty: the core did not read the source */
 } ec_object;
 
 typedef struct ec_host {
@@ -251,16 +253,17 @@ typedef struct ec_host {
    * "." or "..". No function follows a link in the last part of a path; the core walks through links itself.
    * type: *out is an ec_file_type. EC_MISSING is no error. If the evaluation needs the file, the core then calls `read` or
    * `list`, so that Nix makes the message: "Path 'x' in the repository ... is not tracked by Git".
-   * read: the bytes of a file, or the text of a link. */
+   * read: *size, and then the bytes of a file in parts, or the text of a link. If they are more than `most`, there is no part. */
   ec_failure (*type)(void *self, ec_text path, uint32_t *out);
-  ec_failure (*read)(void *self, ec_text path, void *to, ec_put put);
+  ec_failure (*read)(void *self, ec_text path, uint64_t most, uint64_t *size, void *to, ec_put put);
   ec_failure (*list)(void *self, ec_text path, void *to, ec_put_entry put);
   /* May the core read all below this folder itself? Then `put` gets the real folder, one time. Else `put` is not called.
    * The core may keep a yes until `forget_files`, and it must not follow a link out of the folder. */
   ec_failure (*locate)(void *self, ec_text folder, void *to, ec_put put);
 
   /* Is this store object valid? Then *is_valid is 1 and `put` gets its references. An object that `add` got is valid. So is
-   * a tree that Nix shows at a store path and did not copy yet, such as an input of a flake; it has no references. */
+   * a tree that Nix shows at a store path and did not copy yet, such as an input of a flake; it has no references, and
+   * *is_valid is 2 if the store does not have it. */
   ec_failure (*references)(void *self, ec_text path, uint32_t *is_valid, void *to, ec_put put);
   /* A new object. The host copies all and returns at once. It writes later. With EC_READ_ONLY it writes nothing and keeps
    * the texts of derivations, because a derivation of Nix can need them. The core gives an object one time, and before it

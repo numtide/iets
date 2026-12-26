@@ -259,3 +259,41 @@ fault("stack-unguarded", "unit native",
 fault("two-evaluations", "unit native",
       ("native/src/host/desk.rs", "if IS_USED.swap(true, SeqCst) {",
        "if IS_USED.swap(true, SeqCst) && false {"))
+fault("regex-forgets", "unit nixeval --lib what_the_matcher_remembers_changes_no_match",
+      ("eval/src/regex/run.rs", "self.finished.insert(state, matches != self.matches);",
+       "self.finished.insert(state, matches != self.matches && false);"))
+fault("regex-remembers-nothing", "random regexes 300",
+      ("eval/src/regex/run.rs", "if self.finished.len() >= self.limits.most_finished {",
+       "if self.finished.len() >= 1 {"))
+fault("decided-ignored", "ways waits-for-an-open-cell-of-equal",
+      ("eval/src/ahead.rs", "if asked.is_decided && decided.is_none() {",
+       "if false && asked.is_decided && decided.is_none() {"))
+fault("open-ignored", "ways waits-for-an-open-cell",
+      ("eval/src/ahead.rs", "(is_blocked || !is_sure || asked.open > 0)",
+       "(is_blocked || !is_sure)"))
+fault("guess-ignored", "ways*4 waits-for-a-guess",
+      ("eval/src/ahead.rs", "(is_blocked || !is_sure || asked.open > 0)",
+       "(is_blocked || asked.open > 0)"))
+fault("rest-ignored", "ways waits-for-one-that-rests",
+      ("eval/src/par/schedule.rs", "(is_late && threads_in(asked).any(rests) || threads_in(asked).all(rests))",
+       "(!is_late && threads_in(asked).all(rests))"))
+fault("turn-for-others", "unit nixeval --lib a_thread_for_the_main_thread_gets_the_next_turn",
+      ("eval/src/par/schedule.rs", "        if let Some(next) = self.take_needed() {\n            self.hand(next, area);\n            return self.show(signs);\n        }\n", ""))
+fault("hole-twice", "unit nixeval --lib two_threads_that_fill_a_hole_have_one_cell",
+      ("eval/src/set.rs", "            par::fill(object.add(SLOTS + i as usize), cell)\n",
+       "            par::publish(object.add(SLOTS + i as usize), cell);\n            cell\n"))
+fault("rest-skipped", "unit nixeval --lib a_stopped_task_goes_on_with_the_same_cell",
+      ("eval/src/offer.rs", "true => Task { next: i, stops, ..*task },",
+       "true => Task { next: i + 1, stops, ..*task },"))
+fault("share-large", "unit nixeval --lib helpers_have_a_small_part_of_the_memory",
+      ("eval/src/ahead.rs", "(ALL_AHEAD + 2 * used).min(MOST_AHEAD)", "(ALL_AHEAD + 200 * used)"),
+      ("eval/src/ahead.rs", "cell + more <= CELL_AHEAD + used", "cell + more <= 100 * CELL_AHEAD + used"))
+fault("copy-dirty", "unit nixeval --lib the_words_after_a_new_set_are_clean",
+      ("eval/src/set.rs", "        (to as *mut [u32; 8]).write_unaligned([0; 8]);\n", ""))
+fault("rest-dirty", "unit nixeval --lib one_thread_alone_has_clean_words_after_its_end",
+      ("eval/src/team.rs", "        self.heap.clean_rest();\n", ""))
+fault("names-full", "unit nixeval --lib a_full_table_says_so",
+      ("eval/src/quick/names.rs", "            self.entries[..=self.mask].fill(UNUSED);\n            (self.count, self.is_full) = (0, true);\n",
+       "            self.is_full = true;\n"))
+fault("grammar-asks-nothing", "ahead calls import-large-set",
+      ("eval/src/lex.rs", "if self.next >= self.ask as usize {", "if false && self.next >= self.ask as usize {"))

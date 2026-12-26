@@ -9,6 +9,9 @@ runs, `team.rs` has claims and passes, `offer.rs` gives cells to the helpers, an
 2. Only the main thread writes to stderr, makes errors that stay, and ends the program.
 3. **An error needs a second pass.** The first pass ends with an error, but not surely with that of Nix. `Vm::go_alone` stops the helpers and
    gives the thunks that failed their recipes back. Then one thread evaluates the same cells again. All other values stay.
+   The form of `run` for one thread does not look at the end of a part of the heap, so the parts are joined before it starts.
+   A host can catch the error and go on. Then `Vm::go_together` starts a new team, but only 32 times: each team takes new room in the heap
+   and in the tables of the code.
 4. **Some results need the order of one thread**: which names a set got first, or a text that a helper would print. Such code calls
    `vm.need_order()?`, and the program starts again with one thread and a new heap. It costs the time of the whole evaluation.
 

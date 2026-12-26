@@ -50,7 +50,8 @@ need. LIBRARY is `target/release/libnixcore.a` (`cargo build --release -p embed`
 - `ONE_PROCESSOR=yes host/run.sh` gives each process one processor. Then the evaluator has one thread and checks each file first.
 - The other parts are for what only a library has: a stop in each kind of loop, a copy of the process, many starts and ends in one
   process, a full heap, full tables, the price of a small question, helpers that need an answer of the host (`stored`) or that
-  work after an error (`after-error`), and a processor that is too old (with `qemu-user`).
+  work after an error (`after-error`), a large second pass (`missing-argument`), random programs in one process with the errors of some
+  between them (`session`), and a processor that is too old (with `qemu-user`).
 - `host/known` has the differences that only the library has.
 
 ## Suites of `quick.sh`

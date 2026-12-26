@@ -343,7 +343,10 @@ Fibers migrate between threads and share every value, so these hold inside and a
   must not force anything. LLVM may cache a TLS base across calls inside one
   function, and a fiber that migrated between two accesses would touch
   another thread's slot. No thread-local is read on the context-switch path
-  or inside the scheduler.
+  or inside the scheduler. `nix/ast-grep/thread-local-out-of-line.yml` checks
+  the attribute, not what the function forces or returns. std's `HashMap`
+  and `HashSet` read a thread-local when made: in a loop that evaluates, make
+  one before the loop (`nix/ast-grep/no-hash-set-in-eval-loop.yml`).
 - A new strict list or attribute-set consumer can call
   `parallel::fanout_list` or `fanout_attrs_coerce` after forcing the
   container. It is one line, and a no-op with one worker.

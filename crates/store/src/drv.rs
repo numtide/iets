@@ -248,14 +248,20 @@ fn print_method_algo(out: &mut Vec<u8>, method: IngestionMethod, algo: HashAlgo)
 /// while in use: `hash_derivation_modulo` recurses, and the inner call must
 /// not see the buffer the outer one is filling.
 fn with_aterm_buf<R>(f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+    let mut s = swap_aterm_buf(Vec::new());
+    s.clear();
+    let r = f(&mut s);
+    swap_aterm_buf(s);
+    r
+}
+
+/// Puts `s` in this thread's slot and returns what was there.
+#[inline(never)]
+fn swap_aterm_buf(s: Vec<u8>) -> Vec<u8> {
     thread_local! {
         static BUF: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
     }
-    let mut s = BUF.with(|b| b.take());
-    s.clear();
-    let r = f(&mut s);
-    BUF.with(|b| b.set(s));
-    r
+    BUF.replace(s)
 }
 
 fn print_list<'a>(out: &mut Vec<u8>, items: impl Iterator<Item = &'a [u8]>, quoted: bool) {

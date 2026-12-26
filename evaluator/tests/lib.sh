@@ -102,7 +102,7 @@ starts_again() {
   [ -n "$reasons" ] && ! { [ "$reasons" = error ] && grep -aqs 'error:' "$1"/want.{out,err}; }
 }
 
-# state DIR    compares DIR/got.{code,out,err} with DIR/want.*. See README.md for the states. A part of `want` that is missing
+# state DIR    compares DIR/got.{code,out,err} with DIR/want.*. See docs/testing.md for the states. A part of `want` that is missing
 # is not compared; without `want.code`, Nix has given no result. DIR/got.counts is the file of NIXEVAL_COUNTS of this run.
 state() {
   local dir=$1 want got good=ok

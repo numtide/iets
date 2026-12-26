@@ -4,8 +4,7 @@ use crate::builtins::messages::{self, Level, Message};
 use crate::error::{Class, Failed, Msg};
 use crate::vm::Vm;
 
-/// All features of Nix 2.36.0. What each one changes in an evaluation is in INTERFACES.md, "The host". A feature that is not
-/// here can change the language or a derivation.
+/// All features of Nix 2.36.0. A host may not use the evaluator with another one: it can change the language or a derivation.
 const FEATURES: [&str; 20] = [
     "auto-allocate-uids",
     "blake3-hashes",

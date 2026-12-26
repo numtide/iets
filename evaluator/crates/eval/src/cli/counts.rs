@@ -1,4 +1,4 @@
-//! What each evaluation of this program did, for the tests: lines in a file. `../../../../tests/README.md` has their meaning.
+//! What each evaluation of this program did, for the tests: lines in a file. `../../../../docs/testing.md` has their meaning.
 
 use std::ffi::OsStr;
 use std::fs::OpenOptions;

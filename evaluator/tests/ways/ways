@@ -1,4 +1,4 @@
-# The ways to run each program of this folder: a name, and the settings for it. README.md has the settings of the evaluator.
+# The ways to run each program of this folder: a name, and the settings for it. docs/testing.md has the settings of the evaluator.
 # `quick.sh` runs all lines that are active. A package of the plan makes the line of its work active.
 #
 # The number after a sign is what the file NIXEVAL_COUNTS has to show at least, in the sum of all programs. Without that, a

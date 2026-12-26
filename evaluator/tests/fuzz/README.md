@@ -16,7 +16,7 @@ list is `[ [ «repeated» ] ]` if Nix has the copy (`l + 1`), and `[ «repeated�
 evaluator does not always know which one Nix has when a builtin made the cell. Only a trace or an error shows this.
 
 It counts «late check» apart, too. By default, a helper thread looks for syntax errors and unknown names while the
-evaluator runs (point 1 of `design/DECISIONS.md`). So a `trace` can print a line before the error comes. With `MODE=all`,
+evaluator runs (`docs/decisions.md`, 1). So a `trace` can print a line before the error comes. With `MODE=all`,
 the check comes first, and there is no such difference.
 
 `STATE=1` makes other programs: `let v0 = …; v1 = …; in builtins.seq (OPERATION) [ v0 v1 ]`, printed without `--strict`.

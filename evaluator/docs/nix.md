@@ -1,0 +1,100 @@
+# The evaluator inside of Nix
+
+Nix 2.36.0 with this library stays an ordinary Nix. The library computes, and Nix does all the rest: it reads files, downloads, builds,
+writes, prints and has the settings.
+
+    commands, libcmd, libflake     no change
+    EvalState, printers            some hooks
+      |  ExprParseFile::eval       each file goes through here
+    bridge  eval-core.cc           values, errors, positions, the writer thread
+      |  eval_core.h               C, two tables of functions
+    desk                           one thread with a stack of 1 GiB
+    evaluator                      no effects of its own
+
+`crates/embed/eval_core.h` has the exact rules of the border. Nix has the same file, so a change needs both sides and a new `EC_VERSION`. Both
+sides compare the version and the sizes. `native::host::desk` moves the work between the threads, `host.rs` answers questions, and `host/*`
+translates values, calls and errors.
+
+## The border
+
+- **The seam is the file.** The evaluator gets each file that Nix evaluates. Texts of the command line and of the repl stay in Nix.
+- **Values cross one level at a time.** A value of the evaluator is an ordinary thunk in Nix, and a function an ordinary `ExprLambda`. One
+  value has one number, because Nix compares functions and sets by address.
+- **Positions are part of the result**: a NixOS system uses `unsafeGetAttrPos`, and without positions its `.drv` has another path.
+- An error is data: class, text, position, traces. Nix throws its own exception of the same class. An error of Nix comes back by its number.
+- The evaluator never prints. `message` gets each text on the asking thread, in the order of Nix.
+- `add` gets each object for the store one time, references first. The writer thread of the bridge writes them, and Nix waits for it after
+  each question.
+- Builtins with effects (`fetch*`, `getFlake`, `exec`, plugins) go to Nix by name (`ec_host.builtin`), builds to `ec_host.realise`. They must not run
+  two times: the evaluator keeps their answers and their failures.
+- The options have the list of builtins of this Nix. A builtin that is not in the list does not exist, also for `builtins ? x`.
+
+| Thread | May do |
+|---|---|
+| asking thread, of Nix | everything. The main thread of the evaluator waits in this time |
+| desk, one | evaluates while the asking thread waits |
+| helpers | evaluate ahead; call the functions of the host that are marked "any thread" |
+| writer, of the bridge | writes objects to the store |
+
+A helper never touches a `Value`, a `Symbol` or the collector of Nix. No panic, exception or `longjmp` crosses the border: a panic ends the
+session (`EC_DEAD`).
+
+## What stays in Nix
+
+Nix evaluates without this library for: `--debugger`, `-vv`, profilers, `NIX_SHOW_STATS`, the settings for lints, a second `EvalState` in the same process, an
+experimental feature that the library does not know, a processor without AVX2, a small address space (`ulimit -v`), and
+`NIX_EVAL_CORE=off`. A derivation that uses content addresses, or a feature like that, is made by Nix.
+
+`_NIX_EVAL_CORE_LOG=FILE` says if the library did the work: `on`, `off: REASON`, or `again without the core: REASON`. **A comparison proves
+nothing without this log.** `nix-instantiate --eval FILE` evaluates FILE with Nix itself: use `-E 'import FILE'`.
+
+## Only with a host
+
+- **Checks.** `CheckMode::Import`: each file is checked at its import, before a value of it is out. There is no cache of checks.
+- **One thread** if the process has one processor, if the address space has a limit, or if the options have `EC_IN_ORDER` (the repl, input from a
+  pipe). With this flag, a session never ends with `EC_CAREFUL`. The order of names is exact with one thread: `rank.rs` has the log.
+- **No collection.** See `docs/heap.md`. So a long repl only grows.
+- **No huge pages**, and memory from the system in small pieces (`embed/src/memory.rs`).
+- **A stop.** At Ctrl-C, the desk makes the limit of the control stack low (`Machine::limit`, an atomic), so the next call notices it. A
+  long native loop asks `native::host::was_stopped()`, through `Pace`.
+
+## Rules for code that asks the host
+
+`native::host::is_there()` tells whether there is a host. With one, files, the store, warnings, builds and downloads go only through `native::host`.
+
+- A builtin that is not in `BUILTINS`, or is in `OF_NIX` in `builtins/host.rs`, runs in Nix. So does one whose work this evaluator cannot do for these
+  arguments, before it has an effect: see `is_missing_object` and `is_nested`.
+- The answers and failures of `builtin`, `call` and `realise`, and the failures of `read`, stay for the second pass, so nothing runs twice. Nix opens
+  a pipe one time, and another open can wait for ever: `fail_text_by_host` takes the error of the first one.
+- **An error text with the path of a file**: Nix shows a file of a tree by the place of the tree, which only the host knows. So
+  `fail_read_by_host` runs the builtin that failed again in Nix, and takes that error.
+- `need_order` is for what only one thread does right: Nix begins again with `EC_IN_ORDER`. With this flag it must never fail.
+- `leave_to_host` is for what only Nix can do and no builtin can. `unsupported` does the same with a host. Use it only if there is no other way.
+
+`settings.rs` has the experimental features that the evaluator knows:
+
+| Feature | Effect |
+|---|---|
+| `pipe-operators` | the lexer knows `<\|` and `\|>` |
+| `parse-toml-timestamps` | `fromTOML` gives a set for a time |
+| `blake3-hashes` | `hashString`, `hashFile`, `convertHash` and SRI hashes take `blake3` |
+| `fetch-tree` `flakes` `fetch-closure` `dynamic-derivations` | more builtins, all from Nix |
+| `ca-derivations` `impure-derivations` `dynamic-derivations` `git-hashing` | Nix makes a derivation that uses one, or that depends on such a derivation: see `Vm::gives_features_to_host` |
+| all others | nothing |
+
+## When it cannot go on
+
+`EC_CAREFUL`: the evaluation needs the order of one thread. `EC_DEAD`: the heap is full, or a panic. Nix then starts itself again, with one
+thread or without the library, if nobody could see the first part. Otherwise it prints an error that names `NIX_EVAL_CORE=off`.
+
+## Open
+
+- Collections with a host. The interface needs version 4 for that (a plan exists). These places need a change first: `HostState`, `calls::Log` and
+  `host::Known` have words that `move_tables` does not renew. The number of a span (`SPAN` in `height.rs`) looks like the word of an object. `attrs` of
+  a derivation can be `NONE` after a collection. `host.errors[].raised` are numbers of errors that `Errors::free_unused` does not know.
+- If the evaluator gives the whole evaluation back to Nix, Nix opens a named pipe a second time.
+- An error in a flake in a Git repository shows the store path of a file, and Nix shows its place in the repository (`tests/access/known`).
+- After `fork`, the child cannot use a value that the parent imported.
+
+The package, its documents and the scripts that compare it with Nix are in `~/tmp/nix-fast-core` and `~/tmp/nix-evaluator-seam`. They are not in this
+repository yet.

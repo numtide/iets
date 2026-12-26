@@ -1,6 +1,6 @@
 //! A Nix evaluator.
 //!
-//! `INTERFACES.md` in this folder tells which module does what.
+//! `../../../ARCHITECTURE.md` tells which module does what.
 
 pub mod added;
 pub mod ahead;

@@ -1,0 +1,118 @@
+# The heap
+
+`word.rs` has the table of words, and `heap.rs` the layouts of objects and thunks. This text says why they are so, and what each user of
+the heap must keep.
+
+## Words and cells
+
+A value is a word of 32 bits: an address in the heap in units of 8 bytes, or a small value itself. A *cell word* is the identity of a value
+cell of Nix. It can be a thunk, also one that is done. A *value word* is never a thunk. `vm.force(cell)` gives a value.
+
+- Half the size of a pointer is half the memory: a server needs 261 MB, and 704 MB in Nix.
+- A thunk that is done keeps its cell in a slot if the identity of the value can be seen: a set, a list, a function, a float. For other
+  values, a reader writes the value back into the slot. It does not do this if `par::is_on()`, because another thread reads the slot.
+
+## Addresses
+
+One area is reserved from `BASE = 0x5C00_0000` on, and everything has a constant place in it (`sys.rs`). So an access is one instruction with
+a constant. From low to high:
+
+| Place | Content |
+|---|---|
+| `0x0040_0000` | a program that is not position-independent |
+| `0x1800_0000` to `0x5800_0000` | five tables that the loop reads, each at 256 MiB from the one before |
+| `BASE` | the operand stack of the main thread, 64 MiB, then 8 MiB for each helper |
+| then | the code and the constant objects, 1 GiB. All addresses up to here have 32 bits, and the code starts below 2 GiB |
+| then | the objects, up to 16 GiB after `BASE` |
+| `BASE` + 16 GiB | the thunks, 8 GiB |
+| then | the other tables of the code |
+
+- `BASE` was `0x4000_0000` at first. Then 92 of 1,000 starts failed, because the system puts the `brk` heap of a fixed program at a random place
+  in the first 1 GiB after it. `BASE` and all tables are above the program and below 2 GiB, or far above.
+- After each stack there are 2 MiB without access, and after the objects and the thunks 64 MiB. An access there ends the program with a
+  text (`native/src/fault.rs`), so the hot paths need no check. A result that is larger than this guard asks first.
+- With a host, no page is huge. A program for users must not depend on free areas of 2 MiB: without them, each huge page costs a
+  long search. With them, huge pages save about 5 %.
+- One evaluator for each process: the addresses exist once.
+
+## Sets
+
+A set is `Set` (a shape and its slots), `Mapped` (`mapAttrs`, or a large literal: a slot is a `HOLE` until somebody reads it) or
+`Overlay` (`a // b` of large sets: the layers). Read a set only with the functions of `set.rs`.
+
+- **The same shape number means the same names**, and the other way round.
+- A name array starts at a multiple of 32 bytes and is filled with `NONE` up to a multiple of 8, for the lanes.
+- An origin is a number of 24 bits for the places where the names of a set were written (`origin.rs`). 0 means: no place.
+
+## Texts and lists that grow
+
+The content of a string or a list can lie in another object (`heap/views.rs`): a long result of `+` and `++`, a long part of a string, the
+result of `tail`. So a loop that makes a text longer needs little memory. Read them only with `text_of`, `str`, `items` and `item`.
+
+A view costs 24 bytes for a string and 16 for a list, and it keeps its owner. A part with less than half of the text is a copy. A buffer
+is an object that is no value: the room outside of the part in use has no meaning.
+
+## The rules for `unsafe`
+
+| No. | Rule | Who keeps it |
+|---|---|---|
+| U1 | A word of an object in a slot is a complete object. Fill all fields before the next allocation or force | `heap.rs`, `set.rs` |
+| U2 | A word of a thunk points to a thunk with a valid state | `heap.rs` |
+| U3 | A set has as many slots as its shape has names. A mapped set has two words more. Read the kind before the size | `set.rs` |
+| U4 | A `HOLE` is only in a slot of a mapped set, and no function gives it to others | `set.rs` |
+| U5 | No object and no thunk points to a frame on the operand stack. Such a frame moves to the heap first | `run.rs` |
+| U6 | A frame can have two copies for a short time. A slot is filled once, and slot numbers are never used again in a body | `gen.rs`, the verifier |
+| U7 | The code reads only slots that are filled | `gen.rs`, the verifier |
+| U8 | `pc` stays in one body, and jumps go forward | `gen.rs`, the verifier |
+| U9 | A table never moves. An entry does not change, but for caches and the address of late code | `code.rs` |
+| U10 | Each text and each name array has 32 readable bytes after its end. They can have any value | `shape.rs`, `files.rs` |
+| U11 | A slice of the heap ends at the next call that can evaluate or allocate. Copy the word or the text first | the signatures |
+| U12 | A thunk that is done or failed does not change again. A busy one has one control record | `run.rs`, `team.rs` |
+| U13 | A builtin gets its arguments as an index into the operand stack, and `sp` is above them | `run.rs` |
+| U14 | `cs` and `sp` never pass their limits: each push and each new frame looks | `run.rs`, `depth.rs` |
+
+A debug build checks each word that these functions get, and verifies each new body. The same checks in a release cost 10 to 21 %. The
+maintainer wants speed: a check comes into the release only for a fault that a program can reach, with a measured price.
+
+## The collector
+
+The header of `collect.rs` has the design and the rule for all code. In short: only a *safe point* frees or moves something. Native code can
+keep words over a call, because a safe point in the call frees only what was made later. So a new builtin needs nothing.
+
+If a builtin runs a loop that calls a function or forces cells, add a `safe_point!`, or only what each single call makes can be freed. If a
+later change gives such a loop one more word, also inside of a struct, name it there.
+
+| Name | Use |
+|---|---|
+| `safe_point!(vm, caller, [WORD..], [HELD..])` | between two steps of a long loop. The words that it names get their new values. All others are wrong after it |
+| `Caller::{Builtin, Operation, Program, Any}` | who called a function with a safe point. A function that has other words gives `Any` to what it calls |
+| `Vm::{hold, held, drop_handle}` | the words of the program, or of a host, which has nothing on the stacks |
+| `Vm::between_results`, `Vm::end_results` | for a loop that turns one value after the other into text. The heap can go back to an older state there |
+| `Vm::keep_all()` | everything stays for ever, because code has a word of it. A helper cannot do this: it stops |
+| `Vm::keeping(origin, f)` | keeps the list of an origin that the code reads after `f` |
+| `Errors::{set_aside, resume, drop_waiting}` | an error waits while something else runs |
+| `Vm::look_soon()` | native code that makes much without a call: the next safe point looks at the heap |
+
+**Where words are.** `collect/tables.rs` has the list of all that keeps words, and `Vm::move_tables` gives them their new ones. It names each
+field of `Vm`, so a new field does not compile without an answer. A new cache with words is a field of `ByWord`.
+
+**When it comes.** `collect/goal.rs` has the rule: when the heap has more bytes than Nix would need for the live values, when the tables
+that it can free have become large, or when an area is half full. Nothing is freed before 512 MiB, so an ordinary system has no collection.
+The goal does not grow with the number of threads.
+
+- The next collections look only at what came after the last one, as long as the old part is small enough to keep some garbage.
+- Free memory goes back to the system only if one of the two areas needs it from the other (`Heap::needed`). More than that costs much: the
+  program gets the same memory again.
+- Limits of the tests: 1.3 times the peak of Nix with one thread, 1.5 times with several.
+
+**Several threads.** Only the main thread starts a collection (`collect/pause.rs`). Each helper ends its task at the next thunk and gives the
+rest back, so it has no word between two tasks. Then all mark and move together.
+
+**With a host, there is no collection**: Nix has numbers of values that the collector does not know. What a host needs first: one call for each
+number that Nix lets go, and a table of the numbers that it holds.
+
+A collection reads the old part from one object to the next. So no object and no thunk may start before the place that `Heap::new_border` gave
+and end after it, and the words after the last one in a part have to be 0 or the pattern of freed words.
+
+Prove a change with `tests/gate.sh collections`. There, nearly each safe point frees all that it can (`NIXEVAL_COLLECT_STRESS`), freed words are
+`0xC0C0C0C0`, and each result goes back to an older heap.

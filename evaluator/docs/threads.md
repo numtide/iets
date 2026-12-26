@@ -1,0 +1,90 @@
+# Several threads
+
+By default 8 threads evaluate, but no more than this process has processors. `par.rs` has the memory model, `par/schedule.rs` says who
+runs, `team.rs` has claims and passes, `offer.rs` gives cells to the helpers, and `ahead.rs` has the rule for their work.
+
+## Why the result is that of one thread
+
+1. The main thread does what a sequential evaluation does, in the same order. The helpers force cells that it needs later.
+2. Only the main thread writes to stderr, makes errors that stay, and ends the program.
+3. **An error needs a second pass.** The first pass ends with an error, but not surely with that of Nix. `Vm::go_alone` stops the helpers and
+   gives the thunks that failed their recipes back. Then one thread evaluates the same cells again. All other values stay.
+4. **Some results need the order of one thread**: which names a set got first, or a text that a helper would print. Such code calls
+   `vm.need_order()?`, and the program starts again with one thread and a new heap. It costs the time of the whole evaluation.
+
+`NIXEVAL_COUNTS=FILE` shows each new start, and the suites fail if a case has one and is not in `tests/starts`.
+
+## Rules for each line of code
+
+- **Read a word that another thread can write one time**, with `par::read` or `par::read_both`, into a local. Such words are the state of a
+  thunk and its second word, a slot of a mapped set, the second and third word of an overlay, a cache in the code, and the address of late code.
+- Write such a word with `par::publish`, after all that a reader finds through it. Two threads can compute the same slot. So use `par::fill`
+  or `par::replace`, and go on with the word that these return.
+- Read a thunk with `heap.settled(cell)` if the evaluation uses the value. It gives nothing for a value that a helper made and that the main
+  thread has not used yet: `vm.force` checks its height first (`height.rs`). `heap.done(cell)` is for all others, such as a printer.
+- Do not write a value back into a list or a slot if `par::is_on()`.
+- After a call that can evaluate, `Err(Failed)` or `ERR` can also mean "this thread gives up". So return it at once. Only `tryEval` catches
+  an error, and it asks `vm.may_catch()`.
+
+**Locks**
+
+- Change a shared table only with its lock. A debug build tests this at each write.
+- A read of an entry needs no lock: an entry does not change after its number is known. A search, `len()` and `all()` need
+  `let _lock = table.lock();`, and an insertion looks again after the lock.
+- **Do not evaluate, wait, parse or read files while you have a lock.** The order of locks: files, derivations, blocks of code, contexts or
+  origins, shapes, symbols. The connection to the daemon has a lock of its own.
+- New code needs no lock: each thread fills blocks of its own (`room.rs`). It runs in `vm.in_block(|vm| ..)` or `vm.add_body(|code| ..)`, and it
+  can run a second time. The numbers of two units need not follow each other: use `code.unit_of(pc)` and `code.bodies_of(unit)`.
+- A new table for all threads is a `par::Shared`. A cache that is only for speed is a field of each `Vm`; a large one goes to
+  `team::Caches`, and a thread that waits has none.
+
+**Order and texts**
+
+- `vm.may_print()` is the only door for a text to stderr. `vm.warn` and `vm.tell` ask it.
+- `vm.need_main()?` comes before a read of the network, of a flake or of Git.
+- `vm.see_in_order(set, |vm, name, cell| ..)` goes through a set in the order of Nix. With several threads the order is not known, so an
+  error or a text in it needs a new start. `vm.unordered(count, |vm| ..)` is the part that does this; `count` is the number of ways to end.
+- A builtin that is about to force many cells calls `vm.offer_items(list, How::Value)` or `vm.offer_slots(set, how)` first. One that calls a
+  function for each item uses `vm.calls(f, list)` and `vm.do_call(&calls, i)`. Offer only what Nix surely forces if nothing fails, and in the
+  order in which the main thread needs it.
+- A helper that goes into a value asks `is_new_walk` first: a value can contain itself.
+- A print without `--strict` shows which cells Nix has evaluated. So the caller asks `vm.prepare_to_show()` first.
+- Code that Nix runs only for a trace can print. It runs in `vm.with_new_texts`.
+
+## Work ahead
+
+What a helper evaluates is perhaps never needed. Nobody may see this: no failure, no hang, no memory. `ahead.rs` has the rule, `tests/ahead`
+checks it, and `builtins/limits.rs` says for each builtin what limits it.
+
+- A loop in native code has a `Pace` and calls `vm.go_at(&mut pace, cost, bytes)?`, or `vm.go_on_ahead()?` if a step is not small.
+- Before a large text, list or buffer: `vm.ask_room(bytes)?`. Before a set of any size: `vm.ask_names(count)?`. Before the read of a file:
+  `vm.ask_to_read(path, most)?`. For the main thread, each of these costs one comparison.
+- The main thread forces nothing out of the order of Nix, also not to know the result of `==` sooner. `vm.settle(&cells)` lets the helpers
+  evaluate the cells, and the main thread only reads what is there. If this gives no answer, it needs the order.
+- A guess is something that a helper evaluates and Nix perhaps not, inside of a value that Nix needs: `vm.guess(|vm| ..)`. The main thread does
+  not wait for it, and makes no guess.
+- All helpers together may be 64 MB and twice the memory of the main thread ahead of it, but at most 1 GB. At this limit, they rest.
+
+## Depth
+
+Nix gives an error if too many calls are active where a thunk is needed first. So a helper writes the height of each evaluation to its thunk, and
+the main thread looks at it at the first use (`height.rs`). A helper has the same limits as the main thread. After eight tasks that were too
+deep, no helper takes a task until the end of the evaluation: in a chain that is nearly too deep, each of them loses its work.
+
+## Interfaces that stay
+
+| Name | Use |
+|---|---|
+| `par::is_on()`, `par::has_helpers()` | more than one thread may run; a helper has started. Before the first one, the order is that of Nix |
+| `par::wait_idle(vm)` | the only way to stop threads, for the main thread when it runs no thunk. After it, all sleep and nobody has a lock |
+| `Vm::keep_room::<HELPER>()` | the only place between two steps that looks at the limits of the heap. False: the helper gives up |
+| `Vm::border(done, all)` | between two items of the outermost set or list of `--json`. No thunk runs |
+| record `NATIVE` | bits 8 to 14 of the kind are the `Next`, bit 15 is `HAS_LOOK` (`Vm::fence`), and the bits from 16 on are the native depth |
+| state of a thunk | bits 0 and 1: the kind. `BUSY`: bits 24 to 29 are the thread, bit 30 is `WAITED`. `DONE`: bit 3 is `EARLY`, the bits after it a height |
+| `sys::Part::step()` | what a thread takes of the heap at once: 16 MiB for objects and 8 MiB for thunks, and less near the goal of the collector |
+
+## Prove a change
+
+Before a change of `par*`, `team`, `offer`, `heap` or a shared table is ready, `tests/gate.sh` has to be good. Only its part `races` finds a wrong
+order of memory. The random programs find less than half of the faults that somebody puts into the threads on purpose, so a second reader looks
+for races, too. A setting that has no effect makes a test good for nothing: the suites count the tasks of the helpers.

@@ -2,7 +2,7 @@
 # lang.sh BIN nix|iets [NAME..]   the language tests of Nix 2.36.0, or those of iets in ../../tests/lang
 # BIN has the interface of nix-instantiate. The first suite has recorded output. For the second one, this script runs Nix once
 # and keeps the results in $REFS, by a hash of the tests.
-# STATES=FILE gets a line "STATE SUITE/NAME" for each case. README.md explains the states.
+# STATES=FILE gets a line "STATE SUITE/NAME" for each case. docs/testing.md explains the states.
 # SHOW=1 prints the difference of each case that is not ok.
 set -u
 . "$(dirname "$0")/lib.sh"

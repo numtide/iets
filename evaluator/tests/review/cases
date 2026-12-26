@@ -41,7 +41,7 @@ own_store late-error.nix other-late-error.nix; for i in 1 2; do nix --eval -E "(
 own_store late-warning.nix late-error.nix; for i in 1 2; do nix --eval -E "(import ${store}late-warning.nix).a + (import ${store}late-error.nix).a"; nix --eval -E "(import ${store}late-warning.nix).a"; done
 own_store late-warning.nix late-error.nix; for i in 1 2; do nix --eval -E "(import ${store}late-error.nix).a + (import ${store}late-warning.nix).a"; nix --eval -E "(import ${store}late-warning.nix).a"; done
 # The text of addErrorContext can fail, and the evaluation goes on. The same file fails again at its next import.
-# (The second error of a file also has the traces of the first one in Nix. STATUS.md has this difference.)
+# (The second error of a file also has the traces of the first one in Nix. docs/testing.md has this difference.)
 nix --eval --strict -E "[ (builtins.tryEval (builtins.addErrorContext (toString (import $files/late-error.nix).a) (throw \"x\"))).success (import $files/late-error.nix).a ]" 2>&1 | grep -v "stack trace truncated" | uniq
 nix --eval --strict -E "let e = import $files/late-error.nix; in [ (builtins.tryEval (builtins.addErrorContext (toString e.a) (throw \"x\"))).success e.a ]"
 nix --eval --strict -E "[ (builtins.tryEval (builtins.addErrorContext \"\${toString (import $files/late-error.nix).a} \${toString (import $files/other-late-error.nix).a}\" (throw \"x\"))).success (import $files/other-late-error.nix).a ]"

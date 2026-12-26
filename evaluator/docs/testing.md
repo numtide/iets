@@ -1,14 +1,16 @@
 # Tests against Nix 2.36.0
 
-Each expected result comes from Nix 2.36.0, or from its test suite. The scripts need the paths in `lib.sh`. The folder
-`NIXEVAL_DATA` has the baseline program, the path of nixpkgs and the path of `perf`. It has no default: a test without it says `not run`. The random tools need Python:
-`nix shell nixpkgs#python3`.
+Each expected result comes from Nix 2.36.0, or from its test suite. All scripts are in `tests`. The random tools need Python.
 
-    quick.sh [BIN]          all quick suites, in about 15 seconds. Without BIN, it builds the program and runs the unit tests, too
+`NIXEVAL_DATA` is a folder with what is not in the repository: `base/nixpkgs-path` and `base/perf-path` (each has one path), a program of iets
+for comparisons, `refs/` for results of Nix that take long, and `targets/` for private systems. `lib.sh` has a variable for each of them. There is no
+default: a test without its data says `not run`.
+
+    quick.sh [BIN]          all quick suites, in about one minute. Without BIN, it builds the program and runs the unit tests, too
     gate.sh [PART..]        all that has to be right before a merge, one line for each part
     bench.sh BIN            time, instructions and memory of BIN and of iets, with one worker and with the default, cold and warm
     scaling.sh BIN          the same against the number of threads, 1 to 32. QUICK=yes needs about one minute
-    status.sh FILE.states.. the cases that fail, by team and state
+    limits.sh BIN           full areas of memory, a small address space, no threads
     code.sh OLD.a NEW.a     whether two builds of the library have the same machine code
     count/count.py run ..   the exact number of instructions of each function, with qemu-user. Its text has all forms
 
@@ -58,11 +60,11 @@ need. LIBRARY is `target/release/libnixcore.a` (`cargo build --release -p embed`
 | `lang.sh BIN nix` | the language tests of Nix 2.36.0 |
 | `lang.sh BIN iets` | the language tests of iets. Nix runs once, and its results stay in `$REFS` |
 | `cli/run.sh check BIN [REGEX]` | command lines, settings, printer, JSON, XML, exit status, and the form `eval` with a flake |
-| `builtins.sh BIN` | the cases about builtins in `../crates/eval/src/cases` |
+| `builtins.sh BIN` | the cases about builtins in `crates/eval/src/cases` |
 | `review/run.sh check BIN [REGEX]` | the problems that a review found. `CASES=caches` is for what the caches keep, such as Git trees |
 | `workloads.sh BIN [NAME..]` | hello, three NixOS systems and seven other programs, with their warnings |
 | `nixpkgs.sh sample BIN` | `drvPath` of 725 names of nixpkgs |
-| `ways/run.sh check BIN [NAME..]` | programs for threads, copies and a collector, in each way of `ways/ways` |
+| `ways/run.sh check BIN [NAME..]` | programs for threads and a collector, in each way of `ways/ways` |
 | `garbage/run.sh check BIN [NAME..]` | programs that make much garbage: the output, and a limit for the memory of each one |
 | `ahead/table.py check BIN [CASE..]` | work ahead: constructs that give cells to helpers, each with values that never end, fail or need much. See below |
 | `edits/run.sh BIN [REGEX]` | programs before and after a change of a file, a link, a variable, a repository or the cache |
@@ -87,6 +89,7 @@ need. LIBRARY is `target/release/libnixcore.a` (`cargo build --release -p embed`
 | `random/faults.py SEED COUNT` | nothing: it puts faults into the source, and the suites have to find them |
 | `faults/run.py [NAME..]` | the same for chosen faults: `faults/faults_list.py` says which test finds each one |
 | `access/run.sh PACKAGE` | what an expression, a repository or a flake can read and start, against a Nix with this evaluator |
+| `front/front.sh PROGRAM check SEED` | the parser and the checks against `nix-instantiate --parse`, and the parts of the front end with each other |
 | `fuzz/run.sh hunt SEED COUNT` | random programs in one process. See `fuzz/README.md` |
 | `sanitize.sh thread` | `quick.sh` with ThreadSanitizer and 8 threads: the races by place, in 5 minutes |
 | `sanitize.sh miri` | the unit tests in the file `miri` under Miri. `sanitize.sh miri-all` tries all of them |
@@ -112,7 +115,7 @@ The random programs find less than half of the faults that somebody puts into th
 
 ## Work ahead
 
-Helpers evaluate values that Nix perhaps never needs. Nobody may see this: `../crates/eval/src/ahead.rs` has the rule. `ahead/table.py`
+Helpers evaluate values that Nix perhaps never needs. Nobody may see this: `crates/eval/src/ahead.rs` has the rule. `ahead/table.py`
 makes a program for each construct (`==`, lists after an error, `toJSON`, options of a module) and each poison (an endless loop, a huge text,
 a slow regular expression, a pipe, a secret file). In the cases `never`, Nix does not need the poison. In `needed`, it does.
 
@@ -125,7 +128,7 @@ a slow regular expression, a pipe, a secret file). In the cases `never`, Nix doe
   `SOME=yes` takes 224 of them.
 - `show CASE` prints a program, and `record NIX [CASE..]` writes the results of Nix.
 
-A new builtin needs an entry in `../crates/eval/src/builtins/limits.rs`. A new way to give work to helpers needs a construct in the table.
+A new builtin needs an entry in `crates/eval/src/builtins/limits.rs`. A new way to give work to helpers needs a construct in the table.
 
 ## States of a case
 
@@ -182,5 +185,122 @@ A line that starts with `#` is for people. Without these counts, a setting that 
 Record it from Nix, never from this program: `cli/run.sh record NIX`, `semantics/run.sh record NIX NAME`,
 `ways/run.sh record NIX NAME`, `garbage/run.sh record NIX NAME`, `review/run.sh record NIX`, `workloads.sh record NIX NAME`. A
 case in `edits/cases` needs no record, because Nix runs beside BIN. Look at the result: a case that ends in an error by mistake
-proves nothing. A new line in `known` needs a reason in `STATUS.md`, and one in `starts` needs a reason, too: a real program can
+proves nothing. A new line in `known` needs a reason below, and one in `starts` needs a reason, too: a real program can
 lose half of its time there. `garbage/run.sh compare BIN` shows time and memory of Nix and of BIN.
+
+A unit test takes `testing::eval("1 + 1")`, which gives what `nix-instantiate --eval --strict` prints, or `error: ..`. For more, use
+`let (_lock, mut vm) = vm();`. The heap has a fixed address, so the lock must live longer than the evaluator.
+
+## Cases that fail
+
+The file `known` has them. Each other difference makes `quick.sh` and `gate.sh` bad.
+
+| Case | State | Cause |
+|---|---|---|
+| edits `links-of-a-chain` | exit | A file behind more than 40 links. Nix follows 1,024, but the system follows 40 when the program opens the file |
+| semantics `trace-caught-then-thrown`, ways `error-of-caught-value`, `random/items`, `random/packages` | place | An error that `tryEval` caught, and that is thrown again, has the traces of its first evaluation in Nix. Here it has only a part |
+| semantics `rec-eq-deep-over` | place | `==` of lists that are nested 10,100 deep: there is no position |
+| ways `depth-of-a-chain` | place | The position of "max-call-depth exceeded" |
+| iets `eval-fail-regex-backtracking` | unknown | Nix does not end in 20 s, so there is nothing to compare. We give a value |
+
+## Known differences
+
+The random programs and the review found wrong values that no test had noticed. So do not read this list as complete.
+
+- **Call depth.** At exactly the limit, a value or another error can come where Nix has the overflow: 60 of 20,000 random
+  programs with `max-call-depth = 7`, and none of 20,000 with 30. The last call of a builtin that calls nothing is not counted.
+  With several threads, this can also occur just below the limit.
+- **«repeated».** A list or set that contains itself can be shown one level deeper or less deep, in a trace, an error or a
+  deep force. 5 of 200,000 programs.
+- **Late check.** Without `--check all`, a `trace` can print a line before the syntax error of an imported file
+  (`docs/decisions.md`, 1). A program that never ends does not report such an error.
+- A command that succeeds can write its traces and warnings in another order than Nix, without `--check all`.
+- **An error a second time.** If a value fails in `tryEval` and then again, the second trace has no lines "while calling the
+  'X' builtin" from the first time. The same is true for a second import of a file with an error.
+- **The heap has a limit**: 16 GiB for objects and 8 GiB for thunks that are live, or that a collection cannot free. A text or list
+  that a loop makes longer grows in place (`heap/views.rs`), so it needs little memory.
+- **Positions.** The position of a set after `removeAttrs` or `intersectAttrs` that keep all names, and of some sets with
+  computed names. In an earlier state, 21 of 5,878 errors of random programs had another position or trace.
+- A trace inside a dynamic name is not always repeated as often as in Nix.
+- The order of names in `fromTOML` is that of Nix with the C++ library of GCC on 64 bits. With another library, such as on
+  macOS, Nix itself has another order.
+- `-vv` has no lines "hashing" and "copying": in Nix they depend on a cache. `-vvv` writes no more than `-vv`.
+- With `NIX_REMOTE=dummy://`, Nix says "is not valid" for a path that it would add. This program reads the file.
+- Lines that `git` itself writes, and the warning "could not read HEAD ref" for a folder that is no repository.
+- A flake whose lock file is not complete gives no warning "not writing modified lock file".
+- A FIFO gives an error at once; Nix waits for a writer.
+- More than about 16.7 million different constants in one program give "table of constants is full". More than about 3 million
+  functions in one program start the evaluation again with one thread.
+
+## Not supported
+
+These give an error that starts with "not supported yet": downloads (also `fetchTarball` and `fetchurl` without a known hash,
+and flakes that are not local), builds during the evaluation, the fetch of a Mercurial repository, `fetchClosure`, `outputOf`,
+submodules and LFS of Git, Git URLs of the form `host:path`, repositories without a work tree, rules for `export-ignore`
+that `git` and libgit2 can read differently, `restrict-eval`, and `nix-instantiate` without `--eval`, `--parse`
+or `--find-file`. A flake with inputs needs a complete `flake.lock`: this program never makes one. An entry of `NIX_PATH` that
+is a URL is ignored with the warning that Nix writes when a download fails.
+
+## Stores
+
+`--store` comes before the setting `store`, and this before `NIX_REMOTE`. Without them it is `auto`. The first question opens
+the store.
+
+- `auto`: the database in the state folder, if this user can write there. Else the daemon, if its socket exists.
+  Then references come from the database first, if this user can read it, and from the daemon if they are not there.
+- `daemon` and `unix://PATH`, with `NIX_DAEMON_SOCKET_PATH` and `NIX_STATE_DIR`: the daemon.
+- `local`: this program reads the SQLite file itself, also while others write to it. Nix writes to it at the start. So
+  `local` works here for a user without the right to write, where Nix stops with "Permission denied".
+- `dummy://`: a store without objects.
+- Other stores (`ssh`, `http`, `file`, `s3`, `local-overlay`) give "not supported yet" at the first question.
+
+A store with an error, or without a daemon, gives a text from `readFile` no references, as in Nix. All other questions fail
+with the message of Nix. So a NixOS system evaluates without a daemon with `dummy://`, and also with `daemon`.
+
+An error in the address of a store, such as a relative path or an unknown word after `?`, is not seen. Nix stops, or warns.
+
+The SQLite reader takes no lock. It reads again if a file changed meanwhile, and it sees this from the size and the time. 84
+reads beside a program that wrote 1,040 paths were right.
+
+The files of a store with another `root` are not found. A socket path with more than 107 bytes is an error here.
+
+
+## Open points
+
+- **Garbage from before the code that runs.** If the program itself starts the code for one element after the other, what an earlier element left
+  stays until the present one ends. `garbage/elements-with-garbage` needs 812 MB, and Nix 467 MB. Its limit is 900 MB for this reason.
+- **Not freed**: what one `derivationStrict` or the output of one XML makes, everything that is there at a `scopedImport`, symbols, contexts, derivations, code.
+- **Tiny tasks** are 14 to 35 % slower with several threads than with one (`docs/decisions.md`).
+- `random/packages.py` asks each way for more than 50 returns to an older heap, and its expressions give none. So `gate.sh packages` is `BAD` with the text
+  "`unused back`", and all values are right.
+- **A deep evaluation can start again without need**, if a helper made a chain of more than 1,000 thunks. A `deepSeq` of a set with several
+  warnings does it, too.
+- One TOML file of 84,000 damaged ones gives another message: Nix ends with a stack overflow, because toml11 has a recursion without an end.
+
+## Do the tests find a fault?
+
+`faults/run.py` puts each fault of `faults/faults_list.py` into a copy of the source and runs the test that has to find it. The list says why
+some faults have no effect. `random/faults.py` changes any place: the first suites found 150 of 233 such changes, and the tests for the holes find
+165. The other 68 are for a reader: speed, memory, counters, and the fast parser, whose doubts go to the exact one.
+
+- A fault in a place that keeps words needs a program in `ways` whose garbage lies before a list or a set that lives. Without that, a
+  collection does not move it.
+- Some faults need another order of threads. Their tests run up to 12 times.
+- A `publish` without `Release`: only `gate.sh races` finds it.
+- Some faults in the collector are found only by the check of a debug build (`gate.sh checks`).
+
+## Wide inputs
+
+Compared one time, before the threads and the collector were there. Later, only the first row, 12 package sets with 85,912 names and 37 private systems
+ran again. "Same error" is a name that fails in both programs with the same message.
+
+| Input | Names | Same | Same error | Different |
+|---|---|---|---|---|
+| nixpkgs x86_64-linux: `drvPath`, `outPath`, `meta` | 28,967 | 28,962 | 5 | 0 |
+| aarch64-linux, aarch64-darwin, x86_64-darwin | 85,213 | 84,937 | 274 | 2: the name of the program in the message |
+| without aliases, and four other configurations | 112,868 | 112,868 | 0 | 0 |
+| pkgsStatic, pkgsMusl, pkgsi686Linux, 86 systems of pkgsCross | 112,617 | 105,530 | 7,002 | 85: endless recursion, noticed at another call |
+| 23 other nixpkgs trees | 656,937 | 656,828 | 109 | 0 |
+| release jobs, NixOS tests, options, manuals, home-manager | 258,038 | 256,638 | 1,381 | 19: builds or downloads |
+| each `.nix` file of nixpkgs alone, `--eval --xml` | 45,800 | 45,767 | 29 | 4 |
+| the same, `--parse` | 45,800 | 45,800 | | 0 |

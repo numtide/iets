@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # run.sh LIBRARY [PART..]    the evaluator behind eval_core.h, in a small program with the libraries of Nix 2.36.0
 # LIBRARY is libnixcore.a (cargo build --release -p embed).
-# The parts: open again stop dead full-tables fork questions memory unwritten changes pipes (modes of host.cc), `processors`: which ones of qemu are new
+# The parts: open again stop dead full-tables fork questions memory unwritten changes pipes (modes of host.cc), `stored`, `processors`: which ones of qemu are new
 # enough, `language` and `workloads` of quick.sh, and `ahead`: the table of ../ahead with a new store for each program.
 # HOST=FOLDER (default $OUT/host) gets the program and the output of each part. ONE_PROCESSOR=yes gives each process only one.
 set -u
@@ -12,7 +12,7 @@ OUT=${OUT:-$tests/../.build}
 HOST=${HOST:-$OUT/host}
 mkdir -p "$HOST"
 HOST=$(readlink -f "$HOST")
-[ $# -gt 0 ] || set -- open processors again stop dead full-tables fork questions memory unwritten changes pipes language workloads ahead
+[ $# -gt 0 ] || set -- open processors again stop dead full-tables fork questions memory unwritten changes pipes stored language workloads ahead
 clean_env
 export HOME=$SCRATCH/home SLOWER
 mkdir -p "$HOME"
@@ -80,9 +80,30 @@ processors() {
   return $code
 }
 
+# Many pairs of a comparison read a file of the store. Only the main thread can ask for its references, and it must do so for the helpers.
+stored() {
+  local file got again worked
+  file=$(grep -rlE -m1 '(^|[^0-9a-z])[0-9a-df-np-su-z]{32}' "$NIXPKGS/pkgs/build-support" | sort | head -1)
+  [ -n "$file" ] || { echo "no text with a hash"; return 3; }
+  # The order of names from the first file is known: Nix made them before a helper worked.
+  cat >"$HOST/stored.nix" <<END
+builtins.seq (builtins.deepSeq (builtins.genList (i: builtins.stringLength (toString i)) 1000) 0) (import ./stored-late.nix)
+END
+  cat >"$HOST/stored-late.nix" <<END
+let size = i: builtins.stringLength (builtins.readFile $file) + i;
+in { late1 = size 1; late2 = size 2; late3 = size 3; } == { late1 = size 1; late2 = size 2; late3 = size 3; }
+END
+  : >"$HOST/log"
+  got=$(NIX_REMOTE=$(scratch) BRIDGE_THREADS=4 "$HOST/nix-instantiate" --eval "$HOST/stored.nix" 2>&1)
+  again=$(grep -c '^again' "$HOST/log") worked=$(grep -c ' core-crossed [1-9]' "$HOST/log")
+  echo "$got, new starts: $again, the evaluator worked $worked times"
+  [ "$got $again $worked" = "true 0 1" ]
+}
+
 bad=0
 for part; do
   case $part in
+    stored) stored ;;
     language) suites 650 lang-nix semantics ;;
     workloads) suites 11 workloads ;;
     ahead) table ;;

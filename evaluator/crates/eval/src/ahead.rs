@@ -427,19 +427,32 @@ impl Vm {
     /// The main thread sleeps meanwhile. It does not wait without an end for a cell that Nix perhaps does not need, but as long as
     /// no cell has failed or is `false`, Nix needs all of them.
     pub(crate) fn settle(&mut self, cells: &[Word]) -> Open {
+        let open = self.settle_together(cells);
+        self.end_asking_store();
+        open
+    }
+
+    fn settle_together(&mut self, cells: &[Word]) -> Open {
         let open = |vm: &Vm| {
             let is_open = |&i: &usize| is_thunk(cells[i]) && vm.heap.done(cells[i]).is_none();
             (0..cells.len()).filter(is_open).collect::<Vec<_>>()
         };
-        let mut places = open(self);
-        let is_decided = places.len() < cells.len() && cells.iter().any(|&cell| self.is_false(cell));
-        if places.is_empty() || places.len() == 1 && !is_decided || self.is_helper() || !par::is_on() {
-            return Open { places, throw: false };
+        let mut throw = false;
+        loop {
+            let places = open(self);
+            let is_decided = places.len() < cells.len() && cells.iter().any(|&cell| self.is_false(cell));
+            let is_clear = places.is_empty() || places.len() == 1 && !is_decided;
+            if throw || is_clear || self.is_helper() || !par::is_on() {
+                return Open { places, throw };
+            }
+            let waiting: Vec<Word> = places.iter().map(|&i| cells[i]).collect();
+            let thrown = self.ask_helpers(&waiting, is_decided) as usize;
+            let places = open(self);
+            throw = thrown == places.len();
+            if !throw && !self.ask_store_for_helpers() {
+                return Open { places, throw };
+            }
         }
-        let waiting: Vec<Word> = places.iter().map(|&i| cells[i]).collect();
-        let thrown = self.ask_helpers(&waiting, is_decided);
-        places = open(self);
-        Open { throw: thrown as usize == places.len(), places }
     }
 
     /// Whether a cell has this value, also if Nix perhaps does not have it now.

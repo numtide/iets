@@ -18,7 +18,7 @@ use native::host::{self, Other};
 use crate::builtins::internal_builtin;
 use crate::builtins::messages::quietly;
 use crate::error::{Class, Failed, INTERRUPTED, Place, Step};
-use crate::par::{self, Settings, Shared};
+use crate::par::{Settings, Shared};
 use crate::parse::has_relative_path;
 use crate::pos::Pos;
 use crate::team::Par;
@@ -70,6 +70,8 @@ pub struct HostState {
     /// Who has to do the work in place of this evaluator, and why.
     other: Option<(Other, String)>,
     passes: u64,
+    /// How many questions had a second pass.
+    second: u32,
 }
 
 /// What helpers can use, too.
@@ -108,6 +110,7 @@ impl HostState {
             stored: HashMap::new(),
             other: None,
             passes: 0,
+            second: 0,
         }
     }
 
@@ -305,14 +308,18 @@ impl Vm {
     }
 
     /// From now on, helpers can run again. The thunks that failed keep their errors.
-    fn go_together(&mut self, settings: Settings) {
-        let second = std::mem::replace(&mut self.par, Par::new(settings));
+    fn go_together(&mut self, mut settings: Settings) {
+        // Each new helper has its own rooms in the tables of the code, and after about 1,500 errors they would be full.
+        const MOST: u32 = 32;
+        self.host.second += 1;
+        if self.host.second > MOST {
+            settings = Settings::with_threads(1);
+        }
+        let mut second = std::mem::replace(&mut self.par, Par::new(settings));
         if self.host.nested != 0 {
             self.par.go_on_after(&second);
         }
-        if par::is_on() {
-            self.heap.share();
-        }
+        self.par.team.set_areas(second.team.areas());
         self.start_looking();
     }
 

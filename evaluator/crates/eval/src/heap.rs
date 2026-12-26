@@ -672,7 +672,7 @@ impl Heap {
     #[cold]
     #[inline(never)]
     fn more_objects(&mut self, words: usize) {
-        if !par::is_on() && self.object_end != 0 {
+        if !par::is_on() && !self.is_shared && self.object_end != 0 {
             // All room is taken.
             if words * 4 + MARGIN > self.object_end.saturating_sub(self.ends.objects.addr()) {
                 sys::exit_full("heap");

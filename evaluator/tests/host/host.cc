@@ -271,19 +271,20 @@ static void children(const std::string & path)
 }
 
 /// Nix goes on after an error of one package. Then the helpers must work again: without them, a comparison whose order is not known
-/// needs a new start.
+/// needs a new start. After 32 errors there are no helpers, and nothing may become full.
 static void afterError()
 {
     Session session;
-    const std::string work = "work = i: builtins.foldl' (a: b: a + b) i (builtins.genList (x: x) 1000);";
-    for (int i = 0; i < 20; i++) {
-        auto error = session.result(fmt("let %s in builtins.deepSeq (builtins.genList work 1000) (throw \"error %d\")", work, i));
+    const std::string work = "work = i: builtins.foldl' (a: b: a + b) i (builtins.genList (x: x) 200);";
+    for (int i = 0; i < 2000; i++) {
+        auto error = session.result(fmt("let %s in builtins.deepSeq (builtins.genList work 200) (throw \"error %d\")", work, i));
         check(error == fmt("error %d", i), "the error: " + error);
+        if (i >= 32) continue;
         auto set = fmt("{ first%1% = work 1; second%1% = work 2; third%1% = work 3; }", i);
         error = session.result(fmt("let %s in assert %s == %s; 1", work, set, set));
         check(error == "", "the comparison: " + error);
     }
-    std::cout << "20 errors, and a comparison after each one\n";
+    std::cout << "2000 errors, and 32 comparisons\n";
 }
 
 static void questions()

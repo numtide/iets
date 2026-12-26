@@ -10,7 +10,18 @@ ignores:
   - tests/**
 rule:
   kind: call_expression
-  regex: '^(HashMap|HashSet|RandomState)(::<(?s:.*)>)?::(new|default|with_capacity|from|from_iter)\('
+  has:
+    field: function
+    any:
+      - regex: '^(HashMap|HashSet|RandomState)(::<(?s:.*)>)?::(new|default|with_capacity|from|from_iter)$'
+      - kind: generic_function
+        all:
+          - has:
+              field: function
+              regex: '\.collect$'
+          - has:
+              field: type_arguments
+              regex: '^<\s*(HashMap|HashSet)<'
   all:
     - inside:
         any:

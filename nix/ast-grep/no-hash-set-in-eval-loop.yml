@@ -1,0 +1,28 @@
+# `HashSet::new` reads a thread-local in std (the seed of `RandomState`), which
+# no #[inline(never)] of ours covers. LLVM moves the read of its address out of
+# the loop, across a force that can move the fiber to another thread.
+id: no-hash-set-in-eval-loop
+message: "std's HashMap and HashSet read a thread-local when made: make it once before the loop and clear it, or use FxHashMap/FxHashSet"
+severity: error
+language: rust
+ignores:
+  - crates/e2e/**
+  - tests/**
+rule:
+  kind: call_expression
+  regex: '^(HashMap|HashSet|RandomState)(::<.*>)?::(new|default|with_capacity)\('
+  all:
+    - inside:
+        any:
+          - kind: for_expression
+          - kind: while_expression
+          - kind: loop_expression
+        stopBy:
+          kind: function_item
+    - inside:
+        kind: function_item
+        stopBy:
+          kind: function_item
+        has:
+          field: parameters
+          regex: '\bEvaluator\b'

@@ -761,7 +761,7 @@ mod tests {
     #[test]
     fn two_cells_for_the_main_thread_end_the_wait() {
         let (_lock, mut vm) = vm_with(Options { threads: many(3), ..Options::default() });
-        let work = "n: foldl' (a: b: a + b) n (genList (x: x) 1000)";
+        let work = "n: foldl' (a: b: a + b) n (genList (x: x) 20000)";
         let text = format!("with builtins; [ (trace 1 1) (trace 2 2) ] ++ genList ({work}) 1000");
         let list = vm.eval_text(text.as_bytes(), b"/");
         let list = vm.forced(list).unwrap();

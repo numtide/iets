@@ -851,6 +851,8 @@ mod tests {
 
     #[test]
     fn git_urls() {
+        // The warnings count as messages of the evaluation that has the lock.
+        let (_lock, _vm) = crate::testing::vm();
         for (url, expected) in [
             ("/a b/c", "file:///a%20b/c"),
             ("file:rel/x", "file:rel/x"),

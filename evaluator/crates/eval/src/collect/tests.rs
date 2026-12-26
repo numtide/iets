@@ -190,9 +190,9 @@ fn the_memory_of_dead_objects_goes_back() {
     }
     unsafe { vm.heap.shrink(start, None) };
     assert!(vm.heap.resident() >= 100 * MIB, "it stays after a collection");
-    assert_eq!(vm.heap.needed(200 * MIB, [MIB, MIB]), None);
-    assert_eq!(vm.heap.needed(64 * MIB, [MIB, 0]).map(|needed| needed[0]), Some(64 * MIB));
-    let needed = vm.heap.needed(64 * MIB, [0, MIB]).expect("too much memory");
+    assert_eq!(vm.heap.needed(200 * MIB, [16 * MIB, 16 * MIB]), None);
+    assert_eq!(vm.heap.needed(64 * MIB, [16 * MIB, 0]), None, "only the same area needs memory");
+    let needed = vm.heap.needed(64 * MIB, [0, 16 * MIB]).expect("too much memory");
     let before = sys::resident().expect("a number");
     vm.heap.give_back(needed);
     let after = sys::resident().expect("a number");

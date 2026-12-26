@@ -188,14 +188,14 @@ fault("aliases-once", "ways alias-of-an-alias",
       ("eval/src/collect.rs", "while marker.aliases(aliases) {",
        "if marker.aliases(aliases) {"))
 fault("sides-old", "ways equal-with-garbage",
-      ("eval/src/equal.rs", "=> self.renewed_sides(caller, operands),",
-       "=> Sides { b: sides.b, ..self.renewed_sides(caller, operands) },"))
-fault("pairs-unnamed", "ways*8 equal-with-helpers",
-      ("eval/src/equal.rs", "[], [running, pairs]",
-       "[], [running]"))
+      ("eval/src/equal.rs", "b: self.arg(operands, 1), place: sides.place }",
+       "b: sides.b, place: sides.place }"))
+fault("sides-of-before", "ways equal-inside-of-equal",
+      ("eval/src/equal.rs", "                    self.free_between_parts(caller);\n                }\n",
+       "                    self.free_between_parts(caller);\n                } else {\n                    return sides;\n                }\n"))
 fault("comparisons-unnamed", "ways equal-with-garbage",
-      ("eval/src/equal.rs", "[], [running, pairs]",
-       "[], [pairs]"))
+      ("eval/src/equal.rs", "&mut [&mut running]",
+       "&mut []"))
 fault("literal-names", "ways names-that-go-away",
       ("eval/src/collect.rs", "                    .map(|literal| literal.shape)\n",
        "                    .map(|_| crate::shape::EMPTY)\n"))
@@ -245,7 +245,7 @@ fault("borders-stay", "garbage list-live",
       ("eval/src/collect.rs", "collector.borders.retain(|border| border.objects <= fence.objects);",
        ""))
 fault("queue-open", "garbage list-live",
-      ("eval/src/par/schedule.rs", "self.queue.is_closed = self.is_pausing();\n        self.queue.show(&self.signs);\n    }\n\n    /// Lets the helpers work",
+      ("eval/src/par/schedule.rs", "self.queue.is_closed = self.is_pause();\n        self.queue.show(&self.signs);\n    }\n\n    /// Lets the helpers work",
        "self.queue.is_closed = false;\n        self.queue.show(&self.signs);\n    }\n\n    /// Lets the helpers work"))
 fault("handlers-stay", "unit native",
       ("native/src/fault.rs", "if now.sa_sigaction == on_fault as Handler as usize {",

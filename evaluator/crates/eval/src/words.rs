@@ -35,7 +35,7 @@ fn walk(text: &[u8], find: impl FnMut(usize) -> usize, mut see: impl FnMut(&[u8]
 pub(crate) struct Filter {
     /// In the order of their bytes. One of them is `inherit`, also if nobody asked for it.
     words: Vec<Vec<u8>>,
-    /// By the hash of a word: whether somebody asked for it.
+    /// By the hash of a word: how many words with this hash somebody asked for.
     hashes: NumberMap,
     /// The first three bytes of the words. Each word is in one of 8 classes, and similar words are in the same one.
     prefixes: [Tables; 3],
@@ -57,12 +57,21 @@ impl Filter {
         }
         filter.words.push(INHERIT.to_vec());
         filter.hashes.set(sym::hash(INHERIT) as u64, 0);
-        filter.words[..filter.words.len() - 1].iter().for_each(|word| filter.hashes.set(sym::hash(word) as u64, 1));
+        for word in &filter.words[..filter.words.len() - 1] {
+            let hash = sym::hash(word) as u64;
+            filter.hashes.set(hash, filter.hashes.get(hash).unwrap_or(0) + 1);
+        }
         filter.words.sort_unstable();
         for i in 0..filter.words.len() {
             filter.add_prefix(i);
         }
         Some(filter)
+    }
+
+    /// Nobody asks for this word again. The search still stops at it.
+    pub(crate) fn leave_out(&mut self, word: &[u8]) {
+        let hash = sym::hash(word) as u64;
+        self.hashes.set(hash, self.hashes.get(hash).unwrap() - 1);
     }
 
     fn add_prefix(&mut self, i: usize) {
@@ -120,7 +129,7 @@ impl Filter {
     }
 
     fn has(&self, word: &[u8]) -> bool {
-        self.hashes.get(sym::hash(word) as u64) == Some(1)
+        self.hashes.get(sym::hash(word) as u64).is_some_and(|count| count > 0)
     }
 
     /// The start of the first of the names from here on, or the end of the text.

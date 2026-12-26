@@ -9,6 +9,7 @@
 //! With several threads, no log has this order. Then these functions give any order, and only inside of `Vm::unordered`.
 
 use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
 
@@ -304,11 +305,93 @@ impl Vm {
     fn slots_in_order_of_log(&mut self, shape: ShapeId, slots: Vec<u32>) -> Vec<u32> {
         let names: Vec<Sym> = slots.iter().map(|&slot| self.shapes.names(shape)[slot as usize]).collect();
         let mut order = self.in_order_of_log(names);
-        let mut sorted = Vec::with_capacity(slots.len());
-        while let Some(i) = self.next_made(&mut order) {
-            sorted.push(slots[i as usize]);
+        self.find_all(&mut order);
+        order.known.iter().rev().map(|&(_, i)| slots[i as usize]).collect()
+    }
+
+    /// Finds the ranks of all names. `next_made` looks at all of them for each one, so the time would grow with the square.
+    fn find_all(&mut self, order: &mut InOrder) {
+        const FEW: usize = 16;
+        let end = self.ranks.end();
+        let mut is_end = false;
+        while !is_end && order.unknown.len() > FEW && self.ranks.searched <= MAX_SEARCHES * self.ranks.size {
+            let texts = order.unknown.iter().map(|&(name, _)| self.syms.text(name));
+            let Some(filter) = Filter::new(texts) else { break };
+            is_end = self.search_many(end, &order.unknown, filter);
+            self.move_known(order);
         }
-        sorted
+        if !is_end && order.unknown.len() > FEW {
+            self.search_index(end, &order.unknown);
+            self.move_known(order);
+        }
+        while !order.unknown.is_empty() {
+            match self.next_event(end, &order.unknown) {
+                Some(event) => self.search_event(event, &order.unknown),
+                None => self.add_unknown(&order.unknown),
+            }
+            self.move_known(order);
+        }
+    }
+
+    /// Searches the texts until half of the names are found, because then a new filter is faster. The answer is whether it came to
+    /// the end.
+    fn search_many(&mut self, end: u32, names: &[(Sym, u32)], mut filter: Filter) -> bool {
+        let absent = |ranks: &Ranks, name: &Sym| ranks.absent.get(name).copied().unwrap_or(0);
+        let mut wanted: HashSet<Sym> = names.iter().map(|&(name, _)| name).collect();
+        let enough = wanted.len() / 2;
+        let mut event = wanted.iter().map(|name| absent(&self.ranks, name)).min().unwrap_or(end);
+        while event < end && wanted.len() > enough {
+            event += 1;
+            let may_have = match self.ranks.log[event as usize - 1] {
+                Event::Name(name) => wanted.contains(&name),
+                Event::File(file) if !self.ranks.files.contains_key(&file) => {
+                    let text = self.files.text(file);
+                    self.ranks.count_search(event, text.len());
+                    filter.may_have_name(text, || self.code.left_out_of(file))
+                }
+                _ => true,
+            };
+            if !may_have {
+                continue;
+            }
+            for (&name, k) in self.names_of_event(event).iter().zip(0..) {
+                if wanted.remove(&name) {
+                    self.ranks.known.insert(name, (event, k));
+                    filter.leave_out(self.syms.text(name));
+                }
+            }
+        }
+        for name in wanted {
+            let last = absent(&self.ranks, &name).max(event);
+            self.ranks.absent.insert(name, last);
+        }
+        event >= end
+    }
+
+    /// As `search_many`, but with the index and up to the end.
+    fn search_index(&mut self, end: u32, names: &[(Sym, u32)]) {
+        while self.ranks.indexed < end {
+            self.index_events(end);
+        }
+        let mut next = BinaryHeap::new();
+        let mut searched: Vec<(Sym, u32)> = names.to_vec();
+        loop {
+            for (name, _) in searched.drain(..) {
+                if !self.ranks.known.contains_key(&name)
+                    && let Some(event) = self.first_event(name)
+                {
+                    next.push(Reverse((event, name)));
+                }
+            }
+            let Some(&Reverse((event, _))) = next.peek() else { return };
+            while let Some(&Reverse((other, name))) = next.peek()
+                && other == event
+            {
+                next.pop();
+                searched.push((name, 0));
+            }
+            self.search_event(event, &searched);
+        }
     }
 
     /// Calls `see` with each name of a set and its cell, in the order of Nix, up to the first error.
@@ -503,5 +586,47 @@ impl Vm {
         let mut syms = Syms::empty(1 << 17);
         names.iter().for_each(|&(_, name)| _ = syms.intern(self.syms.text(name)));
         syms
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::vm;
+
+    /// Each file makes some of the names again, and `a.b` is a name that only an evaluation makes.
+    fn files(count: usize) -> Vec<String> {
+        let name = |i: usize| format!("name{}", i * 7919 % 1009);
+        (0..count)
+            .map(|i| {
+                let sets = (i..i + 5).rev().map(|i| format!("{} = \"{}\"; ", name(i), name(i + 40)));
+                format!("{{ {}inherit ({{ {} = 1; }}) {}; }}", sets.collect::<String>(), name(i + 9), name(i + 9))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn all_names_have_the_order_of_nix() {
+        for (count, is_index, odd) in
+            [(300, false, ""), (300, true, ""), (300, false, "a.b"), (10, false, ""), (2, true, "")]
+        {
+            let (_lock, mut vm) = vm();
+            for text in files(count) {
+                vm.eval_text(text.as_bytes(), b"/");
+            }
+            vm.name_of(odd.as_bytes());
+            if is_index {
+                vm.ranks.searched = usize::MAX;
+            }
+            let texts = (0..count + 60).map(|i| format!("name{i}")).chain([odd.to_string()]);
+            let names: Vec<Sym> = texts.map(|text| vm.syms.intern(text.as_bytes())).collect();
+            let mut order = vm.in_order_of_log(names.iter().copied());
+            vm.find_all(&mut order);
+            let found: Vec<Sym> = order.known.iter().rev().map(|&(_, i)| names[i as usize]).collect();
+            let mut right = vm.symbols_of_nix();
+            let ranks: Vec<Sym> = found.iter().map(|&name| right.intern(vm.syms.text(name))).collect();
+            assert_eq!(found.len(), names.len());
+            assert!(ranks.is_sorted(), "{count} files, index: {is_index}, {odd}");
+        }
     }
 }

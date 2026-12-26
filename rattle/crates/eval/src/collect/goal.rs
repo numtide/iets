@@ -93,13 +93,14 @@ impl Vm {
     }
 
     /// Most of what the last collection left lives for a long time. So the next ones only look at what came later, until that
-    /// has become much, too. The first part can have some garbage then, but not more than what was live before.
-    pub(super) fn fence_after_survivors(&self, fence: EndWords) -> EndWords {
+    /// has become much, too. The first part can have some garbage then, but not more than what was live before, or a quarter of
+    /// the heap. `all` is the size of the heap.
+    pub(super) fn fence_after_survivors(&self, fence: EndWords, all: usize) -> EndWords {
         let settled = self.collector.settled;
         let is_later = settled.objects >= fence.objects && settled.thunks >= fence.thunks;
         let whole = self.collector.goal.whole;
         let is_good = match self.options.collect_stress {
-            0 => bytes_before(settled) <= whole + whole / 2,
+            0 => bytes_before(settled) <= (whole + whole / 2).max(all / 4),
             _ => self.collector.count % 3 == 1,
         };
         if is_later && is_good { settled } else { fence }
@@ -203,8 +204,11 @@ impl Vm {
         let last_tables = std::mem::replace(&mut self.collector.goal.last_tables, tables);
         let thunks = ends.thunks.saturating_sub(last.thunks) as usize * 8;
         let others = thunks + tables.saturating_sub(last_tables);
+        let settled = self.collector.settled;
+        let made = [(ends.objects, settled.objects), (ends.thunks, settled.thunks)];
+        let made = made.map(|(end, settled)| end.saturating_sub(settled) as usize * 8);
         if self.options.collect_stress == 0
-            && let Some(needed) = self.heap.needed(self.collector.goal.bytes, [objects, thunks])
+            && let Some(needed) = self.heap.needed(self.collector.goal.bytes, made)
         {
             self.alone(|vm| vm.heap.give_back(needed));
         }

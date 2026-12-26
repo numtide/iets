@@ -413,7 +413,7 @@ impl Vm {
         let (first, fence, births) = self.fence();
         let is_outside = self.is_outside(bytes_before(fence));
         let native = fence;
-        let fence = self.fence_after_survivors(fence);
+        let fence = self.fence_after_survivors(fence, all);
         let old = bytes_before(fence);
         let is_due = self.is_due(is_outside);
         let (is_test, is_test_due) = self.look_in_test(all, old);

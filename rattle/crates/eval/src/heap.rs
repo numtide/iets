@@ -351,6 +351,23 @@ impl EndWords {
     }
 }
 
+/// The heap may have only `goal` bytes, but the next ones can be thunks where the ones before the last collection were objects. Then
+/// some memory of one area should go back to the system before the other one gets more. This says how much of each area stays, if it
+/// is not all. If little is known, or if no area needs more than it had, nothing goes back: the program would get the same memory
+/// again, and that costs much time.
+fn needed_of_both(goal: usize, used: [usize; 2], touched: [usize; 2], made: [usize; 2]) -> Option<[usize; 2]> {
+    const STEP: usize = 16 << 20;
+    let made_all = made[0] + made[1];
+    if touched[0] + touched[1] <= goal.saturating_add(goal / 32) || made_all < (goal / 6).max(1) {
+        return None;
+    }
+    let room = goal.saturating_sub(used[0] + used[1]) as f64 / made_all as f64;
+    let needed = [0, 1].map(|i| (used[i] + (made[i] as f64 * room) as usize).next_multiple_of(STEP));
+    let grows = [0, 1].iter().any(|&i| needed[i] >= touched[i] + STEP);
+    let needed = [0, 1].map(|i| needed[i].min(touched[i]));
+    (grows && needed[0] + needed[1] + 2 * STEP <= touched[0] + touched[1]).then_some(needed)
+}
+
 /// The number of words of a text object with so many bytes.
 #[inline(always)]
 pub(crate) fn text_words(bytes: u32) -> usize {
@@ -819,21 +836,11 @@ impl Heap {
         self.touched_now().iter().sum()
     }
 
-    /// The heap may have only `goal` bytes, but the next ones can be thunks where the ones before the last collection were objects.
-    /// Then some memory of one area should go back to the system before the other one gets more. This says how much of each area
-    /// stays, if it is not all. `made` is what came to each area in the last time.
+    /// See `needed_of_both`. `made` is what came to each area after the last collection.
     pub(crate) fn needed(&self, goal: usize, made: [usize; 2]) -> Option<[usize; 2]> {
-        const STEP: usize = 16 << 20;
-        let touched = self.touched_now();
-        if self.resident() <= goal.saturating_add(goal / 32) {
-            return None;
-        }
         let ends = self.end_words();
         let used = [ends.objects - FIRST_OBJECT, ends.thunks - FIRST_THUNK].map(|units| units as usize * 8);
-        let room = goal.saturating_sub(used[0] + used[1]) as f64 / (made[0] + made[1]).max(1) as f64;
-        let needed =
-            [0, 1].map(|i| (used[i] + (made[i] as f64 * room) as usize).next_multiple_of(STEP).min(touched[i]));
-        (needed[0] + needed[1] + 2 * STEP <= touched[0] + touched[1]).then_some(needed)
+        needed_of_both(goal, used, self.touched_now(), made)
     }
 
     /// Only these bytes of each area stay in the process. No other thread runs.
@@ -1512,6 +1519,24 @@ impl Heap {
 mod tests {
     use super::*;
     use crate::testing::heap;
+
+    #[test]
+    fn memory_goes_back_only_if_the_other_area_needs_it() {
+        let needed = |used: [usize; 2], touched: [usize; 2], made: [usize; 2]| {
+            let mib = |all: [usize; 2]| all.map(|n| n << 20);
+            needed_of_both(448 << 20, mib(used), mib(touched), mib(made)).map(|all| all.map(|n| n >> 20))
+        };
+        // Directly after a collection, nobody knows what comes.
+        assert_eq!(needed([4, 2], [420, 300], [0, 0]), None);
+        assert_eq!(needed([20, 2], [420, 300], [16, 0]), None);
+        // The same mix as before.
+        assert_eq!(needed([64, 36], [420, 300], [60, 34]), None);
+        // Now there are more thunks.
+        assert_eq!(needed([34, 74], [118, 418], [33, 73]), Some([118, 320]));
+        assert_eq!(needed([48, 48], [114, 424], [47, 47]), Some([114, 224]));
+        // There is room for all.
+        assert_eq!(needed([34, 74], [118, 300], [33, 73]), None);
+    }
 
     #[test]
     fn numbers_come_back() {

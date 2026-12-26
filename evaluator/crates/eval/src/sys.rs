@@ -124,9 +124,24 @@ const TEXTS: Room =
 /// See `limit_memory`.
 static MOST_BYTES: AtomicUsize = AtomicUsize::new(usize::MAX);
 
+/// What the whole process may have. The tables have no limit of their own, and the system ends a process that needs too much.
+static MOST_PRIVATE: AtomicUsize = AtomicUsize::new(usize::MAX);
+
 /// Objects and thunks get about so many bytes, if this comes before the first evaluator of the process.
 pub fn limit_memory(bytes: usize) {
     MOST_BYTES.store(bytes, Ordering::Relaxed);
+    let most = bytes / 100 * (OBJECTS.percent + THUNKS.percent);
+    MOST_PRIVATE.store(private_bytes().unwrap_or(0).saturating_add(most), Ordering::Relaxed);
+}
+
+pub(crate) fn has_memory_limit() -> bool {
+    MOST_PRIVATE.load(Ordering::Relaxed) != usize::MAX
+}
+
+/// Whether the process has more than a host allows. It reads a file, so ask only after some megabytes.
+#[cold]
+pub(crate) fn is_memory_full() -> bool {
+    has_memory_limit() && private_bytes().is_some_and(|bytes| bytes > MOST_PRIVATE.load(Ordering::Relaxed))
 }
 
 impl Room {
@@ -708,8 +723,19 @@ pub(crate) fn set_heap_goal(bytes: usize, threads: usize) {
 
 /// The memory of the process in bytes, if the system tells it.
 pub(crate) fn resident() -> Option<usize> {
+    Some(pages()?[0] * 4096)
+}
+
+/// Without the pages of files.
+fn private_bytes() -> Option<usize> {
+    let [all, of_files] = pages()?;
+    Some(all.saturating_sub(of_files) * 4096)
+}
+
+fn pages() -> Option<[usize; 2]> {
     let text = std::fs::read_to_string("/proc/self/statm").ok()?;
-    Some(text.split(' ').nth(1)?.parse::<usize>().ok()? * 4096)
+    let mut numbers = text.split(' ').skip(1).map_while(|number| number.parse().ok());
+    Some([numbers.next()?, numbers.next()?])
 }
 
 /// A file with this bit in its mode is executable for Nix.

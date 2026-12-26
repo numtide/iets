@@ -84,7 +84,8 @@ nothing without this log.** `nix-instantiate --eval FILE` evaluates FILE with Ni
 
 ## When it cannot go on
 
-`EC_CAREFUL`: the evaluation needs the order of one thread. `EC_DEAD`: the heap is full, or a panic. Nix then starts itself again, with one
+`EC_CAREFUL`: the evaluation needs the order of one thread. `EC_DEAD`: the heap is full, the process has more memory than `max_bytes` allows, or a
+panic. The tables have no limit of their own, so each new part of the heap asks for the memory of the process (`sys::is_memory_full`). Nix then starts itself again, with one
 thread or without the library, if nobody could see the first part. Otherwise it prints an error that names `NIX_EVAL_CORE=off`.
 
 ## Open

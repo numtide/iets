@@ -654,7 +654,8 @@ impl Heap {
     pub(crate) fn take_parts(&mut self, is_helper: bool) -> bool {
         const KEPT: usize = 16;
         let is_short = |part: Part, room: usize| part.taken() + KEPT * part.step() > room;
-        if is_helper && (is_short(Part::Objects, self.rooms.0) || is_short(Part::Thunks, self.rooms.1)) {
+        let is_near_end = || is_short(Part::Objects, self.rooms.0) || is_short(Part::Thunks, self.rooms.1);
+        if is_helper && (is_near_end() || sys::is_memory_full()) {
             return false;
         }
         self.object_limit = self.own_object_limit();
@@ -686,6 +687,9 @@ impl Heap {
             let old = Space { next: self.ends.objects.addr(), limit: 0, end: self.object_end };
             let is_first = self.team.is_some() && self.object_end == 0;
             let least = least.max(Part::Objects.usual_step(is_first));
+            if sys::is_memory_full() {
+                sys::exit_full("heap");
+            }
             let more = old.more(Part::Objects, least, self.rooms.0, self.can_grow_from(self.object_end));
             let (space, part) = more.unwrap_or_else(|| sys::exit_full("heap"));
             if space.next != old.next {
@@ -719,6 +723,9 @@ impl Heap {
             let old = Space { next: self.ends.thunks.addr(), limit: 0, end: self.thunk_end };
             let is_first = self.team.is_some() && self.thunk_end == 0;
             let least = least.max(Part::Thunks.usual_step(is_first));
+            if sys::is_memory_full() {
+                sys::exit_full("heap");
+            }
             let more = old.more(Part::Thunks, least, self.rooms.1, self.can_grow_from(self.thunk_end));
             let (space, part) = more.unwrap_or_else(|| sys::exit_full("heap"));
             if is_first {

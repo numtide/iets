@@ -81,10 +81,24 @@ impl Vm {
     pub(crate) fn start_looking(&mut self) {
         if self.collector.is_off {
             self.heap.stop_looking();
+            self.look_at_memory();
             return self.par.team.set_room(usize::MAX);
         }
         self.set_goal(0);
         self.look_later();
+    }
+
+    /// Without collections, the evaluation can only end before the system ends the process. With several threads, each new part of
+    /// the heap asks for that.
+    pub(super) fn look_at_memory(&mut self) {
+        const STEP: usize = 32 << 20;
+        if self.heap.is_shared() || !sys::has_memory_limit() {
+            return;
+        }
+        if sys::is_memory_full() {
+            sys::exit_full("heap");
+        }
+        self.heap.look_after(STEP, false);
     }
 
     /// The bytes of the process outside of the heap, which are mostly tables.

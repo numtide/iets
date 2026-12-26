@@ -4,6 +4,7 @@
 //   host again FILE          many sessions, one after the other, in one process
 //   host stop [LOOP]         an interrupt in each kind of loop
 //   host dead                too little memory: Nix goes on without the evaluator
+//   host full-tables         the same if the names of sets need it
 //   host fork FILE           children of a process with an evaluator
 //   host questions           many small questions: how much memory each one keeps
 //   host memory              a flake that no disk has
@@ -216,19 +217,23 @@ static void stop(const std::string & only)
     std::cout << fmt("%d interrupts, the slowest one took %.0f ms\n", hits, worst);
 }
 
-static void dead()
+static void dead(size_t limit, const std::string & program)
 {
-    setenv("BRIDGE_BYTES", "300000000", 1);
+    setenv("BRIDGE_BYTES", std::to_string(limit).c_str(), 1);
     Session session;
     uint32_t why = 0;
     std::string what;
     try {
-        session.force("builtins.foldl' (a: b: a + b.i) 0 (builtins.genList (i: { inherit i; j = [ i i i i i i i i ]; }) 20000000)");
+        session.force(program);
     } catch (CoreStopped & e) {
         why = e.why;
         what = e.what();
     }
     check(why == EC_DEAD, fmt("the class of the error is %d", why));
+    rusage use;
+    getrusage(RUSAGE_SELF, &use);
+    auto most = limit / 4 * 5 + (250u << 20);
+    check(use.ru_maxrss * 1024ul < most, fmt("the limit is %d MB, and the process had %d MB", limit >> 20, use.ru_maxrss >> 10));
     Value v;
     session.state->eval(session.state->parseExprFromString("1 + 1", session.state->rootPath(CanonPath::root)), v);
     check(v.integer().value == 2, "Nix cannot go on");
@@ -242,7 +247,7 @@ static void dead()
     auto start = Clock::now();
     session.bridge.reset();
     check(since(start) < 1000, "the end waits");
-    std::cout << what << "\n";
+    std::cout << what << fmt(" with %d MB\n", use.ru_maxrss >> 10);
 }
 
 static void children(const std::string & path)
@@ -566,7 +571,11 @@ int main(int argc, char ** argv)
             evaluate(args);
         } else if (mode == "again") again(args.front());
         else if (mode == "stop") stop(args.empty() ? "" : args.front());
-        else if (mode == "dead") dead();
+        else if (mode == "dead")
+            dead(300000000, "builtins.foldl' (a: b: a + b.i) 0 (builtins.genList (i: { inherit i; j = [ i i i i i i i i ]; }) 20000000)");
+        else if (mode == "full-tables")
+            dead(1500000000, "(builtins.foldl' (a: i: { s = a.s // { \"k${toString i}\" = i; }; n = a.n + builtins.length (builtins.attrValues a.s); })"
+                 " { s = { }; n = 0; } (builtins.genList (i: i) 25000)).n");
         else if (mode == "fork") children(args.front());
         else if (mode == "questions") questions();
         else if (mode == "memory") memory();

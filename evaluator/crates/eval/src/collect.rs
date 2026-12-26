@@ -226,7 +226,9 @@ impl Vm {
     #[cold]
     #[inline(never)]
     pub(crate) fn pull(&mut self) {
-        if !self.collector.is_off {
+        if self.collector.is_off {
+            self.look_at_memory();
+        } else {
             self.set_pulled(true);
         }
     }
@@ -268,7 +270,7 @@ impl Vm {
 
     pub(crate) fn look_later(&mut self) {
         if self.collector.is_off {
-            return;
+            return self.look_at_memory();
         }
         self.collector.tried = (usize::MAX, 0);
         if self.options.collect_stress == 0 {
@@ -354,7 +356,11 @@ impl Vm {
         mut words: [Word; N],
         held: &mut [&mut dyn Held],
     ) -> [Word; N] {
-        if self.collector.is_off || !self.is_time_to_try() {
+        if self.collector.is_off {
+            self.look_at_memory();
+            return words;
+        }
+        if !self.is_time_to_try() {
             return words;
         }
         let (args, caller) = match caller {

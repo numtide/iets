@@ -76,9 +76,10 @@ part_old-processor() {
   quick old-processor "$folder/release/nixeval"
 }
 part_order() {
-  # This option needs the order of one thread.
+  # This option needs the order of one thread. So no helper works, and `ahead` and `cells` prove nothing.
+  local suites="semantics lang-nix lang-iets cli builtins review caches ways garbage edits workloads nixpkgs"
   grep '^plain' "$tests/ways/ways" >"$GATE/order.ways"
-  WAYS=$GATE/order.ways OPTIONS="--check all" quick order "$bin"
+  PARTS=$suites WAYS=$GATE/order.ways OPTIONS="--check all" quick order "$bin"
 }
 
 # workload NAME COMMAND..

@@ -237,6 +237,8 @@ struct Signs {
 /// The handle of one thread. Thread 0 frees the rest.
 pub struct Team {
     me: u32,
+    /// After this, another team can have switched the threads on.
+    has_ended: bool,
     pub settings: Settings,
     /// How many tasks this thread has given away.
     given: u32,
@@ -384,6 +386,7 @@ impl Team {
         super::set_on(settings.most > 1);
         Team {
             me: 0,
+            has_ended: false,
             settings,
             given: 0,
             turns: Shared::new(turns),
@@ -397,6 +400,7 @@ impl Team {
     pub fn again(&self, helper: u32) -> Team {
         Team {
             me: helper,
+            has_ended: false,
             settings: self.settings,
             given: 0,
             turns: self.turns.again(helper),
@@ -1086,6 +1090,9 @@ impl Team {
 
     /// Ends all helpers. After this, there is one thread.
     pub fn end(&mut self) {
+        if std::mem::replace(&mut self.has_ended, true) {
+            return;
+        }
         self.wait_idle();
         let helpers = {
             let _lock = self.turns.lock();

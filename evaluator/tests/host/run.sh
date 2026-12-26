@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # run.sh LIBRARY [PART..]    the evaluator behind eval_core.h, in a small program with the libraries of Nix 2.36.0
 # LIBRARY is libnixcore.a (cargo build --release -p embed).
-# The parts: open again stop dead full-tables fork questions memory unwritten changes pipes (modes of host.cc), `stored`, `processors`: which ones of qemu are new
+# The parts: open again stop dead full-tables fork questions memory unwritten changes pipes after-error (modes of host.cc), `stored`, `processors`: which ones of qemu are new
 # enough, `language` and `workloads` of quick.sh, and `ahead`: the table of ../ahead with a new store for each program.
 # HOST=FOLDER (default $OUT/host) gets the program and the output of each part. ONE_PROCESSOR=yes gives each process only one.
 set -u
@@ -12,7 +12,7 @@ OUT=${OUT:-$tests/../.build}
 HOST=${HOST:-$OUT/host}
 mkdir -p "$HOST"
 HOST=$(readlink -f "$HOST")
-[ $# -gt 0 ] || set -- open processors again stop dead full-tables fork questions memory unwritten changes pipes stored language workloads ahead
+[ $# -gt 0 ] || set -- open processors again stop dead full-tables fork questions memory unwritten changes pipes stored after-error language workloads ahead
 clean_env
 export HOME=$SCRATCH/home SLOWER
 mkdir -p "$HOME"
@@ -109,6 +109,7 @@ for part; do
     ahead) table ;;
     processors) processors ;;
     again | fork) mode "$part" "$HOST/file.nix" ;;
+    after-error) BRIDGE_THREADS=4 mode "$part" ;;
     *) mode "$part" ;;
   esac >"$HOST/$part.txt"; code=$?
   [ $code = 0 ] || bad=1

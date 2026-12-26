@@ -270,6 +270,22 @@ static void children(const std::string & path)
     std::cout << "20 children\n";
 }
 
+/// Nix goes on after an error of one package. Then the helpers must work again: without them, a comparison whose order is not known
+/// needs a new start.
+static void afterError()
+{
+    Session session;
+    const std::string work = "work = i: builtins.foldl' (a: b: a + b) i (builtins.genList (x: x) 1000);";
+    for (int i = 0; i < 20; i++) {
+        auto error = session.result(fmt("let %s in builtins.deepSeq (builtins.genList work 1000) (throw \"error %d\")", work, i));
+        check(error == fmt("error %d", i), "the error: " + error);
+        auto set = fmt("{ first%1% = work 1; second%1% = work 2; third%1% = work 3; }", i);
+        error = session.result(fmt("let %s in assert %s == %s; 1", work, set, set));
+        check(error == "", "the comparison: " + error);
+    }
+    std::cout << "20 errors, and a comparison after each one\n";
+}
+
 static void questions()
 {
     Session session;
@@ -578,6 +594,7 @@ int main(int argc, char ** argv)
                  " { s = { }; n = 0; } (builtins.genList (i: i) 25000)).n");
         else if (mode == "fork") children(args.front());
         else if (mode == "questions") questions();
+        else if (mode == "after-error") afterError();
         else if (mode == "memory") memory();
         else if (mode == "unwritten") unwritten();
         else if (mode == "changes") changes();

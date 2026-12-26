@@ -310,8 +310,6 @@ impl Vm {
         if self.host.nested != 0 {
             self.par.go_on_after(&second);
         }
-        // The end of its team switches the threads off.
-        drop(second);
         if par::is_on() {
             self.heap.share();
         }

@@ -12,6 +12,7 @@ use std::time::Duration;
 use native::park::Parker;
 
 use super::{MAX_THREADS, Shared, WAITED, is_busy, owner_of};
+use crate::ahead::pace;
 use crate::heap::{Area, at, state};
 use crate::sys::Part;
 use crate::word::*;
@@ -143,7 +144,8 @@ pub struct Asked {
     pub running: u32,
     /// The cells that nobody has taken.
     pub waiting: u32,
-    /// The cells with an error that `tryEval` catches.
+    /// The cells without a value after a helper had them, and those of them with an error that `tryEval` catches.
+    pub open: u32,
     pub thrown: u32,
     /// Nix perhaps does not come to the cells that are left: one has failed, or says that nobody needs the others.
     pub is_decided: bool,
@@ -184,6 +186,8 @@ mod stop {
     pub const LATER: u32 = 4;
     /// This helper itself has ended what it does with a cell. See `ahead::give_up`.
     pub const CELL: u32 = 8;
+    /// No reason to stop: `ahead::pace` measures, and the questions pay for that only then.
+    pub const PACE: u32 = 16;
 }
 
 /// After so many tasks that were too deep, the main thread goes on alone. In a chain of values that is nearly too deep for Nix,
@@ -397,8 +401,21 @@ impl Team {
     /// Whether this helper has to end its task.
     #[inline(always)]
     pub fn must_stop(&self) -> bool {
-        crate::ahead::pace::note_question();
-        self.own_stops().load(Ordering::Relaxed) != 0
+        let stops = self.own_stops().load(Ordering::Relaxed);
+        stops != 0 && self.has_reason(stops)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn has_reason(&self, stops: u32) -> bool {
+        if stops & stop::PACE != 0 {
+            pace::note(true);
+        }
+        stops & !stop::PACE != 0
+    }
+
+    pub fn measure_pace(&self) {
+        self.own_stops().fetch_or(stop::PACE, Ordering::Relaxed);
     }
 
     #[inline(always)]
@@ -552,13 +569,14 @@ impl Team {
     }
 
     /// For a helper that had a cell of `ask`.
-    pub fn answer_asked(&mut self, is_decided: bool, is_thrown: bool) {
+    pub fn answer_asked(&mut self, is_decided: bool, has_value: bool, is_thrown: bool) {
         let _lock = self.queue.lock();
         self.queue.givers[self.me as usize] = None;
         self.signs.asked.fetch_and(!(1 << self.me), Ordering::SeqCst);
         self.signs.needed.fetch_and(!(1 << self.me), Ordering::SeqCst);
         let asked = &mut self.queue.asked;
         asked.running -= 1;
+        asked.open += !has_value as u32;
         asked.thrown += is_thrown as u32;
         asked.is_decided |= is_decided;
         self.signs.parkers[0].wake();
@@ -794,7 +812,7 @@ impl Team {
         }
         queue.taken += 1;
         queue.givers[self.me as usize] = Some(task.giver);
-        self.signs.stops[self.me as usize].fetch_and(stop::ALL, Ordering::Relaxed);
+        self.signs.stops[self.me as usize].fetch_and(stop::ALL | stop::PACE, Ordering::Relaxed);
         queue.show(&self.signs);
         Some(task)
     }

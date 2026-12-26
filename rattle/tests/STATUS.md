@@ -152,6 +152,11 @@ The file `known` has them. Each other difference makes `quick.sh` and `gate.sh` 
 - **Errors.** After an error, one thread evaluates again what failed, to find the first error of Nix with all its text.
 - **Work that nobody needs.** `ahead.rs` has the rule. All helpers together may be 64 MB and twice the memory of the main thread ahead of
   it, but at most 1 GB. So after much useful work, the program can need up to 1 GB more than Nix for work that nobody needs.
+- **Work in another order.** At this limit, the helpers rest until the main thread has used what they made. If it needs other values
+  first, the program is as slow as with one thread. All of nixpkgs as JSON needed 21 s instead of 3.5 s in 8 of 19 runs, before the
+  helpers took the names in the order of the main thread. So a new walk over many cells has to offer them in its own order.
+- **Messages in an unknown order.** `deepSeq` of a set with several warnings starts again with one thread. With all of nixpkgs, this
+  takes 18 s with any number of threads.
 - **Very many tiny tasks.** With 2 to 8 threads, such a program can need 15 to 40 % more time than with one: the evaluator with several
   threads is slower for each step, also if no helper works. Before, it was up to 9 times.
 - **Copies of the process** are only for a small `NIXEVAL_HEAP_STEP`, which the tests use. One thread goes back to an older heap

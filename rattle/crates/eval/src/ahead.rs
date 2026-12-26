@@ -249,6 +249,10 @@ pub mod pace {
         static LAST: Cell<Option<Duration>> = const { Cell::new(None) };
     }
 
+    pub(crate) fn is_measured() -> bool {
+        IS_MEASURED.load(Ordering::Relaxed)
+    }
+
     pub fn measure() {
         IS_MEASURED.store(true, Ordering::Relaxed);
     }
@@ -260,7 +264,7 @@ pub mod pace {
 
     /// Between two calls with true, the time counts.
     pub(crate) fn note(is_working: bool) {
-        if IS_MEASURED.load(Ordering::Relaxed) {
+        if is_measured() {
             let now = native::program::thread_time();
             if let Some(last) = LAST.replace(is_working.then_some(now)) {
                 LONGEST.fetch_max((now - last).as_micros() as u64, Ordering::Relaxed);
@@ -274,19 +278,15 @@ pub mod pace {
             note(!starts);
         }
     }
-
-    #[inline(always)]
-    pub(crate) fn note_question() {
-        if IS_MEASURED.load(Ordering::Relaxed) && super::HELPER.get().is_some() {
-            note(true);
-        }
-    }
 }
 
 impl Vm {
     /// This is the evaluator of a helper, which stays at its place.
     pub(crate) fn start_as_helper(&mut self) {
         HELPER.set(Some(&mut self.par.team));
+        if pace::is_measured() {
+            self.par.team.measure_pace();
+        }
     }
 
     /// Between two steps of a loop in native code. `safe_point!` has it, too.
@@ -460,7 +460,9 @@ impl Vm {
             if asked.is_decided && decided.is_none() {
                 decided = Some(now);
             }
-            if left == 0 || native::host::was_stopped() || decided.is_some_and(|decided| now - decided > most) {
+            // Then each caller needs the order of Nix, whatever the other cells are.
+            let needs_order = asked.open > 1 && asked.open > asked.thrown;
+            if left == 0 || needs_order || native::host::was_stopped() || decided.is_some_and(|decided| now - decided > most) {
                 break asked.thrown;
             }
             if decided.is_some() {

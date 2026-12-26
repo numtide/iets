@@ -402,19 +402,19 @@ impl Vm {
     fn do_asked(&mut self, task: Task, given: u32) {
         self.par.start_task();
         let cell = self.heap.item(task.source, task.next as usize);
-        let (is_decided, is_thrown) = match self.forced(cell) {
+        let (is_decided, has_value, is_thrown) = match self.forced(cell) {
             Ok(value) => {
                 self.note_ahead(cell);
-                (value == FALSE, false)
+                (value == FALSE, true, false)
             }
             // Only the main thread can do it.
-            Err(Failed) if self.par.stopped => (false, false),
-            Err(Failed) => (true, self.error.current.class.is_caught()),
+            Err(Failed) if self.par.stopped => (false, false, false),
+            Err(Failed) => (true, false, self.error.current.class.is_caught()),
         };
         if self.par.team.is_task_over() {
             self.par.team.drop_tasks(given);
         }
-        self.par.team.answer_asked(is_decided, is_thrown);
+        self.par.team.answer_asked(is_decided, has_value, is_thrown);
     }
 
     /// The task has to wait in the middle of its cell `i`.

@@ -755,4 +755,18 @@ mod tests {
             assert!(vm.par.team.is_idle());
         }
     }
+
+    #[test]
+    fn two_cells_for_the_main_thread_end_the_wait() {
+        let (_lock, mut vm) = vm_with(Options { threads: many(3), ..Options::default() });
+        let work = "n: foldl' (a: b: a + b) n (genList (x: x) 1000)";
+        let text = format!("with builtins; [ (trace 1 1) (trace 2 2) ] ++ genList ({work}) 1000");
+        let list = vm.eval_text(text.as_bytes(), b"/");
+        let list = vm.forced(list).unwrap();
+        let cells: Vec<Word> = (0..vm.length(list)).map(|i| vm.heap.item(list, i)).collect();
+        let open = vm.settle(&cells).places;
+        assert_eq!((&open[..2], vm.par.asked), (&[0, 1][..], 1));
+        assert!(open.len() > 900, "{} cells are open", open.len());
+        par::wait_idle(&mut vm);
+    }
 }

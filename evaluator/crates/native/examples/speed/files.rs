@@ -21,12 +21,12 @@ pub fn measure(way: &str, root: &str, list: &str) {
         sum = match way {
             "std" => paths.iter().map(|path| touch(&std::fs::read(path).unwrap())).sum(),
             "std-buffer" => {
-                let mut read = |path: &String| {
+                let read = |path: &String| {
                     buffer.clear();
                     File::open(path).unwrap().read_to_end(&mut buffer).unwrap();
                     touch(&buffer)
                 };
-                paths.iter().map(|path| read(path)).sum()
+                paths.iter().map(read).sum()
             }
             "reader" => paths.iter().map(|path| touch(reader.read(path.as_bytes()).unwrap())).sum(),
             "threads" => with_threads(&paths, 4),

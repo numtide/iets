@@ -302,7 +302,7 @@ impl Vm {
     #[inline(always)]
     pub(crate) unsafe fn set_cache<const MANY: bool>(&self, index: u32, cache: u64) {
         unsafe {
-            let place = self.code.caches.entry_at(index as usize) as *mut u64;
+            let place = self.code.caches.entry_at(index as usize);
             if MANY { par::publish_both(place as *mut u32, cache) } else { *place = cache }
         }
     }

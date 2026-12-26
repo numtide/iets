@@ -129,9 +129,9 @@ mod tests {
             cuts.add(Part { owner: 9, is_text: false, units }, &mut new);
             new.drain(..).map(|part| part.units).collect::<Vec<_>>()
         };
-        assert_eq!(add(10..20), [10..20]);
+        assert_eq!(add(10..20), vec![10..20]);
         assert_eq!(add(12..20), []);
-        assert_eq!(add(30..31), [20..31]);
+        assert_eq!(add(30..31), vec![20..31]);
         assert_eq!(add(5..40), [5..10, 31..40]);
     }
 }

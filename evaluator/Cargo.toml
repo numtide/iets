@@ -9,6 +9,15 @@ edition = "2024"
 license = "LGPL-2.1-or-later"
 publish = false
 
+[workspace.lints.clippy]
+new_without_default = "allow"
+len_without_is_empty = "allow"
+type_complexity = "allow"
+needless_range_loop = "allow"
+wrong_self_convention = "allow"
+# It names copies that end a borrow.
+unnecessary_to_owned = "allow"
+
 [profile.dev]
 panic = "abort"
 

@@ -195,7 +195,7 @@ fn group(text: &[u8], open: usize) -> Option<usize> {
     let mut floor = open;
     loop {
         let (opens, closes, others) = code_marks(text, at)?;
-        let before = (others & others.wrapping_neg()).wrapping_sub(1);
+        let before = others.isolate_lowest_one().wrapping_sub(1);
         let is_indented;
         match count_brackets(opens & before, closes & before, depth) {
             Brackets::Closed(last) => {

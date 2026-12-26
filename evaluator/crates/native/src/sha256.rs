@@ -71,7 +71,7 @@ fn finish(mut state: [u32; 8], rest: &[u8], length: u64) -> Digest {
     last[size - 8..size].copy_from_slice(&(length * 8).to_be_bytes());
     add(&mut state, &last[..size]);
     let mut digest = [0; 32];
-    for (to, word) in digest.chunks_exact_mut(4).zip(&state) {
+    for (to, word) in digest.as_chunks_mut::<4>().0.iter_mut().zip(&state) {
         to.copy_from_slice(&word.to_be_bytes());
     }
     digest

@@ -114,7 +114,7 @@ fn fail(kind: &str) {
         "stack" => _ = black_box(depth(1 << 40)),
         "big-stack" => _ = stack::with_stack(1 << 30, || depth(1 << 40)),
         "c-stack" => fill_stack(),
-        "c-big-stack" => _ = stack::with_stack(1 << 30, || fill_stack()),
+        "c-big-stack" => stack::with_stack(1 << 30, || fill_stack()),
         "wild" => unsafe { without_provenance_mut::<u8>(0x1234).write(1) },
         "panic" => panic!("a panic"),
         _ => eprintln!("{USAGE}"),

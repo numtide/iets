@@ -981,14 +981,14 @@ impl<'t> Parser<'t> {
     #[inline(always)]
     fn binding_value(&mut self) -> Result<NodeId> {
         let start = self.token.at;
-        if self.late && !self.ends_soon(start) {
-            if let Some(end) = skip_value(self.lexer.text, start)
-                && is_late_value(start, end)
-            {
-                self.lexer.next = end as usize;
-                self.advance();
-                return Ok(self.node(NodeKind::Late, start, start, end));
-            }
+        if self.late
+            && !self.ends_soon(start)
+            && let Some(end) = skip_value(self.lexer.text, start)
+            && is_late_value(start, end)
+        {
+            self.lexer.next = end as usize;
+            self.advance();
+            return Ok(self.node(NodeKind::Late, start, start, end));
         }
         self.expr()
     }

@@ -8,3 +8,6 @@ publish.workspace = true
 [dependencies]
 native = { path = "../native" }
 nixeval = { path = "../eval" }
+
+[lints]
+workspace = true

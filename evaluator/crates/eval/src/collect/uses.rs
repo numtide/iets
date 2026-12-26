@@ -371,7 +371,7 @@ mod tests {
         vm.forced(cell).expect("a number");
         let code = &vm.code;
         let uses = Uses::new(code);
-        let wide = (0..code.bodies.len() as u32).filter(|&b| code.word(code.body(b).pc) & 0xFF == op::WIDE);
+        let wide = (0..code.bodies.len()).filter(|&b| code.word(code.body(b).pc) & 0xFF == op::WIDE);
         let wide: Vec<_> = wide.map(|b| (b, code.word(code.body(b).pc + 4))).collect();
         assert!(!wide.is_empty());
         for (b, slot) in wide {

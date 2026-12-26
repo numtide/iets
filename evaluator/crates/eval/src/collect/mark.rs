@@ -594,12 +594,10 @@ impl<'v, const MANY: bool> Marker<'v, MANY> {
         let ground = self.ground;
         let (first, mut has_list) = (origin, false);
         while origin != 0 {
-            match ground.seen_origins[origin as usize].compare_exchange(0, SEEN, Ordering::Relaxed, Ordering::Relaxed) {
-                Err(seen) => {
-                    has_list |= seen != SEEN_WITHOUT_LIST;
-                    break;
-                }
-                Ok(_) => {}
+            let place = &ground.seen_origins[origin as usize];
+            if let Err(seen) = place.compare_exchange(0, SEEN, Ordering::Relaxed, Ordering::Relaxed) {
+                has_list |= seen != SEEN_WITHOUT_LIST;
+                break;
             }
             origin = match ground.origins.entry(origin) {
                 OriginEntry::Pair { left, right, right_shape } => {

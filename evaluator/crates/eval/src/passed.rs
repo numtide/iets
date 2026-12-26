@@ -133,11 +133,11 @@ mod tests {
         folder
     }
 
-    fn open(folder: &PathBuf) -> Passed {
+    fn open(folder: &Path) -> Passed {
         Passed::open(folder.as_os_str().as_bytes())
     }
 
-    fn files_in(folder: &PathBuf) -> usize {
+    fn files_in(folder: &Path) -> usize {
         std::fs::read_dir(folder).unwrap().count()
     }
 

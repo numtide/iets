@@ -24,6 +24,5 @@ stats = []
 [dependencies]
 native = { path = "../native" }
 
-[lints.clippy]
-new_without_default = "allow"
-len_without_is_empty = "allow"
+[lints]
+workspace = true

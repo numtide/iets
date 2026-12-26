@@ -233,11 +233,11 @@ impl Reader<'_> {
     /// `exportReferencesGraph` without structured attributes: pairs of a file name and a store path.
     fn graph_of_words(&mut self, text: &[u8]) -> Checked {
         let words: Vec<&[u8]> = words(text).collect();
-        if words.len() % 2 != 0 {
+        if !words.len().is_multiple_of(2) {
             let msg = Msg::new("odd number of tokens in 'exportReferencesGraph': '").bytes(text).text("'");
             return Err(self.vm.failed(Class::Eval, msg));
         }
-        words.chunks_exact(2).try_for_each(|pair| {
+        words.as_chunks::<2>().0.iter().try_for_each(|pair| {
             if !is_file_name(pair[0]) {
                 let msg = Msg::new("invalid file name '").bytes(pair[0]).text("' in 'exportReferencesGraph'");
                 return Err(self.vm.failed(Class::Eval, msg));

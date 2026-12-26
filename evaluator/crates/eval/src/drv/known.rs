@@ -226,7 +226,7 @@ impl Vm {
     }
 
     fn merge_equal_hashes(&self, masked: &mut Vec<([u8; 32], Vec<Sym>)>) {
-        masked.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        masked.sort_unstable_by_key(|a| a.0);
         masked.dedup_by(|later, first| {
             let same = later.0 == first.0;
             if same {

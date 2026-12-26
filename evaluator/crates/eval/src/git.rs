@@ -434,7 +434,7 @@ impl Repository {
             args.push("export-ignore");
             let answer = self.ask(&args, &input)?;
             let words: Vec<&[u8]> = answer.split(|&c| c == 0).collect();
-            let set = words.chunks_exact(3).filter(|answer| answer[2] == b"set");
+            let set = words.as_chunks::<3>().0.iter().filter(|answer| answer[2] == b"set");
             hidden.extend(set.map(|answer| answer[0].strip_suffix(b"/").unwrap_or(answer[0]).to_vec()));
         }
         Ok(hidden)

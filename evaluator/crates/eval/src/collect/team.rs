@@ -77,9 +77,9 @@ impl Crew {
     /// The results of `work` for the numbers below `count`.
     pub fn collect<T: Copy + Default + Send>(&self, count: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
         let mut results = vec![T::default(); count];
-        let places = Places(results.as_mut_ptr());
+        let places = &Places(results.as_mut_ptr());
         // SAFETY: each number comes once.
-        self.each(count, |number| unsafe { (&places).0.add(number).write(work(number)) });
+        self.each(count, |number| unsafe { places.0.add(number).write(work(number)) });
         results
     }
 }

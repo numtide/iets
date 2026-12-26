@@ -306,7 +306,7 @@ mod tests {
         let is_failed = |end| matches!(hashed(&folder, 2, end).0, Err(NarError::Failed));
         assert!(is_failed(Some(b"/sub4/00004")));
         let secret = folder.join("sub3/00500");
-        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
         if std::fs::read(&secret).is_err() {
             assert!(is_late(None));
             assert!(is_late(Some(b"/sub3/00507")));

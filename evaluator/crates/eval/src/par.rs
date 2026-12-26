@@ -255,7 +255,7 @@ pub(crate) fn wait_until(is_done: impl Fn() -> bool) {
     let mut tries = 0u32;
     while !is_done() {
         tries = tries.wrapping_add(1);
-        if tries % 128 == 0 { std::thread::yield_now() } else { std::hint::spin_loop() }
+        if tries.is_multiple_of(128) { std::thread::yield_now() } else { std::hint::spin_loop() }
     }
 }
 

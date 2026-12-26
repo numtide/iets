@@ -130,10 +130,6 @@ impl<'v, 't> Parser<'v, 't> {
         self.problem_at(at, title, &format!("expected {expected}"))
     }
 
-    fn report(&mut self, problem: Box<Problem>) {
-        self.problems.push(*problem);
-    }
-
     /// If there are new problems, takes the last one.
     fn last_since(&mut self, count: usize) -> Parsed<()> {
         if self.problems.len() > count { Err(Box::new(self.problems.pop().expect("a problem"))) } else { Ok(()) }
@@ -144,7 +140,7 @@ impl<'v, 't> Parser<'v, 't> {
         let mut root = Table::new();
         self.first_comments();
         if let Err(problem) = self.table_body(&mut root) {
-            self.report(problem);
+            self.problems.push(*problem);
             self.skip_to_table();
         }
         while !self.is_end() {
@@ -160,7 +156,7 @@ impl<'v, 't> Parser<'v, 't> {
                 } else {
                     self.mismatch("toml::parse_file: invalid table key", &syntax::TABLE)
                 };
-                self.report(problem);
+                self.problems.push(*problem);
                 self.skip_to_table();
             }
         }
@@ -180,7 +176,7 @@ impl<'v, 't> Parser<'v, 't> {
                     return;
                 }
                 Err(problem) => {
-                    self.report(problem);
+                    self.problems.push(*problem);
                     self.skip_comments();
                 }
             }
@@ -241,7 +237,7 @@ impl<'v, 't> Parser<'v, 't> {
     /// The rest of a table after its name.
     fn table(&mut self, root: &mut Table, what: Addition, keys: &[Sym], region: Region) {
         if let Err(problem) = self.end_of_name() {
-            self.report(problem);
+            self.problems.push(*problem);
             return self.skip_to_table();
         }
         let item = Item { content: Content::Table(TableKind::Explicit, Table::new()), region };
@@ -249,12 +245,12 @@ impl<'v, 't> Parser<'v, 't> {
         let table = match insert(self.source, what, root, keys, region, item) {
             Ok(item) => table_of(item),
             Err(problem) => {
-                self.report(problem);
+                self.problems.push(*problem);
                 &mut unused
             }
         };
         if let Err(problem) = self.table_body(table) {
-            self.report(problem);
+            self.problems.push(*problem);
             self.skip_to_table();
         }
     }
@@ -293,14 +289,14 @@ impl<'v, 't> Parser<'v, 't> {
                 Ok((keys, region, item)) => {
                     match self.comment() {
                         Ok(is_comment) => has_newline = is_comment,
-                        Err(problem) => self.report(problem),
+                        Err(problem) => self.problems.push(*problem),
                     }
                     if let Err(problem) = insert(self.source, Addition::Key, table, &keys, region, item) {
-                        self.report(problem);
+                        self.problems.push(*problem);
                     }
                 }
                 Err(problem) => {
-                    self.report(problem);
+                    self.problems.push(*problem);
                     self.skip_key_and_value();
                 }
             }
@@ -670,14 +666,14 @@ impl<'v, 't> Parser<'v, 't> {
                     self.skip_lines();
                     has_comma = self.scan(&Scan::Byte(b','));
                     if let Err(problem) = self.comment() {
-                        self.report(problem);
+                        self.problems.push(*problem);
                     }
                     if has_comma {
                         self.skip_lines();
                     }
                 }
                 Err(problem) => {
-                    self.report(problem);
+                    self.problems.push(*problem);
                     let start = self.at;
                     self.skip_value();
                     // It can go back. The original has an endless loop then, if it comes to the same value again.
@@ -723,13 +719,13 @@ impl<'v, 't> Parser<'v, 't> {
             let (keys, region, item) = match self.key_and_value() {
                 Ok(entry) => entry,
                 Err(problem) => {
-                    self.report(problem);
+                    self.problems.push(*problem);
                     self.skip_until(b"}\n");
                     break;
                 }
             };
             if let Err(problem) = insert(self.source, Addition::Key, &mut table, &keys, region, item) {
-                self.report(problem);
+                self.problems.push(*problem);
                 self.skip_until(b",\n}");
                 has_comma = self.current() == b',';
                 continue;

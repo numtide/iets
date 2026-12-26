@@ -216,7 +216,7 @@ impl Vm {
         let cell = unsafe { (*record).kind };
         if HELPER {
             let height = unsafe { self.close_height(record) };
-            let done = done | state::EARLY | height as u32;
+            let done = done | state::EARLY | height;
             return unsafe { self.finish_as_helper(cell, done, value) };
         }
         let before = unsafe { par::swap_both(at(cell), both(done, value)) } as u32;

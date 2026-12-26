@@ -481,7 +481,7 @@ impl Vm {
         };
         let mut selected = Selected { cell, path: Vec::new(), at: None };
         for name in names {
-            let Some(name) = *name else { return None };
+            let name = (*name)?;
             let known = self.heap.done(selected.cell);
             let value = if is_new && known.is_none() { self.again(|vm| vm.forced(selected.cell)) } else { known };
             let Some(set) = value.filter(|&value| self.is_set(value)) else { break };

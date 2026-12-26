@@ -220,9 +220,9 @@ fn lint(name: &str, value: &str) -> Result<Lint, Problem> {
 impl Settings {
     /// The files of the machine and of the user, then `$NIX_CONFIG` and `$NIX_PATH`.
     pub fn from_system() -> Result<Settings, Stop> {
-        let mut settings = Settings::default();
-        settings.abort_on_warn =
+        let abort_on_warn =
             matches!(sys::env(b"NIX_ABORT_ON_WARN").as_deref(), Some(b"1") | Some(b"yes") | Some(b"true"));
+        let mut settings = Settings { abort_on_warn, ..Settings::default() };
         settings.read(&[&directory(b"NIX_CONF_DIR", b"/etc/nix")[..], b"/nix.conf"].concat())?;
         for file in user_files().into_iter().rev() {
             settings.read(&file)?;

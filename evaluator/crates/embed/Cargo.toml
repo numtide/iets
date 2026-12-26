@@ -13,3 +13,6 @@ crate-type = ["staticlib"]
 [dependencies]
 native = { path = "../native" }
 nixeval = { path = "../eval" }
+
+[lints]
+workspace = true

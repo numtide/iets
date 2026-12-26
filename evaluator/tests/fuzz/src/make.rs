@@ -712,7 +712,7 @@ impl Maker<'_> {
                     1 => self.make(&Type::Any, depth),
                     _ => self.make(&of, depth),
                 };
-                binary(*self.random.pick(&["==", "==", "!="]), left, right)
+                binary(self.random.pick(&["==", "==", "!="]), left, right)
             }
             6..=8 => {
                 let of = self
@@ -898,7 +898,7 @@ impl Maker<'_> {
             _ => {
                 let test = self.function(of, &Type::Bool, depth);
                 let parts = call(builtin("partition"), [test, self.make(&list(of.clone()), depth)]);
-                select(parts, *self.random.pick(&["right", "wrong"]))
+                select(parts, self.random.pick(&["right", "wrong"]))
             }
         }
     }

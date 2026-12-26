@@ -16,3 +16,6 @@ path = "batch/main.rs"
 [dependencies]
 nixeval = { path = "../../crates/eval" }
 native = { path = "../../crates/native" }
+
+[lints]
+workspace = true

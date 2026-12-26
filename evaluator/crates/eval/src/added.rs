@@ -846,10 +846,8 @@ impl Vm {
             let mut store = self.files.added.store.lock().unwrap_or_else(PoisonError::into_inner);
             store.references(&self.options.store, path, &mut said)
         };
-        if !said.is_empty() {
-            if self.may_print() {
-                said.iter().for_each(|text| messages::log(text));
-            }
+        if !said.is_empty() && self.may_print() {
+            said.iter().for_each(|text| messages::log(text));
         }
         let references = answer?.map(|paths| {
             let elem = |path: &Vec<u8>| Elem { item: self.syms.intern(path), tag: tag::PATH };

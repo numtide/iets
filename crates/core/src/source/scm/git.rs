@@ -60,6 +60,11 @@ fn succeeded(root: &Path, args: &[&str], out: (i32, Vec<u8>)) -> Result<Vec<u8>,
     Ok(out)
 }
 
+/// The path that git prints as a line. A space can be its last character.
+fn printed_path(out: &[u8]) -> &[u8] {
+    out.strip_suffix(b"\n").unwrap_or(out)
+}
+
 /// A number that follows from a revision. The revision is an observation,
 /// so this command is none.
 fn of_rev(root: &Path, args: &[&str]) -> Result<u64, String> {
@@ -130,7 +135,7 @@ fn attr_files(trace: &Trace, root: &Path) -> Result<String, String> {
     let info = String::from_utf8_lossy(&info).trim_end().to_string();
     observe(trace, &root.join(info));
     let (status, global) = ask(trace, root, Query::GitAttributesFile)?;
-    let global = String::from_utf8_lossy(&global).trim_end().to_string();
+    let global = String::from_utf8_lossy(printed_path(&global)).to_string();
     if status != 0 || global.is_empty() {
         return Ok("core.attributesFile=/dev/null".into());
     }
@@ -402,7 +407,7 @@ fn same_stat(root: &Path, paths: &[&[u8]]) -> Result<bool, String> {
     }
     // `core.worktree` can name another tree, which `git status` then compares
     let top = output(root, &["rev-parse", "--show-toplevel"])?;
-    let top = Path::new(OsStr::from_bytes(top.trim_ascii_end()));
+    let top = Path::new(OsStr::from_bytes(printed_path(&top)));
     if !canonicalize(root).is_ok_and(|r| r == top) {
         return Ok(false);
     }
@@ -462,7 +467,8 @@ fn index_stat(debug: &[u8]) -> Option<[i64; 4]> {
 fn common_dir(root: &Path) -> Option<PathBuf> {
     let dir = git_dir(root)?;
     match fs::read_to_string(dir.join("commondir")) {
-        Ok(text) => Some(dir.join(text.trim_end())),
+        // what setup.c:get_common_dir_noenv cuts off
+        Ok(text) => Some(dir.join(text.trim_end_matches(['\n', '\r']))),
         Err(_) => Some(dir),
     }
 }
@@ -1037,10 +1043,13 @@ mod tests {
     /// libgit2 goes by the stat of the index, so a new checkout is clean and
     /// a `touch` is not.
     #[cfg(unix)]
-    #[test]
-    fn a_new_checkout_with_a_filter_driver_is_clean() {
+    #[rstest]
+    #[case::plain("repo")]
+    #[case::a_space_at_the_end("repo ")]
+    fn a_new_checkout_with_a_filter_driver_is_clean(#[case] name: &str) {
         let d = tempfile::tempdir().unwrap();
-        let root = d.path();
+        let root = &d.path().join(name);
+        fs::create_dir(root).unwrap();
         with_driver(root);
         let look = || {
             let trace = Trace::enabled();
@@ -1121,6 +1130,20 @@ mod tests {
             .unwrap();
         assert_eq!(commit.entries.len(), 2);
         assert!(!Git.snapshot(&Trace::default(), root).unwrap().dirty);
+    }
+
+    /// git cuts off the line end, and no space before it.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_can_end_with_a_space() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        commit(root, &[("a", "a")]);
+        git(root, &["config", "core.attributesFile", "/attributes "]);
+        let attributes = attr_files(&Trace::default(), root).unwrap();
+        assert_eq!(attributes, "core.attributesFile=/attributes ");
+        fs::write(root.join(".git/commondir"), "/common \r\n").unwrap();
+        assert_eq!(common_dir(root).unwrap(), Path::new("/common "));
     }
 
     #[test]

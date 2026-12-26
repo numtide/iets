@@ -14,6 +14,8 @@ rule:
     field: function
     any:
       - regex: '^(HashMap|HashSet|RandomState)(::<(?s:.*)>)?::(new|default|with_capacity|from|from_iter)$'
+        not:
+          regex: '\bFx(Build|Hasher)\b'
       - kind: generic_function
         all:
           - has:
@@ -22,6 +24,8 @@ rule:
           - has:
               field: type_arguments
               regex: '^<\s*(HashMap|HashSet)<'
+              not:
+                regex: '\bFx(Build|Hasher)\b'
   all:
     - inside:
         any:

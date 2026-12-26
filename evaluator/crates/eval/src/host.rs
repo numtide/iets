@@ -309,17 +309,19 @@ impl Vm {
 
     /// From now on, helpers can run again. The thunks that failed keep their errors.
     fn go_together(&mut self, mut settings: Settings) {
-        // Each new helper has its own rooms in the tables of the code, and after about 1,500 errors they would be full.
+        // Each error costs parts of the heap, and each new helper has its own rooms in the tables of the code.
         const MOST: u32 = 32;
         self.host.second += 1;
         if self.host.second > MOST {
             settings = Settings::with_threads(1);
         }
-        let mut second = std::mem::replace(&mut self.par, Par::new(settings));
+        let second = std::mem::replace(&mut self.par, Par::new(settings));
         if self.host.nested != 0 {
             self.par.go_on_after(&second);
         }
-        self.par.team.set_areas(second.team.areas());
+        if self.par.team.settings.most > 1 {
+            self.heap.share();
+        }
         self.start_looking();
     }
 

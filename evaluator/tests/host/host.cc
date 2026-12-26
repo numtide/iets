@@ -287,6 +287,44 @@ static void afterError()
     std::cout << "2000 errors, and 32 comparisons\n";
 }
 
+/// The files of a folder in one session, each one as the only file in Nix. Some end in an error, and the session goes on. After 30 files,
+/// or if the evaluator gives its work back, a new session comes.
+static void session(const std::string & folder)
+{
+    settings.readOnlyMode = true;
+    int files = 0, errors = 0, again = 0, different = 0;
+    std::optional<Session> now;
+    auto answer = [](auto && value) {
+        try {
+            return value();
+        } catch (Error & e) {
+            return "error: " + e.info().msg.str();
+        }
+    };
+    std::vector<std::filesystem::path> paths;
+    for (auto & entry : std::filesystem::directory_iterator(folder)) paths.push_back(entry.path());
+    std::sort(paths.begin(), paths.end());
+    for (auto & path : paths) {
+        if (files++ % 30 == 0) now.reset();
+        if (!now) now.emplace();
+        auto want = answer([&] { return byNix(path); });
+        std::string got;
+        try {
+            got = answer([&] { return now->file(path); });
+        } catch (CoreStopped & e) {
+            again++;
+            now.reset();
+            continue;
+        }
+        errors += got.starts_with("error: ");
+        if (got == want) continue;
+        different++;
+        std::cout << fmt("BAD: %s\n  Nix: %s\n  now: %s\n", path.string(), want.substr(0, 300), got.substr(0, 300));
+    }
+    check(different == 0 && again * 10 < files, "the answers");
+    std::cout << fmt("%d files, %d errors, %d different, %d times back\n", files, errors, different, again);
+}
+
 static void questions()
 {
     Session session;
@@ -596,6 +634,7 @@ int main(int argc, char ** argv)
         else if (mode == "fork") children(args.front());
         else if (mode == "questions") questions();
         else if (mode == "after-error") afterError();
+        else if (mode == "session") session(args.front());
         else if (mode == "memory") memory();
         else if (mode == "unwritten") unwritten();
         else if (mode == "changes") changes();

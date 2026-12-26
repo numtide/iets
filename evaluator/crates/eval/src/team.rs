@@ -551,13 +551,10 @@ impl Vm {
             // SAFETY: the address of a thunk, and there is one thread now.
             unsafe { write_pair(at(thunk), state, second) };
         }
-        // With a host, there is no collector, and `go_together` gives the areas to the next team. A new part for each error would soon
-        // fill the heap.
-        if !native::host::is_there() {
-            let areas = self.par.team.areas();
-            self.heap.join(areas);
-            self.heap.clean_rest();
-        }
+        // `run` for one thread does not look at the end of a part.
+        let areas = self.par.team.areas();
+        self.heap.join(areas);
+        self.heap.clean_rest();
         self.error.forget();
         self.par.stopped = false;
         self.par.is_second = true;

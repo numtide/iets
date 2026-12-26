@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # run.sh LIBRARY [PART..]    the evaluator behind eval_core.h, in a small program with the libraries of Nix 2.36.0
 # LIBRARY is libnixcore.a (cargo build --release -p embed).
-# The parts: open again stop dead full-tables fork questions memory unwritten changes pipes after-error (modes of host.cc), `stored`, `processors`: which ones of qemu are new
+# The parts: open again stop dead full-tables fork questions memory unwritten changes pipes after-error (modes of host.cc), `stored`, `missing-argument`, `session`, `processors`: which ones of qemu are new
 # enough, `language` and `workloads` of quick.sh, and `ahead`: the table of ../ahead with a new store for each program.
 # HOST=FOLDER (default $OUT/host) gets the program and the output of each part. ONE_PROCESSOR=yes gives each process only one.
 set -u
@@ -12,7 +12,7 @@ OUT=${OUT:-$tests/../.build}
 HOST=${HOST:-$OUT/host}
 mkdir -p "$HOST"
 HOST=$(readlink -f "$HOST")
-[ $# -gt 0 ] || set -- open processors again stop dead full-tables fork questions memory unwritten changes pipes stored after-error language workloads ahead
+[ $# -gt 0 ] || set -- open processors again stop dead full-tables fork questions memory unwritten changes pipes stored after-error missing-argument session language workloads ahead
 clean_env
 export HOME=$SCRATCH/home SLOWER
 mkdir -p "$HOME"
@@ -100,9 +100,39 @@ END
   [ "$got $again $worked" = "true 0 1" ]
 }
 
+# Random programs in sessions of 30 files, with the errors of some between them
+sessions() {
+  local folder
+  folder=$(scratch)
+  mkdir "$folder/programs"
+  export NIX_CONFIG="max-call-depth = 1000"
+  NIX_REMOTE=dummy:// "$(python_path)" "$tests/host/programs.py" "$folder/programs" "${SEED:-1}" 2000 || return 2
+  BRIDGE_THREADS=8 mode session "$folder/programs"
+}
+
+# The search for "did you mean" is a large second pass. If it writes over what helpers made, about one of 7 runs gives another error.
+missing_argument() {
+  local want got i bad=0
+  cat >"$HOST/missing.nix" <<END
+with import $NIXPKGS { system = "x86_64-linux"; config = { }; overlays = [ ]; };
+callPackage ({ stdenv, foo }: foo) { }
+END
+  want=$(NIX_REMOTE=dummy:// "$NIX_ORACLE" --eval "$HOST/missing.nix" 2>&1)
+  [[ $want = *"did you mean"* ]] || { echo "Nix gives another error: $want"; return 2; }
+  : >"$HOST/log"
+  for ((i = 0; i < 40; i++)); do
+    got=$(NIX_REMOTE=dummy:// BRIDGE_THREADS=8 "$HOST/nix-instantiate" --eval "$HOST/missing.nix" 2>&1)
+    [ "$got" = "$want" ] || { bad=$((bad + 1)); echo "$got" | tail -7; }
+  done
+  echo "$bad of 40 runs have another error, the evaluator worked $(grep -c ' core-crossed [1-9]' "$HOST/log") times"
+  [ $bad = 0 ] && [ "$(grep -c ' core-crossed [1-9]' "$HOST/log")" = 40 ]
+}
+
 bad=0
 for part; do
   case $part in
+    missing-argument) missing_argument ;;
+    session) sessions ;;
     stored) stored ;;
     language) suites 650 lang-nix semantics ;;
     workloads) suites 11 workloads ;;

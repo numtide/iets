@@ -1079,12 +1079,6 @@ impl Team {
         std::mem::take(&mut self.turns.areas)
     }
 
-    /// For a new team.
-    pub(crate) fn set_areas(&mut self, areas: Vec<Area>) {
-        let _lock = self.turns.lock();
-        self.turns.areas = areas;
-    }
-
     pub(crate) fn is_idle(&self) -> bool {
         let _lock = self.turns.lock();
         let turns = &*self.turns;

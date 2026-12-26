@@ -233,6 +233,8 @@ fn why() -> Text {
 thread_local! {
     /// Where the asking thread goes on if the evaluator ends on it.
     static WAY_OUT: Cell<*mut c_void> = const { Cell::new(null_mut()) };
+    /// Whether this thread is one of `INSIDE`.
+    static IS_INSIDE: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Ends the evaluator. Any thread of it calls this, also in a handler of a signal.
@@ -254,6 +256,10 @@ fn end(text: &str, report: fn(&str)) -> ! {
         IS_BROKEN.store(true, SeqCst);
         STOPPED.store(true, SeqCst);
         lower_limits();
+    }
+    // A signal can come in a function of the host. This thread never goes on there, and `close_core` must not wait for it.
+    if IS_INSIDE.replace(false) {
+        INSIDE.fetch_sub(1, SeqCst);
     }
     let place = WAY_OUT.get();
     if !place.is_null() {
@@ -324,7 +330,9 @@ pub(super) fn any<T>(call: impl FnOnce(&Host) -> T) -> T {
         INSIDE.fetch_sub(1, SeqCst);
         wait_for_ever()
     }
+    IS_INSIDE.set(true);
     let result = call(the_host());
+    IS_INSIDE.set(false);
     INSIDE.fetch_sub(1, SeqCst);
     result
 }

@@ -51,7 +51,7 @@ need. LIBRARY is `target/release/libnixcore.a` (`cargo build --release -p embed`
 - The other parts are for what only a library has: a stop in each kind of loop, a copy of the process, many starts and ends in one
   process, a full heap, full tables, the price of a small question, helpers that need an answer of the host (`stored`) or that
   work after an error (`after-error`), a large second pass (`missing-argument`), random programs in one process with the errors of some
-  between them (`session`), and a processor that is too old (with `qemu-user`).
+  between them (`session`), an abort inside of a function of the host (`abort`), and a processor that is too old (with `qemu-user`).
 - `host/known` has the differences that only the library has.
 
 ## Suites of `quick.sh`

@@ -5,6 +5,7 @@
 //   host stop [LOOP]         an interrupt in each kind of loop
 //   host dead                too little memory: Nix goes on without the evaluator
 //   host full-tables         the same if the names of sets need it
+//   host abort PROGRAM FILE  a thread of the evaluator ends in a function of the host
 //   host fork FILE           children of a process with an evaluator
 //   host questions           many small questions: how much memory each one keeps
 //   host memory              a flake that no disk has
@@ -248,6 +249,24 @@ static void dead(size_t limit, const std::string & program)
     session.bridge.reset();
     check(since(start) < 1000, "the end waits");
     std::cout << what << fmt(" with %d MB\n", use.ru_maxrss >> 10);
+}
+
+/// A thread of the evaluator ends in a function of the host.
+static void abortInside(const std::string & program, const std::string & file)
+{
+    setenv("BRIDGE_ABORTS", file.c_str(), 1);
+    Session session;
+    uint32_t why = 0;
+    try {
+        session.force(program);
+    } catch (CoreStopped & e) {
+        why = e.why;
+    }
+    check(why == EC_DEAD, fmt("the class of the error is %d", why));
+    auto start = Clock::now();
+    session.bridge.reset();
+    check(since(start) < 1000, "the end waits");
+    std::cout << "the evaluator ends\n";
 }
 
 static void children(const std::string & path)
@@ -634,6 +653,7 @@ int main(int argc, char ** argv)
         else if (mode == "fork") children(args.front());
         else if (mode == "questions") questions();
         else if (mode == "after-error") afterError();
+        else if (mode == "abort") abortInside(args.front(), args.back());
         else if (mode == "session") session(args.front());
         else if (mode == "memory") memory();
         else if (mode == "unwritten") unwritten();

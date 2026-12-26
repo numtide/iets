@@ -189,6 +189,7 @@ struct Bridge
             .read = [](void * self, ec_text path, void * to, ec_put put) {
                 auto & c = of(self);
                 c.counts["read"]++;
+                if (view(path).ends_with(getEnv("BRIDGE_ABORTS").value_or("//"))) abort();
                 return c.guarded([&] {
                     CanonPath p(view(path));
                     auto s = c.state.rootFS->maybeLstat(p);

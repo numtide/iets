@@ -1062,17 +1062,22 @@ fn restrict_eval_confines_paths_and_uris(bin: Iets) {
     );
 }
 
-/// A tar archive with the file `d/f`, which holds an `x`.
+/// A tar archive with the file `d/f`, which holds the one byte of `text`.
 #[cfg(unix)]
-fn archive() -> Vec<u8> {
+fn archive(text: &str) -> Vec<u8> {
     let mut tar = tar::Builder::new(Vec::new());
     let mut header = tar::Header::new_gnu();
     header.set_size(1);
     header.set_mode(0o644);
     header.set_cksum();
-    tar.append_data(&mut header, "d/f", &b"x"[..]).unwrap();
+    tar.append_data(&mut header, "d/f", text.as_bytes())
+        .unwrap();
     tar.into_inner().unwrap()
 }
+
+/// The `narHash` of the tree of `archive("x")`.
+#[cfg(unix)]
+const HASH_OF_X: &str = "sha256-THLxN/MnSXSjba+rHU3Zp5sdhfaqWy+d2/VlKGm4BtY=";
 
 /// Nix checks `allowed-uris` before the path, so a local URL that the list
 /// permits needs no `-I` entry. The Git cases get past the check and fail in
@@ -1099,7 +1104,7 @@ fn allowed_uris_permits_a_local_url(
 ) {
     let dir = tempdir().unwrap();
     let path = resolved(dir.path()).display().to_string();
-    fs::write(dir.path().join("f"), archive()).unwrap();
+    fs::write(dir.path().join("f"), archive("x")).unwrap();
     let expr = expr.replace("@DIR@", &path);
     let eval = |uris: &str| {
         (bin.cmd())
@@ -1123,7 +1128,7 @@ fn allowed_uris_permits_a_local_url(
 /// An entry can name the complete input. It permits no other hash.
 #[cfg(unix)]
 #[rstest]
-#[case::tarball("tarball", "/f", "sha256-THLxN/MnSXSjba+rHU3Zp5sdhfaqWy+d2/VlKGm4BtY=")]
+#[case::tarball("tarball", "/f", HASH_OF_X)]
 #[case::file("file", "", "sha256-LKC4zplvhl2zdhm/6RAjVZMFqtgVgEL8bdsO8dQ8W2c=")]
 fn allowed_uris_permits_a_complete_input(
     bin: Iets,
@@ -1133,7 +1138,7 @@ fn allowed_uris_permits_a_complete_input(
     #[values(false, true)] cached: bool,
 ) {
     let dir = tempdir().unwrap();
-    fs::write(dir.path().join("tarball"), archive()).unwrap();
+    fs::write(dir.path().join("tarball"), archive("x")).unwrap();
     fs::write(dir.path().join("file"), "x").unwrap();
     let url = format!("file://{}/{kind}", resolved(dir.path()).display());
     let input = format!(r#"{{ type = "{kind}"; url = "{url}"; narHash = "{hash}"; }}"#);
@@ -1159,6 +1164,70 @@ fn allowed_uris_permits_a_complete_input(
     assert!(stderr(&o).contains("is forbidden in"), "{}", stderr(&o));
     let o = restricted(hash);
     assert_eq!(stdout(&o), "x", "{}", stderr(&o));
+}
+
+#[cfg(unix)]
+#[rstest]
+#[case::fetchurl(r#"builtins.readFile (builtins.fetchurl { url = "@URL@"; name = "f"; })"#)]
+#[case::fetch_tarball(r#"builtins.readFile (builtins.fetchTarball "@URL@.tar" + "/f")"#)]
+#[case::fetch_tree(
+    r#"builtins.readFile (builtins.fetchTree { type = "tarball"; url = "@URL@.tar"; narHash = "@HASH@"; } + "/f")"#
+)]
+fn a_plus_in_a_local_url_is_no_space(
+    bin: Iets,
+    #[case] expr: &str,
+    #[values("a+b", "a%2Bb")] name: &str,
+    #[values("unrestricted", "allowed-uris", "-I")] mode: &str,
+) {
+    let dir = tempdir().unwrap();
+    for (name, text) in [("a+b", "x"), ("a b", "y")] {
+        fs::write(dir.path().join(name), text).unwrap();
+        fs::write(dir.path().join(format!("{name}.tar")), archive(text)).unwrap();
+    }
+    let path = resolved(dir.path()).display().to_string();
+    let uris = format!("file://{path}/");
+    let restrict = ["--option", "restrict-eval", "true"];
+    let mode = match mode {
+        "unrestricted" => vec![],
+        "-I" => [&restrict[..], &["-I", &path]].concat(),
+        option => [&restrict[..], &["--option", option, &uris]].concat(),
+    };
+    let expr = (expr.replace("@URL@", &format!("{uris}{name}"))).replace("@HASH@", HASH_OF_X);
+    let o = (bin.cmd())
+        .args(["eval", "--no-cache", "--impure", "--raw", "-E", &expr])
+        .args(mode)
+        .output()
+        .unwrap();
+    assert_eq!(stdout(&o), "x", "{}", stderr(&o));
+}
+
+#[cfg(unix)]
+#[rstest]
+fn an_entry_with_a_plus_permits_no_space(bin: Iets) {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("a b"), archive("x")).unwrap();
+    let url = format!("file://{}/a", resolved(dir.path()).display());
+    let hash = HASH_OF_X.replace('+', "%2B").replace('=', "%3D");
+    let entry = format!("{url}%2Bb?narHash={hash}");
+    let read = |name: &str| {
+        let expr = format!(
+            r#"builtins.readFile (builtins.fetchTree {{ type = "tarball"; url = "{url}{name}"; narHash = "{HASH_OF_X}"; }} + "/f")"#
+        );
+        let o = (bin.cmd())
+            .args(["eval", "--no-cache", "--impure", "--raw", "-E", &expr])
+            .args(["--option", "restrict-eval", "true"])
+            .args(["--option", "allowed-uris", &entry])
+            .output()
+            .unwrap();
+        assert!(!o.status.success(), "{name}: {}", stdout(&o));
+        stderr(&o)
+    };
+    let e = read("%20b");
+    assert!(e.contains("is forbidden in restricted mode"), "{e}");
+    for name in ["+b", "%2Bb"] {
+        let e = read(name);
+        assert!(e.contains("/a+b': No such file"), "{e}");
+    }
 }
 
 /// The fetcher resolves a relative `file:` path against the working

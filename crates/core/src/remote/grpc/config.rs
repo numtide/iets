@@ -204,7 +204,7 @@ mod tests {
 
     #[test]
     fn percent_escapes_decode_in_values() {
-        let c = cfg("grpc://farm:50051?token-file=%2Frun%2Fkeys%2Ftoken");
-        assert_eq!(c.token_file, Some(PathBuf::from("/run/keys/token")));
+        let c = cfg("grpc://farm:50051?token-file=%2Frun%2Fkeys%2Fa+token");
+        assert_eq!(c.token_file, Some(PathBuf::from("/run/keys/a+token")));
     }
 }

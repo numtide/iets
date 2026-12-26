@@ -415,7 +415,7 @@ pub fn shell_split(s: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// `%XX` and `+` in a URL query value.
+/// url.cc:percentDecode: `%XX` in a URL. A `+` is no space, also in a query.
 pub fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -434,7 +434,7 @@ pub fn percent_decode(s: &str) -> String {
                 i += 3;
             }
             None => {
-                out.push(if b[i] == b'+' { b' ' } else { b[i] });
+                out.push(b[i]);
                 i += 1;
             }
         }
@@ -1435,10 +1435,10 @@ mod tests {
         assert_eq!(ssh("ssh-ng://[::1]").1, "::1");
         assert_eq!(
             (
-                ssh("ssh-ng://h?ssh-key=/k&compress=true").4,
+                ssh("ssh-ng://h?ssh-key=/k+l%2Bm%20n&compress=true").4,
                 ssh("ssh-ng://h?compress=true").5
             ),
-            (Some("/k".to_string()), true)
+            (Some("/k+l+m n".to_string()), true)
         );
         assert_eq!(Transport::parse("http://127.0.0.1:9455"), None);
     }

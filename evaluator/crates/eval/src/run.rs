@@ -110,7 +110,7 @@ pub(crate) enum Next {
 #[derive(Clone, Copy)]
 pub struct Args(pub(crate) u32);
 
-/// A host writes it from another thread: see `native/desk.c`.
+/// The desk writes it from another thread at Ctrl-C: see `native/src/host/desk.rs`.
 pub(crate) struct Limit(AtomicPtr<Record>);
 
 impl Limit {

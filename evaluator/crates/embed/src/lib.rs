@@ -87,10 +87,9 @@ fn start(from: &layout::Options) -> Result<JoinHandle<()>, String> {
 
 fn options(from: &layout::Options) -> Options {
     let has = |flag: u32| from.flags & flag != 0;
-    let threads = threads(from);
     let [store_dir, _] = from.folders();
     Options {
-        check: if threads.most == 1 { CheckMode::All } else { CheckMode::Import },
+        check: CheckMode::Import,
         pure: has(flag::PURE),
         read_only: has(flag::READ_ONLY),
         trace_verbose: has(flag::TRACE_VERBOSE),
@@ -103,7 +102,7 @@ fn options(from: &layout::Options) -> Options {
         features: from.features(),
         store_dir,
         store: Reference::Dummy,
-        threads,
+        threads: threads(from),
         builtins: Some(from.builtins().iter().map(builtin).collect()),
         ..Options::default()
     }

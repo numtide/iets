@@ -11,6 +11,7 @@ use crate::ctx::Union;
 use crate::error::{Class, Failed, Msg, Place};
 use crate::escape::{write_integer, write_json_string};
 use crate::heap::Pending;
+use crate::offer::Size;
 use crate::ops::Peeled;
 use crate::par::{self, How};
 use crate::vm::Vm;
@@ -27,6 +28,8 @@ struct Writer<'w> {
     share: Share,
     /// The next set or list is the outermost one of the result.
     is_outer: bool,
+    /// The helpers get the results of this set or list when they are known to be small.
+    later: Option<Size>,
     caller: Caller,
     /// If the caller is known: the sets and lists that have a part that is not written, from the outermost one.
     open: Vec<Word>,
@@ -86,6 +89,7 @@ impl<'w> Writer<'w> {
             strict: true,
             share: NO_COPIES,
             is_outer: false,
+            later: None,
             caller,
             open: Vec::new(),
             results: Results::default(),
@@ -216,6 +220,19 @@ impl Vm {
         }
     }
 
+    /// The same for results of `offer_later`. The first one is not done yet if `done` is 0.
+    #[cold]
+    #[inline(never)]
+    fn border_before_offer(&mut self, whole: Word, done: usize, later: &mut Option<Size>) {
+        if done > 0 && later.as_mut().is_some_and(|size| self.are_small_results(size)) {
+            *later = None;
+            match self.is_set(whole) {
+                true => self.offer_slots(whole, How::Json),
+                false => self.offer_items(whole, How::Json),
+            }
+        }
+    }
+
     /// If the heap is larger than the limit in the options, copies of this process evaluate the rest. Then the context is not
     /// complete. The second pass of several threads evaluates only a little. One thread goes back to an older heap instead, see
     /// `collect::Results`, if the limit is not lower than for that.
@@ -336,7 +353,10 @@ impl Vm {
 
     fn write_json_list(&mut self, list: Word, copy: bool, at: Place, to: &mut Writer) -> Result<(), Failed> {
         to.out.push(b'[');
-        self.offer_items(list, How::Json);
+        to.later = if to.is_outer { self.offer_later(list, How::Json) } else { None };
+        if to.later.is_none() {
+            self.offer_items(list, How::Json);
+        }
         let length = self.length(list);
         self.write_parts(list, length, to, |vm, list, i, to| {
             if vm.write_json(vm.heap.item(list, i), copy, at, to).is_err() {
@@ -362,6 +382,7 @@ impl Vm {
         if to.caller.is_known() {
             to.open.push(whole);
         }
+        let mut later = to.later.take();
         let mut i = 0;
         while i < count {
             if is_outer {
@@ -370,6 +391,10 @@ impl Vm {
             if to.caller.is_known() {
                 self.between_results(to.caller, &mut to.results, &mut to.open);
                 whole = *to.open.last().expect("the whole");
+            }
+            // A collection can have moved the whole, so this needs its new word.
+            if later.is_some() {
+                self.border_before_offer(whole, i, &mut later);
             }
             if self.heap.bytes() >= to.share.limit {
                 let next = self.write_in_copy(whole, i..count, to, &mut write)?;
@@ -482,7 +507,10 @@ impl Vm {
         self.ask_names_of(v)?;
         let shape = self.shape_of(v);
         let size = self.set_size(v) as usize;
-        self.offer_slots(v, How::Json);
+        to.later = if to.is_outer { self.offer_later(v, How::Json) } else { None };
+        if to.later.is_none() {
+            self.offer_slots(v, How::Json);
+        }
         to.out.push(b'{');
         self.write_parts(v, size, to, |vm, set, k, to| {
             let (name, cell) = vm.nth_by_name(set, shape, k as u32);

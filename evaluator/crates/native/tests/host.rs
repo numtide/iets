@@ -256,6 +256,8 @@ fn a_signal_from_outside_ends_the_process() {
     if is_child() {
         let core = host::open(a_host(a_place()), &options(), start).unwrap();
         let _ = force(core, KILLED);
+        // Another thread can get the signal, and it can be late.
+        std::thread::sleep(std::time::Duration::from_secs(20));
         std::process::exit(0);
     }
     let output = in_a_child("a_signal_from_outside_ends_the_process");

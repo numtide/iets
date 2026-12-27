@@ -153,7 +153,8 @@ impl Short {
     #[inline(always)]
     fn hash(self) -> u32 {
         let state = (self.first ^ self.last.rotate_left(29)).wrapping_add(self.size as u64).wrapping_mul(SPREAD);
-        (state >> 32) as u32
+        // Without the second part, names such as `key-1`, `key-2`, .. get places side by side.
+        (state >> 32 ^ state >> 47) as u32
     }
 }
 

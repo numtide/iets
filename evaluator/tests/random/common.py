@@ -71,7 +71,7 @@ def run(command, folder, variables=None, text=None):
     env = environment(folder) | {"NIXEVAL_COUNTS": counts_file} | (variables or {})
     pipe = subprocess.PIPE
     stdin = subprocess.DEVNULL if text is None else pipe
-    process = subprocess.Popen(command, stdin=stdin, stdout=pipe, stderr=pipe, env=env, cwd=folder, start_new_session=True)
+    process = subprocess.Popen(command, stdin=stdin, stdout=pipe, stderr=pipe, env=env, cwd=folder, process_group=0)
     guard = threading.Thread(target=stop_at_limits, args=(process,), daemon=True)
     guard.start()
     try:

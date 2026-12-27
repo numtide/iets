@@ -16,7 +16,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use native::cache::{Folder, Place, set_place};
 use nixeval::check::CheckMode;
 use nixeval::error::Failed;
-use nixeval::image::{COMPARES, seal};
+use nixeval::image::{COMPARES, entries_of, seal};
 use nixeval::par::{self, Settings};
 use nixeval::vm::{Options, Vm};
 use nixeval::word::Word;
@@ -26,8 +26,7 @@ use nixeval::word::Word;
 mod random;
 use random::Random;
 
-/// As `HEAD_WORDS` and `ENTRY_WORDS` of `image.rs`.
-const HEAD: usize = 20;
+/// As `ENTRY_WORDS` of `image.rs`.
 const ENTRY: usize = 10;
 const SECONDS: u32 = 10;
 const FAULT: i32 = 10;
@@ -72,7 +71,7 @@ fn main() {
     let entry = std::fs::read_dir(&folder).expect("a folder").next().expect("an image").expect("an entry");
     let bytes = std::fs::read(entry.path()).expect("an image");
     let image: Vec<u32> = bytes.as_chunks().0.iter().map(|word| u32::from_le_bytes(*word)).collect();
-    println!("{} questions, {} files, {} words", questions.len(), image[4], image.len());
+    println!("{} questions, {} files, {} words", questions.len(), image[5], image.len());
 
     COMPARES.store(false, Relaxed);
     let run = |number: Option<u64>| {
@@ -234,7 +233,7 @@ fn evaluate(question: &str, keeps: bool) -> (String, u32) {
         vm.report(&mut out, true);
     }
     if keeps {
-        vm.keep_image_of(1);
+        vm.keep_image_if(|new, _| new != 0);
     }
     par::wait_idle(&mut vm);
     (String::from_utf8_lossy(&out).into_owned(), vm.files_of_image().1)
@@ -248,8 +247,8 @@ fn add_value(vm: &mut Vm, cell: Word, out: &mut Vec<u8>) -> Result<(), Failed> {
 
 /// Changes one to four places, or takes away the end. Returns what it did.
 fn change(image: &mut Vec<u32>, random: &mut Random) -> String {
-    let start = HEAD + image[2] as usize + (image[3] as usize).div_ceil(4);
-    let entries: Vec<usize> = (0..image[4] as usize).map(|i| start + ENTRY * i).collect();
+    let all = entries_of(image).expect("the entries");
+    let entries: Vec<usize> = all.clone().step_by(ENTRY).collect();
     let tapes: Vec<(usize, usize)> =
         entries.iter().map(|&at| (image[at + 8] as usize, image[at + 9] as usize)).collect();
     let mut done = String::new();
@@ -290,7 +289,7 @@ fn change(image: &mut Vec<u32>, random: &mut Random) -> String {
             }
             // The names, their places and the entries.
             _ => {
-                let at = 2 + random.below(start + ENTRY * entries.len() - 2);
+                let at = 2 + random.below(all.end - 2);
                 image[at] =
                     if random.percent(50) { image[at] ^ 1 << random.below(32) } else { image[at].wrapping_add(1) };
             }

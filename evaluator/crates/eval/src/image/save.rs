@@ -11,6 +11,7 @@ use crate::r#gen::slot_of_name;
 use crate::heap::is_constant;
 use crate::maps::HashMap;
 use crate::origin::OriginEntry;
+use crate::sym::slots_of;
 use crate::sys::TABLE_COUNT;
 
 /// A run with less new code than this writes nothing.
@@ -415,22 +416,26 @@ struct Tape {
 impl Vm {
     /// Writes a new image, if this run has compiled enough. The evaluation is over.
     pub fn keep_image(&mut self) {
-        self.keep_image_of(LEAST_WORDS);
+        self.keep_image_if(|new, size| new >= LEAST_WORDS && new * LEAST_PART >= size);
     }
 
-    #[doc(hidden)]
-    pub fn keep_image_of(&mut self, least_words: usize) {
+    /// `is_worth` gets the words of the new code, and the size of the old image in words.
+    pub fn keep_image_if(&mut self, is_worth: impl FnOnce(usize, usize) -> bool) {
         let Some(image) = self.images.image.clone() else { return };
         if self.has_late_error() || self.has_wrong_code() {
             return;
         }
         self.par.team.end();
         let code = &self.code;
+        let mut is_kept: HashMap<FileId, bool> = HashMap::default();
+        for kept in self.files.kept_code() {
+            is_kept.insert(kept.file, !self.has_finding(kept.file));
+        }
         let units = code.all_units().into_iter().map(|unit| code.units.get(unit));
-        let is_new = |unit: &Unit| !unit.is_loaded && unit.of.file != NONE;
+        let is_new = |unit: &Unit| !unit.is_loaded && is_kept.get(&unit.of.file) == Some(&true);
         let new: usize = units.filter(is_new).map(|unit| ((unit.pc_end - unit.pc) / 4) as usize).sum();
         let size: usize = image.entries.iter().map(|entry| entry.size as usize).sum();
-        if new < least_words || new * LEAST_PART < size {
+        if !is_worth(new, size) {
             return;
         }
         let vm = &*self;
@@ -496,11 +501,10 @@ impl Vm {
         for tape in &tapes {
             tape.symbols.iter().for_each(|&at| numbers[(tape.words[at as usize] & SYMBOL) as usize] = 1);
         }
-        numbers[..known as usize].fill(1);
-        let mut texts: Vec<Sym> = (first..known).collect();
+        let mut names: Vec<&[u8]> = (0..known).map(|symbol| self.syms.text(symbol)).collect();
         for symbol in known..numbers.len() as Sym {
-            if std::mem::replace(&mut numbers[symbol as usize], first + texts.len() as u32) != 0 {
-                texts.push(symbol);
+            if std::mem::replace(&mut numbers[symbol as usize], names.len() as Sym) != 0 {
+                names.push(self.syms.text(symbol));
             }
         }
         for tape in &mut tapes {
@@ -512,41 +516,51 @@ impl Vm {
                 }
             }
         }
-        let mut text = Vec::new();
-        let mut words: Vec<u32> = Vec::new();
-        for &symbol in &texts {
-            text.extend_from_slice(self.syms.text(symbol));
-            words.push(text.len() as u32);
-        }
-        add_text(&mut words, &text);
-        let mut at = HEAD_WORDS + words.len() + (old.len() + tapes.len()) * ENTRY_WORDS;
+        let table = slots_of(names.iter().copied());
+        let texts = names[first as usize..].concat();
+        let mut end = 0;
+        let ends: Vec<u32> = names[first as usize..]
+            .iter()
+            .map(|name| {
+                end += name.len() as u32;
+                end
+            })
+            .collect();
+        let mut head = Head {
+            keys: image.keys,
+            first,
+            names: NameSizes { count: ends.len() as u32, bytes: end },
+            entries: (old.len() + tapes.len()) as u32,
+            most_operators: self.code.most_operators(),
+            hash: [0; 2],
+        };
+        let [.., mut at] = head.parts();
         let mut entries: Vec<Entry> = Vec::new();
         for entry in old {
             entries.push(Entry { at: at as u32, ..**entry });
             at += entry.size as usize;
         }
         for tape in &tapes {
-            let (hash, size) = (image.keys.hash([bytes_of(&tape.words), b""]), tape.words.len() as u32);
+            let (hash, size) = (image.keys.hash(&[bytes_of(&tape.words)]), tape.words.len() as u32);
             entries.push(Entry { file: tape.file, hash, at: at as u32, size });
             at += tape.words.len();
         }
         entries.sort_unstable_by_key(|entry| entry.file);
+        let mut words = Vec::new();
         for Entry { file, hash, at, size } in &entries {
             words.extend_from_slice(&halves(*file));
             words.extend_from_slice(&halves(*hash));
             words.extend_from_slice(&[*at, *size]);
         }
-        let head = Head {
-            keys: image.keys,
-            symbols: texts.len() as u32,
-            text: text.len() as u32,
-            most_operators: self.code.most_operators(),
-            words,
-            count: entries.len() as u32,
-        };
-        put(bytes_of(&head.start(head.hash())));
-        put(bytes_of(&head.words));
-        let mut tape = Vec::new();
+        head.hash = head.hash_with([bytes_of(&ends), bytes_of(&table), &texts, bytes_of(&words)]);
+        put(bytes_of(&head.words()));
+        put(bytes_of(&ends));
+        put(bytes_of(&table));
+        put(&texts);
+        // The next part starts with a word.
+        put(&[0; 3][..texts.len().next_multiple_of(4) - texts.len()]);
+        put(bytes_of(&words));
+        let mut tape: Vec<u32> = Vec::new();
         for entry in old {
             // The hash of an old one is tested when somebody uses it.
             tape.resize(entry.size as usize, 0);

@@ -98,7 +98,7 @@ fn run(files: &Files, names: &[&str]) -> (Vec<String>, (u32, u32)) {
     let (_lock, mut vm) = files.vm(place());
     set_place(place());
     let texts = names.iter().map(|name| text_of(&mut vm, &files.folder, name)).collect();
-    vm.keep_image_of(1);
+    vm.keep_image_if(|new, _| new != 0);
     set_place(None);
     (texts, vm.files_of_image())
 }

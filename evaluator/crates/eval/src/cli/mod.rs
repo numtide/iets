@@ -85,7 +85,8 @@ fn execute(command: &Command, mut options: Options, program: &str) -> Result<(),
             eprint!("{}", stats::text(&mut evaluation.vm));
         }
         let is_usage = class == Class::Usage;
-        evaluation.vm.keep_image();
+        // The folder is for tests, and most of their files are small.
+        evaluation.vm.keep_image_if(|new, _| new != 0);
         par::wait_idle(&mut evaluation.vm);
         // Nobody needs the memory again, so do not spend time on each table.
         std::mem::forget(evaluation);

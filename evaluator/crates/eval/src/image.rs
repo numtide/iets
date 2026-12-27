@@ -26,6 +26,7 @@ mod tests;
 
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
@@ -33,12 +34,13 @@ use native::cache::{self, Key};
 use native::sha256::Sha256;
 
 use crate::check::CheckMode;
+use crate::sym::{NameSizes, slots_for};
 use crate::vm::{Options, Vm};
 use crate::word::*;
 
 /// The first words of an image. The last one has the version of the form.
 const START: [u32; 2] = [0x6378_696E, 1];
-/// `START`, the counts, `Keys` and the hash of the head.
+/// See `Head`.
 const HEAD_WORDS: usize = 20;
 /// The words of an `Entry`.
 const ENTRY_WORDS: usize = 10;
@@ -109,7 +111,7 @@ impl Keys {
         Keys([(); 4].map(|()| RandomState::new().hash_one(0)))
     }
 
-    fn hash(self, parts: [&[u8]; 2]) -> Hash {
+    fn hash(self, parts: &[&[u8]]) -> Hash {
         let Keys(keys) = self;
         let mut sums = [keys[2], keys[3]];
         for part in parts {
@@ -145,90 +147,86 @@ fn whole(words: &[u32]) -> Hash {
     [half(0), half(2)]
 }
 
-fn bytes_of(words: &[u32]) -> &[u8] {
+/// A number without padding for which all bytes are good.
+trait Plain: Copy {}
+impl Plain for u8 {}
+impl Plain for u32 {}
+impl Plain for u64 {}
+
+fn bytes_of<T: Plain>(numbers: &[T]) -> &[u8] {
     // SAFETY: all bytes of numbers. The evaluator is for one kind of processor.
-    unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), 4 * words.len()) }
+    unsafe { std::slice::from_raw_parts(numbers.as_ptr().cast(), size_of_val(numbers)) }
 }
 
-/// True if all words are there. `at` counts words, too.
-fn recall(place: &Key, at: usize, to: &mut [u32]) -> bool {
+/// True if all numbers are there. `at` counts words.
+fn recall<T: Plain>(place: &Key, at: usize, to: &mut [T]) -> bool {
     // SAFETY: each number is good for each of these bytes.
-    let bytes = unsafe { std::slice::from_raw_parts_mut(to.as_mut_ptr().cast(), 4 * to.len()) };
+    let bytes = unsafe { std::slice::from_raw_parts_mut(to.as_mut_ptr().cast(), size_of_val(to)) };
     cache::recall(place, 4 * at as u64, bytes) == bytes.len()
 }
 
-/// The first part of an image.
+/// The first words of an image. Then come the names, as `Syms` wants them, and the entries.
+#[derive(Clone, Copy)]
 struct Head {
     keys: Keys,
-    /// How many symbols it has, and the bytes of their texts.
-    symbols: u32,
-    text: u32,
+    /// The number of the first symbol of the image.
+    first: Sym,
+    names: NameSizes,
+    entries: u32,
     most_operators: u32,
-    /// The ends of the texts, the texts, and the entries.
-    words: Vec<u32>,
-    count: u32,
+    hash: Hash,
 }
 
 impl Head {
-    fn text_words(&self) -> usize {
-        (self.text as usize).div_ceil(4)
-    }
-
-    fn first_entry(&self) -> usize {
-        self.symbols as usize + self.text_words()
-    }
-
-    fn ends(&self) -> &[u32] {
-        &self.words[..self.symbols as usize]
-    }
-
-    fn texts(&self) -> &[u8] {
-        &bytes_of(&self.words[self.symbols as usize..])[..self.text as usize]
-    }
-
-    /// The first words, with a hash of 0 or the right one.
-    fn start(&self, hash: Hash) -> [u32; HEAD_WORDS] {
-        let mut start = [0; HEAD_WORDS];
-        start[..2].copy_from_slice(&START);
-        start[2..6].copy_from_slice(&[self.symbols, self.text, self.count, self.most_operators]);
-        for (to, key) in start[8..16].as_chunks_mut().0.iter_mut().zip(self.keys.0) {
+    fn words(&self) -> [u32; HEAD_WORDS] {
+        let mut words = [0; HEAD_WORDS];
+        words[..2].copy_from_slice(&START);
+        let NameSizes { count, bytes } = self.names;
+        words[2..7].copy_from_slice(&[self.first, count, bytes, self.entries, self.most_operators]);
+        for (to, key) in words[8..16].as_chunks_mut().0.iter_mut().zip(self.keys.0) {
             *to = [key as u32, (key >> 32) as u32];
         }
-        start[16..].copy_from_slice(&halves(hash));
-        start
+        words[16..].copy_from_slice(&halves(self.hash));
+        words
     }
 
-    fn hash(&self) -> Hash {
-        self.keys.hash([bytes_of(&self.start([0; 2])), bytes_of(&self.words)])
+    /// `None` if a size is wrong. The caller compares `words`.
+    fn of(words: &[u32; HEAD_WORDS]) -> Option<Head> {
+        let &[_, _, first, count, bytes, entries, most_operators, _] = words.first_chunk()?;
+        let keys = Keys([8, 10, 12, 14].map(|i| words[i] as u64 | (words[i + 1] as u64) << 32));
+        let names = NameSizes { count, bytes };
+        let head = Head { keys, first, names, entries, most_operators, hash: whole(&words[16..]) };
+        let is_small = [first, count, bytes, entries].iter().all(|&size| size as usize <= MOST_BYTES / 4);
+        is_small.then_some(head)
     }
 
-    fn read(place: &Key) -> Option<Head> {
-        let mut start = [0; HEAD_WORDS];
-        if !recall(place, 0, &mut start) || start[..2] != START {
-            return None;
-        }
-        let [symbols, text, count, most_operators] = *start[2..].first_chunk()?;
-        let size = symbols as usize + (text as usize).div_ceil(4) + count as usize * ENTRY_WORDS;
-        if 4 * size > MOST_BYTES {
-            return None;
-        }
-        let mut head = Head { keys: keys_of(&start), symbols, text, most_operators, words: vec![0; size], count };
-        let is_good = recall(place, HEAD_WORDS, &mut head.words) && head.start(whole(&start[16..])) == start;
-        (is_good && head.hash() == whole(&start[16..])).then_some(head)
+    /// The first word of the ends of the names, of the table, of the texts, of the entries and of the tapes.
+    fn parts(&self) -> [usize; 5] {
+        let count = self.names.count as usize;
+        let table = HEAD_WORDS + count;
+        let text = table + 2 * slots_for(self.first as usize + count);
+        let entries = text + (self.names.bytes as usize).div_ceil(4);
+        [HEAD_WORDS, table, text, entries, entries + self.entries as usize * ENTRY_WORDS]
     }
 
-    /// `None` if they are not sorted.
-    fn entries(&self) -> Option<Vec<Entry>> {
-        let words = self.words[self.first_entry()..].as_chunks::<ENTRY_WORDS>().0;
-        let entry = |words: &[u32; ENTRY_WORDS]| Entry {
-            file: whole(words),
-            hash: whole(&words[4..]),
-            at: words[8],
-            size: words[9],
-        };
-        let entries: Vec<Entry> = words.iter().map(entry).collect();
-        entries.is_sorted_by(|a, b| a.file < b.file).then_some(entries)
+    /// The hash of the head and of what comes before the tapes. Here the text has no padding.
+    fn hash_with(&self, parts: [&[u8]; 4]) -> Hash {
+        let words = Head { hash: [0; 2], ..*self }.words();
+        let [ends, table, text, entries] = parts;
+        self.keys.hash(&[bytes_of(&words), ends, table, text, entries])
     }
+}
+
+/// `None` if they are not sorted.
+fn entries_in(words: &[u32]) -> Option<Vec<Entry>> {
+    let entry = |words: &[u32; ENTRY_WORDS]| Entry {
+        file: whole(words),
+        hash: whole(&words[4..]),
+        at: words[8],
+        size: words[9],
+    };
+    let entries: Vec<Entry> = words.as_chunks().0.iter().map(entry).collect();
+    entries.is_sorted_by(|a, b| a.file < b.file).then_some(entries)
 }
 
 impl Image {
@@ -242,7 +240,7 @@ impl Image {
             return false;
         }
         tape.resize(entry.size as usize, 0);
-        recall(&self.place, entry.at as usize, tape) && self.keys.hash([bytes_of(tape), b""]) == entry.hash
+        recall(&self.place, entry.at as usize, tape) && self.keys.hash(&[bytes_of(tape)]) == entry.hash
     }
 }
 
@@ -250,34 +248,31 @@ impl Image {
 #[doc(hidden)]
 pub static COMPARES: AtomicBool = AtomicBool::new(cfg!(debug_assertions));
 
+/// Where an image has its entries.
+#[doc(hidden)]
+pub fn entries_of(image: &[u32]) -> Option<Range<usize>> {
+    let [.., first, end] = Head::of(image.first_chunk()?)?.parts();
+    (end <= image.len()).then_some(first..end)
+}
+
 /// Gives an image right hashes, for tests of images that somebody has changed. `false` if it has no such parts any more.
 #[doc(hidden)]
 pub fn seal(image: &mut [u32]) -> bool {
-    let Some(&[symbols, text, count, _]) = image.get(2..6).and_then(|counts| counts.first_chunk()) else {
-        return false;
-    };
-    let first = HEAD_WORDS as u64 + symbols as u64 + (text as u64).div_ceil(4);
-    let end = first + count as u64 * ENTRY_WORDS as u64;
-    if end > image.len() as u64 {
-        return false;
-    }
-    let keys = keys_of(image);
-    for entry in (first as usize..end as usize).step_by(ENTRY_WORDS) {
+    let Some(entries) = entries_of(image) else { return false };
+    let Some(mut head) = image.first_chunk().and_then(Head::of) else { return false };
+    for entry in entries.step_by(ENTRY_WORDS) {
         let (at, size) = (image[entry + 8] as usize, image[entry + 9] as usize);
         if let Some(tape) = image.get(at..).and_then(|rest| rest.get(..size)) {
-            let hash = keys.hash([bytes_of(tape), b""]);
+            let hash = head.keys.hash(&[bytes_of(tape)]);
             image[entry + 4..entry + 8].copy_from_slice(&halves(hash));
         }
     }
-    image[HEAD_WORDS - 4..HEAD_WORDS].fill(0);
-    let (start, rest) = image.split_at(HEAD_WORDS);
-    let hash = keys.hash([bytes_of(start), bytes_of(&rest[..end as usize - HEAD_WORDS])]);
-    image[HEAD_WORDS - 4..HEAD_WORDS].copy_from_slice(&halves(hash));
+    let [ends, table, text, entries, end] = head.parts();
+    let texts = &bytes_of(&image[text..entries])[..head.names.bytes as usize];
+    let parts = [bytes_of(&image[ends..table]), bytes_of(&image[table..text]), texts, bytes_of(&image[entries..end])];
+    head.hash = head.hash_with(parts);
+    image[HEAD_WORDS - 4..HEAD_WORDS].copy_from_slice(&halves(head.hash));
     true
-}
-
-fn keys_of(start: &[u32]) -> Keys {
-    Keys([8, 10, 12, 14].map(|i| start[i] as u64 | (start[i + 1] as u64) << 32))
 }
 
 impl Vm {
@@ -298,16 +293,35 @@ impl Vm {
         let place = self.place_of_image();
         let first = self.syms.len() as Sym;
         let mut image = Image { place, keys: Keys::new(), symbols: (first, first), entries: Vec::new() };
-        if let Some(head) = Head::read(&place)
-            && let Some(entries) = head.entries()
-            && self.syms.add_all(head.ends(), head.texts())
-        {
-            image.keys = head.keys;
-            image.symbols.1 = self.syms.len() as Sym;
-            image.entries = entries;
-            self.code.note_operators(head.most_operators.min(crate::depth::MAX_OPERATORS));
-        }
+        self.read_image(&mut image);
         self.images.image = Some(Arc::new(image));
+    }
+
+    /// If the image is not good, nothing changes.
+    fn read_image(&mut self, image: &mut Image) -> Option<()> {
+        let mut words = [0; HEAD_WORDS];
+        let place = image.place;
+        if !recall(&place, 0, &mut words) {
+            return None;
+        }
+        let head = Head::of(&words).filter(|head| head.words() == words && head.first == image.symbols.0)?;
+        let mut entries = vec![0; head.entries as usize * ENTRY_WORDS];
+        let [ends_at, table_at, text_at, entries_at, _] = head.parts();
+        if !recall(&place, entries_at, &mut entries) {
+            return None;
+        }
+        let read = |ends: &mut [u32], text: &mut [u8], table: &mut [u64]| {
+            recall(&place, ends_at, ends)
+                && recall(&place, table_at, table)
+                && recall(&place, text_at, text)
+                && head.hash_with([bytes_of(ends), bytes_of(table), text, bytes_of(&entries)]) == head.hash
+        };
+        let is_good = self.syms.add_stored(head.names, read);
+        image.entries = is_good.then(|| entries_in(&entries))??;
+        image.keys = head.keys;
+        image.symbols.1 = self.syms.len() as Sym;
+        self.code.note_operators(head.most_operators.min(crate::depth::MAX_OPERATORS));
+        Some(())
     }
 
     /// All that decides about code beside the files.
@@ -336,7 +350,7 @@ impl Vm {
     /// The hash of a file for the image. `None` if there is no place for images.
     pub(crate) fn hash_for_image(&self, f: FileId) -> Option<Hash> {
         let file = self.files.file(f);
-        self.images.image.as_ref().map(|image| image.keys.hash([file.path, file.text]))
+        self.images.image.as_ref().map(|image| image.keys.hash(&[file.path, file.text]))
     }
 
     /// The code of a file from the image. `None`: it has to be compiled.

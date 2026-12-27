@@ -463,9 +463,11 @@ fn index_stat(debug: &[u8]) -> Option<[i64; 4]> {
 }
 
 /// The directory a linked work tree shares with its main one, which holds
-/// `shallow`; its `commondir` file names it.
+/// `shallow`; its `commondir` file names it. A bare repository is its own.
 pub(crate) fn common_dir(root: &Path) -> Option<PathBuf> {
-    let dir = git_dir(root)?;
+    let Some(dir) = git_dir(root) else {
+        return is_bare(root).then(|| root.to_path_buf());
+    };
     match fs::read_to_string(dir.join("commondir")) {
         // what setup.c:get_common_dir_noenv cuts off
         Ok(text) => Some(dir.join(text.trim_end_matches(['\n', '\r']))),

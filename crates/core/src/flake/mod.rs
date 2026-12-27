@@ -788,6 +788,11 @@ fn refetch_self(
                 "input attribute '{name}' is not a Boolean"
             ),
         };
+        // a flag the tree already has, or the default of one it lacks, is
+        // no reason to read it again
+        if source::bool_attr(&root.attrs, name).unwrap_or(false) == flag {
+            continue;
+        }
         attrs.insert(name.into(), AttrVal::Bool(flag));
     }
     if !git || attrs == root.attrs {
@@ -807,18 +812,22 @@ fn refetch_self(
         tree.subdir.clone_from(&root.subdir);
         return Ok(Some(tree));
     }
-    let (repo, shallow) = match &fr.source {
-        SourceRef::Tracked { root, .. } | SourceRef::Submodules { root, .. } => (root, false),
+    let (repo, shallow, local) = match &fr.source {
+        SourceRef::Tracked { root, .. } | SourceRef::Submodules { root, .. } => {
+            (root, false, false)
+        }
         SourceRef::Commit {
             root,
             shallow,
             r#ref,
+            submodules,
             ..
         } => {
             if let Some(name) = r#ref {
                 attrs.insert("ref".into(), AttrVal::Str(name.clone()));
             }
-            (root, *shallow)
+            // `?submodules=1` read them from the repository, so they stay that
+            (root, *shallow, *submodules)
         }
         _ => return Ok(None),
     };
@@ -832,7 +841,7 @@ fn refetch_self(
     }
     let url = source::str_attr(&attrs, "url").expect("Git source URL");
     let _entered = ev.session().enter();
-    let mut tree = fetch_git::from_commit(ev, &attrs, url, Some(repo), pos)?;
+    let mut tree = fetch_git::from_commit(ev, &attrs, url, Some(repo), local, pos)?;
     if shallow {
         tree.counter = None;
     }

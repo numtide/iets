@@ -131,7 +131,7 @@ pub(crate) fn tree(
             verify(args, rev.map(|r| (root, r)), shown, pos)?;
             Ok(tree)
         }
-        _ => from_commit(ev, args, url, workdir, pos),
+        _ => from_commit(ev, args, url, workdir, false, pos),
     }
 }
 
@@ -359,12 +359,15 @@ fn from_workdir(ev: &mut Evaluator, args: &Attrs, root: &Path, pos: Pos) -> Eval
 /// git.cc:getAccessorFromCommit: the tree of `rev`, or of the commit `ref`
 /// names, else of the default branch. A local working tree is read where it
 /// is, its refs observed. Any other repository is fetched into its clone
-/// (`fetch::git`), and without a `rev` the run cannot be cached.
+/// (`fetch::git`), and without a `rev` the run cannot be cached. With
+/// `local_submodules`, the submodules are read from the Git directories of
+/// `workdir`, as for the root flake that named them, and never fetched.
 pub(crate) fn from_commit(
     ev: &mut Evaluator,
     args: &Attrs,
     url: &str,
     workdir: Option<&Path>,
+    local_submodules: bool,
     pos: Pos,
 ) -> EvalResult<Tree> {
     let git = scm::named("git").expect("iets knows git");
@@ -422,6 +425,7 @@ pub(crate) fn from_commit(
     // `local_repository` allows, which a submodule's URL would get around
     let local_ok = fetch::git::is_local(url) && !ev.confined();
     let subs = match submodules {
+        true if local_submodules && workdir.is_some() => source::Submodules::Local,
         true => source::Submodules::Fetch {
             r#ref: &r#ref,
             local_ok,

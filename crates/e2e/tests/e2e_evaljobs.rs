@@ -949,9 +949,7 @@ fn a_pinned_revision_reads_its_submodules_from_the_repository(bin: Iets) {
     write("dep/data", "second");
     let second = commit("dep", "second");
 
-    write(
-        "repo/flake.nix",
-        r#"{
+    let flake = r#"{
   outputs = { self }: {
     checks.x86_64-linux.sub = derivation {
       name = "sub-" + builtins.readFile ./sub/data;
@@ -959,9 +957,10 @@ fn a_pinned_revision_reads_its_submodules_from_the_repository(bin: Iets) {
       builder = "/bin/sh";
     };
   };
-}"#,
-    );
+}"#;
+    write("repo/flake.nix", flake);
     e2e::git(&at("repo"), &["init", "-q"]);
+    let before = commit("repo", "before the submodule");
     let dep = at("dep");
     e2e::git(
         &at("repo"),
@@ -1032,4 +1031,68 @@ fn a_pinned_revision_reads_its_submodules_from_the_repository(bin: Iets) {
         err.contains(&format!("revision {third} of the submodule 'sub'")),
         "{err}"
     );
+
+    // `inputs.self.lfs` reads the flake again, and its submodules still come
+    // from the repository: their URL is gone
+    write(
+        "repo/flake.nix",
+        &flake.replacen("{\n", "{\n  inputs.self.lfs = true;\n", 1),
+    );
+    e2e::git(&at("repo"), &["add", "flake.nix"]);
+    let gitlink = format!("160000,{first},sub");
+    e2e::git(&at("repo"), &["update-index", "--cacheinfo", &gitlink]);
+    e2e::git(&at("repo"), &["commit", "-qm", "self lfs"]);
+    let lfs = e2e::stdout(&e2e::git(&at("repo"), &["rev-parse", "HEAD"]));
+    fs::remove_dir_all(at("dep")).unwrap();
+    assert_eq!(
+        name("repo", &format!("rev={lfs}&submodules=1")),
+        "sub-first"
+    );
+
+    // a checkout from before the submodule, cleaned: its Git directory names
+    // a `core.worktree` that is gone
+    e2e::git(&at("repo"), &["checkout", "-q", "--detach", &before]);
+    e2e::git(&at("repo"), &["clean", "-qffdx"]);
+    assert!(!at("repo/sub").exists());
+    assert_eq!(name("repo", &pinned), "sub-first");
+}
+
+/// A bare repository is its own Git directory, for a revision without
+/// submodules as for one with them.
+#[rstest]
+fn a_pinned_revision_of_a_bare_repository_takes_submodules(bin: Iets) {
+    let work = tempfile::tempdir().unwrap();
+    let repo = work.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(
+        repo.join("flake.nix"),
+        r#"{
+  outputs = { self }: {
+    checks.x86_64-linux.plain = derivation {
+      name = "plain";
+      system = "x86_64-linux";
+      builder = "/bin/sh";
+    };
+  };
+}"#,
+    )
+    .unwrap();
+    e2e::git(&repo, &["init", "-q"]);
+    e2e::git(&repo, &["add", "-A"]);
+    e2e::git(&repo, &["commit", "-qm", "plain"]);
+    let rev = e2e::stdout(&e2e::git(&repo, &["rev-parse", "HEAD"]));
+    let bare = work.path().join("repo.git");
+    e2e::git(
+        work.path(),
+        &["clone", "-q", "--bare", repo.to_str().unwrap(), "repo.git"],
+    );
+    let out = ok(bin
+        .cmd()
+        .args(["eval-jobs", "--no-instantiate", "--flake"])
+        .arg(format!(
+            "git+file://{}?rev={rev}&submodules=1#checks.x86_64-linux",
+            bare.display()
+        )));
+    let row: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(row["name"], "plain");
 }

@@ -134,7 +134,7 @@ pub(crate) struct Collector {
     /// See `collect_all`.
     wants_all: bool,
     /// How often the heap was collected, and how often a copy of it went back.
-    count: u64,
+    pub(crate) count: u64,
     returns: u64,
     /// See `results.rs`. Nothing before its ends has moved since.
     copy: Option<Copy>,

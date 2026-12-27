@@ -15,7 +15,7 @@ use crate::par::costs::{self, cost_of};
 use crate::par::{self, Helper, How, Task, Work};
 use crate::run::{Args, NATIVE_STACK};
 use crate::sym;
-use crate::sys::room_for;
+use crate::sys::{Part, room_for};
 use crate::vm::Vm;
 use crate::word::*;
 
@@ -30,6 +30,7 @@ const CHANCE: u32 = 512;
 /// A thread looks for a task so many times before it sleeps.
 const LOOKS: u32 = 400;
 const LARGE_SET: u32 = 1000;
+const LARGE_RESULT: usize = 32 << 20;
 /// A helper looks at so many cells before it gives a task away. This takes less than 1 ms.
 const MOST_LOOKS: usize = 1 << 13;
 
@@ -44,6 +45,27 @@ pub(crate) struct Calls {
 impl Held for Calls {
     fn places(&mut self, add: &mut dyn FnMut(*mut Word)) {
         self.made.places(add);
+    }
+}
+
+/// How large the results of the outermost set or list are.
+pub(crate) struct Size {
+    /// The bytes of the heap after the last result, and how many collections there were.
+    last: (usize, u64),
+    /// The bytes of so many results.
+    made: usize,
+    ended: usize,
+}
+
+impl Size {
+    /// After a result. Whether they are small, as far as this is known.
+    fn note(&mut self, bytes: usize, collections: u64) -> bool {
+        let last = std::mem::replace(&mut self.last, (bytes, collections));
+        if last.1 == collections {
+            self.made += bytes.saturating_sub(last.0);
+            self.ended += 1;
+        }
+        self.ended > 0 && self.made / self.ended < LARGE_RESULT
     }
 }
 
@@ -68,6 +90,32 @@ impl Vm {
         {
             self.offer(task);
         }
+    }
+
+    /// For the outermost set or list of the result, whose parts can be whole systems. A helper that has to stop in the middle of one
+    /// loses its work, and the garbage of several is more than the heap has room for. So the main thread does the first ones and
+    /// lets the helpers do parts of them, until `are_small_results`. `None`: the caller offers them now.
+    pub(crate) fn offer_later(&mut self, value: Word, how: How) -> Option<Size> {
+        if !par::is_on() || self.is_set(value) && self.set_size(value) >= LARGE_SET {
+            return None;
+        }
+        let task = if self.is_set(value) { self.waiting_slots(value, how) } else { self.waiting_items(value, how) }?;
+        let offered = self.par.offered.saturating_add(task.end - task.next);
+        if offered < self.par.team.settings.start {
+            return None;
+        }
+        self.par.offered = offered;
+        Some(Size { last: (self.bytes_of_parts(), self.collector.count), made: 0, ended: 0 })
+    }
+
+    /// After one of these results.
+    pub(crate) fn are_small_results(&mut self, size: &mut Size) -> bool {
+        size.note(self.bytes_of_parts(), self.collector.count)
+    }
+
+    /// What all threads have of the heap.
+    fn bytes_of_parts(&self) -> usize {
+        Part::Objects.taken() + Part::Thunks.taken()
     }
 
     /// See `Team::is_new_walk`. The other tasks do not go into a value.
@@ -498,6 +546,25 @@ mod tests {
     use super::*;
     use crate::testing::{many, vm_with};
     use crate::vm::Options;
+
+    #[test]
+    fn only_small_results_go_to_the_helpers() {
+        const MB: usize = 1 << 20;
+        let mut size = Size { last: (100 * MB, 0), made: 0, ended: 0 };
+        assert!(size.note(110 * MB, 0));
+        assert!(!size.note(400 * MB, 0));
+        // A collection came, so nobody knows how large this one was.
+        assert!(!size.note(5 * MB, 1));
+        assert_eq!((size.made, size.ended), (300 * MB, 2));
+        assert!((0..20).map(|i| size.note((6 + i) * MB, 1)).last().unwrap());
+    }
+
+    #[test]
+    fn nothing_is_known_after_a_collection_in_the_first_result() {
+        let mut size = Size { last: (0, 0), made: 0, ended: 0 };
+        assert!(!size.note(1, 1));
+        assert!(size.note(2, 1));
+    }
 
     #[test]
     fn a_stopped_task_goes_on_with_the_same_cell() {

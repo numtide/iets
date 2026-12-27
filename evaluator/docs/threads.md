@@ -71,6 +71,8 @@ checks it, and `builtins/limits.rs` says for each builtin what limits it.
   waits for a turn, or whose cell waits for a guess or for an open cell of the main thread does not count.
 - A guess is something that a helper evaluates and Nix perhaps not, inside of a value that Nix needs: `vm.guess(|vm| ..)`. The main thread does
   not wait for it, and makes no guess.
+- The results of the outermost `--json` set or list can be whole systems. If a set has enough cells for the helpers, they get its results only
+  after the first ones are known to be small (`Vm::offer_later`). Until then, they do parts of the result of the main thread.
 - All helpers together may be 64 MB and twice the memory of the main thread ahead of it, but at most 1 GB. At this limit, they rest.
 
 ## Depth

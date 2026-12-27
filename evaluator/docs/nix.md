@@ -139,7 +139,7 @@ thread or without the library, if nobody could see the first part. Otherwise it 
 ## Open
 
 - A cycle through both heaps stays until the end: a value of Nix that has one of the evaluator, which has the first one.
-- A repl keeps the code and the text of each file that it loads again.
+- A repl keeps the text and the code of each version of a file. A file with the same text after `:r` needs no more memory.
 - If the evaluator gives the whole evaluation back to Nix, Nix opens a named pipe a second time. A new start also runs a builtin of a plugin again.
 - A derivation gives the same warning two times, if one of its attributes prints a trace and one of its inputs uses an experimental feature.
 - An error in a flake in a Git repository shows the store path of a file, and Nix shows its place in the repository (`tests/access/known`).

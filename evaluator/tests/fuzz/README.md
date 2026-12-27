@@ -36,5 +36,9 @@ The programs come from `../random/dense.py`: short ones, with many errors, texts
 the longer ones of `fuzz`, with right types. `dense.py` found five defects in 100,000 programs that `fuzz` did not find in
 280,000, so run both.
 
+`images FOLDER SEED COUNT FILE..` is about compiled code from another process (`crates/eval/src/image.rs`), without Nix. It changes words of an
+image, gives it right hashes, and evaluates the files with it. Another value is possible, and an access to a wrong address is not.
+`files/image.nix` has each form of code. Run it as a debug build and as a release build, and after each new operation or table.
+
 A repair needs a case in `../../crates/eval/src/cases/fuzz.txt`, or in `../semantics` if it needs a file. The expected result
 comes from Nix.

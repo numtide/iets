@@ -4,13 +4,14 @@
 use native::host::Source;
 use native::sha256::{sha256, sha256_pair};
 
-use super::known::{Inputs, Modulo, Record};
+use super::known::{Inputs, Made, Modulo, Record};
 use super::{Draft, Outputs};
 use crate::error::Failed;
 use crate::escape::write_escaped;
 use crate::hash::{Digest, write_base16};
 use crate::lanes_text::append;
 use crate::spath;
+use crate::sym;
 use crate::table::clear_buffer;
 use crate::vm::Vm;
 use crate::word::*;
@@ -115,7 +116,13 @@ impl Vm {
         }
         let _lock = self.drvs.lock();
         self.drvs.bytes += text.len() as u64;
-        self.drvs.known.insert(drv, Record { attrs: draft.attrs, modulo, outputs, inputs: inputs.context });
+        let attrs = if native::host::is_there() { NONE } else { draft.attrs };
+        let who = match draft.structured {
+            _ if draft.outputs.contains(&sym::NAME) => Made::WithOtherName,
+            true => Made::WithoutName,
+            false => Made::Here,
+        };
+        self.drvs.known.insert(drv, Record { attrs, made: who, modulo, outputs, inputs: inputs.context });
         Ok(made)
     }
 

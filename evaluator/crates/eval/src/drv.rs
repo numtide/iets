@@ -26,7 +26,7 @@ use crate::vm::Vm;
 use crate::word::*;
 
 pub(crate) use content::Long;
-use known::{Inputs, Known};
+use known::{Inputs, Known, Made, Record};
 use options::{BUILDER_RPC, is_option};
 
 /// The fields of `Vm` for this module.
@@ -731,9 +731,18 @@ impl Vm {
 
     /// The set for an `import` of the file of a derivation. The caller gives it to `imported-drv-to-derivation.nix`.
     pub(crate) fn imported_drv(&mut self, drv: Sym) -> Result<Word, Failed> {
-        let outputs = self.record_of(drv)?.outputs.clone();
-        let text = self.read_drv_file(drv)?;
-        let name = read::Read::new(&text).map(|read| read.name).unwrap_or_default();
+        let Record { outputs, made, .. } = self.record_of(drv)?.clone();
+        let name = match made {
+            Made::Before | Made::WithOtherName => {
+                let text = self.read_drv_file(drv)?;
+                read::Read::new(&text).map(|read| read.name).unwrap_or_default()
+            }
+            Made::WithoutName => Vec::new(),
+            Made::Here => {
+                let name = spath::name_part(&self.options.store_dir, self.syms.text(drv));
+                name.strip_suffix(b".drv").unwrap_or(name).to_vec()
+            }
+        };
         let whole = self.ctxs.one(Elem { item: drv, tag: tag::WHOLE });
         let path = self.heap.slice(&self.syms, sym_word(drv), 0..self.syms.text(drv).len(), whole);
         let names = self.heap.list_of(outputs.len(), |_, i| sym_word(outputs[i].0));

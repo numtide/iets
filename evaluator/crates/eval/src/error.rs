@@ -235,7 +235,7 @@ pub struct Errors {
     /// The index of the current error in `raised`, if a failed thunk keeps it, or `NONE`.
     number: u32,
     raised: Vec<Raised>,
-    /// Numbers of `raised` that no thunk has any more.
+    /// Numbers of `raised` that nobody has any more.
     free: Vec<u32>,
     /// The errors that native code has set aside, the last one on top.
     waiting: Vec<Aside>,
@@ -293,10 +293,14 @@ impl Errors {
         raised.sum::<usize>() + traces.sum::<usize>() + self.links.len() * size_of::<Link>()
     }
 
+    pub(crate) fn errors(&self) -> impl Iterator<Item = &EvalError> {
+        let waiting = self.waiting.iter().map(|waiting| &waiting.error);
+        self.raised.iter().map(|raised| &raised.error).chain([&self.current]).chain(waiting)
+    }
+
     /// All places that a message can need.
     pub(crate) fn places(&self) -> impl Iterator<Item = Place> {
-        let waiting = self.waiting.iter().map(|waiting| &waiting.error);
-        let errors = self.raised.iter().map(|raised| &raised.error).chain([&self.current]).chain(waiting);
+        let errors = self.errors();
         let of_step = |link: &Link| if let Step::Applied(at) = link.step { Some(at) } else { None };
         let steps = self.links.iter().filter_map(of_step);
         errors.map(|error| error.at).chain(self.traces.iter().map(|trace| trace.at)).chain(steps)
@@ -346,7 +350,7 @@ impl Errors {
         raised * RAISED + self.kept.0 * size_of::<Link>() + self.kept.1 * TRACE
     }
 
-    /// Frees the errors that no thunk has, and their steps. `is_needed` takes the number of an error.
+    /// Frees the errors that nobody has, and their steps. `is_needed` takes the number of an error that a thunk or the host can have.
     pub(crate) fn free_unused(&mut self, is_needed: impl Fn(u32) -> bool) {
         if self.raised.len() == self.free.len() {
             return;

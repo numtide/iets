@@ -8,6 +8,7 @@ A test is one of these. `ways*8` runs up to 8 times, for a fault that only some 
   stress PART..      the same with a collection at each safe point
   threads PART..     the same with 8 threads, small tasks, and a collection at each third safe point
   random TOOL COUNT  a tool of ../random
+  host PART..        parts of ../host/run.sh, with a collection and a look for dead numbers at each place where one is possible
   unit PACKAGE ..    unit tests: the arguments of `cargo test -p`
   none               no test finds it. The comment has the reason
 A fault whose text is not in the source any more is BAD: write it again for the new source, or take it out with the code that it was in.
@@ -297,3 +298,40 @@ fault("names-full", "unit nixeval --lib a_full_table_says_so",
        "            self.is_full = true;\n"))
 fault("grammar-asks-nothing", "ahead calls import-large-set",
       ("eval/src/lex.rs", "if self.next >= self.ask as usize {", "if false && self.next >= self.ask as usize {"))
+fault("host-numbers-no-root", "host numbers",
+      ("eval/src/host.rs", "self.own.words().chain(kept)",
+       "self.own.words().take(0).chain(kept)"))
+fault("host-cells-old", "host numbers",
+      ("eval/src/host.rs", "new.map(|new| *word = new).or_else(",
+       "new.map(|_| ()).or_else("))
+fault("host-numbers-old", "host numbers",
+      ("eval/src/host.rs", "numbers.filter_map(|(word, number)| Some((renew(word)?, number)))",
+       "numbers.filter_map(|(word, number)| renew(word).map(|_| (word, number)))"))
+fault("host-answers-old", "host answers",
+      ("eval/src/host.rs", ".chain(self.calls.words())",
+       ".chain(self.calls.words().take(0))"))
+fault("host-value-early", "host numbers",
+      ("eval/src/host.rs", "        lost.retain(|number| !self.host.cells.contains_key(number) && !self.host.arguments.contains(number));\n",
+       ""),
+      ("eval/src/host.rs", "or_else(|| Some(lost.push(id)).and(None)).is_some()",
+       "or_else(|| Some(lost.push(id)).and(None)).inspect(|_| lost.push(id)).is_some()"))
+fault("host-function-early", "host numbers",
+      ("eval/src/host.rs", "        self.functions.retain_mut(|(function, id)| stays(*id, function));\n",
+       "        self.functions.clear();\n"))
+fault("host-error-early", "host collections",
+      ("eval/src/host/errors.rs", "raised.chain(kept).chain(self.host.calls.errors())",
+       "raised.take(0).chain(kept).chain(self.host.calls.errors())"))
+fault("host-numbers-stay", "host collections",
+      ("eval/src/host.rs", "            self.host.own.release(released.values);\n",
+       ""))
+fault("host-errors-stay", "host collections",
+      ("eval/src/host.rs", "        let errors = self.lost_errors();\n",
+       "        let errors: Vec<u64> = Vec::new();\n"))
+fault("host-value-loses", "unit nixeval --lib the_number_of_a_value_wins",
+      ("eval/src/host/numbers.rs", "is_of_value(next.1) && !is_of_value(known.1)",
+       "!is_of_value(next.1) && is_of_value(known.1)"))
+fault("host-limit-pulled", "host collections",
+      ("eval/src/depth.rs", "        let is_pulled = std::mem::take(&mut self.machine.is_pulled);\n        self.machine.limit.set(self.machine.first_record.wrapping_add(self.depth.limit));\n        self.set_pulled(is_pulled);\n",
+       "        self.machine.limit.set(self.machine.first_record.wrapping_add(self.depth.limit));\n"))
+fault("host-argument-early", "host numbers",
+      ("eval/src/host.rs", " && !self.host.arguments.contains(number)", ""))

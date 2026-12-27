@@ -1,8 +1,10 @@
 //! Work for the helper threads: cells that the main thread is about to force.
 
+use std::sync::Arc;
 use std::thread::Builder;
 use std::time::Instant;
 
+use native::host::Seat;
 use native::near::Processors;
 
 use crate::ahead;
@@ -10,7 +12,7 @@ use crate::collect::Held;
 use crate::error::{Class, Failed};
 use crate::heap::{at, read_shared, state};
 use crate::par::costs::{self, cost_of};
-use crate::par::{self, How, Task, Work};
+use crate::par::{self, Helper, How, Task, Work};
 use crate::run::{Args, NATIVE_STACK};
 use crate::sym;
 use crate::sys::room_for;
@@ -259,9 +261,12 @@ impl Vm {
         let near = self.par.near;
         self.code.share();
         let Ok(vm) = self.for_helper(number) else { return false };
-        let vm = Moved(Box::new(vm));
+        let mut vm = Box::new(vm);
+        let (seat, address) = (Arc::new(Seat::default()), &raw mut *vm);
+        let (own_seat, vm) = (seat.clone(), Moved(vm));
         let body = move || {
             let Moved(mut vm) = { vm };
+            own_seat.sit(par::holds_no_lock);
             native::fault::use_signal_stack();
             vm.watch_limit();
             vm.start_as_helper();
@@ -272,7 +277,7 @@ impl Vm {
             native::host::unwatch(vm.par.me);
         };
         let Ok(thread) = Builder::new().stack_size(room_for(NATIVE_STACK)).spawn(body) else { return false };
-        self.par.team.add_helper(number, thread);
+        self.par.team.add_helper(number, Helper { thread, seat, vm: address });
         true
     }
 

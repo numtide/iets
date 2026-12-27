@@ -1,11 +1,11 @@
 //! Values of the host in this evaluator. A cell for one is an application of `hostValue`, until somebody needs the value.
 
-use std::collections::HashMap;
+use std::sync::Arc;
 
 use native::host::asking;
-use native::host::layout::{self, CORE, Function, Ref, Value, kind, state};
+use native::host::layout::{self, CORE, Function, HOST, Ref, Value, kind, state};
 
-use super::{HOST_FILE, Vm, number_of_place, place_of_number};
+use super::{HOST_FILE, Places, Vm, number_of_place, place_of_number};
 use crate::builtins::host::is_of_host;
 use crate::error::Failed;
 use crate::internal;
@@ -80,10 +80,25 @@ impl Vm {
         let value = asking::force(from.id, 0, 0).ok();
         // Two functions are equal if they are the same cell.
         let is_small = |value: &Value| !matches!(value.kind, kind::LIST | kind::SET | kind::FUNCTION | kind::BUILTIN);
+        if let Some(value) = &value {
+            self.note_parts(value);
+        }
         match value.filter(is_small).map(|value| self.value_of_host(&value)) {
-            Some(Ok(value)) => value,
+            Some(Ok(value)) => {
+                self.host.lost.push(from.id);
+                value
+            }
             _ => self.word_of(from),
         }
+    }
+
+    /// The host keeps the parts of its answer, but nothing here uses this answer.
+    fn note_parts(&mut self, value: &Value) {
+        let of_set = if value.kind == kind::SET { value.attrs() } else { Vec::new() };
+        let of_list = if matches!(value.kind, kind::LIST | kind::BUILTIN) { value.items() } else { Vec::new() };
+        let parts = of_set.into_iter().map(|attr| attr.value).chain(of_list).chain([value.own]);
+        let is_lost = |part: &Ref| part.side == HOST && part.id != 0 && !self.host.cells.contains_key(&part.id);
+        self.host.lost.extend(parts.filter(is_lost).map(|part| part.id));
     }
 
     /// The cells for the parts of a value.
@@ -112,6 +127,7 @@ impl Vm {
         }
         let known = self.host.cells.get(&value.own.id).copied();
         if let Some(done) = known.and_then(|cell| self.heap.done(cell)) {
+            self.note_parts(value);
             return Ok(done);
         }
         let word = self.copy_of_value(value)?;
@@ -189,39 +205,45 @@ impl Vm {
 
     fn function_word(&mut self, id: u64) -> Word {
         let number = self.heap.int(id as i64);
-        self.heap.partial(self.host.function_word, &[number])
+        let function = self.heap.partial(self.host.function_word, &[number]);
+        self.host.functions.push((function, id));
+        function
     }
 
     fn set_of_host(&mut self, value: &Value) -> Word {
-        let (mut entries, mut places) = (Vec::new(), HashMap::new());
+        let (mut entries, mut places) = (Vec::new(), Vec::new());
         let attrs = value.attrs();
         let values = self.words_of(&attrs.iter().map(|attr| attr.value).collect::<Vec<Ref>>());
         for (attr, value) in attrs.iter().zip(values) {
             let name = self.name_of_host(attr.name);
             entries.push((name, value));
-            places.insert(name, attr.pos);
+            places.push((name, attr.pos));
         }
         let origin = self.origin_in_host(places);
         self.set_of(&mut entries, origin)
     }
 
     /// The origin of a set whose names have these places.
-    fn origin_in_host(&mut self, places: HashMap<Sym, u64>) -> OriginId {
-        let is_of_host = |place: &u64| place & layout::HOST_POS != 0;
-        let places: HashMap<Sym, u32> = places
-            .into_iter()
-            .filter(|(_, place)| is_of_host(place))
-            .map(|(name, place)| (name, place as u32))
-            .collect();
+    fn origin_in_host(&mut self, places: Vec<(Sym, u64)>) -> OriginId {
+        let of_host = places.into_iter().filter(|(_, place)| place & layout::HOST_POS != 0);
+        let mut places: Vec<(Sym, u32)> = of_host.map(|(name, place)| (name, place as u32)).collect();
         if places.is_empty() {
             return 0;
         }
+        places.sort_unstable();
+        // A function of Nix makes sets with the same places again and again.
+        if let Some(&origin) = self.host.origins.get(&places[..]) {
+            return origin;
+        }
+        let places: Places = Arc::from(places);
         let index = {
             let _lock = self.host.known.lock();
-            self.host.known.places.push(places);
+            self.host.known.places.push(places.clone());
             self.host.known.places.len() as u32 - 1
         };
-        self.origin(OriginEntry::Host(index))
+        let origin = self.origin(OriginEntry::Host(index));
+        self.host.origins.insert(places, origin);
+        origin
     }
 
     fn keep_function(&mut self, value: &Value, function: &Function, formals: &[layout::Formal]) {
@@ -263,7 +285,9 @@ impl Vm {
     /// The place of a name in a set of the host.
     pub(crate) fn place_in_host_set(&self, set: u32, name: Sym) -> Option<Pos> {
         let _lock = self.host.known.lock();
-        self.host.known.places[set as usize].get(&name).map(|&byte| Pos { file: HOST_FILE, byte })
+        let places = &self.host.known.places[set as usize];
+        let place = places.binary_search_by_key(&name, |&(name, _)| name).ok()?;
+        Some(Pos { file: HOST_FILE, byte: places[place].1 })
     }
 
     // Texts for messages.

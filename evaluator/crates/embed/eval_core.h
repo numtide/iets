@@ -221,9 +221,11 @@ typedef struct ec_values {
   /* The text of a name. It stays until `end`. */
   ec_text (*name)(void *self, uint32_t name);
   void (*error)(void *self, ec_failure number, ec_error *out);
-  /* The caller has no use for these numbers and errors any more, and never gives them again. Nix calls it only between
-   * questions. The core calls it inside a function that Nix called. A number that the core gives again after that is new. It
-   * ends the pointers of the last answer.
+  /* The caller has no use for these numbers and errors any more, and never gives them again. If a value gets a number again
+   * after that, it is a new one. Without any number and error, the caller needs memory: the other side looks which numbers it
+   * does not need itself.
+   * Both sides can call it at the start of a question, also inside of other questions. The core also calls it inside of
+   * `release`. It ends the pointers of the last answer.
    * It can be NULL: then this side keeps all of them until `end`. */
   void (*release)(void *self, const uint64_t *values, size_t value_count, const ec_failure *errors, size_t error_count);
 } ec_values;

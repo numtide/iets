@@ -222,7 +222,8 @@ pub unsafe fn replace(p: *mut u32, start: Word, word: Word) -> Word {
 /// stop the helpers.
 pub fn wait_idle(vm: &mut Vm) {
     debug_assert!(!vm.is_helper() && !vm.records().iter().any(|record| is_thunk(record.kind)));
-    vm.par.team.wait_idle();
+    vm.par.team.wait_idle(schedule::MOST_AWAY);
+    vm.take_thunks();
 }
 
 /// How many different locks a thread can have at the same time.

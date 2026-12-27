@@ -687,7 +687,7 @@ impl Heap {
             let old = Space { next: self.ends.objects.addr(), limit: 0, end: self.object_end };
             let is_first = self.team.is_some() && self.object_end == 0;
             let least = least.max(Part::Objects.usual_step(is_first));
-            if sys::is_memory_full() {
+            if sys::is_memory_lost() {
                 sys::exit_full("heap");
             }
             let more = old.more(Part::Objects, least, self.rooms.0, self.can_grow_from(self.object_end));
@@ -723,7 +723,7 @@ impl Heap {
             let old = Space { next: self.ends.thunks.addr(), limit: 0, end: self.thunk_end };
             let is_first = self.team.is_some() && self.thunk_end == 0;
             let least = least.max(Part::Thunks.usual_step(is_first));
-            if sys::is_memory_full() {
+            if sys::is_memory_lost() {
                 sys::exit_full("heap");
             }
             let more = old.more(Part::Thunks, least, self.rooms.1, self.can_grow_from(self.thunk_end));
@@ -849,6 +849,12 @@ impl Heap {
         let ends = self.end_words();
         let used = [ends.objects - FIRST_OBJECT, ends.thunks - FIRST_THUNK].map(|units| units as usize * 8);
         needed_of_both(goal, used, self.touched_now(), made)
+    }
+
+    /// The memory after the end of the heap goes back to the system. No other thread runs.
+    pub(crate) fn give_rest_back(&mut self) {
+        let ends = self.end_words();
+        self.give_back([ends.objects - FIRST_OBJECT, ends.thunks - FIRST_THUNK].map(|units| units as usize * 8));
     }
 
     /// Only these bytes of each area stay in the process. No other thread runs.

@@ -97,6 +97,8 @@ need. LIBRARY is `target/release/libnixcore.a` (`cargo build --release -p embed`
 | `access/run.sh PACKAGE` | what an expression, a repository or a flake can read and start, against a Nix with this evaluator |
 | `package/values.py json\|sets COUNT SEED PACKAGE` | commands about random values, with a Nix with this evaluator: JSON texts, and sets without their attributes. It counts the calls |
 | `package/texts.py PACKAGE` | JSON texts of such a Nix: closed pipes, Ctrl-C, bytes that are not UTF-8, copies to the store, literals in a printed value, and all places of errors |
+| `package/together.py PACKAGE` | values of such a Nix and of the evaluator in each other, and sessions of `nix repl` with `:r`: with collections, 1 and 8 threads, and an empty and a full cache of code, all at the same time |
+| `package/mixed.py SEED COUNT PACKAGE` | random programs with one half in Nix and one half in the evaluator, with a collection at each safe point |
 | `front/front.sh PROGRAM check SEED` | the parser and the checks against `nix-instantiate --parse`, and the parts of the front end with each other |
 | `fuzz/run.sh hunt SEED COUNT` | random programs in one process. See `fuzz/README.md` |
 | `images FOLDER SEED COUNT FILE..`, a program of `fuzz` | changed images of compiled code with a right hash: no access to a wrong address |

@@ -249,13 +249,16 @@ part_access() {
   [ -n "${PACKAGE:-}" ] || not_run "PACKAGE=FOLDER is missing: a Nix with this evaluator"
   ACCESS=$GATE/access "$tests/access/run.sh" "$PACKAGE"
 }
-# Commands of Nix that ask for a text, or for one attribute
+# Commands of Nix that ask for a text, or for one attribute. The last three collect at each safe point.
 part_package() {
   [ -n "${PACKAGE:-}" ] || not_run "PACKAGE=FOLDER is missing: a Nix with this evaluator"
   local code=0
   python "$tests/package/texts.py" "$PACKAGE" || code=1
   python "$tests/package/values.py" sets 2000 "$SEED" "$PACKAGE" || code=1
   python "$tests/package/values.py" json 4000 "$SEED" "$PACKAGE" || code=1
+  CACHE=full _NIX_EVAL_CORE_STRESS=1 python "$tests/package/values.py" json 1000 "$SEED" "$PACKAGE" || code=1
+  python "$tests/package/together.py" "$PACKAGE" || code=1
+  python "$tests/package/mixed.py" "$SEED" 1000 "$PACKAGE" || code=1
   return $code
 }
 

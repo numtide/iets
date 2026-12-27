@@ -6,6 +6,7 @@ sets  selections, updates and builtins of Nix with a set of the evaluator, which
 
 The values are in a file, so they come from the evaluator. They have parts of Nix inside: two functions and a value of the command.
 It compares the output, the messages and the exit status. Half of the commands write into a store, and with the others this fails.
+CACHE=full runs each command one time before, so the evaluator loads its compiled code. _NIX_EVAL_CORE_STRESS=1 collects all the time.
 THREADS=N (default 7) is for the evaluator, JOBS=N for this script. VALUES=FOLDER (default: a new one) keeps the files of a difference.
 Four differences are `known`: an error shows a part of a set as «thunk», because the evaluator has not told Nix that it has evaluated it; a
 line "from call site" is missing, because the evaluator does not use EC_THUNK_POS; and without --show-trace, the list of traces ends at another
@@ -27,7 +28,7 @@ NIX = os.path.dirname(os.environ.get("NIX_ORACLE", "/nix/store/2k0k60h2bzva1ic8s
 JOBS = int(os.environ.get("JOBS", "5"))
 THREADS = os.environ.get("THREADS", "7")
 TIMEOUT = shutil.which("timeout")
-COUNTS = ("json", "json-refused", "attributes", "late-sets")
+COUNTS = ("json", "json-refused", "attributes", "late-sets", "loaded", "collections", "scans")
 
 NAMES = ["a", "b", "c", "d", "e", '"x y"', '"é"', "name", "meta", "type", "outPath", "z1", "value", "src"]
 PARTS = ["a", "text ", "é", "\\n", "\\t", '\\"', "\\\\", "€", "𝄞", "\x01", "\x7f", "/", "<>&'", "''", "$", "0"]
@@ -147,6 +148,7 @@ def run(program, command, folder, store, log=None):
     env = {"PATH": "/none", "HOME": folder, "NIX_REMOTE": store, "NIX_CONFIG": config, "NIX_PATH": "", "TERM": "dumb", "_NIX_EVAL_CORE_THREADS": THREADS}
     if log:
         env["_NIX_EVAL_CORE_LOG"] = log
+        env |= {name: value for name, value in os.environ.items() if name == "_NIX_EVAL_CORE_STRESS"}
     command = [TIMEOUT, "-s", "KILL", "60", f"{program}/{command[0]}", *command[1:]]
     result = subprocess.run(command, capture_output=True, cwd=folder, env=env)
     return result.returncode, result.stdout, result.stderr.replace(b"waiting for exclusive access to the Nix store...\n", b"")
@@ -177,6 +179,8 @@ def compare(way, seed, number, folder, package):
     command = program.command(f"./v{number}.nix")
     stores = [f"local?root={folder}/{name}" for name in ("one", "two")] if program.r.random() < 0.5 else ["dummy://"] * 2
     log = f"{folder}/log{number}"
+    if os.environ.get("CACHE") == "full":
+        run(package, command, folder, stores[1].replace("two", "three"), "/dev/null")
     want, got = run(NIX, command, folder, stores[0]), run(package, command, folder, stores[1], log)
     lines = open(log).read() if os.path.exists(log) else ""
     counts = dict(re.findall(r"([a-z-]+) (\d+)", lines))
@@ -209,7 +213,7 @@ def main(way, count, seed, package):
         with open(f"{folder}/{name}", "w") as file:
             file.write(text)
     # A new store has other messages.
-    for name in ("one", "two"):
+    for name in ("one", "two", "three"):
         run(NIX, ["nix-instantiate", "-E", 'derivation { name = "n"; builder = "b"; system = "s"; }'], folder, f"local?root={folder}/{name}")
     states, again, bad, worked, ordered = collections.Counter(), collections.Counter(), [], 0, 0
     calls, users = [0] * len(COUNTS), [0] * len(COUNTS)

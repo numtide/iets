@@ -102,10 +102,21 @@ fn options(from: &layout::Options) -> Options {
         features: from.features(),
         store_dir,
         store: Reference::Dummy,
-        threads: threads(from),
+        threads: match stress() {
+            0 => threads(from),
+            _ => Settings { start: 0, batch: 1, ..threads(from) },
+        },
         builtins: Some(from.builtins().iter().map(builtin).collect()),
+        // The host has numbers of values, so there is no way back to an older heap.
+        heap_step: usize::MAX,
+        collect_stress: stress(),
         ..Options::default()
     }
+}
+
+/// For tests: a collection at each `N`th place where one is possible, and helpers from the first cell on.
+fn stress() -> u32 {
+    std::env::var("_NIX_EVAL_CORE_STRESS").ok().and_then(|count| count.parse().ok()).unwrap_or(0)
 }
 
 fn threads(from: &layout::Options) -> Settings {

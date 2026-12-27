@@ -98,7 +98,7 @@ field of `Vm`, so a new field does not compile without an answer. A new cache wi
 
 **When it comes.** `collect/goal.rs` has the rule: when the heap has more bytes than Nix would need for the live values, when the tables
 that it can free have become large, or when an area is half full. Nothing is freed before 512 MiB, so an ordinary system has no collection.
-The goal does not grow with the number of threads.
+After the first one, 256 MiB are enough: what leaves little also costs little. The goal does not grow with the number of threads.
 
 - The next collections look only at what came after the last one, as long as the old part is small enough to keep some garbage.
 - Free memory goes back to the system only if one of the two areas needs it from the other (`Heap::needed`). More than that costs much: the
@@ -108,8 +108,13 @@ The goal does not grow with the number of threads.
 **Several threads.** Only the main thread starts a collection (`collect/pause.rs`). Each helper ends its task at the next thunk and gives the
 rest back, so it has no word between two tasks. Then all mark and move together.
 
-**With a host, there is no collection**: Nix has numbers of values that the collector does not know. What a host needs first: the function `release`
-of `eval_core.h`, and a table of the numbers that Nix holds (`host/numbers.rs`).
+**With a host**, all numbers that Nix has are roots (`host/numbers.rs`), and so is what Nix said (`HostState::words`). Between two outermost questions,
+nothing else has words, so a collection comes there, too: it can free what the last question made. There is no way back to an older heap.
+
+- A number has the count of the collections before it, so the word of a number that Nix gave back never looks like another value. Each question
+  with such a number ends the evaluator (`EC_DEAD`).
+- The cells for values of Nix (`HostState::cells`) are not roots. If one has its value, the value takes its place.
+- If the process has nearly as much memory as `max_bytes` allows, the next safe point collects, and what it freed goes back to the system.
 
 A collection reads the old part from one object to the next. So no object and no thunk may start before the place that `Heap::new_border` gave
 and end after it, and the words after the last one in a part have to be 0 or the pattern of freed words.

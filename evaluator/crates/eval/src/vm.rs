@@ -193,8 +193,7 @@ impl Vm {
                 ..Machine::new(heap.stacks())
             },
             heap,
-            // It does not know which words the host has.
-            collector: Collector::new(native::host::is_there()),
+            collector: Collector::new(false),
             slow: SlowState::new(1 << 12),
             ops: OpsState::default(),
             error: Errors::new(),

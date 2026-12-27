@@ -52,6 +52,8 @@ need. LIBRARY is `target/release/libnixcore.a` (`cargo build --release -p embed`
   process, a full heap, full tables, the price of a small question, helpers that need an answer of the host (`stored`) or that
   work after an error (`after-error`), a large second pass (`missing-argument`), random programs in one process with the errors of some
   between them (`session`), an abort inside of a function of the host (`abort`), and a processor that is too old (with `qemu-user`).
+- `_NIX_EVAL_CORE_STRESS=N`: a collection at each `N`th place where one is possible, and helpers from the first cell on. For each part of
+  `run.sh`, and for a Nix with this library.
 - `host/known` has the differences that only the library has.
 
 ## Suites of `quick.sh`

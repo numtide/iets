@@ -72,7 +72,7 @@ nothing without this log.** `nix-instantiate --eval FILE` evaluates FILE with Ni
 - **Checks.** `CheckMode::Import`: each file is checked at its import, before a value of it is out. There is no cache of checks.
 - **One thread** if the process has one processor, if the address space has a limit, or if the options have `EC_IN_ORDER` (the repl, input from a
   pipe). With this flag, a session never ends with `EC_CAREFUL`. The order of names is exact with one thread: `rank.rs` has the log.
-- **No collection.** See `docs/heap.md`. So a long repl only grows. `host/numbers.rs` is the only place where a number of the host becomes a word.
+- **Numbers of values.** `host/numbers.rs` is the only place where a number of the host becomes a word. See the part about a host in `docs/heap.md`.
 - **No huge pages**, and memory from the system in small pieces (`embed/src/memory.rs`).
 - **A stop.** At Ctrl-C, the desk makes the limit of the control stack low (`Machine::limit`, an atomic), so the next call notices it. A
   long native loop asks `native::host::was_stopped()`, through `Pace`.
@@ -104,14 +104,12 @@ nothing without this log.** `nix-instantiate --eval FILE` evaluates FILE with Ni
 ## When it cannot go on
 
 `EC_CAREFUL`: the evaluation needs the order of one thread. `EC_DEAD`: the heap is full, the process has more memory than `max_bytes` allows, or a
-panic. The tables have no limit of their own, so each new part of the heap asks for the memory of the process (`sys::is_memory_full`). Nix then starts itself again, with one
+panic. The tables have no limit of their own, so each new part of the heap asks for the memory of the process (`sys::is_memory_lost`). Nix then starts itself again, with one
 thread or without the library, if nobody could see the first part. Otherwise it prints an error that names `NIX_EVAL_CORE=off`.
 
 ## Open
 
-- Collections with a host. The interface has `release` and `wishes` for that. These places need a change first: `HostState`, `calls::Log` and
-  `host::Known` have words that `move_tables` does not renew. The number of a span (`SPAN` in `height.rs`) looks like the word of an object. `attrs` of
-  a derivation can be `NONE` after a collection. `host.errors[].raised` are numbers of errors that `Errors::free_unused` does not know.
+- Nix never says which numbers it does not need any more (`release` and `wishes` in the interface). So a long repl only grows.
 - If the evaluator gives the whole evaluation back to Nix, Nix opens a named pipe a second time. A new start also runs a builtin of a plugin again.
 - A derivation gives the same warning two times, if one of its attributes prints a trace and one of its inputs uses an experimental feature.
 - An error in a flake in a Git repository shows the store path of a file, and Nix shows its place in the repository (`tests/access/known`).

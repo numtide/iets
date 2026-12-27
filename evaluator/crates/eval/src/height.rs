@@ -24,8 +24,9 @@ const HIGH: u32 = 1024 * UNIT;
 const _: () = assert!(size_of::<Record>() == UNIT as usize);
 /// So many calls are too many for everybody. The state of a thunk may not look like the word of an object: see `old.rs`.
 const MOST: u32 = (FIRST_OBJECT - HIGH) / UNIT - 1;
-/// The first number of a span. Only with a host, which has no collector.
-const SPAN: u32 = FIRST_OBJECT.next_multiple_of(UNIT);
+/// The first number of a span. No word of an object or of a thunk is above it.
+const SPAN: u32 = FIRST_IMMEDIATE;
+const _: () = assert!(SPAN.is_multiple_of(UNIT));
 
 /// The fields of `Vm` for this module, in a helper. Both are for the thunk that runs now.
 #[derive(Default)]

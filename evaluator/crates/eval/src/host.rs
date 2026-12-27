@@ -19,7 +19,9 @@ use native::host::{self, Other};
 
 use crate::builtins::internal_builtin;
 use crate::builtins::messages::quietly;
+use crate::collect::Caller;
 use crate::error::{Class, Failed, INTERRUPTED, Place, Step};
+use crate::heap::Heap;
 use crate::par::{Settings, Shared};
 use crate::parse::has_relative_path;
 use crate::pos::Pos;
@@ -121,6 +123,44 @@ impl HostState {
     pub fn again(&self, helper: u32) -> HostState {
         HostState::with(self.known.again(helper))
     }
+
+    // For `collect.rs`. No helper runs then.
+
+    /// What a collection has to keep.
+    pub(crate) fn words(&mut self) -> impl Iterator<Item = &mut Word> {
+        let known = &mut *self.known;
+        let kept = known.files.values_mut().chain(known.variables.values_mut()).chain(known.nix_path.as_mut());
+        self.own.words().chain(kept).chain(self.builtins.values_mut()).chain(self.calls.words())
+    }
+
+    /// The errors that the host can give back, by their numbers in `Errors`.
+    pub(crate) fn raised(&self) -> impl Iterator<Item = u32> {
+        self.errors.iter().map(errors::Kept::number_in_errors)
+    }
+
+    /// The cells of values of the host are here only so that each has one. A cell that is done becomes its value then, unless
+    /// somebody can compare it.
+    pub(crate) fn shorten_cells(&mut self, heap: &Heap) {
+        for cell in self.cells.values_mut() {
+            if let Some(value) = heap.done(*cell).filter(|&value| !heap.keeps_cell(value)) {
+                *cell = value;
+            }
+        }
+    }
+
+    /// `renew` gives the new word of what is live.
+    pub(crate) fn move_words(&mut self, renew: &dyn Fn(Word) -> Option<Word>) {
+        self.own.moved();
+        self.errors.iter_mut().for_each(|error| error.move_words(renew));
+        self.cells.retain(|_, cell| renew(*cell).map(|new| *cell = new).is_some());
+        let numbers = std::mem::take(&mut self.numbers).into_iter();
+        self.numbers = numbers.filter_map(|(word, number)| Some((renew(word)?, number))).collect();
+        // The cell can be dead while its value lives.
+        let mut lost: Vec<(u64, Word)> = self.numbers.iter().map(|(&word, &number)| (number, word)).collect();
+        lost.retain(|(number, _)| !self.cells.contains_key(number));
+        lost.sort_unstable();
+        lost.into_iter().for_each(|(number, word)| _ = self.cells.entry(number).or_insert(word));
+    }
 }
 
 /// The number of a place in `eval_core.h`.
@@ -210,6 +250,8 @@ fn counts() -> Vec<(&'static str, u64)> {
     let vm = main_vm();
     vec![
         ("bytes", vm.heap.bytes() as u64),
+        ("collections", vm.collections()),
+        ("numbers", vm.host.own.count() as u64),
         ("sources", vm.files.len() as u64),
         ("values", vm.host.cells.len() as u64),
         ("threads", vm.options.threads.most as u64),
@@ -234,6 +276,10 @@ impl Vm {
                 return 0;
             }
             _ => {}
+        }
+        // Between two questions, nothing but the tables has words.
+        if self.heap.is_past_outer_limit() {
+            self.safe_point_now(Caller::Program, [], &mut []);
         }
         // For Nix, a call is a level of the depth before the function runs. Here it is one after that.
         self.set_calls_before(question.depth - (question.what == what::CALL) as u32);

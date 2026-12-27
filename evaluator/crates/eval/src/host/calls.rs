@@ -37,6 +37,10 @@ struct Call {
 }
 
 impl Log {
+    pub(super) fn words(&mut self) -> impl Iterator<Item = &mut Word> {
+        self.calls.iter_mut().flat_map(|call| call.arguments.iter_mut().chain(call.answer.as_mut().ok()))
+    }
+
     pub(super) fn clear(&mut self) {
         self.calls.clear();
         self.next = 0;

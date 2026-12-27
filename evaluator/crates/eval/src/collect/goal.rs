@@ -6,9 +6,9 @@
 //! any number of threads. Only the first one has some room for the parts that the helpers have not filled yet.
 
 use super::*;
-use crate::sys;
 
-/// Nothing is freed before the heap has so many bytes. An ordinary system needs less, and Nix starts with nearly as much.
+/// Nothing is freed before the heap has so many bytes. An ordinary system needs less, and Nix starts with nearly as much. After
+/// the first collection, half of it is enough: one that leaves little also costs little.
 pub(crate) const FIRST_GOAL: usize = 512 * MIB;
 /// The tables can grow by so much before a collection comes only for them. An ordinary system needs less.
 const LEAST_TABLES: usize = 64 * MIB;
@@ -91,14 +91,32 @@ impl Vm {
     /// Without collections, the evaluation can only end before the system ends the process. With several threads, each new part of
     /// the heap asks for that.
     pub(super) fn look_at_memory(&mut self) {
-        const STEP: usize = 32 << 20;
         if self.heap.is_shared() || !sys::has_memory_limit() {
             return;
         }
         if sys::is_memory_full() {
             sys::exit_full("heap");
         }
-        self.heap.look_after(STEP, false);
+        self.heap.look_after(MOST_STEP, false);
+    }
+
+    /// The same for a loop of native code that has words, so no collection can help. The functions that it calls look themselves.
+    pub(super) fn look_at_memory_inside(&mut self) {
+        let bytes = self.heap.bytes();
+        if bytes.abs_diff(self.collector.measured) >= MOST_STEP {
+            self.collector.measured = bytes;
+            if sys::is_memory_lost() {
+                sys::exit_full("heap");
+            }
+        }
+    }
+
+    /// After a collection of a heap that had more memory than it may. The evaluation has to end before the system ends the process.
+    pub(super) fn leave_room(&mut self) {
+        self.alone(|vm| vm.heap.give_rest_back());
+        if sys::is_memory_nearly_full() {
+            sys::exit_full("heap");
+        }
     }
 
     /// The bytes of the process outside of the heap, which are mostly tables.
@@ -193,9 +211,9 @@ impl Vm {
         let unused = self.unused_room();
         // The helpers make more until the main thread is at a safe point. That is too much only for a program with garbage.
         let least = match par::is_on() {
+            _ if self.collector.count > 0 => FIRST_GOAL / 2,
             false => FIRST_GOAL,
-            true if self.collector.count == 0 => FIRST_GOAL + sys::Part::BOTH_STEPS,
-            true => FIRST_GOAL / 8 * 7,
+            true => FIRST_GOAL + sys::Part::BOTH_STEPS,
         };
         // A thread takes a part of the heap before it fills it.
         let least = least.max(bytes_before(self.collector.settled) + unused);

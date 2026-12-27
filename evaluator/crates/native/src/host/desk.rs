@@ -180,7 +180,7 @@ static LIMITS_LOCK: Mutex<()> = Mutex::new(());
 
 /// Each thread of the evaluator looks at its limit at each call. It changes the limit itself, and can write over this number.
 /// So the asking thread writes it again. The number is below all addresses of a stack, also after some thousands of calls.
-const STOPPED_LIMIT: usize = 1 << 24;
+pub const STOPPED_LIMIT: usize = 1 << 24;
 
 fn lower_limits() {
     if STOPPED.load(SeqCst) {

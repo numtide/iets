@@ -42,6 +42,8 @@ impl Vm {
     }
 
     pub(super) fn view(&mut self, value: Word) -> Value {
+        self.host.own.tidy();
+        let place = self.host.own.place();
         let mut out = Value { own: self.ref_of(value), ..Value::default() };
         if out.own.side == HOST {
             return out;
@@ -69,6 +71,10 @@ impl Vm {
             out.kind = kind::NULL;
         } else {
             self.view_function(value, &mut out);
+        }
+        // See `ec_value.self`.
+        if !matches!(out.kind, kind::SET | kind::FUNCTION | kind::BUILTIN) {
+            self.host.own.forget_after(place, value);
         }
         out
     }

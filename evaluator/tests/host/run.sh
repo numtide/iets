@@ -18,6 +18,7 @@ parts=(
   questions
   after-error abort missing-argument session
   memory unwritten changes pipes stored
+  collections
   language workloads ahead
 )
 [ $# -gt 0 ] || set -- "${parts[@]}"

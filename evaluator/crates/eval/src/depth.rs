@@ -85,8 +85,10 @@ impl Vm {
         self.depth.before = calls as usize;
         self.depth.marks.clear();
         self.depth.limit = self.limit_after(0, self.depth.before, 0);
-        // `stop` of the host can have changed it.
+        // `stop` of the host can have changed it. The end of the last question can have come before the look that `pull` wants.
+        let is_pulled = std::mem::take(&mut self.machine.is_pulled);
         self.machine.limit.set(self.machine.first_record.wrapping_add(self.depth.limit));
+        self.set_pulled(is_pulled);
     }
 
     /// The host has made so many calls around the next work of this thread, or they end.
@@ -257,6 +259,10 @@ impl Vm {
         let limit = self.true_limit();
         self.machine.limit.set(limit.wrapping_sub(if is_pulled { PULLED } else { 0 }));
         self.machine.is_pulled = is_pulled;
+        // `stop` can come at any time, and this must not write over its limit.
+        if !is_pulled && native::host::was_stopped() {
+            self.machine.limit.set(std::ptr::without_provenance_mut(native::host::STOPPED_LIMIT));
+        }
     }
 
     /// Where the kind of a record is, which can have a mark.

@@ -69,7 +69,7 @@ use crate::error::Place;
 use crate::heap::{EndWords, FIRST_OBJECT, at, state, word_of};
 use crate::par;
 use crate::run::{IN_BUILTIN, Next, Record, Regs, record};
-use crate::sys::OPERANDS_END;
+use crate::sys::{self, OPERANDS_END};
 use crate::vm::Vm;
 use crate::word::*;
 
@@ -116,7 +116,7 @@ pub(crate) struct Collector {
     goal: Goal,
     /// A collection comes at one of these words, too, because the room for objects or that for thunks is nearly full.
     full: EndWords,
-    /// This is a helper, or a helper has left with its part of the heap, or a host has words.
+    /// This is a helper, or a helper has left with its part of the heap.
     pub is_off: bool,
     /// Where the heap ended after the last collection.
     settled: EndWords,
@@ -147,6 +147,8 @@ pub(crate) struct Collector {
     waits_for_new: bool,
     /// The bytes after the fence, in all collections of a test.
     tested: usize,
+    /// How many bytes the heap had at the last `look_at_memory_inside`.
+    measured: usize,
     handles: Handles,
     /// Not in a helper.
     uses: Option<Uses>,
@@ -202,6 +204,7 @@ impl Collector {
             all_points: 0,
             waits_for_new: false,
             tested: 0,
+            measured: 0,
             handles: Handles::default(),
             uses: None,
         }
@@ -365,7 +368,10 @@ impl Vm {
             return words;
         }
         let (args, caller) = match caller {
-            Caller::Any => return words,
+            Caller::Any => {
+                self.look_at_memory_inside();
+                return words;
+            }
             Caller::Program => (self.machine.sp, None),
             Caller::Builtin(args) => {
                 let is_builtin = self.native_place() == Code::RETURN || self.native_place() & IN_BUILTIN != 0;
@@ -422,7 +428,8 @@ impl Vm {
         let native = fence;
         let fence = self.fence_after_survivors(fence, all);
         let old = bytes_before(fence);
-        let is_due = self.is_due(is_outside);
+        let is_full = sys::is_memory_full();
+        let is_due = is_full || self.is_due(is_outside);
         let (is_test, is_test_due) = self.look_in_test(all, old);
         if is_test && !is_due && !is_test_due {
             return self.look_later();
@@ -431,12 +438,15 @@ impl Vm {
         // The tables grow with the heap. If most of what is new lies before the fence, most of the new shapes and errors belong to it.
         let tables = if all.saturating_sub(old) >= all.saturating_sub(settled) / 2 { self.new_tables() } else { 0 };
         // A collection reads the old part, too. A helper can take a new part before the fence is there.
-        let is_good = is_due && all + tables >= Goal::least_after(old);
+        let is_good = is_full || is_due && all + tables >= Goal::least_after(old);
         if is_good || is_test_due {
             let Some(seen) = self.alone(|vm| unsafe { vm.collect(first, fence, births, active) }) else { return };
             self.collector.goal.rest_helpers(all - settled, self.heap.take_paused_bytes());
             if is_good {
                 self.set_goal_after(seen, old, settled, is_outside, fence == native);
+            }
+            if is_full {
+                self.leave_room();
             }
         }
         if is_good || is_test && !is_due {
@@ -559,12 +569,16 @@ impl Vm {
             None => self.machine.sp,
         };
         let end = self.heap.end_words();
-        let are_needed = !self.options.read_only;
+        // A host has the texts.
+        let are_needed = !self.options.read_only && !native::host::is_there();
         let frees_shapes = self.frees_shapes();
         let mut fp = 0;
         let (seen, used);
         self.swap_failed();
-        let Vm { shapes, code, origins, heap, machine, files, drvs, error, aliases, collector, par, ranks, .. } = self;
+        self.host.shorten_cells(&self.heap);
+        let Vm {
+            shapes, code, origins, heap, machine, files, drvs, error, aliases, collector, par, ranks, host, ..
+        } = self;
         let uses = collector.uses.get_or_insert_with(|| Uses::new(code));
         let areas = (Area::new(fence.objects, end.objects), Area::new(fence.thunks, end.thunks));
         let mut ground = Ground::new((shapes, code, origins), uses, areas, readers, error.numbers(), frees_shapes);
@@ -590,7 +604,7 @@ impl Vm {
                 record_roots(&mut marker, &mut *machine.first_record.add(first + i), kind);
             }
             let words = drvs.words(are_needed);
-            for word in files.cells().chain(words).chain(collector.handles.words()) {
+            for word in files.cells().chain(words).chain(collector.handles.words()).chain(host.words()) {
                 marker.root(word);
             }
             for place in error.places() {
@@ -623,6 +637,7 @@ impl Vm {
             let failed =
                 par.failed.iter().filter(|failure| failure.state == state::FAILED && ground.is_live(failure.thunk));
             failed.for_each(|failure| ground.note_failure(failure.second));
+            host.raised().for_each(|number| ground.note_failure(number));
             let roots = marker.roots.sorted();
             seen = ground.seen();
             let failures = ground.failures();

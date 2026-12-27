@@ -7,7 +7,7 @@ use super::{ASKER_FILE, Vm, number_of_place, place_of_number};
 use crate::builtins::basics::ABORTED_BY_WARNING;
 use crate::error::{Class, EvalError, Failed, Msg, Place, TOO_MANY_CALLS};
 use crate::pos::Pos;
-use crate::word::Word;
+use crate::word::{NONE, Word};
 
 /// The errors of `native::host::desk` have the numbers below this one.
 const FIRST_NUMBER: u64 = 2;
@@ -35,6 +35,16 @@ pub(super) struct HostError {
     pos: u64,
     /// The outermost first.
     traces: Vec<(Vec<u8>, u64, bool)>,
+}
+
+impl Kept {
+    pub fn number_in_errors(&self) -> u32 {
+        self.raised
+    }
+
+    pub fn move_words(&mut self, renew: &dyn Fn(Word) -> Option<Word>) {
+        self.cycle = renew(self.cycle).unwrap_or(NONE);
+    }
 }
 
 impl HostError {

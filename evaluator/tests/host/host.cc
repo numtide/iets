@@ -5,6 +5,7 @@
 //   host stop [LOOP]         an interrupt in each kind of loop
 //   host dead                too little memory: Nix goes on without the evaluator
 //   host full-tables         the same if the names of sets need it
+//   host collections         values that Nix has while the evaluator frees others
 //   host abort PROGRAM FILE  a thread of the evaluator ends in a function of the host
 //   host fork FILE           children of a process with an evaluator
 //   host questions           many small questions: how much memory each one keeps
@@ -249,6 +250,83 @@ static void dead(size_t limit, const std::string & program)
     session.bridge.reset();
     check(since(start) < 1000, "the end waits");
     std::cout << what << fmt(" with %d MB\n", use.ru_maxrss >> 10);
+}
+
+/// Nix has values from before and from after each collection, and asks for more of them.
+static void collections()
+{
+    settings.readOnlyMode = true;
+    auto folder = std::filesystem::path(getEnv("TMPDIR").value_or("/tmp")) / fmt("collections-%d", getpid());
+    createDirs(folder);
+    auto file = folder / "file.nix";
+    writeFile(file, R"({
+      items = builtins.genList (i: { a = i; b = [ "text ${toString i}" (i + 0.5) ./x ]; f = x: { inherit x; y = i; }; }) 400;
+      garbage = n: builtins.foldl' (a: i: a + builtins.stringLength (toString (i + n))) 0 (builtins.genList (i: i) 1000000);
+      same = f: g: [ (f == g) ([ f ] == [ g ]) ];
+      apply = f: x: f x;
+    })");
+    EvalState nix(LookupPath{}, openStore(), fetchSettings, evalSettings);
+    Session session;
+    auto & state = *session.state;
+    Value ours, theirs;
+    session.bridge->file(state.rootPath(CanonPath(file.string())), ours);
+    nix.evalFile(nix.rootPath(CanonPath(file.string())), theirs);
+    auto part = [](EvalState & state, Value & set, std::string_view name) -> Value & {
+        state.forceAttrs(set, noPos, "");
+        return *set.attrs()->get(state.symbols.create(name))->value;
+    };
+    auto applied = [](EvalState & state, Value & f, std::vector<Value *> arguments) {
+        auto v = state.allocValue();
+        state.callFunction(f, arguments, *v, noPos);
+        return v;
+    };
+    auto json = [](EvalState & state, Value & v) {
+        NixStringContext context;
+        std::ostringstream out;
+        printValueAsJSON(state, true, v, noPos, out, context, false);
+        return out.str();
+    };
+    // A function of Nix that the evaluator calls, and one of the evaluator that comes back to it.
+    auto own = [](EvalState & state) {
+        auto v = state.allocValue();
+        state.eval(state.parseExprFromString("x: { back = x; }", state.rootPath(CanonPath::root)), *v);
+        return v;
+    };
+    auto ownOurs = own(state), ownTheirs = own(nix);
+    auto step = [&](EvalState & state, Value & set, Value & own, int i) {
+        auto & items = part(state, set, "items");
+        state.forceList(items, noPos, "");
+        auto & item = *items.listView()[i * 7 % 400];
+        auto n = state.allocValue();
+        n->mkInt(i);
+        auto text = json(state, *applied(state, part(state, set, "garbage"), {n}));
+        text += json(state, part(state, item, "b"));
+        text += json(state, *applied(state, part(state, item, "f"), {n}));
+        auto & f = part(state, item, "f");
+        text += json(state, *applied(state, part(state, set, "same"), {&f, &f}));
+        // A function of the evaluator goes through Nix and back.
+        auto & same = part(state, *applied(state, part(state, set, "apply"), {&own, &f}), "back");
+        text += json(state, *applied(state, part(state, set, "same"), {&f, &same}));
+        auto back = applied(state, part(state, set, "apply"), {&own, n});
+        return text + json(state, *back);
+    };
+    for (int i = 0; i < 60; i++) {
+        auto got = step(state, ours, *ownOurs, i), want = step(nix, theirs, *ownTheirs, i);
+        check(got == want, fmt("step %d gives %s, but Nix gives %s", i, got.substr(0, 300), want.substr(0, 300)));
+    }
+    std::map<std::string, uint64_t> counts;
+    session.bridge->core->statistics(session.bridge->core->self, &counts, [](void * to, ec_text name, uint64_t count) {
+        (*static_cast<std::map<std::string, uint64_t> *>(to))[std::string(view(name))] = count;
+    });
+    check(counts["collections"] >= 3, "too few collections");
+    // A number that nobody gave to Nix.
+    ec_value out;
+    auto number = session.bridge->core->values.force(session.bridge->core->self, uint64_t(1) << 63 | 1u << 20, 0, 1, &out);
+    ec_error error;
+    session.bridge->core->values.error(session.bridge->core->self, number, &error);
+    check(error.error_class == EC_DEAD, fmt("a wrong number gives an error of class %d", error.error_class));
+    std::cout << fmt("%d collections, %d numbers, %d MB\n", counts["collections"], counts["numbers"], residentMB());
+    std::filesystem::remove_all(folder);
 }
 
 /// A thread of the evaluator ends in a function of the host.
@@ -674,8 +752,9 @@ int main(int argc, char ** argv)
         else if (mode == "dead")
             dead(300000000, "builtins.foldl' (a: b: a + b.i) 0 (builtins.genList (i: { inherit i; j = [ i i i i i i i i ]; }) 20000000)");
         else if (mode == "full-tables")
-            dead(1500000000, "(builtins.foldl' (a: i: { s = a.s // { \"k${toString i}\" = i; }; n = a.n + builtins.length (builtins.attrValues a.s); })"
+            dead(1500000000, "(builtins.foldl' (a: i: { s = a.s // { \"k${toString i}\" = i; }; n = a.n + builtins.length (builtins.attrValues a.s); before = a; })"
                  " { s = { }; n = 0; } (builtins.genList (i: i) 25000)).n");
+        else if (mode == "collections") collections();
         else if (mode == "fork") children(args.front());
         else if (mode == "questions") questions();
         else if (mode == "after-error") afterError();

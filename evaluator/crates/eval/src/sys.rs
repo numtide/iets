@@ -140,9 +140,23 @@ pub(crate) fn has_memory_limit() -> bool {
 }
 
 /// Whether the process has more than a host allows. It reads a file, so ask only after some megabytes.
-#[cold]
 pub(crate) fn is_memory_full() -> bool {
-    has_memory_limit() && private_bytes().is_some_and(|bytes| bytes > MOST_PRIVATE.load(Ordering::Relaxed))
+    has_more_than(|most| most)
+}
+
+/// A collection that begins when the memory is full, or a native operation, still needs some.
+pub(crate) fn is_memory_lost() -> bool {
+    has_more_than(|most| most + most / 32)
+}
+
+/// Whether the next collection would come very soon.
+pub(crate) fn is_memory_nearly_full() -> bool {
+    has_more_than(|most| most - most / 32)
+}
+
+#[cold]
+fn has_more_than(limit: impl Fn(usize) -> usize) -> bool {
+    has_memory_limit() && private_bytes().is_some_and(|bytes| bytes > limit(MOST_PRIVATE.load(Ordering::Relaxed)))
 }
 
 impl Room {

@@ -235,7 +235,7 @@ pub struct Errors {
     /// The index of the current error in `raised`, if a failed thunk keeps it, or `NONE`.
     number: u32,
     raised: Vec<Raised>,
-    /// Numbers of `raised` that no thunk has any more.
+    /// Numbers of `raised` that nobody has any more.
     free: Vec<u32>,
     /// The errors that native code has set aside, the last one on top.
     waiting: Vec<Aside>,
@@ -346,7 +346,7 @@ impl Errors {
         raised * RAISED + self.kept.0 * size_of::<Link>() + self.kept.1 * TRACE
     }
 
-    /// Frees the errors that no thunk has, and their steps. `is_needed` takes the number of an error.
+    /// Frees the errors that nobody has, and their steps. `is_needed` takes the number of an error that a thunk or the host can have.
     pub(crate) fn free_unused(&mut self, is_needed: impl Fn(u32) -> bool) {
         if self.raised.len() == self.free.len() {
             return;

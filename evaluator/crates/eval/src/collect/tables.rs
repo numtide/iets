@@ -11,6 +11,7 @@
 //! | The attributes of derivations              | the same, or `Drvs::move_attributes` if the text can be lost        |
 //! | The attributes in `Drvs::first`            | always `Drvs::move_attributes`; `forget_derivations`                |
 //! | `Collector::handles`                       | roots; `can_go_back` looks at them                                  |
+//! | The numbers of a host, and what it said     | roots (`HostState::words`); with a host there is no way back        |
 //! | `Collector::floor` and `Machine::starts`   | nothing before a fence moves; `can_go_back` looks at `floor`        |
 //! | `Collector::copy`                          | `collect` drops it if it moves something that the copy has          |
 //! | All others                                 | `move_tables`                                                       |
@@ -46,8 +47,7 @@ impl Vm {
             machine: _,
             // Its words are from before the fence, or `Vm::next_sides` has them as roots.
             ops: _,
-            // With a host, nothing moves.
-            host: _,
+            host,
             // The words in the code are for objects outside of the heap, or from before `floor`.
             code: _,
             generator: _,
@@ -69,6 +69,7 @@ impl Vm {
             syms: _,
             texts: _,
         } = self;
+        host.move_words(renew);
         heap.by_word.move_words(renew);
         shapes.forget_lists();
         origins.move_lists(renew);
@@ -87,8 +88,8 @@ impl Vm {
             Some(word)
         });
         let mut words = words.into_inner();
-        let Vm { collector, drvs, files, ops, .. } = self;
-        words.extend(files.cells().chain(collector.handles.words()).map(|word| *word));
+        let Vm { collector, drvs, files, ops, host, .. } = self;
+        words.extend(files.cells().chain(collector.handles.words()).chain(host.words()).map(|word| *word));
         words.extend(drvs.all_words());
         words.extend(ops.words_before_fence());
         words

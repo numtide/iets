@@ -18,10 +18,24 @@ pub enum Modulo {
     Fixed([u8; 32]),
 }
 
+/// Who made a derivation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Made {
+    Before,
+    /// This evaluation did, and the variable `name` of its environment is the name of the derivation.
+    Here,
+    /// The same, but there is no such variable.
+    WithoutName,
+    /// The same, but the variable has the path of an output.
+    WithOtherName,
+}
+
 #[derive(Clone)]
 pub struct Record {
-    /// The set from which it was made. `NONE` if it comes from the store, or if a collection has freed the set.
+    /// The set from which it was made. `NONE` if it comes from the store, if a collection has freed the set, or with a host: that
+    /// one has the text.
     pub attrs: Word,
+    pub made: Made,
     pub modulo: Modulo,
     /// The names in the order of their texts, and the strings of the paths. A string is a placeholder if nobody knows the
     /// path yet.
@@ -201,7 +215,7 @@ impl Vm {
     }
 
     fn is_plain(&self, drv: Sym) -> bool {
-        self.drvs.known.get(drv).is_some_and(|record| record.attrs != NONE && record.modulo != Modulo::Deferred)
+        self.drvs.known.get(drv).is_some_and(|record| record.made != Made::Before && record.modulo != Modulo::Deferred)
     }
 
     fn mask(&mut self, drv: Sym, outputs: &[Sym], inputs: &mut Inputs) -> Result<(), Failed> {
@@ -267,7 +281,7 @@ impl Vm {
             let name = self.syms.intern(output.name);
             outputs.push((name, self.output_string(drv, name, output.path)));
         }
-        Ok(Record { attrs: NONE, modulo, outputs, inputs: context })
+        Ok(Record { attrs: NONE, made: Made::Before, modulo, outputs, inputs: context })
     }
 
     fn modulo_of(&mut self, text: &[u8], read: &Read, context: CtxId) -> Result<Modulo, Failed> {

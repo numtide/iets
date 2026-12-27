@@ -39,6 +39,10 @@ impl Vm {
         Ok(NULL)
     }
 
+    pub(crate) fn is_nested_question(&self) -> bool {
+        self.host.nested != 0
+    }
+
     fn answer_json(&mut self, question: &Question, text: Vec<u8>, contexts: &Union, wrong: Vec<u8>) {
         let context = self.ctxs.union(contexts);
         let contexts = self.context_texts(context);

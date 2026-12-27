@@ -209,8 +209,13 @@ impl Vm {
         out: &mut Vec<u8>,
         c: &mut Union,
     ) -> Result<Vec<u8>, Failed> {
-        let mut writer = Writer::new(Caller::Any, out, c);
-        self.write_json(v, copy, at, &mut writer)?;
+        // Below another question, native code has words that nobody else knows.
+        let is_outer = !self.is_nested_question();
+        let caller = if is_outer { Caller::Program } else { Caller::Any };
+        let mut writer = Writer { is_outer, ..Writer::new(caller, out, c) };
+        let written = self.write_json(v, copy, at, &mut writer);
+        self.end_results(&mut writer.results);
+        written?;
         let Some(problem) = writer.problem else { return Ok(Vec::new()) };
         out.truncate(problem.end);
         Ok(problem.text)

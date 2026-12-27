@@ -44,6 +44,8 @@ And these numbers have no effect:
   the set. So `Bindings::get` and its iterator can throw, and no other code of Nix has to know this.
 - **A JSON text** comes from `json` in one piece, if Nix has not used a part of the value yet. The asking thread makes a small text of known values
   itself (`host/json.rs`). The answer is `EC_NOT_MINE` if only Nix knows the text, as for a value of a plugin.
+  An outermost question frees memory between the results of its outermost set or list, as `--json` of `nixeval` does. So the memory for one more
+  system in `nix eval --json` stays small. Below another question it cannot: the native code there has words.
   Nix makes the error for a text that is not UTF-8, but it does not ask for the parts of the value again: each `__toString` runs one time.
 - **A literal is no thunk for a printer.** The evaluator reads a long value at its first use, and `b = a` waits for `a`. `look` says `EC_LATE` for
   both, and `EC_PEEK` gives the value if Nix has one there.
@@ -124,8 +126,8 @@ middle. The evaluator checks what is in the file. Each failure means only that a
 - A file with a warning, and code of `scopedImport`, is never in an image.
 - An image with new code has to have 1 part in 64 of new code, or nobody writes it: a small change does not pay for the write.
 - `write` of `keep` can run in a copy of the process that has only one thread. So it takes no lock of another thread, and asks the host nothing.
-- An image has no word of the heap. `load.rs` takes the present words of the globals, and makes new objects for the texts of a file. **A
-  collector that moves objects has to renew these words in the code, for loaded code as for new code.**
+- An image has no word of the heap. `load.rs` takes the present words of the globals. The texts of a file become constants of the code, as those of
+  new code, and no collection moves them.
 - `eval-cache = false` and `NIX_EVAL_CORE=off` switch it off.
 
 ## When it cannot go on

@@ -417,7 +417,8 @@ struct Tape {
 impl Vm {
     /// Writes a new image, if this run has compiled enough. The evaluation is over.
     pub fn keep_image(&mut self) {
-        self.keep_image_if(|new, size| new >= LEAST_WORDS && new * LEAST_PART >= size);
+        let is_test = self.options.collect_stress != 0;
+        self.keep_image_if(|new, size| is_test && new > 0 || new >= LEAST_WORDS && new * LEAST_PART >= size);
     }
 
     /// `is_worth` gets the words of the new code, and the size of the old image in words.

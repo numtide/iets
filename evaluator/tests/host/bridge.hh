@@ -235,10 +235,15 @@ struct Bridge
             },
             .add = [](void * self, const ec_object * o, void * to, ec_put put) {
                 auto & c = of(self);
-                if (c.grows.empty() || o->kind == EC_DERIVATION || o->kind == EC_TEXT) return void(c.add(*o));
-                if (o->is_early) return put(to, text(""));
-                c.append(c.grows, "a");
-                if (auto now = c.add(*o)) put(to, text(c.state.store->printStorePath(*now)));
+                auto changes = !c.grows.empty() && o->kind != EC_DERIVATION && o->kind != EC_TEXT;
+                if (changes && o->is_early) {
+                    put(to, text(""));
+                    return EC_OK;
+                }
+                if (changes) c.append(c.grows, "a");
+                auto now = c.add(*o);
+                if (changes && now) put(to, text(c.state.store->printStorePath(*now)));
+                return EC_OK;
             },
             .need = [](void * self, ec_text path) {
                 auto & c = of(self);

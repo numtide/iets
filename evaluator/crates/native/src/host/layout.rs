@@ -2,7 +2,7 @@
 
 use std::ffi::c_void;
 
-pub const EC_VERSION: u32 = 4;
+pub const EC_VERSION: u32 = 5;
 
 /// `ec_text`
 #[repr(C)]
@@ -52,8 +52,12 @@ pub struct Ref {
 
 /// `EC_NOT_MINE`
 pub const NOT_MINE: u64 = !0;
+/// `EC_LATER`
+pub const LATER: u64 = !1;
 /// `EC_ASKER`
 pub const ASKER: u64 = 1;
+/// `EC_THUNK_POS`
+pub const THUNK_POS: u64 = 2;
 /// `EC_HOST_POS`
 pub const HOST_POS: u64 = 1 << 63;
 
@@ -256,6 +260,7 @@ pub enum MessageKind {
     Trace,
     Warning,
     EvaluationWarning,
+    PathInText,
 }
 
 /// `ec_message`
@@ -287,6 +292,23 @@ pub struct Object {
     pub source_hash: Text,
 }
 
+/// `ec_read_kind`
+pub mod read {
+    pub const FILE: u32 = 1;
+    pub const FOLDER: u32 = 2;
+    pub const TYPE: u32 = 3;
+    pub const TREE: u32 = 4;
+}
+
+/// `ec_read`
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Read {
+    pub kind: u32,
+    pub zero: u32,
+    pub path: Text,
+}
+
 /// `ec_flag`
 pub mod flag {
     pub const PURE: u32 = 1 << 0;
@@ -296,6 +318,7 @@ pub mod flag {
     pub const ABORT_ON_WARN: u32 = 1 << 4;
     pub const WARNINGS_ARE_SHOWN: u32 = 1 << 5;
     pub const IN_ORDER: u32 = 1 << 6;
+    pub const TELL_PATHS: u32 = 1 << 7;
 }
 
 /// `ec_builtin`
@@ -357,6 +380,59 @@ impl Builtin {
 pub type Put = extern "C" fn(*mut c_void, Text);
 pub type PutEntry = extern "C" fn(*mut c_void, Text, u32);
 pub type PutNumber = extern "C" fn(*mut c_void, Text, u64);
+pub type PutEvents = extern "C" fn(*mut c_void, *const Event, usize);
+
+/// `ec_wish`
+pub mod wish {
+    pub const RELEASE: u32 = 1 << 0;
+}
+
+/// `ec_found`
+pub mod found {
+    pub const FOUND: u32 = 1;
+    pub const ABSENT: u32 = 2;
+    pub const NO_SET: u32 = 3;
+}
+
+/// `ec_attribute`
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Attribute {
+    pub found: u32,
+    pub zero: u32,
+    pub value: Ref,
+    pub pos: u64,
+}
+
+/// `ec_json_flag`
+pub mod json {
+    pub const COPY: u32 = 1 << 0;
+}
+
+/// `ec_walk`
+pub mod walk {
+    pub const STRICT: u32 = 1;
+    pub const PRINT: u32 = 2;
+}
+
+/// `ec_event_kind`
+pub mod event {
+    pub const LEAVE: u32 = 32;
+    pub const REPEATED: u32 = 33;
+    pub const DRV: u32 = 34;
+    pub const FAILED: u32 = 35;
+}
+
+/// `ec_event`
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Event {
+    pub kind: u32,
+    pub name: u32,
+    pub number: u64,
+    pub real: f64,
+    pub text: Text,
+}
 
 /// `ec_values`
 #[repr(C)]
@@ -366,6 +442,7 @@ pub struct Values {
     pub look: extern "C" fn(*mut c_void, u64) -> i32,
     pub name: extern "C" fn(*mut c_void, u32) -> Text,
     pub error: extern "C" fn(*mut c_void, u64, *mut Failure),
+    pub release: Option<extern "C" fn(*mut c_void, *const u64, usize, *const u64, usize)>,
 }
 
 /// `ec_host`
@@ -380,13 +457,17 @@ pub struct Host {
     pub list: extern "C" fn(*mut c_void, Text, *mut c_void, PutEntry) -> u64,
     pub locate: extern "C" fn(*mut c_void, Text, *mut c_void, Put) -> u64,
     pub references: extern "C" fn(*mut c_void, Text, *mut u32, *mut c_void, Put) -> u64,
-    pub add: extern "C" fn(*mut c_void, *const Object, *mut c_void, Put),
+    pub add: extern "C" fn(*mut c_void, *const Object, *mut c_void, Put) -> u64,
     pub need: extern "C" fn(*mut c_void, Text),
     pub message: extern "C" fn(*mut c_void, *const Message),
     pub builtin: extern "C" fn(*mut c_void, Text, u64, *const Ref, usize, u32, *mut Value) -> u64,
     pub realise: extern "C" fn(*mut c_void, Text, *const Text, usize, *mut c_void, Put) -> u64,
     pub place: extern "C" fn(*mut c_void, u64, *mut c_void, Put, *mut u32, *mut u32),
     pub file: extern "C" fn(*mut c_void, Text, u32, *mut Value) -> u64,
+    pub shown: Option<extern "C" fn(*mut c_void, Text, *mut c_void, Put)>,
+    pub reads: Option<extern "C" fn(*mut c_void, *const Read, usize)>,
+    pub recall: Option<extern "C" fn(*mut c_void, *const u8, u64, *mut c_void, usize) -> usize>,
+    pub keep: Option<extern "C" fn(*mut c_void, *const u8, *const Text, usize)>,
 }
 
 /// `ec_core`
@@ -404,9 +485,11 @@ pub struct Core {
     pub statistics: extern "C" fn(*mut c_void, *mut c_void, PutNumber),
     pub stop: extern "C" fn(*mut c_void),
     pub end: extern "C" fn(*mut c_void),
-    pub expect: Option<extern "C" fn(*mut c_void, *const u64, usize, u32)>,
-    pub release: Option<extern "C" fn(*mut c_void, *const u64, usize)>,
     pub text: Option<extern "C" fn(*mut c_void, Text, u64, Text, u32, *mut Value) -> u64>,
+    pub wishes: Option<extern "C" fn(*mut c_void) -> u32>,
+    pub attribute: Option<extern "C" fn(*mut c_void, u64, Text, u64, u32, *mut Attribute) -> u64>,
+    pub json: Option<extern "C" fn(*mut c_void, u64, u32, u64, u32, *mut c_void, Put, Put) -> u64>,
+    pub walk: Option<extern "C" fn(*mut c_void, u64, u32, u64, u32, *mut c_void, PutEvents) -> u64>,
 }
 
 // SAFETY: it never changes, and its functions can be called as `eval_core.h` says.
@@ -419,6 +502,10 @@ pub mod what {
     pub const CALL: u32 = 2;
     pub const FORGET: u32 = 3;
     pub const FLAGS: u32 = 4;
+    // Nobody asks these before the table of `ec_core` has their functions.
+    pub const RELEASE: u32 = 5;
+    pub const ATTRIBUTE: u32 = 6;
+    pub const JSON: u32 = 7;
 }
 
 #[derive(Clone, Copy)]
@@ -431,12 +518,14 @@ pub struct Question {
     pub path: Text,
     pub text: *const Text,
     pub out: *mut Value,
+    /// What only one kind of question has. `what` tells the type, and it stays until the answer.
+    pub more: *const c_void,
 }
 
 impl Default for Question {
     fn default() -> Question {
-        let (argument, text, out) = (std::ptr::null(), std::ptr::null(), std::ptr::null_mut());
-        Question { what: what::FILE, depth: 0, id: 0, pos: 0, argument, path: Text::default(), text, out }
+        let (argument, text, out, more) = (std::ptr::null(), std::ptr::null(), std::ptr::null_mut(), std::ptr::null());
+        Question { what: what::FILE, depth: 0, id: 0, pos: 0, argument, path: Text::default(), text, out, more }
     }
 }
 
@@ -469,7 +558,8 @@ pub struct Functions {
     pub error: fn(u64) -> Failure,
     /// The path and the size.
     pub source: fn(u32) -> (Text, usize),
-    pub count: fn(u32) -> u64,
+    /// For `statistics`.
+    pub counts: fn() -> Vec<(&'static str, u64)>,
     /// The names that the host has made.
     pub names: fn(&[Text]),
 }

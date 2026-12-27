@@ -48,7 +48,12 @@ fn structs() -> Vec<String> {
         same!(Message = "ec_message" {
             kind = "kind", zero = "zero", text = "text", pos = "pos", trace_count = "trace_count", traces = "traces",
         }),
-        same!(Values = "ec_values" {force = "force", call = "call", look = "look", name = "name", error = "error"}),
+        same!(Values = "ec_values" {
+            force = "force", call = "call", look = "look", name = "name", error = "error", release = "release",
+        }),
+        same!(Read = "ec_read" {kind = "kind", zero = "zero", path = "path"}),
+        same!(Attribute = "ec_attribute" {found = "found", zero = "zero", value = "value", pos = "pos"}),
+        same!(Event = "ec_event" {kind = "kind", name = "name", number = "number", real = "real", text = "text"}),
         same!(Object = "ec_object" {
             kind = "kind", is_filtered = "is_filtered", path = "path", text = "text", source = "source",
             reference_count = "reference_count", references = "references", kept_count = "kept_count", kept = "kept",
@@ -58,7 +63,8 @@ fn structs() -> Vec<String> {
         same!(Host = "ec_host" {
             version = "version", size = "size", own = "self", values = "values", kind = "type", read = "read", list = "list",
             locate = "locate", references = "references", add = "add", need = "need", message = "message",
-            builtin = "builtin", realise = "realise", place = "place", file = "file",
+            builtin = "builtin", realise = "realise", place = "place", file = "file", shown = "shown", reads = "reads",
+            recall = "recall", keep = "keep",
         }),
         same!(Builtin = "ec_builtin" {
             name = "name", arity = "arity", is_internal = "is_internal", is_global = "is_global",
@@ -73,8 +79,8 @@ fn structs() -> Vec<String> {
         }),
         same!(Core = "ec_core" {
             version = "version", size = "size", own = "self", values = "values", file = "file", source = "source",
-            names = "names", forget_files = "forget_files", set_flags = "set_flags", statistics = "statistics", stop = "stop", end = "end",
-            expect = "expect", release = "release", text = "text",
+            names = "names", forget_files = "forget_files", set_flags = "set_flags", statistics = "statistics", stop = "stop",
+            end = "end", text = "text", wishes = "wishes", attribute = "attribute", json = "json", walk = "walk",
         }),
     ]
     .concat()
@@ -86,7 +92,9 @@ fn numbers() -> Vec<String> {
         ("EC_CORE", CORE.into()),
         ("EC_HOST", HOST.into()),
         ("EC_NOT_MINE", NOT_MINE),
+        ("EC_LATER", LATER),
         ("EC_ASKER", ASKER),
+        ("EC_THUNK_POS", THUNK_POS),
         ("EC_HOST_POS", HOST_POS),
         ("EC_NULL", kind::NULL.into()),
         ("EC_BOOL", kind::BOOL.into()),
@@ -123,6 +131,22 @@ fn numbers() -> Vec<String> {
         ("EC_TRACE", MessageKind::Trace as u64),
         ("EC_WARNING", MessageKind::Warning as u64),
         ("EC_EVALUATION_WARNING", MessageKind::EvaluationWarning as u64),
+        ("EC_PATH_IN_TEXT", MessageKind::PathInText as u64),
+        ("EC_READ_FILE", read::FILE.into()),
+        ("EC_READ_FOLDER", read::FOLDER.into()),
+        ("EC_READ_TYPE", read::TYPE.into()),
+        ("EC_READ_TREE", read::TREE.into()),
+        ("EC_WISH_RELEASE", wish::RELEASE.into()),
+        ("EC_FOUND", found::FOUND.into()),
+        ("EC_ABSENT", found::ABSENT.into()),
+        ("EC_NO_SET", found::NO_SET.into()),
+        ("EC_JSON_COPY", json::COPY.into()),
+        ("EC_WALK_STRICT", walk::STRICT.into()),
+        ("EC_WALK_PRINT", walk::PRINT.into()),
+        ("EC_LEAVE", event::LEAVE.into()),
+        ("EC_REPEATED", event::REPEATED.into()),
+        ("EC_DRV", event::DRV.into()),
+        ("EC_FAILED", event::FAILED.into()),
         ("EC_PURE", flag::PURE.into()),
         ("EC_READ_ONLY", flag::READ_ONLY.into()),
         ("EC_SHOW_TRACE", flag::SHOW_TRACE.into()),
@@ -130,9 +154,16 @@ fn numbers() -> Vec<String> {
         ("EC_ABORT_ON_WARN", flag::ABORT_ON_WARN.into()),
         ("EC_WARNINGS_ARE_SHOWN", flag::WARNINGS_ARE_SHOWN.into()),
         ("EC_IN_ORDER", flag::IN_ORDER.into()),
+        ("EC_TELL_PATHS", flag::TELL_PATHS.into()),
         ("EC_UNKNOWN", crate::host::UNKNOWN as u64),
     ];
     numbers.iter().map(|(name, number)| format!("SAME({name}, {number}u);")).collect()
+}
+
+#[test]
+#[should_panic(expected = "only on its own thread")]
+fn later_is_no_number_of_an_error() {
+    crate::host::now(LATER);
 }
 
 #[test]

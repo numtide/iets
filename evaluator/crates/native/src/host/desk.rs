@@ -482,10 +482,8 @@ extern "C" fn statistics(_: *mut c_void, to: *mut c_void, put: PutNumber) {
     for (name, count) in [("asked", &ASKED), ("crossed", &CROSSED), ("nested", &NESTED)] {
         put(to, Text::new(name.as_bytes()), count.0.load(Relaxed));
     }
-    for (number, name) in (0..).zip(["bytes", "sources", "values", "threads", "passes"]) {
-        if let Some(count) = read(is_whole(), |core| (core.count)(number)) {
-            put(to, Text::new(name.as_bytes()), count);
-        }
+    for (name, count) in read(is_whole(), |core| (core.counts)()).unwrap_or_default() {
+        put(to, Text::new(name.as_bytes()), count);
     }
 }
 
@@ -522,7 +520,7 @@ static OWN: Core = Core {
     version: EC_VERSION,
     size: size_of::<Core>() as u32,
     own: null_mut(),
-    values: Values { force, call, look, name, error },
+    values: Values { force, call, look, name, error, release: None },
     file,
     source,
     names,
@@ -531,9 +529,11 @@ static OWN: Core = Core {
     statistics,
     stop,
     end: close_core,
-    expect: None,
-    release: None,
+    wishes: None,
     text: None,
+    attribute: None,
+    json: None,
+    walk: None,
 };
 
 /// `start` starts the thread that calls `serve`, or says why not.

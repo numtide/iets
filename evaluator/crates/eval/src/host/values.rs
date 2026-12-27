@@ -60,7 +60,7 @@ impl Vm {
     /// The word for a number. One of the host is a cell that asks for the value.
     pub(super) fn word_of(&mut self, from: Ref) -> Word {
         if from.side == CORE {
-            return from.id as Word;
+            return self.host.own.word(from.id);
         }
         if let Some(&word) = self.host.cells.get(&from.id) {
             return word;
@@ -108,7 +108,7 @@ impl Vm {
     /// Copies an answer. The result can be a cell. Two answers with the same number are the same value.
     pub(super) fn value_of_host(&mut self, value: &Value) -> Result<Word, Strange> {
         if value.own.side == CORE {
-            return Ok(value.own.id as Word);
+            return Ok(self.host.own.word(value.own.id));
         }
         let known = self.host.cells.get(&value.own.id).copied();
         if let Some(done) = known.and_then(|cell| self.heap.done(cell)) {

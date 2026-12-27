@@ -90,8 +90,14 @@ pub fn number_of(error: &Error) -> Option<u64> {
     error.raw_os_error().filter(|&number| number < 0).map(|number| number.unsigned_abs() as u64)
 }
 
+/// `EC_LATER` of rule 6 has no way to the asking thread yet, and as the number of an error it would be a missing file.
+fn now(failure: u64) -> u64 {
+    assert!(failure != layout::LATER, "the host can answer this question only on its own thread");
+    failure
+}
+
 fn checked(failure: u64) -> Result<()> {
-    if failure == 0 { Ok(()) } else { Err(Error::from_raw_os_error(-(failure as i32))) }
+    if now(failure) == 0 { Ok(()) } else { Err(Error::from_raw_os_error(-(failure as i32))) }
 }
 
 fn address<T>(of: &mut T) -> *mut c_void {
@@ -282,7 +288,7 @@ pub fn add(path: &[u8], references: &[&[u8]], source: Source, is_early: bool) ->
         source_hash: Text::new(sum.as_ref().map_or(&[], |(hash, _)| hash)),
     };
     let mut answers: Vec<Vec<u8>> = Vec::new();
-    desk::any(|host| (host.add)(host.own, &object, address(&mut answers), put_text));
+    now(desk::any(|host| (host.add)(host.own, &object, address(&mut answers), put_text)));
     match answers.pop() {
         None => Given::Good,
         Some(path) if path.is_empty() => Given::TooEarly,

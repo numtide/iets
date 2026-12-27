@@ -93,7 +93,7 @@ static FUNCTIONS: Functions = Functions {
     name: |_| Text::new(b"name"),
     error,
     source: |_| (Text::new(b"/file"), 3),
-    count: u64::from,
+    counts: || vec![("a", 1), ("b", 2)],
     names: |names| NAMES.lock().unwrap().extend(names.iter().map(|name| unsafe { name.bytes() }.to_vec())),
 };
 
@@ -142,7 +142,7 @@ extern "C" fn no_list(_: *mut c_void, _: Text, _: *mut c_void, _: PutEntry) -> u
 extern "C" fn no_references(_: *mut c_void, _: Text, _: *mut u32, _: *mut c_void, _: Put) -> u64 {
     9
 }
-extern "C" fn add_object(_: *mut c_void, object: *const Object, to: *mut c_void, put: Put) {
+extern "C" fn add_object(_: *mut c_void, object: *const Object, to: *mut c_void, put: Put) -> u64 {
     // SAFETY: the evaluator gives a whole object.
     let object = unsafe { &*object };
     if object.is_early != 0 {
@@ -150,6 +150,7 @@ extern "C" fn add_object(_: *mut c_void, object: *const Object, to: *mut c_void,
     } else if unsafe { object.path.bytes() } == b"/old" {
         put(to, Text::new(b"/new"));
     }
+    0
 }
 extern "C" fn need_object(_: *mut c_void, path: Text) {
     // SAFETY: the evaluator has the bytes.
@@ -172,7 +173,14 @@ fn a_host(core: *mut *const Core) -> &'static Host {
         version: EC_VERSION,
         size: size_of::<Host>() as u32,
         own: core.cast(),
-        values: Values { force: host_force, call: no_call, look: no_look, name: no_name, error: no_error },
+        values: Values {
+            force: host_force,
+            call: no_call,
+            look: no_look,
+            name: no_name,
+            error: no_error,
+            release: None,
+        },
         kind: no_file,
         read: no_content,
         list: no_list,
@@ -185,6 +193,10 @@ fn a_host(core: *mut *const Core) -> &'static Host {
         realise: no_build,
         place: no_place,
         file: no_source,
+        shown: None,
+        reads: None,
+        recall: None,
+        keep: None,
     }))
 }
 
@@ -315,7 +327,7 @@ fn asks_answers_stops_and_ends() {
         let put: PutNumber = add_count;
         (core.statistics)(null_mut(), (&raw mut counts).cast(), put);
         assert_eq!(counts[2], (b"nested".to_vec(), 2000));
-        assert_eq!((counts.len(), counts[7].1), (8, 4));
+        assert_eq!((counts.len(), &counts[4]), (5, &(b"b".to_vec(), 2)));
         // SAFETY: the test sends no such signal. This host changes a handler while the core is there.
         unsafe { libc::signal(libc::SIGILL, libc::SIG_IGN) };
         (core.end)(null_mut());

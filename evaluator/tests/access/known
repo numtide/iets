@@ -1,5 +1,5 @@
 # Good answers that are not equal to those of Nix 2.36.0: "STATE access/MODE/ROW", with * for any text.
 
 # Nix shows a file of a flake in a Git repository by its place in the repository. The evaluator knows only the store path, because
-# eval_core.h (version 3) has no question for the shown name.
+# neither side has the function `shown` of eval_core.h yet.
 name access/git/*

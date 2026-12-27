@@ -7,6 +7,7 @@
 mod answers;
 mod calls;
 mod errors;
+mod numbers;
 mod values;
 
 use std::collections::HashMap;
@@ -48,6 +49,7 @@ pub struct HostState {
     value_word: Word,
     function_word: Word,
     known: Shared<Known>,
+    own: numbers::Numbers,
     /// The cell for each value of the host, by its number.
     cells: HashMap<u64, Word>,
     /// The numbers of its cells, lists and sets. The host gets them back as they are, because Nix knows them by their addresses.
@@ -97,6 +99,7 @@ impl HostState {
             value_word: internal_builtin("hostValue"),
             function_word: internal_builtin("hostFunction"),
             known,
+            own: numbers::Numbers::default(),
             cells: HashMap::new(),
             numbers: HashMap::new(),
             names: HashMap::new(),
@@ -146,6 +149,8 @@ fn main_vm() -> &'static mut Vm {
     unsafe { MAIN.load(Ordering::Acquire).as_mut() }.expect("the evaluator runs")
 }
 
+static FUNCTIONS: Functions = Functions { serve: answer, quick, look, name, error, source, counts, names };
+
 /// Answers all questions of the host, on this thread.
 pub fn serve(options: Options, home: Vec<u8>) {
     host::start(&options.store_dir, home);
@@ -155,7 +160,7 @@ pub fn serve(options: Options, home: Vec<u8>) {
     };
     vm.watch_limit();
     MAIN.store(&mut *vm, Ordering::Release);
-    host::serve(&Functions { serve: answer, quick, look, name, error, source, count, names });
+    host::serve(&FUNCTIONS);
     MAIN.store(std::ptr::null_mut(), Ordering::Release);
     drop(vm);
     crate::sys::give_all_back();
@@ -168,13 +173,14 @@ fn answer(question: &Question, is_nested: bool) -> u64 {
 
 fn quick(question: &Question) -> bool {
     let vm = main_vm();
-    let Some(value) = vm.heap.settled(question.id as Word) else { return false };
+    let Some(value) = vm.heap.settled(vm.host.own.word(question.id)) else { return false };
     question.answer(vm.view(value));
     true
 }
 
 fn look(value: u64) -> i32 {
-    main_vm().state_for_host(value as Word)
+    let vm = main_vm();
+    vm.state_for_host(vm.host.own.word(value))
 }
 
 fn name(name: u32) -> Text {
@@ -200,16 +206,15 @@ fn names(names: &[Text]) {
     }
 }
 
-/// In the order of `statistics` in `native::host::desk`.
-fn count(what: u32) -> u64 {
+fn counts() -> Vec<(&'static str, u64)> {
     let vm = main_vm();
-    match what {
-        0 => vm.heap.bytes() as u64,
-        1 => vm.files.len() as u64,
-        2 => vm.host.cells.len() as u64,
-        3 => vm.options.threads.most as u64,
-        _ => vm.host.passes,
-    }
+    vec![
+        ("bytes", vm.heap.bytes() as u64),
+        ("sources", vm.files.len() as u64),
+        ("values", vm.host.cells.len() as u64),
+        ("threads", vm.options.threads.most as u64),
+        ("passes", vm.host.passes),
+    ]
 }
 
 impl Vm {
@@ -328,9 +333,11 @@ impl Vm {
     }
 
     fn answer(&mut self, question: &Question) -> Result<Word, Failed> {
-        let asker = place_of_number(if question.pos == 0 { layout::ASKER } else { question.pos });
+        // Nobody here knows the place of the call that a thunk waits for.
+        let pos = if question.pos == layout::THUNK_POS { 0 } else { question.pos };
+        let asker = place_of_number(if pos == 0 { layout::ASKER } else { pos });
         let asker = asker.map_or(Place::Unknown, Place::Source);
-        let before = std::mem::replace(&mut self.host.asker, question.pos);
+        let before = std::mem::replace(&mut self.host.asker, pos);
         let result = self.answer_for(question, asker);
         self.host.asker = before;
         result
@@ -348,11 +355,11 @@ impl Vm {
             }
             what::CALL => {
                 let argument = self.word_of(question.argument());
-                let result = self.called(question.id as Word, &[argument]);
+                let result = self.called(self.host.own.word(question.id), &[argument]);
                 result.inspect_err(|_| self.error.set_step(Step::Called(asker)))
             }
             _ => {
-                let cell = question.id as Word;
+                let cell = self.host.own.word(question.id);
                 self.forced(cell).inspect_err(|_| {
                     self.error.set_step(Step::Applied(asker));
                     if self.error.cycle == cell && self.runs(cell) {

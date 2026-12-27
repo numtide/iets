@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use native::host::layout::{Attr, CORE, Formal, Function, HOST, Ref, Text, Value, kind};
+use native::host::layout::{Attr, Formal, Function, HOST, Ref, Text, Value, kind};
 
 use super::{Sym, Vm, number_of_place};
 use crate::builtins::host::is_of_host;
@@ -27,11 +27,6 @@ pub(super) struct Answers {
     function: Option<Function>,
 }
 
-/// A number of a cell or a value is never 0.
-fn own_ref(word: Word) -> Ref {
-    Ref { id: 1 << 32 | word as u64, side: CORE, zero: 0 }
-}
-
 fn name_number(name: Option<Sym>) -> u32 {
     name.map_or(0, |name| name + 1)
 }
@@ -42,7 +37,7 @@ impl Vm {
         let known = self.host.numbers.get(&word).copied();
         match known.or_else(|| self.host_function(word)).or_else(|| self.waiting_host_value(word)) {
             Some(id) => Ref { id, side: HOST, zero: 0 },
-            None => own_ref(word),
+            None => self.host.own.number(word),
         }
     }
 

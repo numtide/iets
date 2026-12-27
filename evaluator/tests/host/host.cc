@@ -344,8 +344,34 @@ static void session(const std::string & folder)
     std::cout << fmt("%d files, %d errors, %d different, %d times back\n", files, errors, different, again);
 }
 
+/// The class, the text and the places of the error of the first attribute. Each text is another file.
+static std::string errorOf(Session & session, std::string_view expression, ec_pos pos)
+{
+    auto core = session.bridge->core;
+    ec_value set, out;
+    auto t = text(expression);
+    session.bridge->ask(core->file(core->self, text("a text"), &t, 0, &set));
+    auto failure = core->values.force(core->self, set.attrs[0].value.id, pos, 1, &out);
+    ec_error error;
+    core->values.error(core->self, failure, &error);
+    auto res = fmt("%d %s %d", error.error_class, view(error.text), uint32_t(error.pos));
+    for (size_t i = 0; i < error.trace_count; i++) res += fmt(", %s %d", view(error.traces[i].text), uint32_t(error.traces[i].pos));
+    return res;
+}
+
+/// The evaluator does not use this place yet, so it has to be as none.
+static void placeOfThunk()
+{
+    Session session(EC_SHOW_TRACE);
+    for (std::string expression : {"builtins.mapAttrs (n: _: throw n) { a = 1; }", "{ a = builtins.head [ ]; }", "rec { a = a; }"}) {
+        auto want = errorOf(session, expression, 0), got = errorOf(session, expression, EC_THUNK_POS);
+        check(got == want, fmt("%s: with EC_THUNK_POS '%s', and without a place '%s'", expression, got, want));
+    }
+}
+
 static void questions()
 {
+    placeOfThunk();
     Session session;
     session.force("map (i: i) [ 1 2 3 ]");
     for (std::string expression : {"1 + 1", "throw \"x\"", "builtins.length (builtins.genList (i: { a = i; }) 1000)", "let", "abc"}) {

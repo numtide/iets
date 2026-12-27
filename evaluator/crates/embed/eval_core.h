@@ -8,12 +8,17 @@
  *
  * Rules for both sides
  *   1. No C++ exception, longjmp or panic goes through a function of this file.
- *   2. What a pointer in an answer points to belongs to the side that answered. It stays until the asking thread calls a
- *      function of that side that can evaluate: force, call, file, text, builtin, realise. The receiver copies what it needs,
- *      and can call `name`, `source` and `place` while it does that. Arguments stay until the function returns.
- *   3. A function that can fail returns 0, or the number of an error. `error` describes it. An error stays until `end`.
+ *   2. What a pointer in an answer points to belongs to the side that answered. It stays until the asking thread calls
+ *      `release` of that side, or a function of it that can evaluate: force, call, file, text, attribute, json, walk, builtin,
+ *      realise. The receiver copies what it needs, and can call `name`, `source` and `place` while it does that. Arguments stay
+ *      until the function returns.
+ *   3. A function that can fail returns 0, or the number of an error. `error` describes it. An error stays until `release` or
+ *      `end`.
  *   4. Fields and arguments with the name `zero` are 0. A later version can use them.
- *   5. Texts are bytes with a size. They have no zero byte at the end, and they need not be UTF-8. */
+ *   5. Texts are bytes with a size. They have no zero byte at the end, and they need not be UTF-8.
+ *   6. A function for any thread can read files, take memory, and hold a lock for a short time. It does not connect, start a
+ *      program, write to the outside, delete, or wait for a thread that does. If it must, it returns EC_LATER and changes
+ *      nothing. The core then calls the same function on the asking thread, where everything is allowed. */
 #ifndef EVAL_CORE_H
 #define EVAL_CORE_H
 
@@ -26,7 +31,7 @@ extern "C" {
 
 /* It changes with each change of this file. Each side compares `version` and `size` of the tables of the other side for
  * equality. If one is different, there is no core. */
-#define EC_VERSION 4
+#define EC_VERSION 5
 
 typedef struct ec_text {
   const char *data;
@@ -36,7 +41,8 @@ typedef struct ec_text {
 /* ---- Numbers ------------------------------------------------------------------------------------------------------- */
 
 /* A value of one side. Each side has its own numbers, and 0 is no value.
- * One value has one number while anybody can compare it: two equal numbers of one side are the same cell. */
+ * One value has one number while anybody can compare it: two equal numbers of one side are the same cell.
+ * A number is good until `release` or `end`. */
 enum ec_side { EC_CORE = 1, EC_HOST = 2 };
 typedef struct ec_ref {
   uint64_t id;
@@ -47,18 +53,23 @@ typedef struct ec_ref {
 /* A place in a source text.
  *   0              no place
  *   EC_ASKER       only in an error of the core: the place where Nix asked for the value, if Nix gave the place 0.
+ *   EC_THUNK_POS   only as `pos` of `force`: the place of the call that the thunk waits for.
  *   EC_HOST_POS|n  a place of the host, n < 2^32. The core gives it back, or asks `place` where it is.
  *   else           a place of the core: EC_CORE_POS(file, byte). `file` starts at 1, and `byte` at 0. */
 typedef uint64_t ec_pos;
 #define EC_ASKER ((ec_pos)1)
+#define EC_THUNK_POS ((ec_pos)2)
 #define EC_HOST_POS ((ec_pos)1 << 63)
 #define EC_CORE_POS(file, byte) ((ec_pos)(file) << 32 | (uint32_t)(byte))
 
 /* The number of an error. */
 typedef uint64_t ec_failure;
 #define EC_OK ((ec_failure)0)
-/* Only from `file` and `text` of the core, before it evaluated or printed anything: Nix evaluates this source itself. */
+/* Nix does this itself. Only from the core: from `file` and `text` before it evaluated or printed anything, and from `json` and
+ * `walk` before the first call of `put`. */
 #define EC_NOT_MINE (~(ec_failure)0)
+/* Only from a function of the host for any thread: rule 6. */
+#define EC_LATER (~(ec_failure)1)
 
 /* ---- Values -------------------------------------------------------------------------------------------------------- */
 
@@ -108,7 +119,8 @@ typedef struct ec_value {
   uint32_t kind;
   uint32_t tree;         /* EC_PATH: 0 is the file system of the evaluation; 1 is "<nix/...>"; others belong to the host */
   ec_ref self;           /* the value itself, so that the receiver can give it back. If its side is the side of the receiver,
-                          * the value is one of its own, and the receiver needs no other field */
+                          * the value is one of its own, and the receiver needs no other field.
+                          * The receiver keeps it only for EC_SET, EC_FUNCTION and EC_BUILTIN, and the core also for EC_LIST */
   ec_pos pos;
   int64_t number;
   double real;
@@ -180,6 +192,7 @@ enum ec_message_kind {
   EC_TRACE,              /* `builtins.trace`: text is all after "trace: " */
   EC_WARNING,            /* text, pos and traces of an ErrorInfo with the level lvlWarn */
   EC_EVALUATION_WARNING, /* `builtins.warn` */
+  EC_PATH_IN_TEXT,       /* only with EC_TELL_PATHS: a path became text. text: the path; pos */
 };
 
 typedef struct ec_message {
@@ -208,6 +221,11 @@ typedef struct ec_values {
   /* The text of a name. It stays until `end`. */
   ec_text (*name)(void *self, uint32_t name);
   void (*error)(void *self, ec_failure number, ec_error *out);
+  /* The caller has no use for these numbers and errors any more, and never gives them again. Nix calls it only between
+   * questions. The core calls it inside a function that Nix called. A number that the core gives again after that is new. It
+   * ends the pointers of the last answer.
+   * It can be NULL: then this side keeps all of them until `end`. */
+  void (*release)(void *self, const uint64_t *values, size_t value_count, const ec_failure *errors, size_t error_count);
 } ec_values;
 
 /* ---- What Nix offers ----------------------------------------------------------------------------------------------- */
@@ -241,6 +259,19 @@ typedef struct ec_object {
   ec_text source_hash;   /* and their SHA-256, 32 bytes. Empty: the core did not read the source */
 } ec_object;
 
+enum ec_read_kind {
+  EC_READ_FILE = 1,
+  EC_READ_FOLDER,        /* the list of its names */
+  EC_READ_TYPE,          /* also of a path that is not there */
+  EC_READ_TREE,          /* a source that went into the store */
+};
+
+typedef struct ec_read {
+  uint32_t kind;
+  uint32_t zero;
+  ec_text path;
+} ec_read;
+
 typedef struct ec_host {
   uint32_t version;      /* EC_VERSION */
   uint32_t size;         /* sizeof(ec_host) */
@@ -269,8 +300,9 @@ typedef struct ec_host {
    * the texts of derivations, because a derivation of Nix can need them. The core gives an object one time, and before it
    * gives any other object, value or question that has its path.
    * If the program cannot begin again, the host writes a source at once, because it can change. Then `put` gets the path of
-   * what the store has now, if it is another one. For an early source, `put` gets an empty text: the host did not take it. */
-  void (*add)(void *self, const ec_object *object, void *to, ec_put put);
+   * what the store has now, if it is another one. For an early source, `put` gets an empty text: the host did not take it.
+   * It returns 0 or EC_LATER. If the store cannot take an object, the host tells it at the end of the question. */
+  ec_failure (*add)(void *self, const ec_object *object, void *to, ec_put put);
   /* The evaluation needs an early object, and with it all of its references. The core says so before it gives a value or a
    * question that has the path, and in the end for each object that Nix would have written, but for no other one. */
   void (*need)(void *self, ec_text path);
@@ -295,6 +327,23 @@ typedef struct ec_host {
   void (*place)(void *self, ec_pos pos, void *to, ec_put put, uint32_t *line, uint32_t *column);
   /* Nix evaluates a file that the core refuses. The path has no links, and no folder: "/x/default.nix". */
   ec_failure (*file)(void *self, ec_text path, uint32_t depth, ec_value *out);
+
+  /* ---- Can be NULL. The core works without them. ---- */
+
+  /* The asking thread. A path as Nix shows it, for the text of an error: "while adding path". `put` gets it, one time. */
+  void (*shown)(void *self, ec_text path, void *to, ec_put put);
+  /* The asking thread. What the evaluation has read, for a cache of its result. The core calls it at the end of each question
+   * that is no part of another one and that read something new, also if it failed. Each entry comes one time until
+   * `forget_files`. What the core reads itself below a folder of `locate` is there, too.
+   * The list can have more than Nix would read, because the core works ahead. With EC_IN_ORDER it is exact. */
+  void (*reads)(void *self, const ec_read *reads, size_t count);
+  /* Bytes that stay between two processes. A key has 32 bytes. Both functions never fail: with a full disk, nothing is there.
+   * The core tests the bytes, because anybody can have written them.
+   * recall: any thread. It writes up to `size` bytes from `offset` on to `to`, and returns how many. 0: nothing is there. The
+   * bytes for a key stay the same until `end`.
+   * keep: the asking thread, only inside `end`. The bytes are all parts, one after the other. */
+  size_t (*recall)(void *self, const unsigned char *key, uint64_t offset, void *to, size_t size);
+  void (*keep)(void *self, const unsigned char *key, const ec_text *parts, size_t count);
 } ec_host;
 
 /* ---- The start ----------------------------------------------------------------------------------------------------- */
@@ -307,6 +356,7 @@ enum ec_flag {
   EC_ABORT_ON_WARN = 1 << 4,
   EC_WARNINGS_ARE_SHOWN = 1 << 5, /* else the core need not make the texts of warnings */
   EC_IN_ORDER = 1 << 6,          /* one thread, in the order of Nix from the start. Never fails with EC_CAREFUL */
+  EC_TELL_PATHS = 1 << 7,        /* the core gives EC_PATH_IN_TEXT to `message`. Nix never sets it */
 };
 
 enum ec_lint { EC_LINT_IGNORE, EC_LINT_WARN, EC_LINT_FATAL };
@@ -339,6 +389,48 @@ typedef struct ec_options {
   size_t builtin_count;
   const ec_builtin *builtins; /* all of them. The core defines no other name */
 } ec_options;
+
+/* What the core wants from the host. */
+enum ec_wish {
+  EC_WISH_RELEASE = 1 << 0,      /* the numbers that the host does not need any more. `release` ends this wish */
+};
+
+enum ec_found { EC_FOUND = 1, EC_ABSENT, EC_NO_SET };
+
+typedef struct ec_attribute {
+  uint32_t found;        /* enum ec_found. The other fields have a meaning only for EC_FOUND */
+  uint32_t zero;
+  ec_ref value;          /* not evaluated */
+  ec_pos pos;            /* where the set defines it */
+} ec_attribute;
+
+enum ec_json_flag {
+  EC_JSON_COPY = 1 << 0,         /* a path becomes its copy in the store: `copyToStore` of Nix */
+};
+
+enum ec_walk {
+  EC_WALK_STRICT = 1,    /* the order of `forceValueDeep`. A failure comes before the first event */
+  EC_WALK_PRINT,         /* the order of `ValuePrinter`. A failure inside a set is an event, and one at the top is the result */
+};
+
+/* The other kinds of an event are those of enum ec_kind. EC_LIST and EC_SET: number is the count. Then come the items, and then
+ * EC_LEAVE. EC_FUNCTION: number is its place. */
+enum ec_event_kind {
+  EC_LEAVE = 32,
+  EC_REPEATED,           /* «repeated» */
+  EC_DRV,                /* a derivation. text: its path */
+  EC_FAILED,             /* number: an ec_failure */
+};
+
+typedef struct ec_event {
+  uint32_t kind;
+  uint32_t name;         /* of the attribute that has this value, or 0. Ask `name` */
+  uint64_t number;
+  double real;
+  ec_text text;
+} ec_event;
+
+typedef void (*ec_put_events)(void *to, const ec_event *events, size_t count);
 
 typedef struct ec_core ec_core;
 struct ec_core {
@@ -379,15 +471,22 @@ struct ec_core {
   /* The end. No thread runs code of the host after it, and the memory is free. */
   void (*end)(void *self);
 
-  /* ---- Can be NULL. A host works without them. ---- */
+  /* ---- The asking thread. They can be NULL: then the host uses `file`, `force` and `call`. ---- */
 
-  /* Nix will soon force these values in this order (how 0), or all inside them (how 1). The core can work ahead. A message
-   * or an error of this work comes only when Nix asks. */
-  void (*expect)(void *self, const uint64_t *values, size_t count, uint32_t how);
-  /* Nix has no use for these numbers any more. */
-  void (*release)(void *self, const uint64_t *values, size_t count);
   /* A text without a file. `first` is the place of its first byte, and relative paths start at `folder`. */
   ec_failure (*text)(void *self, ec_text text, ec_pos first, ec_text folder, uint32_t depth, ec_value *out);
+  /* Between two questions: bits of enum ec_wish. It only reads a number. */
+  uint32_t (*wishes)(void *self);
+  /* `force` of `value`, and then one attribute of it, which is not evaluated. EC_ABSENT and EC_NO_SET are no failures: Nix then
+   * makes the message. */
+  ec_failure (*attribute)(void *self, uint64_t value, ec_text name, ec_pos pos, uint32_t depth, ec_attribute *out);
+  /* As `printValueAsJSON` with `strict`. flags: enum ec_json_flag. `put` gets the text in parts of at most 1 MiB, and `context`
+   * gets each context, as in ec_value. If it fails, it has called neither. */
+  ec_failure (*json)(void *self, uint64_t value, uint32_t flags, ec_pos pos, uint32_t depth, void *to, ec_put put,
+                     ec_put context);
+  /* All of a value, one level after the other. how: enum ec_walk. `put` gets at most 4,096 events. It can call `name` and
+   * nothing else, and the pointers stay until it returns. */
+  ec_failure (*walk)(void *self, uint64_t value, uint32_t how, ec_pos pos, uint32_t depth, void *to, ec_put_events put);
 };
 
 /* Starts the core, or returns NULL and writes a reason: another version, an old processor, no room in the address space

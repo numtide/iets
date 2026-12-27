@@ -15,6 +15,23 @@ writes, prints and has the settings.
 sides compare the version and the sizes. `native::host::desk` moves the work between the threads, `host.rs` answers questions, and `host/*`
 translates values, calls and errors.
 
+Version 5 has more than both sides use. These functions are NULL on both sides:
+
+| Function | What happens without it |
+|---|---|
+| `release`, `wishes` | each side keeps all numbers and errors until the end |
+| `shown` | the evaluator shows a path as it knows it |
+| `recall`, `keep` | each process compiles each file |
+| `text`, `walk` | Nix evaluates a text itself, and asks for one level of a value after the other |
+| `attribute`, `json` | the same |
+| `reads` | nobody knows what the evaluator read below a folder of `locate` |
+
+And these numbers have no effect:
+
+- `EC_LATER`: **rule 6 is not true yet.** `references` and `read` of Nix can wait for the writer or ask a daemon, and `add` writes a source at once if
+  the program cannot begin again. The evaluator cannot bring a question to the asking thread, so this answer ends the session (`native::host::now`).
+- `EC_THUNK_POS` counts as no place, and `EC_TELL_PATHS` gives no message.
+
 ## The border
 
 - **The seam is the file.** The evaluator gets each file that Nix evaluates. Texts of the command line and of the repl stay in Nix.
@@ -55,7 +72,7 @@ nothing without this log.** `nix-instantiate --eval FILE` evaluates FILE with Ni
 - **Checks.** `CheckMode::Import`: each file is checked at its import, before a value of it is out. There is no cache of checks.
 - **One thread** if the process has one processor, if the address space has a limit, or if the options have `EC_IN_ORDER` (the repl, input from a
   pipe). With this flag, a session never ends with `EC_CAREFUL`. The order of names is exact with one thread: `rank.rs` has the log.
-- **No collection.** See `docs/heap.md`. So a long repl only grows.
+- **No collection.** See `docs/heap.md`. So a long repl only grows. `host/numbers.rs` is the only place where a number of the host becomes a word.
 - **No huge pages**, and memory from the system in small pieces (`embed/src/memory.rs`).
 - **A stop.** At Ctrl-C, the desk makes the limit of the control stack low (`Machine::limit`, an atomic), so the next call notices it. A
   long native loop asks `native::host::was_stopped()`, through `Pace`.
@@ -92,7 +109,7 @@ thread or without the library, if nobody could see the first part. Otherwise it 
 
 ## Open
 
-- Collections with a host. The interface needs a new version for that (a plan exists). These places need a change first: `HostState`, `calls::Log` and
+- Collections with a host. The interface has `release` and `wishes` for that. These places need a change first: `HostState`, `calls::Log` and
   `host::Known` have words that `move_tables` does not renew. The number of a span (`SPAN` in `height.rs`) looks like the word of an object. `attrs` of
   a derivation can be `NONE` after a collection. `host.errors[].raised` are numbers of errors that `Errors::free_unused` does not know.
 - If the evaluator gives the whole evaluation back to Nix, Nix opens a named pipe a second time. A new start also runs a builtin of a plugin again.

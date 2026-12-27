@@ -108,8 +108,8 @@ The goal does not grow with the number of threads.
 **Several threads.** Only the main thread starts a collection (`collect/pause.rs`). Each helper ends its task at the next thunk and gives the
 rest back, so it has no word between two tasks. Then all mark and move together.
 
-**With a host, there is no collection**: Nix has numbers of values that the collector does not know. What a host needs first: one call for each
-number that Nix lets go, and a table of the numbers that it holds.
+**With a host, there is no collection**: Nix has numbers of values that the collector does not know. What a host needs first: the function `release`
+of `eval_core.h`, and a table of the numbers that Nix holds (`host/numbers.rs`).
 
 A collection reads the old part from one object to the next. So no object and no thunk may start before the place that `Heap::new_border` gave
 and end after it, and the words after the last one in a part have to be 0 or the pattern of freed words.

@@ -26,7 +26,7 @@ FILES = {
     # One set, one function, one NaN and one long list with two names each
     "twice.nix": """let nan = let inf = 1.0e308 * 10; in inf - inf; s = { type = "x"; v = [ nan f ]; }; f = x: x;
       long = builtins.genList (i: { inherit i; n = [ nan ]; }) 100; h = i: { n = i; same = s; fn = f; num = nan; list = long; };
-      in { inherit s f nan h long; a = { p = s; q = s; r = f; t = nan; l = [ nan f s ]; m = long; }; lists = builtins.genList h 50;
+      in { inherit s f nan h long; a = { p = s; q = s; r = f; t = nan; l = [ nan f s ]; m = long; }; lists = builtins.genList h 50; new = i: builtins.genList (x: x + i) 70;
       fail = builtins.genList (i: { x = throw "e${toString (builtins.div i 2)}"; }) 40; }""",
     "parts.nix": "let nan = 1.0e308 * 10 - 1.0e308 * 10; f = x: x; s = { v = 1; }; in i: { a = [ nan ]; b = [ nan ]; c = [ f ]; d = [ f ]; e = [ s ]; g = [ s ]; inherit i; }",
     # `g` is a function of Nix. The evaluator has values of its own while it calls it.
@@ -61,6 +61,7 @@ PROGRAMS = {
     "long lists": OLD + [TWICE + rows(25, 20, "l.long == l.long", "l.a.m == l.long", "(l.f l.long) == l.long", "(builtins.elemAt l.lists i).list == l.long", "builtins.length (l.f l.long)",
         "[ l.long ] == [ (l.f l.a.m) ]", "(l.f { x = l.long; }).x == l.long", "(builtins.elemAt (l.f l.long) i).i")],
     "lists of Nix": OLD + [TWICE + "let own = builtins.genList (i: { inherit i; f = x: x; n = [ l.nan ]; }) 80; in " + rows(25, 20, "(l.f own) == own", "(l.h own).n == own", "(builtins.elemAt (l.f own) i).i")],
+    "new long lists": OLD + [TWICE + "builtins.foldl' (a: i: a + builtins.length (l.f (l.new i))) 0 (builtins.genList (i: i) 200)"],
     "errors": OLD + [TWICE + rows(40, 20, "builtins.tryEval (builtins.elemAt l.fail i).x", "builtins.tryEval (builtins.elemAt l.fail i).x")],
     "a late error": OLD + [TWICE + 'let e = builtins.elemAt l.fail 7; in builtins.seq (builtins.tryEval e.x) (builtins.seq (noise 300) (builtins.addErrorContext "outside" e.x))'],
     "sets of Nix": OLD + [TWICE + "let g = i: { v = i; f = x: x; }; keep = g 5; in builtins.genList (i: let s = g i; r = l.f s; in builtins.seq (noise 5) [ (r == s) (r.v == i) ((l.f keep) == keep) (builtins.attrNames (l.f s)) ]) 200"],
@@ -83,6 +84,8 @@ PROGRAMS = {
     "updates of sets": OLD + [LATE + "each (i: let s = l.one // { a5 = i; } // builtins.removeAttrs l.two [ \"a7\" ]; in [ s.a5.v s.a7.v (builtins.length (builtins.attrNames s)) (builtins.attrNames (builtins.intersectAttrs { a1 = 1; a2 = 2; } s)) ])"],
     "attributes and texts": NEW + [LATE + "each (i: { d = l.drv.drvPath; t = builtins.toJSON { inherit (l.one) a1; x = l.two.a4.v; }; o = \"${l.drv}\"; })"],
 }
+# With one thread, a collection and a look for dead numbers at each question, Nix has at most so many at the end.
+MOST_NUMBERS = {"new long lists": 2000}
 # The names a1 have endless values.
 PROGRAMS["attributes and texts"][-1] = PROGRAMS["attributes and texts"][-1].replace("inherit (l.one) a1;", "a1 = l.one.a1.v;")
 
@@ -175,8 +178,10 @@ def main(package):
             states["on"] += is_on
             for count in NEEDED:
                 counts[count] += sum(int(number) for number in re.findall(rf"\b{count} (\d+)", log))
-            if not is_same or not is_on:
-                bad.append((name, settings, "different" if is_on else "without the evaluator"))
+            numbers = max((int(number) for number in re.findall(r"\bnumbers (\d+)", log)), default=0)
+            has_many = settings[:2] == (1, 1) and name in MOST_NUMBERS and numbers > MOST_NUMBERS[name]
+            if not is_same or not is_on or has_many:
+                bad.append((name, settings, "without the evaluator" if not is_on else f"{numbers} numbers stay" if is_same else "different"))
                 for which, shown, of in (("nix", want, ("nix",)), ("now", got, settings)):
                     with open(f"{top}/{name.replace(' ', '-')}/{'-'.join(map(str, settings))}/{which}", "wb") as file:
                         file.write(b"%d\n" % shown[0] + b"\n".join(place(shown, of)[1:]))

@@ -165,7 +165,7 @@ struct Span {
 }
 
 /// The number of short names that `Syms` can find without its large table. It is a power of two.
-const RECENT: usize = 1024;
+const RECENT: usize = 2048;
 
 const SLOTS: usize = 1 << 17;
 /// A symbol has 28 bits in a word.

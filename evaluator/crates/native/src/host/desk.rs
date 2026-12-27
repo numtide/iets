@@ -12,7 +12,8 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::layout::{
-    Core, EC_VERSION, Failure, Functions, Host, Options, PutNumber, Question, Ref, Released, Text, Value, Values,
+    Attribute, AttributeOf, Core, EC_VERSION, Failure, Functions, Host, Json, JsonFor, Options, Put, PutNumber,
+    Question, Ref, Released, Text, Value, Values,
 };
 use super::layout::{class, items, state, what};
 use super::way_out;
@@ -138,6 +139,8 @@ impl Desk {
 static THE_HOST: AtomicPtr<Host> = AtomicPtr::new(null_mut());
 /// From the start of `open` to the end of `close`.
 static IS_USED: AtomicBool = AtomicBool::new(false);
+/// The host has let the evaluator go, and its main thread still gives the memory back. One `open` takes this and waits for it.
+static IS_ENDING: AtomicBool = AtomicBool::new(false);
 static THE_CORE: OnceLock<&'static Functions> = OnceLock::new();
 
 /// 0, or the class of all errors from now on.
@@ -347,7 +350,7 @@ fn run_work<T, F: FnOnce() -> T>(state: *mut c_void) {
 
 /// A copy of the process has only the thread that made it.
 extern "C" fn on_fork() {
-    if !THE_HOST.load(SeqCst).is_null() {
+    if !THE_HOST.load(SeqCst).is_null() || IS_ENDING.load(SeqCst) {
         set_why("this process is a copy");
         DEAD.store(class::DEAD, SeqCst);
         IS_BROKEN.store(true, SeqCst);
@@ -436,8 +439,9 @@ pub fn serve(functions: &'static Functions) {
     }
 }
 
-/// The last act of that thread. `why` is not empty if it did not start.
+/// After this, the thread and its helpers have no contact with the host. `why` is not empty if it did not start.
 pub(super) fn last_answer(why: &str) {
+    LIMITS.iter().for_each(|limit| limit.store(null_mut(), SeqCst));
     set_why(why);
     DESK.give(HOST, Message::Answer(u64::from(!why.is_empty())));
 }
@@ -466,7 +470,7 @@ fn ask(question: Question) -> u64 {
         return DEAD_NUMBER;
     }
     ASKED.add();
-    if question.what == what::FORCE {
+    if matches!(question.what, what::FORCE | what::ATTRIBUTE | what::JSON) {
         match on_this_thread(|| (the_core().quick)(&question)) {
             None => return DEAD_NUMBER,
             Some(true) => return 0,
@@ -501,6 +505,38 @@ extern "C" fn release(_: *mut c_void, values: *const u64, count: usize, errors: 
 
 extern "C" fn file(_: *mut c_void, path: Text, text: *const Text, depth: u32, out: *mut Value) -> u64 {
     ask(Question { what: what::FILE, path, text, depth, out, ..Question::default() })
+}
+
+extern "C" fn attribute(_: *mut c_void, id: u64, name: Text, pos: u64, depth: u32, out: *mut Attribute) -> u64 {
+    let more = AttributeOf { name, out };
+    ask(Question { what: what::ATTRIBUTE, id, pos, depth, more: (&raw const more).cast(), ..Question::default() })
+}
+
+extern "C" fn json(
+    _: *mut c_void,
+    id: u64,
+    flags: u32,
+    pos: u64,
+    depth: u32,
+    to: *mut c_void,
+    put: Put,
+    context: Put,
+    wrong: Put,
+) -> u64 {
+    /// As `eval_core.h` says.
+    const MOST_IN_PART: usize = 1 << 20;
+    let mut answer = Json::default();
+    let more = JsonFor { flags, out: &raw mut answer };
+    let failure =
+        ask(Question { what: what::JSON, id, pos, depth, more: (&raw const more).cast(), ..Question::default() });
+    if failure == 0 {
+        answer.text.chunks(MOST_IN_PART).for_each(|part| put(to, Text::new(part)));
+        answer.contexts.iter().for_each(|elem| context(to, Text::new(elem)));
+        if !answer.wrong.is_empty() {
+            wrong(to, Text::new(&answer.wrong));
+        }
+    }
+    failure
 }
 
 extern "C" fn forget_files(_: *mut c_void) {
@@ -584,7 +620,11 @@ extern "C" fn close_core(_: *mut c_void) {
     }
     DESK.give(CORE, Message::End);
     answered();
-    close();
+    if is_whole() {
+        fault::uncatch();
+        THE_HOST.store(null_mut(), SeqCst);
+        IS_ENDING.store(true, SeqCst);
+    }
 }
 
 fn close() {
@@ -592,7 +632,6 @@ fn close() {
         super::join();
         fault::uncatch();
         THE_HOST.store(null_mut(), SeqCst);
-        LIMITS.iter().for_each(|limit| limit.store(null_mut(), SeqCst));
         IS_USED.store(false, SeqCst);
     }
 }
@@ -612,8 +651,8 @@ static OWN: Core = Core {
     end: close_core,
     wishes: Some(wishes),
     text: None,
-    attribute: None,
-    json: None,
+    attribute: Some(attribute),
+    json: Some(json),
     walk: None,
 };
 
@@ -624,6 +663,9 @@ pub(super) fn open(
     start: impl FnOnce(&Options) -> Result<(), String>,
 ) -> Result<&'static Core, String> {
     refusal(host, options).map_or(Ok(()), |reason| Err(reason.to_string()))?;
+    if IS_ENDING.swap(false, SeqCst) {
+        close();
+    }
     if IS_USED.swap(true, SeqCst) {
         return Err("another evaluation of this process has the core".to_string());
     }
@@ -637,7 +679,7 @@ pub(super) fn open(
     ACTIVE.store(0, Relaxed);
     WISHES.store(0, Relaxed);
     DESK.awake.iter().for_each(|awake| awake.store(LONG_WAIT, Relaxed));
-    HAS_ONE_PROCESSOR.store(std::thread::available_parallelism().is_ok_and(|count| count.get() == 1), Relaxed);
+    HAS_ONE_PROCESSOR.store(super::processors() == 1, Relaxed);
     fault::catch_for_host();
     let result = start(options).and_then(|()| match answered() {
         0 => Ok(&OWN),

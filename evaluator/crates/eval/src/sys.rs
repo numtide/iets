@@ -189,13 +189,7 @@ fn address_limit() -> Option<usize> {
     if cfg!(miri) {
         return None;
     }
-    let limits = std::fs::read_to_string("/proc/self/limits").ok()?;
-    // For Linux, a private area that a program can write is data.
-    let of = |name: &str| {
-        let line = limits.lines().find_map(|line| line.strip_prefix(name))?;
-        line.split_whitespace().next()?.parse().ok()
-    };
-    [of("Max address space"), of("Max data size")].into_iter().flatten().min()
+    native::vm::limit()
 }
 
 /// How many of the `bytes` for a table or a stack fit.

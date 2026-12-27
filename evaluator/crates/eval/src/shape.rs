@@ -262,13 +262,13 @@ impl Shapes {
         const WHAT: &str = "table of shapes";
         let all = All {
             shapes: Table::shared(WHAT, 1 << 28, 1 << 15),
-            index: Numbers::new(INDEX),
+            index: Numbers::small(INDEX),
             plans: Table::shared(WHAT, 1 << 26, 1 << 13),
-            plan_of: NumberMap::new(1 << 14),
-            removal_of: NumberMap::new(1 << 10),
+            plan_of: NumberMap::small(1 << 14),
+            removal_of: NumberMap::small(1 << 10),
             removed: vec![u64::MAX; 1 << 10],
             union_of: HashMap::default(),
-            single: NumberMap::new(1 << 12),
+            single: NumberMap::small(1 << 12),
             chunks: Chunks::default(),
             kept: Vec::new(),
             settled: 0,

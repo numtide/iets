@@ -410,7 +410,7 @@ pub fn has_relative_path(t: &[u8]) -> bool {
     if !t.contains(&b'/') {
         return false;
     }
-    let (mut syms, mut tree) = (Syms::small(), Tree::new());
+    let (mut syms, mut tree) = (Syms::for_text(t), Tree::new());
     let mut fails = |dir| parse(t, &mut syms, dir, false, &mut tree).is_err();
     fails(b"") && !fails(b"/")
 }

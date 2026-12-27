@@ -13,7 +13,7 @@ HOST=${HOST:-$OUT/host}
 mkdir -p "$HOST"
 HOST=$(readlink -f "$HOST")
 parts=(
-  open processors again stop fork
+  open processors again stop fork ends
   dead full-tables
   questions
   after-error abort missing-argument session
@@ -147,7 +147,7 @@ for part; do
     workloads) suites 11 workloads ;;
     ahead) table ;;
     processors) processors ;;
-    again | fork) mode "$part" "$HOST/file.nix" ;;
+    again | fork | ends) mode "$part" "$HOST/file.nix" ;;
     after-error) BRIDGE_THREADS=4 mode "$part" ;;
     answers) _NIX_EVAL_CORE_STRESS=1 BRIDGE_THREADS=4 mode "$part" ;;
     numbers) for stress in 1 3; do _NIX_EVAL_CORE_STRESS=$stress BRIDGE_THREADS=1 mode "$part" || return; done ;;

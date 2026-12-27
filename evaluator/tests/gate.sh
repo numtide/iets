@@ -8,7 +8,7 @@
 #
 # BIN=PROGRAM       test this program, without a build and without unit tests. LIBRARY=libnixcore.a is the same for the library
 # CHECKED=PROGRAM   a debug build for the part `checks`
-# PACKAGE=FOLDER    a Nix with this evaluator, for the part `access`
+# PACKAGE=FOLDER    a Nix with this evaluator, for the parts `access` and `package`
 # BEFORE=PROGRAM    the program without the change: `instructions` compares with it, too. MORE=0.5 is the limit in %
 # SEED=N            the first random program. Without it, each commit has its own. PROGRAMS=20000 is for the part `threads`
 # GATE=FOLDER       the output, default $OUT/gate
@@ -26,7 +26,7 @@ mkdir -p "$GATE"
 
 parts=(build units quick library one-processor old-processor order one-thread four-threads eight-threads small-tasks collections slow nixpkgs hosts
   repeat-server repeat-nixpkgs instructions limits scopes growth items heap checks threads tables packages edits systems ahead front fuzz fuzz-state
-  files races miri faults access)
+  files races miri faults access package)
 # These run only if you name them.
 others=(scaling)
 
@@ -248,6 +248,15 @@ part_faults() { python "$tests/faults/run.py"; }
 part_access() {
   [ -n "${PACKAGE:-}" ] || not_run "PACKAGE=FOLDER is missing: a Nix with this evaluator"
   ACCESS=$GATE/access "$tests/access/run.sh" "$PACKAGE"
+}
+# Commands of Nix that ask for a text, or for one attribute
+part_package() {
+  [ -n "${PACKAGE:-}" ] || not_run "PACKAGE=FOLDER is missing: a Nix with this evaluator"
+  local code=0
+  python "$tests/package/texts.py" "$PACKAGE" || code=1
+  python "$tests/package/values.py" sets 2000 "$SEED" "$PACKAGE" || code=1
+  python "$tests/package/values.py" json 4000 "$SEED" "$PACKAGE" || code=1
+  return $code
 }
 
 # The time against the number of threads

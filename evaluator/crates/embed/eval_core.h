@@ -31,7 +31,7 @@ extern "C" {
 
 /* It changes with each change of this file. Each side compares `version` and `size` of the tables of the other side for
  * equality. If one is different, there is no core. */
-#define EC_VERSION 6
+#define EC_VERSION 7
 
 typedef struct ec_text {
   const char *data;
@@ -54,11 +54,16 @@ typedef struct ec_ref {
  *   0              no place
  *   EC_ASKER       only in an error of the core: the place where Nix asked for the value, if Nix gave the place 0.
  *   EC_THUNK_POS   only as `pos` of `force`: the place of the call that the thunk waits for.
+ *   EC_ALL_ATTRS   only as `pos` of `force`, for a set that the core gave without its attributes: all of them.
+ *   EC_PEEK        only as `pos` of `force`, for a value in the state EC_LATE: the value, or the kind 0 if Nix has a thunk
+ *                  here. It evaluates nothing.
  *   EC_HOST_POS|n  a place of the host, n < 2^32. The core gives it back, or asks `place` where it is.
  *   else           a place of the core: EC_CORE_POS(file, byte). `file` starts at 1, and `byte` at 0. */
 typedef uint64_t ec_pos;
 #define EC_ASKER ((ec_pos)1)
 #define EC_THUNK_POS ((ec_pos)2)
+#define EC_ALL_ATTRS ((ec_pos)3)
+#define EC_PEEK ((ec_pos)4)
 #define EC_HOST_POS ((ec_pos)1 << 63)
 #define EC_CORE_POS(file, byte) ((ec_pos)(file) << 32 | (uint32_t)(byte))
 
@@ -81,7 +86,9 @@ enum ec_kind {
   EC_STRING,   /* text, contexts */
   EC_PATH,     /* text: absolute, without "." and ".."; tree */
   EC_LIST,     /* items */
-  EC_SET,      /* attrs; pos. Two answers with the same `self` are the same set, and the receiver makes one set of them */
+  EC_SET,      /* attrs; pos. Two answers with the same `self` are the same set, and the receiver makes one set of them.
+                * With EC_LATE_SETS, `attrs` of an answer of the core can be NULL although `count` is not 0. Then `attribute` of
+                * `self` gives one of them, and `force` of `self` with EC_ALL_ATTRS all. Both evaluate nothing. */
   EC_FUNCTION, /* a function of the language: function; pos */
   EC_BUILTIN,  /* text: the name as in `builtins`; items: the arguments that it has already */
   EC_EXTERNAL, /* only from the host, for values of plugins */
@@ -114,13 +121,16 @@ typedef struct ec_function {
   ec_pos doc_begin, doc_end; /* the comment that `:doc` shows, or 0 */
 } ec_function;
 
+#define EC_LONG_LIST ((size_t)64)
+
 /* A value whose outermost level is evaluated. Only the fields that enum ec_kind names have a meaning. */
 typedef struct ec_value {
   uint32_t kind;
   uint32_t tree;         /* EC_PATH: 0 is the file system of the evaluation; 1 is "<nix/...>"; others belong to the host */
   ec_ref self;           /* the value itself, so that the receiver can give it back. If its side is the side of the receiver,
                           * the value is one of its own, and the receiver needs no other field.
-                          * The receiver keeps it only for EC_SET, EC_FUNCTION and EC_BUILTIN, and the core also for EC_LIST */
+                          * The receiver keeps it only for EC_SET, EC_FUNCTION and EC_BUILTIN, and for EC_LIST with at least
+                          * EC_LONG_LIST items. The core keeps it for each EC_LIST. */
   ec_pos pos;
   int64_t number;
   double real;
@@ -132,7 +142,12 @@ typedef struct ec_value {
   const ec_function *function;
 } ec_value;
 
-enum ec_state { EC_WAITING, EC_DONE, EC_RUNNING };
+enum ec_state {
+  EC_WAITING,
+  EC_DONE,
+  EC_RUNNING,
+  EC_LATE, /* only of the core: as EC_WAITING, but Nix perhaps has no thunk here, as for a literal. A printer asks with EC_PEEK */
+};
 
 /* ---- Errors and messages ------------------------------------------------------------------------------------------- */
 
@@ -361,6 +376,7 @@ enum ec_flag {
   EC_WARNINGS_ARE_SHOWN = 1 << 5, /* else the core need not make the texts of warnings */
   EC_IN_ORDER = 1 << 6,          /* one thread, in the order of Nix from the start. Never fails with EC_CAREFUL */
   EC_TELL_PATHS = 1 << 7,        /* the core gives EC_PATH_IN_TEXT to `message`. Nix never sets it */
+  EC_LATE_SETS = 1 << 8,         /* the core gives a derivation or a large set without its attributes: see EC_SET */
 };
 
 enum ec_lint { EC_LINT_IGNORE, EC_LINT_WARN, EC_LINT_FATAL };
@@ -472,7 +488,7 @@ struct ec_core {
 
   /* ---- The asking thread, not inside another question. ---- */
 
-  /* The end. No thread runs code of the host after it, and the memory is free. */
+  /* The end. No thread runs code of the host after it. The memory is free soon after it, or at the next eval_core_open. */
   void (*end)(void *self);
 
   /* ---- The asking thread. They can be NULL: then the host uses `file`, `force` and `call`. ---- */
@@ -485,9 +501,11 @@ struct ec_core {
    * makes the message. */
   ec_failure (*attribute)(void *self, uint64_t value, ec_text name, ec_pos pos, uint32_t depth, ec_attribute *out);
   /* As `printValueAsJSON` with `strict`. flags: enum ec_json_flag. `put` gets the text in parts of at most 1 MiB, and `context`
-   * gets each context, as in ec_value. If it fails, it has called neither. */
+   * gets each context, as in ec_value. If a text is not UTF-8, `wrong` gets the first one of them, and `put` gets only what the
+   * JSON library writes before its error. If it fails, it has called none of the three. EC_NOT_MINE: only Nix knows the text,
+   * for example that of a value of a plugin. */
   ec_failure (*json)(void *self, uint64_t value, uint32_t flags, ec_pos pos, uint32_t depth, void *to, ec_put put,
-                     ec_put context);
+                     ec_put context, ec_put wrong);
   /* All of a value, one level after the other. how: enum ec_walk. `put` gets at most 4,096 events. It can call `name` and
    * nothing else, and the pointers stay until it returns. */
   ec_failure (*walk)(void *self, uint64_t value, uint32_t how, ec_pos pos, uint32_t depth, void *to, ec_put_events put);

@@ -258,6 +258,8 @@ fn a_signal_from_outside_ends_the_process() {
     if is_child() {
         let core = host::open(a_host(a_place()), &options(), start).unwrap();
         let _ = force(core, KILLED);
+        // Another thread can get the signal, and it can be late.
+        std::thread::sleep(std::time::Duration::from_secs(20));
         std::process::exit(0);
     }
     let output = in_a_child("a_signal_from_outside_ends_the_process");
@@ -337,6 +339,23 @@ fn asks_answers_stops_and_ends() {
     }
     assert_eq!(*NAMES.lock().unwrap(), [b"a", b"b"].repeat(3));
     assert_eq!(*NEEDED.lock().unwrap(), [b"/good"; 3]);
+
+    let address = the_host as *const Host as usize;
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(move || {
+                // SAFETY: only one of the threads has the core.
+                let the_host = unsafe { &*(address as *const Host) };
+                let mut done = 0;
+                while done < 200 {
+                    let Ok(core) = host::open(the_host, &options(), start) else { continue };
+                    assert_eq!(force(core, PLAIN), Ok(42));
+                    (core.end)(null_mut());
+                    done += 1;
+                }
+            });
+        }
+    });
 
     let core = host::open(the_host, &options(), start).unwrap();
     assert_eq!(force(core, PLAIN), Ok(42));

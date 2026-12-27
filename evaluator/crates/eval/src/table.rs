@@ -23,6 +23,8 @@ pub struct Slots<T: Copy> {
     start: *mut T,
     /// Smaller tables that another thread can still read.
     old: Vec<*mut T>,
+    /// The first growth makes at least so many places.
+    usual: usize,
 }
 
 /// The places at one time. A search stays in them.
@@ -45,7 +47,12 @@ impl<T: Copy> Slots<T> {
 
     /// `count` is a power of two.
     pub fn new(count: usize, unused: T) -> Slots<T> {
-        Slots { start: Slots::filled(count, unused), old: Vec::new() }
+        Slots { start: Slots::filled(count, unused), old: Vec::new(), usual: 0 }
+    }
+
+    /// A small table that soon has `usual` places. The memory of the large tables takes a third of the time of a small evaluation.
+    pub fn small(usual: usize, unused: T) -> Slots<T> {
+        Slots { start: Slots::filled((usual / 16).max(8), unused), old: Vec::new(), usual }
     }
 
     fn filled(count: usize, unused: T) -> *mut T {
@@ -104,11 +111,12 @@ impl<T: Copy> Slots<T> {
         unsafe { std::slice::from_raw_parts_mut(self.start, self.len()) }
     }
 
-    /// Makes the table twice as large. `fill` copies the entries from the first view to the second one.
+    /// Makes the table at least twice as large. `fill` copies the entries from the first view to the second one.
     pub fn grow(&mut self, unused: T, fill: impl FnOnce(View<T>, View<T>)) {
         let old = self.view();
-        let start = Slots::filled(self.len() * 2, unused);
-        fill(old, View { start, mask: old.mask * 2 + 1 });
+        let count = (self.len() * 2).max(self.usual);
+        let start = Slots::filled(count, unused);
+        fill(old, View { start, mask: count - 1 });
         // SAFETY: a field of this table.
         unsafe { par::publish_address(&raw mut self.start, start) };
         if par::is_on() {
@@ -155,6 +163,11 @@ impl NumberMap {
     /// `capacity` is a power of two.
     pub fn new(capacity: usize) -> NumberMap {
         NumberMap { entries: Slots::new(capacity, Entry::UNUSED), used: 0 }
+    }
+
+    /// See `Slots::small`.
+    pub fn small(usual: usize) -> NumberMap {
+        NumberMap { entries: Slots::small(usual, Entry::UNUSED), used: 0 }
     }
 
     #[inline(always)]
@@ -252,6 +265,11 @@ impl Numbers {
     /// `capacity` is a power of two.
     pub fn new(capacity: usize) -> Numbers {
         Numbers { slots: Slots::new(capacity, 0), used: 0 }
+    }
+
+    /// See `Slots::small`.
+    pub fn small(usual: usize) -> Numbers {
+        Numbers { slots: Slots::small(usual, 0), used: 0 }
     }
 
     /// The number of a thing, or the free slot for it. With several threads, `is_it` finds each number that it gets, and a new
@@ -618,6 +636,24 @@ mod tests {
         }
         assert_eq!(map.get(pair(9, 3)), Some(2));
         assert_eq!(map.get(pair(9, 4)), None);
+    }
+
+    #[test]
+    fn a_small_table_gets_its_usual_size() {
+        let (mut map, mut numbers) = (NumberMap::small(1 << 10), Numbers::small(1 << 10));
+        let sizes = |map: &NumberMap, numbers: &Numbers| (map.entries.len(), numbers.slots.len());
+        assert_eq!(sizes(&map, &numbers), (64, 64));
+        let hash = |number: u32| number.wrapping_mul(0x9E37_79B1);
+        for number in 0..100 {
+            map.insert(number as u64, number);
+            let slot = numbers.find(hash(number), |known| known == number).expect_err("a new number");
+            numbers.add(slot, number, hash);
+        }
+        assert_eq!(sizes(&map, &numbers), (1 << 10, 1 << 10));
+        for number in 0..100 {
+            assert_eq!(map.get(number as u64), Some(number));
+            assert_eq!(numbers.find(hash(number), |known| known == number), Ok(number));
+        }
     }
 
     #[test]

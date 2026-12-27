@@ -52,7 +52,7 @@ pub struct Known {
 
 impl Default for Known {
     fn default() -> Known {
-        Known { index: NumberMap::new(1 << 12), records: Table::shared("table of derivations", 1 << 24, 0) }
+        Known { index: NumberMap::small(1 << 12), records: Table::shared("table of derivations", 1 << 24, 0) }
     }
 }
 

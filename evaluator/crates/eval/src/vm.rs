@@ -80,6 +80,8 @@ pub struct Options {
     pub heap_step: usize,
     /// How many threads evaluate.
     pub threads: Settings,
+    /// The host takes a derivation or a large set without its attributes.
+    pub late_sets: bool,
     /// All builtins of the evaluation, if a host gives them.
     pub builtins: Option<Vec<HostBuiltin>>,
     /// For tests: after so many safe points, one of them frees all that it can. 0 means that the size of the heap says when to
@@ -110,6 +112,7 @@ impl Default for Options {
             system: b"x86_64-linux".to_vec(),
             heap_step: 512 << 20,
             threads: Settings::with_threads(1),
+            late_sets: false,
             builtins: None,
             collect_stress: 0,
         }

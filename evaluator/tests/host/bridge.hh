@@ -911,6 +911,8 @@ struct Bridge
             auto list = state.buildList(in.count);
             for (size_t n = 0; n < in.count; n++) list[n] = fromRef(in.items[n]);
             v.mkList(list);
+            // The core keeps this number. The next scan gives it back.
+            if (in.self.side == EC_CORE && in.count >= EC_LONG_LIST) known.try_emplace(in.self.id);
             break;
         }
         case EC_SET: {

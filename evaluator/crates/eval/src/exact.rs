@@ -567,7 +567,7 @@ pub fn read(text: &[u8], dialect: Dialect, syms: &mut Syms, base: &[Sym]) -> Rea
 
 /// For the start of each function: the start and the end of its comment `/** … */`, which `:doc` of the REPL shows.
 pub fn doc_comments(text: &[u8], dialect: Dialect) -> HashMap<u32, (u32, u32)> {
-    let mut syms = Syms::new();
+    let mut syms = Syms::for_text(text);
     let mut parser = Exact::new(text, dialect, &mut syms);
     parser.docs = Some(Docs::default());
     _ = parser.parse();
@@ -614,7 +614,7 @@ pub fn first_symbols() -> Syms {
 /// The error of a text that is not in the grammar. Settings cannot forbid something here.
 #[cold]
 pub fn grammar_error(text: &[u8]) -> SyntaxError {
-    let (dialect, mut syms) = (Dialect { pipes: true, ..Dialect::default() }, Syms::new());
+    let (dialect, mut syms) = (Dialect { pipes: true, ..Dialect::default() }, Syms::for_text(text));
     let result = Exact::new(text, dialect, &mut syms).parse();
     result.err().unwrap_or_else(|| error_at(NONE, "internal error: only one of the two parsers accepts this text"))
 }

@@ -95,6 +95,9 @@ fn numbers() -> Vec<String> {
         ("EC_LATER", LATER),
         ("EC_ASKER", ASKER),
         ("EC_THUNK_POS", THUNK_POS),
+        ("EC_ALL_ATTRS", ALL_ATTRS),
+        ("EC_PEEK", PEEK),
+        ("EC_LONG_LIST", LONG_LIST as u64),
         ("EC_HOST_POS", HOST_POS),
         ("EC_NULL", kind::NULL.into()),
         ("EC_BOOL", kind::BOOL.into()),
@@ -109,6 +112,7 @@ fn numbers() -> Vec<String> {
         ("EC_WAITING", state::WAITING as u64),
         ("EC_DONE", state::DONE as u64),
         ("EC_RUNNING", state::RUNNING as u64),
+        ("EC_LATE", state::LATE as u64),
         ("EC_ERROR", class::ERROR.into()),
         ("EC_EVAL_BASE", class::EVAL_BASE.into()),
         ("EC_EVAL", class::EVAL.into()),
@@ -155,6 +159,7 @@ fn numbers() -> Vec<String> {
         ("EC_WARNINGS_ARE_SHOWN", flag::WARNINGS_ARE_SHOWN.into()),
         ("EC_IN_ORDER", flag::IN_ORDER.into()),
         ("EC_TELL_PATHS", flag::TELL_PATHS.into()),
+        ("EC_LATE_SETS", flag::LATE_SETS.into()),
         ("EC_UNKNOWN", crate::host::UNKNOWN as u64),
     ];
     numbers.iter().map(|(name, number)| format!("SAME({name}, {number}u);")).collect()

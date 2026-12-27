@@ -354,7 +354,7 @@ impl Vm {
     pub(super) fn value_or_strange(&mut self, value: Result<Word, Strange>) -> Result<Word, Failed> {
         match value {
             Ok(value) => self.forced(value),
-            Err(Strange(why)) => Err(self.leave_to_host(why)),
+            Err(Strange(why)) => Err(self.leave_json_to_host().unwrap_or_else(|| self.leave_to_host(why))),
         }
     }
 }

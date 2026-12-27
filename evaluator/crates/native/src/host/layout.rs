@@ -2,7 +2,7 @@
 
 use std::ffi::c_void;
 
-pub const EC_VERSION: u32 = 6;
+pub const EC_VERSION: u32 = 7;
 
 /// `ec_text`
 #[repr(C)]
@@ -58,6 +58,12 @@ pub const LATER: u64 = !1;
 pub const ASKER: u64 = 1;
 /// `EC_THUNK_POS`
 pub const THUNK_POS: u64 = 2;
+/// `EC_ALL_ATTRS`
+pub const ALL_ATTRS: u64 = 3;
+/// `EC_PEEK`
+pub const PEEK: u64 = 4;
+/// `EC_LONG_LIST`
+pub const LONG_LIST: usize = 64;
 /// `EC_HOST_POS`
 pub const HOST_POS: u64 = 1 << 63;
 
@@ -175,6 +181,7 @@ pub mod state {
     pub const WAITING: i32 = 0;
     pub const DONE: i32 = 1;
     pub const RUNNING: i32 = 2;
+    pub const LATE: i32 = 3;
 }
 
 /// `ec_class`
@@ -319,6 +326,7 @@ pub mod flag {
     pub const WARNINGS_ARE_SHOWN: u32 = 1 << 5;
     pub const IN_ORDER: u32 = 1 << 6;
     pub const TELL_PATHS: u32 = 1 << 7;
+    pub const LATE_SETS: u32 = 1 << 8;
 }
 
 /// `ec_builtin`
@@ -490,7 +498,7 @@ pub struct Core {
     pub text: Option<extern "C" fn(*mut c_void, Text, u64, Text, u32, *mut Value) -> u64>,
     pub wishes: Option<extern "C" fn(*mut c_void) -> u32>,
     pub attribute: Option<extern "C" fn(*mut c_void, u64, Text, u64, u32, *mut Attribute) -> u64>,
-    pub json: Option<extern "C" fn(*mut c_void, u64, u32, u64, u32, *mut c_void, Put, Put) -> u64>,
+    pub json: Option<extern "C" fn(*mut c_void, u64, u32, u64, u32, *mut c_void, Put, Put, Put) -> u64>,
     pub walk: Option<extern "C" fn(*mut c_void, u64, u32, u64, u32, *mut c_void, PutEvents) -> u64>,
 }
 
@@ -505,9 +513,29 @@ pub mod what {
     pub const FORGET: u32 = 3;
     pub const FLAGS: u32 = 4;
     pub const RELEASE: u32 = 5;
-    // Nobody asks these before the table of `ec_core` has their functions.
     pub const ATTRIBUTE: u32 = 6;
     pub const JSON: u32 = 7;
+}
+
+/// `Question.more` of `what::ATTRIBUTE`
+pub struct AttributeOf {
+    pub name: Text,
+    pub out: *mut Attribute,
+}
+
+/// `Question.more` of `what::JSON`
+pub struct JsonFor {
+    pub flags: u32,
+    pub out: *mut Json,
+}
+
+/// The answer to `what::JSON`.
+#[derive(Default)]
+pub struct Json {
+    pub text: Vec<u8>,
+    pub contexts: Vec<Vec<u8>>,
+    /// The first text that is not UTF-8, or nothing.
+    pub wrong: Vec<u8>,
 }
 
 #[derive(Clone, Copy)]
@@ -563,6 +591,26 @@ impl Question {
     pub fn released(&self) -> &Released<'_> {
         assert!(self.what == what::RELEASE);
         unsafe { &*self.more.cast::<Released>() }
+    }
+
+    pub fn attribute(&self) -> &AttributeOf {
+        assert!(self.what == what::ATTRIBUTE);
+        // SAFETY: a question of this kind has it.
+        unsafe { &*self.more.cast() }
+    }
+
+    pub fn answer_attribute(&self, attribute: Attribute) {
+        unsafe { *self.attribute().out = attribute };
+    }
+
+    pub fn json(&self) -> &JsonFor {
+        assert!(self.what == what::JSON);
+        // SAFETY: a question of this kind has it.
+        unsafe { &*self.more.cast() }
+    }
+
+    pub fn answer_json(&self, json: Json) {
+        unsafe { *self.json().out = json };
     }
 }
 

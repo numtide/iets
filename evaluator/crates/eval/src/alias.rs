@@ -78,6 +78,13 @@ impl Vm {
         self.alias_of(thunk).is_some_and(|alias| alias.pc + 12 == pc) && self.shared_cell(thunk) != thunk
     }
 
+    /// Whether Nix can have a value where this cell waits.
+    pub(crate) fn is_late_or_alias(&self, cell: Word) -> bool {
+        self.heap.waiting_body(cell).is_some_and(|body| {
+            self.code.late_of(body).is_some() || self.code.word(self.code.body(body).pc) & 0xFF == op::ALIAS
+        })
+    }
+
     fn alias_of(&mut self, cell: Word) -> Option<Alias> {
         if !is_thunk(cell) {
             return None;

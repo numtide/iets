@@ -153,7 +153,8 @@ impl Short {
     #[inline(always)]
     fn hash(self) -> u32 {
         let state = (self.first ^ self.last.rotate_left(29)).wrapping_add(self.size as u64).wrapping_mul(SPREAD);
-        (state >> 32) as u32
+        // Without the second part, names such as `key-1`, `key-2`, .. get places side by side.
+        (state >> 32 ^ state >> 47) as u32
     }
 }
 
@@ -164,7 +165,7 @@ struct Span {
 }
 
 /// The number of short names that `Syms` can find without its large table. It is a power of two.
-const RECENT: usize = 4096;
+const RECENT: usize = 2048;
 
 const SLOTS: usize = 1 << 17;
 /// A symbol has 28 bits in a word.
@@ -247,16 +248,16 @@ impl Syms {
         Syms::empty(SLOTS).with_fixed()
     }
 
-    /// For one thread, and for a part of the names.
-    pub fn small() -> Syms {
-        Syms::empty(1 << 13).with_fixed()
+    /// For one thread and one text.
+    pub fn for_text(text: &[u8]) -> Syms {
+        Syms::empty((text.len() / 4).next_power_of_two().clamp(1 << 10, SLOTS)).with_fixed()
     }
 
     /// For all threads of an evaluation.
     pub(crate) fn shared() -> Syms {
         let spans = Table::shared("symbol table", MOST, SLOTS / 2);
         let text = Table::shared("symbol table", u32::MAX as usize, SLOTS * 8);
-        Syms::with(Names { slots: Slots::new(SLOTS, 0), spans, text }).with_fixed()
+        Syms::with(Names { slots: Slots::small(SLOTS, 0), spans, text }).with_fixed()
     }
 
     /// For one thread, without the fixed list. So only `intern` gives the numbers. `slots` is a power of two.

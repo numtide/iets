@@ -106,6 +106,7 @@ fn options(from: &layout::Options) -> Options {
             0 => threads(from),
             _ => Settings { start: 0, batch: 1, ..threads(from) },
         },
+        late_sets: has(flag::LATE_SETS),
         builtins: Some(from.builtins().iter().map(builtin).collect()),
         // The host has numbers of values, so there is no way back to an older heap.
         heap_step: usize::MAX,
@@ -123,7 +124,7 @@ fn threads(from: &layout::Options) -> Settings {
     let has_order = from.flags & flag::IN_ORDER != 0 || nixeval::sys::has_address_limit();
     match from.threads {
         _ if has_order => Settings::with_threads(1),
-        0 => Settings::for_processors(std::thread::available_parallelism().map_or(1, |count| count.get())),
+        0 => Settings::for_processors(host::processors()),
         count => Settings::with_threads(count),
     }
 }

@@ -15,13 +15,12 @@ writes, prints and has the settings.
 sides compare the version and the sizes. `native::host::desk` moves the work between the threads, `host.rs` answers questions, and `host/*`
 translates values, calls and errors.
 
-Version 6 has more than both sides use. These functions are NULL on both sides:
+Version 7 has more than both sides use. These functions are NULL on both sides:
 
 | Function | What happens without it |
 |---|---|
 | `shown` | the evaluator shows a path as it knows it |
 | `text`, `walk` | Nix evaluates a text itself, and asks for one level of a value after the other |
-| `attribute`, `json` | the same |
 | `reads` | nobody knows what the evaluator read below a folder of `locate` |
 
 And these numbers have no effect:
@@ -40,6 +39,14 @@ And these numbers have no effect:
   numbers and errors of Nix back after each collection (`Vm::release_lost`).
 - A `release` with nothing in it says that the other side needs memory: a small value here can keep a large one there.
 - **Positions are part of the result**: a NixOS system uses `unsafeGetAttrPos`, and without positions its `.drv` has another path.
+- **A set can come without its attributes** (`EC_LATE_SETS`): a derivation with more than 8 of them, and each set with more than 2000. `hello` has
+  52, and `nix-instantiate -A hello.drvPath` reads 2. In Nix it is an ordinary `Bindings` over a last layer, `LateLayer`, that asks for one attribute, or for all if somebody goes through
+  the set. So `Bindings::get` and its iterator can throw, and no other code of Nix has to know this.
+- **A JSON text** comes from `json` in one piece, if Nix has not used a part of the value yet. The asking thread makes a small text of known values
+  itself (`host/json.rs`). The answer is `EC_NOT_MINE` if only Nix knows the text, as for a value of a plugin.
+  Nix makes the error for a text that is not UTF-8, but it does not ask for the parts of the value again: each `__toString` runs one time.
+- **A literal is no thunk for a printer.** The evaluator reads a long value at its first use, and `b = a` waits for `a`. `look` says `EC_LATE` for
+  both, and `EC_PEEK` gives the value if Nix has one there.
 - An error is data: class, text, position, traces. Nix throws its own exception of the same class. An error of Nix comes back by its number.
 - The evaluator never prints. `message` gets each text on the asking thread, in the order of Nix.
 - `add` gets each object for the store one time, references first. The writer thread of the bridge writes them, and Nix waits for it after

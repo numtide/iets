@@ -923,3 +923,113 @@ fn dump_drvs_writes_the_closure_of_each_job(bin: Iets, #[values("0", "4096")] ma
     assert_eq!(dump("jobs", jobs), ["a.drv", "b.drv", "base.drv"]);
     assert!(dump("empty", "{ }").is_empty());
 }
+
+/// nixbot evaluates a detached worktree as `git+file://WT?rev=SHA&submodules=1`
+/// after `git submodule update --init`. Each submodule is the commit that the
+/// revision names, read from the Git directory beside the worktree's, however
+/// the checkout has moved on, and a commit that is not there is not fetched.
+#[rstest]
+fn a_pinned_revision_reads_its_submodules_from_the_repository(bin: Iets) {
+    let work = tempfile::tempdir().unwrap();
+    let at = |rel: &str| work.path().join(rel);
+    let write = |rel: &str, text: &str| {
+        fs::create_dir_all(at(rel).parent().unwrap()).unwrap();
+        fs::write(at(rel), text).unwrap();
+    };
+    let commit = |dir: &str, msg: &str| {
+        e2e::git(&at(dir), &["add", "-A"]);
+        e2e::git(&at(dir), &["commit", "-qm", msg]);
+        e2e::stdout(&e2e::git(&at(dir), &["rev-parse", "HEAD"]))
+    };
+    let local = ["-c", "protocol.file.allow=always"];
+
+    write("dep/data", "first");
+    e2e::git(&at("dep"), &["init", "-q"]);
+    let first = commit("dep", "first");
+    write("dep/data", "second");
+    let second = commit("dep", "second");
+
+    write(
+        "repo/flake.nix",
+        r#"{
+  outputs = { self }: {
+    checks.x86_64-linux.sub = derivation {
+      name = "sub-" + builtins.readFile ./sub/data;
+      system = "x86_64-linux";
+      builder = "/bin/sh";
+    };
+  };
+}"#,
+    );
+    e2e::git(&at("repo"), &["init", "-q"]);
+    let dep = at("dep");
+    e2e::git(
+        &at("repo"),
+        &[
+            local[0],
+            local[1],
+            "submodule",
+            "add",
+            "-q",
+            dep.to_str().unwrap(),
+            "sub",
+        ],
+    );
+    e2e::git(&at("repo/sub"), &["checkout", "-q", &first]);
+    let rev = commit("repo", "pinned to the first commit");
+    // the checkout moves on: only the revision counts
+    e2e::git(&at("repo/sub"), &["checkout", "-q", &second]);
+
+    let name = |tree: &str, query: &str| {
+        let out = ok(bin
+            .cmd()
+            .args(["eval-jobs", "--no-instantiate", "--flake"])
+            .arg(format!(
+                "git+file://{}?{query}#checks.x86_64-linux",
+                at(tree).display()
+            )));
+        let row: Value = serde_json::from_slice(&out.stdout).unwrap();
+        row["name"].as_str().unwrap().to_owned()
+    };
+    let pinned = format!("rev={rev}&submodules=1");
+    assert_eq!(name("repo", &pinned), "sub-first");
+    assert_eq!(name("repo", "submodules=1"), "sub-second");
+
+    // a linked worktree keeps the Git directories of its submodules in its own
+    e2e::git(
+        &at("repo"),
+        &["worktree", "add", "-q", "--detach", "../wt", &rev],
+    );
+    e2e::git(
+        &at("wt"),
+        &[local[0], local[1], "submodule", "update", "--init", "-q"],
+    );
+    assert!(at("repo/.git/worktrees/wt/modules/sub").is_dir());
+    assert_eq!(name("wt", &pinned), "sub-first");
+
+    // a commit of the submodule that no `git submodule update` fetched
+    write("dep/data", "third");
+    let third = commit("dep", "third");
+    let gitlink = format!("160000,{third},sub");
+    e2e::git(&at("repo"), &["update-index", "--cacheinfo", &gitlink]);
+    e2e::git(
+        &at("repo"),
+        &["commit", "-qm", "pinned to the third commit"],
+    );
+    let unfetched = e2e::stdout(&e2e::git(&at("repo"), &["rev-parse", "HEAD"]));
+    let out = bin
+        .cmd()
+        .args(["eval-jobs", "--no-instantiate", "--flake"])
+        .arg(format!(
+            "git+file://{}?rev={unfetched}&submodules=1#checks.x86_64-linux",
+            at("repo").display()
+        ))
+        .output()
+        .unwrap();
+    let err = stderr(&out);
+    assert!(!out.status.success());
+    assert!(
+        err.contains(&format!("revision {third} of the submodule 'sub'")),
+        "{err}"
+    );
+}

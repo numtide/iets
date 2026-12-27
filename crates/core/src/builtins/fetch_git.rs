@@ -418,12 +418,18 @@ pub(crate) fn from_commit(
     let export = bool_attr(args, "exportIgnore").unwrap_or(false);
     let submodules = bool_attr(args, "submodules").unwrap_or(false);
     let name = str_attr(args, "name").unwrap_or("source");
-    let r = submodules.then_some(r#ref.as_str());
     // a confined evaluation opens a local repository only where
     // `local_repository` allows, which a submodule's URL would get around
     let local_ok = fetch::git::is_local(url) && !ev.confined();
+    let subs = match submodules {
+        true => source::Submodules::Fetch {
+            r#ref: &r#ref,
+            local_ok,
+        },
+        false => source::Submodules::Skip,
+    };
     let lfs = bool_attr(args, "lfs").unwrap_or(false);
-    let tree = source::commit_tree(ev, git, &repo, &rev, name, export, r, local_ok, lfs, pos)?;
+    let tree = source::commit_tree(ev, git, &repo, &rev, name, export, subs, lfs, pos)?;
     let Some(mut tree) = tree else {
         bail!(
             ErrorKind::Io,

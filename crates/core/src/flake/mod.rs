@@ -163,12 +163,12 @@ fn scm_root(p: &flakeref::Parsed, scm: &dyn source::scm::Scm, loc: &str) -> Resu
     Ok(sys::path_from_internal(root.as_bytes()))
 }
 
-/// `git+file:///path[?ref=…&rev=…][&shallow=1][&dir=…]`: the flake in `dir`
-/// of that tree. With a `rev` the source is that revision, read out of the
-/// repository; without one it is the working tree, as Nix reads it. A `ref`
-/// beside a `rev` is advisory, as it is for Nix: the rev names the tree.
-/// `shallow=1` drops `revCount`, so a shallow clone works. The lock file
-/// comes from the same tree as `flake.nix`.
+/// `git+file:///path[?ref=…&rev=…][&shallow=1][&submodules=1][&dir=…]`:
+/// the flake in `dir` of that tree, the revision read out of the repository
+/// or, without a `rev`, the working tree, as Nix reads it. A `ref` beside a
+/// `rev` is advisory: the rev names the tree. `shallow=1` drops `revCount`,
+/// so a shallow clone works. `submodules=1` adds the submodules. The lock
+/// file comes from the same tree as `flake.nix`.
 fn scm_flake(
     p: &flakeref::Parsed,
     scm: &'static dyn source::scm::Scm,
@@ -176,7 +176,7 @@ fn scm_flake(
     attr: Vec<String>,
     root: PathBuf,
 ) -> Result<FlakeRef> {
-    const KNOWN: [&str; 5] = ["type", "url", "ref", "rev", "shallow"];
+    const KNOWN: [&str; 6] = ["type", "url", "ref", "rev", "shallow", "submodules"];
     if Path::new(&p.dir).components().any(|c| {
         matches!(
             c,
@@ -190,6 +190,12 @@ fn scm_flake(
     if let Some(k) = p.input.keys().find(|k| !KNOWN.contains(&k.as_str())) {
         return Err(Error::Unsupported(format!(
             "'{k}' in flake reference '{loc}' is not supported"
+        )));
+    }
+    let submodules = source::bool_attr(&p.input, "submodules").unwrap_or(false);
+    if submodules && scm.name() != "git" {
+        return Err(Error::Unsupported(format!(
+            "'submodules' in flake reference '{loc}' needs a Git repository"
         )));
     }
     let dir = root.join(&p.dir);
@@ -206,6 +212,7 @@ fn scm_flake(
             r#ref: source::str_attr(&p.input, "ref").map(str::to_owned),
             subdir: p.dir.clone(),
             shallow: source::bool_attr(&p.input, "shallow").unwrap_or(false),
+            submodules,
         }
     } else {
         if let Some(k) = ["ref", "shallow"]
@@ -222,10 +229,17 @@ fn scm_flake(
                 scm.title()
             )));
         }
-        SourceRef::Tracked {
-            scm,
-            root: sys::fs::canonicalize(&root).unwrap_or(root),
-            subdir: p.dir.clone(),
+        let root = sys::fs::canonicalize(&root).unwrap_or(root);
+        match submodules {
+            true => SourceRef::Submodules {
+                root,
+                subdir: p.dir.clone(),
+            },
+            false => SourceRef::Tracked {
+                scm,
+                root,
+                subdir: p.dir.clone(),
+            },
         }
     };
     Ok(FlakeRef {
@@ -507,7 +521,9 @@ pub fn get_flake(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word
         }
         let fr =
             scm_flake(&p, scm, &s, Vec::new(), root.clone()).map_err(|e| eval_error(e, pos))?;
-        if let SourceRef::Tracked { root: real, .. } = &fr.source {
+        if let SourceRef::Tracked { root: real, .. } | SourceRef::Submodules { root: real, .. } =
+            &fr.source
+        {
             ev.trace().canon(&sys::path_to_internal(&root), Some(real));
         }
         return load_flake(ev, &fr, false);
@@ -1166,6 +1182,7 @@ mod tests {
                 r#ref: Some("HEAD".into()),
                 subdir: String::new(),
                 shallow: false,
+                submodules: false,
             }
         );
 
@@ -1177,10 +1194,26 @@ mod tests {
             SourceRef::Commit {
                 scm: git,
                 root: d.clone(),
-                rev,
+                rev: rev.clone(),
                 r#ref: None,
                 subdir: "sub".to_string(),
                 shallow: false,
+                submodules: false,
+            }
+        );
+
+        // `submodules=1` beside a rev: the submodules of that revision
+        let r = parse_flake_ref(&format!("{url}?rev={rev}&submodules=1#a"), b"/", None).unwrap();
+        assert_eq!(
+            r.source,
+            SourceRef::Commit {
+                scm: git,
+                root: d.clone(),
+                rev: rev.clone(),
+                r#ref: None,
+                subdir: String::new(),
+                shallow: false,
+                submodules: true,
             }
         );
 
@@ -1195,13 +1228,24 @@ mod tests {
             }
         );
 
+        // no rev, with submodules: the working tree and its submodules
+        let r = parse_flake_ref(&format!("{url}?submodules=1&dir=sub"), b"/", None).unwrap();
+        assert_eq!(
+            r.source,
+            SourceRef::Submodules {
+                root: d.clone(),
+                subdir: "sub".to_string(),
+            }
+        );
+
         let unsupported = |r: &str| match parse_flake_ref(r, b"/", None) {
             Err(Error::Unsupported(m)) => m,
             other => panic!("{r}: {other:?}"),
         };
         assert!(unsupported(&format!("{url}?ref=main")).contains("no 'rev'"));
         assert!(unsupported(&format!("{url}?shallow=1")).contains("no 'rev'"));
-        assert!(unsupported(&format!("{url}?submodules=1")).contains("'submodules'"));
+        assert!(unsupported(&format!("{url}?ref=main&submodules=1")).contains("no 'rev'"));
+        assert!(unsupported(&format!("{url}?rev={rev}&lfs=1")).contains("'lfs'"));
         assert!(unsupported("git+https://x.org/a").contains("only local paths"));
 
         // a rev that is not one says so, instead of the repository reporting

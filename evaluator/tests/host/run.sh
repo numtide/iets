@@ -13,7 +13,7 @@ HOST=${HOST:-$OUT/host}
 mkdir -p "$HOST"
 HOST=$(readlink -f "$HOST")
 parts=(
-  open processors again stop fork
+  open processors again stop fork ends
   dead full-tables
   questions
   after-error abort missing-argument session
@@ -146,7 +146,7 @@ for part; do
     workloads) suites 11 workloads ;;
     ahead) table ;;
     processors) processors ;;
-    again | fork) mode "$part" "$HOST/file.nix" ;;
+    again | fork | ends) mode "$part" "$HOST/file.nix" ;;
     after-error) BRIDGE_THREADS=4 mode "$part" ;;
     abort)
       # One time on the main thread of the evaluator, and one time on a helper.

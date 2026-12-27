@@ -139,7 +139,7 @@ impl Desk {
 static THE_HOST: AtomicPtr<Host> = AtomicPtr::new(null_mut());
 /// From the start of `open` to the end of `close`.
 static IS_USED: AtomicBool = AtomicBool::new(false);
-/// The host has let the evaluator go, and its main thread still gives the memory back. The next `open` waits for it.
+/// The host has let the evaluator go, and its main thread still gives the memory back. One `open` takes this and waits for it.
 static IS_ENDING: AtomicBool = AtomicBool::new(false);
 static THE_CORE: OnceLock<&'static Functions> = OnceLock::new();
 
@@ -452,6 +452,7 @@ extern "C" fn json(
     to: *mut c_void,
     put: Put,
     context: Put,
+    wrong: Put,
 ) -> u64 {
     /// As `eval_core.h` says.
     const MOST_IN_PART: usize = 1 << 20;
@@ -462,6 +463,9 @@ extern "C" fn json(
     if failure == 0 {
         answer.text.chunks(MOST_IN_PART).for_each(|part| put(to, Text::new(part)));
         answer.contexts.iter().for_each(|elem| context(to, Text::new(elem)));
+        if !answer.wrong.is_empty() {
+            wrong(to, Text::new(&answer.wrong));
+        }
     }
     failure
 }
@@ -547,7 +551,6 @@ fn close() {
         super::join();
         fault::uncatch();
         THE_HOST.store(null_mut(), SeqCst);
-        IS_ENDING.store(false, SeqCst);
         IS_USED.store(false, SeqCst);
     }
 }
@@ -579,7 +582,7 @@ pub(super) fn open(
     start: impl FnOnce(&Options) -> Result<(), String>,
 ) -> Result<&'static Core, String> {
     refusal(host, options).map_or(Ok(()), |reason| Err(reason.to_string()))?;
-    if IS_ENDING.load(SeqCst) {
+    if IS_ENDING.swap(false, SeqCst) {
         close();
     }
     if IS_USED.swap(true, SeqCst) {

@@ -19,9 +19,7 @@ use crate::word::*;
 struct Writer<'w> {
     out: &'w mut Vec<u8>,
     contexts: &'w mut Union,
-    /// About the first string that is not UTF-8, and how much of `out` the JSON library of Nix writes before it sees that. Nix
-    /// writes the text only after it has all values.
-    problem: Option<(String, usize)>,
+    problem: Option<Problem>,
     /// Without it, a value that is not evaluated is an error.
     strict: bool,
     share: Share,
@@ -34,6 +32,15 @@ struct Writer<'w> {
     pace: Pace,
     /// The size of `out` at the last step of `pace`.
     asked: usize,
+}
+
+/// The first string that is not UTF-8. Nix writes the text only after it has all values.
+struct Problem {
+    /// What the JSON library of Nix says about it.
+    message: String,
+    /// How much of `out` the library writes before it sees that.
+    end: usize,
+    text: Vec<u8>,
 }
 
 /// When copies of this process write parts of the text. See `write_in_copy`.
@@ -108,8 +115,8 @@ impl<'w> Writer<'w> {
     fn check_utf8(&mut self, text: &[u8], start: usize) {
         if self.problem.is_none() {
             self.problem = std::str::from_utf8(text).err().map(|error| {
-                let problem = format!("[json.exception.type_error.316] {}", utf8_problem(text, error));
-                (problem, start + len_before_problem(text, error))
+                let message = format!("[json.exception.type_error.316] {}", utf8_problem(text, error));
+                Problem { message, end: start + len_before_problem(text, error), text: text.to_vec() }
             });
         }
     }
@@ -183,13 +190,13 @@ impl Vm {
         let written = self.write_json(v, false, Place::Unknown, &mut writer);
         self.end_results(&mut writer.results);
         let result = match writer.problem.take() {
-            Some((text, _)) if written.is_ok() => Err(self.failed(Class::Library, text)),
+            Some(problem) if written.is_ok() => Err(self.failed(Class::Library, problem.message)),
             _ => written,
         };
         result.inspect_err(|_| out.truncate(start))
     }
 
-    /// The same for a host. `false`: a text is not UTF-8, and only the host knows the error for that.
+    /// The same for a host, which makes the error for the result: the first text that is not UTF-8.
     pub(crate) fn json_for_host(
         &mut self,
         v: Word,
@@ -197,10 +204,12 @@ impl Vm {
         at: Place,
         out: &mut Vec<u8>,
         c: &mut Union,
-    ) -> Result<bool, Failed> {
+    ) -> Result<Vec<u8>, Failed> {
         let mut writer = Writer::new(Caller::Any, out, c);
         self.write_json(v, copy, at, &mut writer)?;
-        Ok(writer.problem.is_none())
+        let Some(problem) = writer.problem else { return Ok(Vec::new()) };
+        out.truncate(problem.end);
+        Ok(problem.text)
     }
 
     /// Adds an attribute of a derivation, as `json` with a copy. `problem` gets what the JSON library says about the first text
@@ -218,7 +227,7 @@ impl Vm {
         writer.out.push(b':');
         self.write_json(value, true, Place::Unknown, &mut writer)?;
         if problem.is_none() {
-            *problem = writer.problem.map(|(text, _)| text);
+            *problem = writer.problem.map(|problem| problem.message);
         }
         Ok(())
     }
@@ -251,9 +260,9 @@ impl Vm {
             let Some(text) = self.error.library_text() else { return written };
             return Err(self.fail_json_library(&text));
         }
-        let Some((text, end)) = writer.problem else { return Ok(()) };
-        writer.out.truncate(end);
-        Err(self.failed(Class::Eval, Msg::new("JSON serialization error: ").shown(text)))
+        let Some(problem) = writer.problem else { return Ok(()) };
+        writer.out.truncate(problem.end);
+        Err(self.failed(Class::Eval, Msg::new("JSON serialization error: ").shown(problem.message)))
     }
 
     pub(crate) fn fail_json_library(&mut self, text: &[u8]) -> Failed {

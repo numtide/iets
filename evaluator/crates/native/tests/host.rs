@@ -338,6 +338,23 @@ fn asks_answers_stops_and_ends() {
     assert_eq!(*NAMES.lock().unwrap(), [b"a", b"b"].repeat(3));
     assert_eq!(*NEEDED.lock().unwrap(), [b"/good"; 3]);
 
+    let address = the_host as *const Host as usize;
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(move || {
+                // SAFETY: only one of the threads has the core.
+                let the_host = unsafe { &*(address as *const Host) };
+                let mut done = 0;
+                while done < 200 {
+                    let Ok(core) = host::open(the_host, &options(), start) else { continue };
+                    assert_eq!(force(core, PLAIN), Ok(42));
+                    (core.end)(null_mut());
+                    done += 1;
+                }
+            });
+        }
+    });
+
     let core = host::open(the_host, &options(), start).unwrap();
     assert_eq!(force(core, PLAIN), Ok(42));
     assert_eq!(force(core, WILD), Err(1));

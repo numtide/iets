@@ -41,7 +41,8 @@ And these numbers have no effect:
   52, and `nix-instantiate -A hello.drvPath` reads 2. In Nix it is an ordinary `Bindings` over a last layer, `LateLayer`, that asks for one attribute, or for all if somebody goes through
   the set. So `Bindings::get` and its iterator can throw, and no other code of Nix has to know this.
 - **A JSON text** comes from `json` in one piece, if Nix has not used a part of the value yet. The asking thread makes a small text of known values
-  itself (`host/json.rs`). The answer is `EC_NOT_MINE` if only Nix knows the text or the error: a value of a plugin, or bytes that are not UTF-8.
+  itself (`host/json.rs`). The answer is `EC_NOT_MINE` if only Nix knows the text, as for a value of a plugin.
+  Nix makes the error for a text that is not UTF-8, but it does not ask for the parts of the value again: each `__toString` runs one time.
 - **A literal is no thunk for a printer.** The evaluator reads a long value at its first use, and `b = a` waits for `a`. `look` says `EC_LATE` for
   both, and `EC_PEEK` gives the value if Nix has one there.
 - An error is data: class, text, position, traces. Nix throws its own exception of the same class. An error of Nix comes back by its number.

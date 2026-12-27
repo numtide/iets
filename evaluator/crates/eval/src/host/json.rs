@@ -32,18 +32,17 @@ impl Vm {
         let cell = self.host.own.word(question.id);
         let copy = question.json().flags & layout::json::COPY != 0;
         let (mut text, mut contexts) = (Vec::new(), Union::default());
-        let is_utf8 = self.json_for_host(cell, copy, asker, &mut text, &mut contexts).inspect_err(|_| {
+        let wrong = self.json_for_host(cell, copy, asker, &mut text, &mut contexts).inspect_err(|_| {
             self.host.json.is_for_host |= self.error.library_text().is_some();
         })?;
-        self.host.json.is_for_host = !is_utf8;
-        self.answer_json(question, text, &contexts);
+        self.answer_json(question, text, &contexts, wrong);
         Ok(NULL)
     }
 
-    fn answer_json(&mut self, question: &Question, text: Vec<u8>, contexts: &Union) {
+    fn answer_json(&mut self, question: &Question, text: Vec<u8>, contexts: &Union, wrong: Vec<u8>) {
         let context = self.ctxs.union(contexts);
         let contexts = self.context_texts(context);
-        question.answer_json(Json { text, contexts });
+        question.answer_json(Json { text, contexts, wrong });
     }
 
     /// For the asking thread: answers if the value is small and needs no evaluation.
@@ -57,7 +56,7 @@ impl Vm {
             return false;
         }
         self.host.json.count += 1;
-        self.answer_json(question, text, &contexts);
+        self.answer_json(question, text, &contexts, Vec::new());
         true
     }
 

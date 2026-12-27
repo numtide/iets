@@ -289,6 +289,26 @@ static void children(const std::string & path)
     std::cout << "20 children\n";
 }
 
+/// The evaluator gives its memory back 50 ms after its end. A process can end before that, meanwhile and after it.
+static void ends(const std::string & path)
+{
+    const int count = 60;
+    for (int i = 0; i < count; i++) {
+        pid_t child = fork();
+        if (!child) {
+            Session session;
+            session.file(path);
+            session.bridge.reset();
+            usleep(40000 + i * 500);
+            exit(0);
+        }
+        int status = 0;
+        waitpid(child, &status, 0);
+        check(status == 0, fmt("the status of a process that ends %d us after its evaluator is %d", 40000 + i * 500, status));
+    }
+    std::cout << count << " processes\n";
+}
+
 /// Nix goes on after an error of one package. Then the helpers must work again: without them, a comparison whose order is not known
 /// needs a new start. After 32 errors there are no helpers, and nothing may become full.
 static void afterError()
@@ -475,7 +495,7 @@ static void literals()
 /// The text of `json`, its contexts and the size of its largest part. Or the class and the message of the error.
 static std::string jsonOf(Session & session, std::string_view expression, uint32_t flags)
 {
-    struct { std::string text, contexts; size_t most = 0; } to;
+    struct { std::string text, contexts, wrong; size_t most = 0; } to;
     auto core = session.bridge->core;
     auto value = valueOf(session, expression);
     auto failure = core->json(
@@ -485,7 +505,9 @@ static std::string jsonOf(Session & session, std::string_view expression, uint32
             res.text += view(part);
             res.most = std::max(res.most, part.size);
         },
-        [](void * p, ec_text context) { static_cast<decltype(to) *>(p)->contexts += fmt(" %s", view(context)); });
+        [](void * p, ec_text context) { static_cast<decltype(to) *>(p)->contexts += fmt(" %s", view(context)); },
+        [](void * p, ec_text wrong) { static_cast<decltype(to) *>(p)->wrong = view(wrong); });
+    if (!failure && !to.wrong.empty()) return fmt("%s and then %d bytes that are wrong", to.text, to.wrong.size());
     if (!failure) return fmt("%s%s %d", to.text.size() > 200 ? to.text.substr(0, 20) + "..." : to.text, to.contexts, to.most);
     check(to.text.empty() && to.contexts.empty(), "nothing before an error");
     if (failure == EC_NOT_MINE) return "not mine";
@@ -510,8 +532,8 @@ static void json()
              {"[ " + path + " ]", fmt("[\"%s\"] %d", path, path.size() + 4)},
              {"[ \"" + copy + "\" ]", fmt("[\"%s\"] %s %d", stored, context, stored.size() + 4)},
              {"builtins.genList (i: \"0123456789abcdef\") 200000", fmt("[\"0123456789abcdef\",... %d", 1 << 20)},
-             {"[ 1 \"\xff\" ]", "not mine"},
-             {"{ \"\xff\" = 1; }", "not mine"},
+             {"[ 1 \"ab\xff\" (builtins.trace \"after it\" \"\xff\") ]", "[1,\" and then 3 bytes that are wrong"},
+             {"{ a = 1; \"\xff\" = 1; }", "{\"a\":1,\" and then 1 bytes that are wrong"},
              {"[ 1 (x: x) ]", fmt("error %d cannot convert a function to JSON", int(EC_TYPE))},
              {"[ (throw \"no\") ]", fmt("error %d no", int(EC_THROWN))},
          })
@@ -835,6 +857,7 @@ int main(int argc, char ** argv)
             dead(1500000000, "(builtins.foldl' (a: i: { s = a.s // { \"k${toString i}\" = i; }; n = a.n + builtins.length (builtins.attrValues a.s); })"
                  " { s = { }; n = 0; } (builtins.genList (i: i) 25000)).n");
         else if (mode == "fork") children(args.front());
+        else if (mode == "ends") ends(args.front());
         else if (mode == "questions") questions();
         else if (mode == "after-error") afterError();
         else if (mode == "abort") abortInside(args.front(), args.back());

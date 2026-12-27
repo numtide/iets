@@ -494,10 +494,11 @@ struct ec_core {
    * makes the message. */
   ec_failure (*attribute)(void *self, uint64_t value, ec_text name, ec_pos pos, uint32_t depth, ec_attribute *out);
   /* As `printValueAsJSON` with `strict`. flags: enum ec_json_flag. `put` gets the text in parts of at most 1 MiB, and `context`
-   * gets each context, as in ec_value. If it fails, it has called neither. EC_NOT_MINE: only Nix knows the text, for example
-   * that of a value of a plugin, or the error for bytes that are not UTF-8. */
+   * gets each context, as in ec_value. If a text is not UTF-8, `wrong` gets the first one of them, and `put` gets only what the
+   * JSON library writes before its error. If it fails, it has called none of the three. EC_NOT_MINE: only Nix knows the text,
+   * for example that of a value of a plugin. */
   ec_failure (*json)(void *self, uint64_t value, uint32_t flags, ec_pos pos, uint32_t depth, void *to, ec_put put,
-                     ec_put context);
+                     ec_put context, ec_put wrong);
   /* All of a value, one level after the other. how: enum ec_walk. `put` gets at most 4,096 events. It can call `name` and
    * nothing else, and the pointers stay until it returns. */
   ec_failure (*walk)(void *self, uint64_t value, uint32_t how, ec_pos pos, uint32_t depth, void *to, ec_put_events put);

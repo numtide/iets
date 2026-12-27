@@ -7,9 +7,11 @@ sets  selections, updates and builtins of Nix with a set of the evaluator, which
 The values are in a file, so they come from the evaluator. They have parts of Nix inside: two functions and a value of the command.
 It compares the output, the messages and the exit status. Half of the commands write into a store, and with the others this fails.
 THREADS=N (default 7) is for the evaluator, JOBS=N for this script. VALUES=FOLDER (default: a new one) keeps the files of a difference.
-Three differences are `known`: an error shows a part of a set as «thunk», because the evaluator has not told Nix that it has evaluated it; a
+Four differences are `known`: an error shows a part of a set as «thunk», because the evaluator has not told Nix that it has evaluated it; a
 line "from call site" is missing, because the evaluator does not use EC_THUNK_POS; and without --show-trace, the list of traces ends at another
-trace, but the whole lists are the same. Nix leaves out a trace that it has shown, and it has two kinds of no place."""
+trace, but the whole lists are the same. Nix leaves out a trace that it has shown, and it has two kinds of no place. The last one is the
+order of names: `==` and --strict of Nix go in the order of its symbols, and Nix gets the names of a set only when it takes this set. It is
+known only if both agree when the command has all names of the file, in their order."""
 
 import collections
 import concurrent.futures
@@ -39,6 +41,8 @@ ERRORS = [
     "(builtins.div 1 0)", "([ 1 2 ].a)", '("${{ }}")', "(import ./missing.nix)", "((x: x.a.b) { a = 1; })", "(9223372036854775807 + 1)",
     "drv.missing", "(derivation { name = 1; })", '(builtins.fromJSON "{")', "(let f = n: f (n + 1) + 1; in f 0)",
 ]
+
+START = 'let drv = derivation { name = "h"; builder = "b"; system = "s"; }; in '
 
 
 class Program:
@@ -108,11 +112,10 @@ class Program:
         own = r.choice(["3", '{ a = "own"; }', "[ 1 (1 + 1) ]", '(throw "own")', "(import ./other.nix)", "{ outPath = drv; }"])
         a, b = r.choice(NAMES), r.choice(NAMES)
         words = {"FILE": path, "FUN": f"{f} {g}", "V": f"(import {path} {f} {g} {own})", "A": a, "B": b, "QUOTED": '"' + a.strip('"') + '"'}
-        start = 'let drv = derivation { name = "h"; builder = "b"; system = "s"; }; in '
-        expression = start + re.sub(r"\b(FILE|FUN|V|A|B|QUOTED)\b", lambda word: words[word[0]], r.choice(JSON if self.way == "json" else SETS))
+        expression = START + re.sub(r"\b(FILE|FUN|V|A|B|QUOTED)\b", lambda word: words[word[0]], r.choice(JSON if self.way == "json" else SETS))
         attribute = r.choice([a, f"{a}.{b}", "a", "a.b"]).replace('"', "")
         command = list(r.choice(COMMANDS[:2] if self.way == "json" else COMMANDS))
-        words = {"EXPRESSION": expression, "VALUE": start + words["V"], "PATH": attribute, "SELECT": f"s: s.{a} or s"}
+        words = {"EXPRESSION": expression, "VALUE": START + words["V"], "PATH": attribute, "SELECT": f"s: s.{a} or s"}
         return [words.get(word, word) for word in command] + r.choice([[], ["--show-trace"]])
 
 
@@ -158,11 +161,19 @@ def is_known(want, got):
     return rest(want) == rest(got) and want[2].count(call) >= got[2].count(call)
 
 
+def with_names(command, text):
+    words = re.findall(r'"x y"|"é"|[A-Za-z_][A-Za-z0-9_]*', text)
+    keywords = {"let", "in", "if", "then", "else", "assert", "with", "rec", "inherit", "or"}
+    names = " ".join(f"{word} = 1;" for word in dict.fromkeys(words) if word not in keywords)
+    return [word.replace(START, f"let names = {{ {names} }}; {START[4:]}") for word in command]
+
+
 def compare(way, seed, number, folder, package):
     program = Program(random.Random(f"{seed}/{number}"), way)
     path = f"{folder}/v{number}.nix"
+    text = program.file()
     with open(path, "wb") as file:
-        file.write(program.file().encode("utf-8", "surrogateescape"))
+        file.write(text.encode("utf-8", "surrogateescape"))
     command = program.command(f"./v{number}.nix")
     stores = [f"local?root={folder}/{name}" for name in ("one", "two")] if program.r.random() < 0.5 else ["dummy://"] * 2
     log = f"{folder}/log{number}"
@@ -173,6 +184,10 @@ def compare(way, seed, number, folder, package):
     if want != got and not known and "--show-trace" not in command and b"(stack trace truncated" in want[2] + got[2]:
         both = [run(program, [*command, "--show-trace"], folder, store) for program, store in zip((NIX, package), stores)]
         known = is_known(*both)
+    by_order = False
+    if want != got and not known:
+        both = [run(program, with_names(command, text), folder, store) for program, store in zip((NIX, package), stores)]
+        known = by_order = is_known(*both)
     if want == got:
         os.remove(path)
         state = "same"
@@ -183,7 +198,7 @@ def compare(way, seed, number, folder, package):
     if lines:
         os.remove(log)
     again = re.search(r"^again .*", lines, re.M)
-    return state, lines.startswith("on"), again and re.sub(r"'.*'|/\S+", "..", again[0]), [int(counts.get(name, 0)) for name in COUNTS], number
+    return state, by_order, lines.startswith("on"), again and re.sub(r"'.*'|/\S+", "..", again[0]), [int(counts.get(name, 0)) for name in COUNTS], number
 
 
 def main(way, count, seed, package):
@@ -196,12 +211,13 @@ def main(way, count, seed, package):
     # A new store has other messages.
     for name in ("one", "two"):
         run(NIX, ["nix-instantiate", "-E", 'derivation { name = "n"; builder = "b"; system = "s"; }'], folder, f"local?root={folder}/{name}")
-    states, again, bad, worked = collections.Counter(), collections.Counter(), [], 0
+    states, again, bad, worked, ordered = collections.Counter(), collections.Counter(), [], 0, 0
     calls, users = [0] * len(COUNTS), [0] * len(COUNTS)
     with concurrent.futures.ThreadPoolExecutor(JOBS) as pool:
-        for state, is_on, began_again, counts, number in pool.map(lambda number: compare(way, seed, number, folder, f"{package}/bin"), range(count)):
+        for state, by_order, is_on, began_again, counts, number in pool.map(lambda number: compare(way, seed, number, folder, f"{package}/bin"), range(count)):
             states[state] += 1
             worked += is_on
+            ordered += by_order
             again[began_again] += 1
             calls = [a + b for a, b in zip(calls, counts)]
             users = [a + (b > 0) for a, b in zip(users, counts)]
@@ -209,7 +225,7 @@ def main(way, count, seed, package):
                 bad.append(f"{folder}/{state}{number}")
     for file in bad[:20]:
         print(file)
-    print(f"{way}: {count} commands, {states['same']} the same, {states['known']} known, {len(bad)} different. The evaluator worked in {worked}: "
+    print(f"{way}: {count} commands, {states['same']} the same, {states['known']} known ({ordered} by the order of names), {len(bad)} different. The evaluator worked in {worked}: "
           + ", ".join(f"{name} {n} in {commands}" for name, n, commands in zip(COUNTS, calls, users)))
     for why, number in again.most_common():
         if why:

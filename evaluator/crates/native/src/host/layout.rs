@@ -494,7 +494,7 @@ pub struct Core {
     pub text: Option<extern "C" fn(*mut c_void, Text, u64, Text, u32, *mut Value) -> u64>,
     pub wishes: Option<extern "C" fn(*mut c_void) -> u32>,
     pub attribute: Option<extern "C" fn(*mut c_void, u64, Text, u64, u32, *mut Attribute) -> u64>,
-    pub json: Option<extern "C" fn(*mut c_void, u64, u32, u64, u32, *mut c_void, Put, Put) -> u64>,
+    pub json: Option<extern "C" fn(*mut c_void, u64, u32, u64, u32, *mut c_void, Put, Put, Put) -> u64>,
     pub walk: Option<extern "C" fn(*mut c_void, u64, u32, u64, u32, *mut c_void, PutEvents) -> u64>,
 }
 
@@ -531,6 +531,8 @@ pub struct JsonFor {
 pub struct Json {
     pub text: Vec<u8>,
     pub contexts: Vec<Vec<u8>>,
+    /// The first text that is not UTF-8, or nothing.
+    pub wrong: Vec<u8>,
 }
 
 #[derive(Clone, Copy)]

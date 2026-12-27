@@ -114,7 +114,7 @@ sessions() {
   local folder
   folder=$(scratch)
   mkdir "$folder/programs"
-  export NIX_CONFIG="max-call-depth = 1000"
+  local -x NIX_CONFIG="max-call-depth = 1000"
   NIX_REMOTE=dummy:// "$(python_path)" "$tests/host/programs.py" "$folder/programs" "${SEED:-1}" 2000 || return 2
   BRIDGE_THREADS=8 mode session "$folder/programs"
 }

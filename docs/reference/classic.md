@@ -63,6 +63,10 @@ of `nix.package`:
 }
 ```
 
+The classic package exposes Nix's separate `man` and `doc` outputs as
+attributes instead of bundling them with the commands. NixOS selects
+them through `documentation.man.enable` and `documentation.doc.enable`.
+
 ## What each name handles
 
 ### `nix-instantiate`

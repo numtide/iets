@@ -338,12 +338,24 @@ fn mount_local_submodules(
                 dirs.push(dir);
             }
         }
+        // a copy that has the commit but not all its objects gives way to a
+        // later one; its error counts only when no copy is whole
         let mut found = None;
+        let mut unreadable = None;
         for (i, dir) in dirs.iter().enumerate() {
-            if let Some(c) = git.tree_at(&Trace::default(), dir, &sub.rev, false)? {
-                found = Some((i, c));
-                break;
+            match git.tree_at(&Trace::default(), dir, &sub.rev, false) {
+                Ok(Some(c)) => {
+                    found = Some((i, c));
+                    break;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    unreadable.get_or_insert(e);
+                }
             }
+        }
+        if let (None, Some(e)) = (&found, unreadable) {
+            return Err(format!("iets: the submodule '{shown}': {e}"));
         }
         let Some((i, mut got)) = found else {
             return Err(format!(

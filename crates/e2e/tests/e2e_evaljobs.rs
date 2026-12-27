@@ -1006,6 +1006,35 @@ fn a_pinned_revision_reads_its_submodules_from_the_repository(bin: Iets) {
     assert!(at("repo/.git/worktrees/wt/modules/sub").is_dir());
     assert_eq!(name("wt", &pinned), "sub-first");
 
+    // the worktree's copy has the commit but not its tree: the main
+    // checkout's whole copy is read instead
+    let own = at("repo/.git/worktrees/wt/modules/sub");
+    let object = e2e::git(&own, &["cat-file", "commit", &first]).stdout;
+    for entry in fs::read_dir(own.join("objects")).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        if name == "pack" || (name.len() == 2 && name != "info") {
+            fs::remove_dir_all(&path).unwrap();
+        }
+    }
+    fs::create_dir_all(own.join("objects/pack")).unwrap();
+    let file = work.path().join("commit-object");
+    fs::write(&file, object).unwrap();
+    let written = e2e::git(
+        &own,
+        &["hash-object", "-t", "commit", "-w", file.to_str().unwrap()],
+    );
+    assert_eq!(e2e::stdout(&written), first);
+    let tree = Command::new("git")
+        .arg("-C")
+        .arg(&own)
+        .args(["cat-file", "-e", &format!("{first}^{{tree}}")])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .status()
+        .unwrap();
+    assert!(!tree.success(), "the tree is still there");
+    assert_eq!(name("wt", &pinned), "sub-first");
+
     // a `GIT_DIR` that a hook or a caller set moves no query
     let out = ok(bin
         .cmd()

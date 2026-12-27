@@ -22,6 +22,17 @@ pub const SMALL_PAGES: usize = usize::MAX;
 const HUGE_TO: usize = 2 << 30;
 const HUGE_PAGE: usize = 2 << 20;
 
+/// The smaller one of `ulimit -v` and `ulimit -d` in bytes: for Linux, a private area that a program can write is data.
+pub fn limit() -> Option<usize> {
+    let of = |what| {
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: the call only writes to `limit`.
+        let is_known = unsafe { libc::getrlimit(what, &mut limit) } == 0;
+        (is_known && limit.rlim_cur != libc::RLIM_INFINITY).then_some(limit.rlim_cur as usize)
+    };
+    [of(libc::RLIMIT_AS), of(libc::RLIMIT_DATA)].into_iter().flatten().min()
+}
+
 /// Reserves zeroed bytes at exactly `at`, which has to start a page, or anywhere if it is 0. Only touched pages take memory,
 /// and a core dump does not have them. From the byte `huge_from` to `HUGE_TO`, a page is 2 MiB.
 pub fn reserve(at: usize, bytes: usize, huge_from: usize) -> Result<*mut u8> {

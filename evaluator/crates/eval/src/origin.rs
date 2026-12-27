@@ -89,7 +89,7 @@ impl Default for Origins {
     fn default() -> Origins {
         let all = All {
             entries: Table::shared("table of positions", MAX_ORIGINS, 1 << 12),
-            index: Numbers::new(1 << 13),
+            index: Numbers::small(1 << 13),
             lists: Vec::new(),
             free: Vec::new(),
             settled: 0,

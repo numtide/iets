@@ -208,7 +208,7 @@ impl Syms {
     pub(crate) fn shared() -> Syms {
         let spans = Table::shared("symbol table", MOST, SLOTS / 2);
         let text = Table::shared("symbol table", u32::MAX as usize, SLOTS * 8);
-        Syms::with(Names { slots: Slots::new(SLOTS, 0), spans, text }).with_fixed()
+        Syms::with(Names { slots: Slots::small(SLOTS, 0), spans, text }).with_fixed()
     }
 
     /// For one thread, without the fixed list. So only `intern` gives the numbers. `slots` is a power of two.

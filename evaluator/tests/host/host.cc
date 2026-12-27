@@ -369,9 +369,134 @@ static void placeOfThunk()
     }
 }
 
+static ec_value valueOf(Session & session, std::string_view expression)
+{
+    ec_value value;
+    auto t = text(expression);
+    session.bridge->ask(session.bridge->core->file(session.bridge->core->self, text("a text"), &t, 0, &value));
+    return value;
+}
+
+static int64_t numberOf(Session & session, const ec_ref & value)
+{
+    ec_value out;
+    session.bridge->ask(session.bridge->core->values.force(session.bridge->core->self, value.id, 0, 0, &out));
+    return out.number;
+}
+
+/// The size, the place and the attributes of a set: names, places and numbers. With EC_LATE_SETS, `attribute` has to say the same.
+static std::string attrsOf(Session & session, std::string_view expression, bool isLate)
+{
+    auto core = session.bridge->core;
+    auto set = valueOf(session, expression);
+    auto res = fmt("%d at %d:", set.count, set.pos);
+    check(!set.attrs == isLate, fmt("%s: it comes without attributes", expression));
+    if (isLate) {
+        ec_value all;
+        session.bridge->ask(core->values.force(core->self, set.self.id, EC_ALL_ATTRS, 0, &all));
+        check(all.self.id == set.self.id && all.count == set.count && all.pos == set.pos, fmt("%s: the same set", expression));
+        set = all;
+    }
+    for (auto & attr : std::vector(set.attrs, set.attrs + set.count)) {
+        auto name = view(core->values.name(core->self, attr.name));
+        auto number = numberOf(session, attr.value);
+        res += fmt(" %s %d %d,", name, attr.pos, number);
+        ec_attribute one;
+        session.bridge->ask(core->attribute(core->self, set.self.id, text(name), 0, 0, &one));
+        check(one.found == EC_FOUND && one.pos == attr.pos && numberOf(session, one.value) == number, fmt("%s: %s", expression, name));
+    }
+    return res;
+}
+
+static uint32_t foundIn(Session & session, const ec_ref & value, std::string_view name)
+{
+    ec_attribute attribute;
+    session.bridge->ask(session.bridge->core->attribute(session.bridge->core->self, value.id, text(name), 0, 0, &attribute));
+    return attribute.found;
+}
+
+static void attributes()
+{
+    std::string small = "rec { drvPath = 1; b = 2; c = b + 1; d = 4; e = 5; f = 6; g = 7; h = 8; }", nine = small + " // { i = 9; }";
+    std::map<std::string, bool> sets{
+        {small, false},
+        {nine, true},
+        {"removeAttrs (" + nine + ") [ \"drvPath\" ] // { j = 1; }", false},
+        {"builtins.listToAttrs (builtins.genList (i: { name = \"n${toString i}\"; value = i; }) 2001)", true},
+    };
+    std::map<std::string, std::string> want;
+    {
+        Session session;
+        for (auto & [expression, _] : sets) want[expression] = attrsOf(session, expression, false);
+    }
+    Session session(EC_LATE_SETS);
+    for (auto & [expression, isLate] : sets) check(attrsOf(session, expression, isLate) == want[expression], expression);
+    auto set = valueOf(session, nine + " // { list = [ 1 ]; error = throw \"no\"; }").self;
+    check(foundIn(session, set, "nobody has this") == EC_ABSENT && foundIn(session, set, "") == EC_ABSENT, "an absent name");
+    check(foundIn(session, valueOf(session, "[ 1 ]").self, "a") == EC_NO_SET, "a list has no attributes");
+    ec_attribute error, other;
+    auto core = session.bridge->core;
+    session.bridge->ask(core->attribute(core->self, set.id, text("error"), 0, 0, &error));
+    check(core->attribute(core->self, error.value.id, text("a"), 0, 0, &other) != EC_OK, "an attribute of an error");
+}
+
+/// The text of `json`, its contexts and the size of its largest part. Or the class and the message of the error.
+static std::string jsonOf(Session & session, std::string_view expression, uint32_t flags)
+{
+    struct { std::string text, contexts; size_t most = 0; } to;
+    auto core = session.bridge->core;
+    auto value = valueOf(session, expression);
+    auto failure = core->json(
+        core->self, value.self.id, flags, 0, 0, &to,
+        [](void * p, ec_text part) {
+            auto & res = *static_cast<decltype(to) *>(p);
+            res.text += view(part);
+            res.most = std::max(res.most, part.size);
+        },
+        [](void * p, ec_text context) { static_cast<decltype(to) *>(p)->contexts += fmt(" %s", view(context)); });
+    if (!failure) return fmt("%s%s %d", to.text.size() > 200 ? to.text.substr(0, 20) + "..." : to.text, to.contexts, to.most);
+    check(to.text.empty() && to.contexts.empty(), "nothing before an error");
+    if (failure == EC_NOT_MINE) return "not mine";
+    ec_error error;
+    core->values.error(core->self, failure, &error);
+    return fmt("error %d %s", error.error_class, view(error.text));
+}
+
+static void json()
+{
+    Session session;
+    auto folder = createTempDir();
+    AutoDelete remove(folder);
+    writeFile(folder / "file", "text");
+    auto path = (folder / "file").string(), copy = std::string("${") + path + "}";
+    auto inStore = valueOf(session, "\"" + copy + "\"");
+    std::string stored(view(inStore.text)), context = stored.substr(stored.rfind('/') + 1);
+    for (auto & [expression, want] : std::map<std::string, std::string>{
+             {"{ b = [ 1 (-2) 1.5 true null \"a\\n\" ]; a = { }; }", "{\"a\":{},\"b\":[1,-2,1.5,true,null,\"a\\n\"]} 39"},
+             {"{ outPath = 1 + 1; b = throw \"no\"; }", "2 1"},
+             {"{ __toString = self: \"text ${self.a}\"; a = \"b\"; }", "\"text b\" 8"},
+             {"[ " + path + " ]", fmt("[\"%s\"] %d", path, path.size() + 4)},
+             {"[ \"" + copy + "\" ]", fmt("[\"%s\"] %s %d", stored, context, stored.size() + 4)},
+             {"builtins.genList (i: \"0123456789abcdef\") 200000", fmt("[\"0123456789abcdef\",... %d", 1 << 20)},
+             {"[ 1 \"\xff\" ]", "not mine"},
+             {"{ \"\xff\" = 1; }", "not mine"},
+             {"[ 1 (x: x) ]", fmt("error %d cannot convert a function to JSON", int(EC_TYPE))},
+             {"[ (throw \"no\") ]", fmt("error %d no", int(EC_THROWN))},
+         })
+        /* The second question finds all values. */
+        for (int i = 0; i < 2; i++) {
+            auto got = filterANSIEscapes(jsonOf(session, expression, 0), true);
+            check(got == want, fmt("%s: '%s' and not '%s'", expression, got, want));
+        }
+    auto got = jsonOf(session, "[ " + path + " ]", EC_JSON_COPY), want = fmt("[\"%s\"] %s %d", stored, context, stored.size() + 4);
+    check(got == want, fmt("a copy: '%s' and not '%s'", got, want));
+}
+
 static void questions()
 {
     placeOfThunk();
+    attributes();
+    json();
     Session session;
     session.force("map (i: i) [ 1 2 3 ]");
     for (std::string expression : {"1 + 1", "throw \"x\"", "builtins.length (builtins.genList (i: { a = i; }) 1000)", "let", "abc"}) {

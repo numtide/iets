@@ -58,6 +58,8 @@ pub const LATER: u64 = !1;
 pub const ASKER: u64 = 1;
 /// `EC_THUNK_POS`
 pub const THUNK_POS: u64 = 2;
+/// `EC_ALL_ATTRS`
+pub const ALL_ATTRS: u64 = 3;
 /// `EC_HOST_POS`
 pub const HOST_POS: u64 = 1 << 63;
 
@@ -319,6 +321,7 @@ pub mod flag {
     pub const WARNINGS_ARE_SHOWN: u32 = 1 << 5;
     pub const IN_ORDER: u32 = 1 << 6;
     pub const TELL_PATHS: u32 = 1 << 7;
+    pub const LATE_SETS: u32 = 1 << 8;
 }
 
 /// `ec_builtin`
@@ -502,10 +505,29 @@ pub mod what {
     pub const CALL: u32 = 2;
     pub const FORGET: u32 = 3;
     pub const FLAGS: u32 = 4;
-    // Nobody asks these before the table of `ec_core` has their functions.
+    // Nobody asks this before the table of `ec_core` has its function.
     pub const RELEASE: u32 = 5;
     pub const ATTRIBUTE: u32 = 6;
     pub const JSON: u32 = 7;
+}
+
+/// `Question.more` of `what::ATTRIBUTE`
+pub struct AttributeOf {
+    pub name: Text,
+    pub out: *mut Attribute,
+}
+
+/// `Question.more` of `what::JSON`
+pub struct JsonFor {
+    pub flags: u32,
+    pub out: *mut Json,
+}
+
+/// The answer to `what::JSON`.
+#[derive(Default)]
+pub struct Json {
+    pub text: Vec<u8>,
+    pub contexts: Vec<Vec<u8>>,
 }
 
 #[derive(Clone, Copy)]
@@ -544,6 +566,26 @@ impl Question {
 
     pub fn answer(&self, value: Value) {
         unsafe { *self.out = value };
+    }
+
+    pub fn attribute(&self) -> &AttributeOf {
+        assert!(self.what == what::ATTRIBUTE);
+        // SAFETY: a question of this kind has it.
+        unsafe { &*self.more.cast() }
+    }
+
+    pub fn answer_attribute(&self, attribute: Attribute) {
+        unsafe { *self.attribute().out = attribute };
+    }
+
+    pub fn json(&self) -> &JsonFor {
+        assert!(self.what == what::JSON);
+        // SAFETY: a question of this kind has it.
+        unsafe { &*self.more.cast() }
+    }
+
+    pub fn answer_json(&self, json: Json) {
+        unsafe { *self.json().out = json };
     }
 }
 

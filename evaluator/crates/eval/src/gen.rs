@@ -106,7 +106,7 @@ impl GenState {
     fn with(names: NameTable, consts: usize) -> GenState {
         GenState {
             names,
-            consts: NumberMap::new(consts),
+            consts: NumberMap::small(consts),
             words: Vec::new(),
             scope: 0,
             outer: Vec::new(),

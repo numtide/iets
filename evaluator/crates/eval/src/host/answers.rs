@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use native::host::layout::{Attr, Formal, Function, HOST, Ref, Text, Value, kind};
+use native::host::layout::{Attr, Attribute, Formal, Function, HOST, Ref, Text, Value, found, kind};
 
 use super::{Sym, Vm, number_of_place};
 use crate::builtins::host::is_of_host;
@@ -15,6 +15,8 @@ use crate::word::*;
 
 /// The order of the names decides which error Nix shows first. Nobody reads the order of a larger set.
 const MOST_IN_ORDER: u32 = 2000;
+/// Nix asks a derivation for some of its attributes and goes through no more than these. The places of them are in many files.
+const MOST_OF_DERIVATION: u32 = 8;
 
 /// What the last answer points to.
 #[derive(Default)]
@@ -25,6 +27,9 @@ pub(super) struct Answers {
     attrs: Vec<Attr>,
     formals: Vec<Formal>,
     function: Option<Function>,
+    /// Counts for the tests.
+    pub late_sets: u64,
+    pub attributes: u64,
 }
 
 fn name_number(name: Option<Sym>) -> u32 {
@@ -41,7 +46,8 @@ impl Vm {
         }
     }
 
-    pub(super) fn view(&mut self, value: Word) -> Value {
+    /// `may_be_late`: a set can come without its attributes. See `EC_LATE_SETS`.
+    pub(super) fn view(&mut self, value: Word, may_be_late: bool) -> Value {
         let mut out = Value { own: self.ref_of(value), ..Value::default() };
         if out.own.side == HOST {
             return out;
@@ -62,7 +68,7 @@ impl Vm {
             self.host.answers.items = items;
             (out.kind, out.count, out.items) = (kind::LIST, count, self.host.answers.items.as_ptr());
         } else if self.is_set(value) {
-            self.view_set(value, &mut out);
+            self.view_set(value, may_be_late && self.options.late_sets, &mut out);
         } else if matches!(value, TRUE | FALSE) {
             (out.kind, out.number) = (kind::BOOL, (value == TRUE) as i64);
         } else if value == NULL {
@@ -85,10 +91,32 @@ impl Vm {
         }
     }
 
-    fn view_set(&mut self, set: Word, out: &mut Value) {
+    /// One attribute of a value.
+    pub(super) fn attribute(&mut self, value: Word, name: Text) -> Attribute {
+        self.host.answers.attributes += 1;
+        if !self.is_set(value) {
+            return Attribute { found: found::NO_SET, ..Attribute::default() };
+        }
+        // SAFETY: an argument stays until the end of the question.
+        let name = self.syms.find(unsafe { name.bytes() });
+        let Some((name, cell)) = name.and_then(|name| Some((name, self.get(value, name)?))) else {
+            return Attribute { found: found::ABSENT, ..Attribute::default() };
+        };
+        let pos = number_of_place(self.attr_place(self.origin_of(value), name));
+        Attribute { found: found::FOUND, zero: 0, value: self.ref_of(cell), pos }
+    }
+
+    fn view_set(&mut self, set: Word, may_be_late: bool, out: &mut Value) {
         let (shape, origin, count) = (self.shape_of(set), self.origin_of(set), self.set_size(set));
+        let is_derivation = self.shapes.find(shape, sym::DRV_PATH).is_some();
+        if may_be_late && count > if is_derivation { MOST_OF_DERIVATION } else { MOST_IN_ORDER } {
+            self.host.answers.late_sets += 1;
+            (out.kind, out.count) = (kind::SET, count as usize);
+            out.pos = number_of_place(self.set_place(origin, shape));
+            return;
+        }
         // Nix does not go through the names of a derivation, and with several threads they need a search in many files.
-        let is_read = self.knows_order() || self.shapes.find(shape, sym::DRV_PATH).is_none();
+        let is_read = self.knows_order() || !is_derivation;
         let order = if count <= MOST_IN_ORDER && is_read { self.likely_slot_order(shape) } else { Vec::new() };
         let mut attrs = std::mem::take(&mut self.host.answers.attrs);
         attrs.clear();

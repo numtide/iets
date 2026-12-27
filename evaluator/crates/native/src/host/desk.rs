@@ -12,7 +12,8 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::layout::{
-    Core, EC_VERSION, Failure, Functions, Host, Options, PutNumber, Question, Ref, Text, Value, Values,
+    Attribute, AttributeOf, Core, EC_VERSION, Failure, Functions, Host, Json, JsonFor, Options, Put, PutNumber,
+    Question, Ref, Text, Value, Values,
 };
 use super::layout::{class, items, state, what};
 use super::way_out;
@@ -403,7 +404,7 @@ fn ask(question: Question) -> u64 {
         return DEAD_NUMBER;
     }
     ASKED.add();
-    if question.what == what::FORCE {
+    if matches!(question.what, what::FORCE | what::ATTRIBUTE | what::JSON) {
         match on_this_thread(|| (the_core().quick)(&question)) {
             None => return DEAD_NUMBER,
             Some(true) => return 0,
@@ -432,6 +433,34 @@ extern "C" fn call(_: *mut c_void, id: u64, argument: *const Ref, pos: u64, dept
 
 extern "C" fn file(_: *mut c_void, path: Text, text: *const Text, depth: u32, out: *mut Value) -> u64 {
     ask(Question { what: what::FILE, path, text, depth, out, ..Question::default() })
+}
+
+extern "C" fn attribute(_: *mut c_void, id: u64, name: Text, pos: u64, depth: u32, out: *mut Attribute) -> u64 {
+    let more = AttributeOf { name, out };
+    ask(Question { what: what::ATTRIBUTE, id, pos, depth, more: (&raw const more).cast(), ..Question::default() })
+}
+
+extern "C" fn json(
+    _: *mut c_void,
+    id: u64,
+    flags: u32,
+    pos: u64,
+    depth: u32,
+    to: *mut c_void,
+    put: Put,
+    context: Put,
+) -> u64 {
+    /// As `eval_core.h` says.
+    const MOST_IN_PART: usize = 1 << 20;
+    let mut answer = Json::default();
+    let more = JsonFor { flags, out: &raw mut answer };
+    let failure =
+        ask(Question { what: what::JSON, id, pos, depth, more: (&raw const more).cast(), ..Question::default() });
+    if failure == 0 {
+        answer.text.chunks(MOST_IN_PART).for_each(|part| put(to, Text::new(part)));
+        answer.contexts.iter().for_each(|elem| context(to, Text::new(elem)));
+    }
+    failure
 }
 
 extern "C" fn forget_files(_: *mut c_void) {
@@ -531,8 +560,8 @@ static OWN: Core = Core {
     end: close_core,
     wishes: None,
     text: None,
-    attribute: None,
-    json: None,
+    attribute: Some(attribute),
+    json: Some(json),
     walk: None,
 };
 

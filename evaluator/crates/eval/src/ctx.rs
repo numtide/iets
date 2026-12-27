@@ -123,9 +123,9 @@ impl Ctxs {
         let all = All {
             contexts: Table::shared(WHAT, 1 << 27, 1 << 10),
             elems: Table::shared(WHAT, 1 << 28, 1 << 10),
-            index: Numbers::new(1 << 12),
-            single: NumberMap::new(1 << 12),
-            joined: NumberMap::new(1 << 12),
+            index: Numbers::small(1 << 12),
+            single: NumberMap::small(1 << 12),
+            joined: NumberMap::small(1 << 12),
         };
         let mut ctxs = Ctxs { all: Shared::new(all) };
         ctxs.intern(&[]);

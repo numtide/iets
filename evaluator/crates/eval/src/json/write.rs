@@ -189,6 +189,20 @@ impl Vm {
         result.inspect_err(|_| out.truncate(start))
     }
 
+    /// The same for a host. `false`: a text is not UTF-8, and only the host knows the error for that.
+    pub(crate) fn json_for_host(
+        &mut self,
+        v: Word,
+        copy: bool,
+        at: Place,
+        out: &mut Vec<u8>,
+        c: &mut Union,
+    ) -> Result<bool, Failed> {
+        let mut writer = Writer::new(Caller::Any, out, c);
+        self.write_json(v, copy, at, &mut writer)?;
+        Ok(writer.problem.is_none())
+    }
+
     /// Adds an attribute of a derivation, as `json` with a copy. `problem` gets what the JSON library says about the first text
     /// that is not UTF-8. Nix writes the texts only after it has the whole derivation.
     pub(crate) fn json_attribute(

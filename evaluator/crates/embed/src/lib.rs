@@ -103,6 +103,7 @@ fn options(from: &layout::Options) -> Options {
         store_dir,
         store: Reference::Dummy,
         threads: threads(from),
+        late_sets: has(flag::LATE_SETS),
         builtins: Some(from.builtins().iter().map(builtin).collect()),
         ..Options::default()
     }

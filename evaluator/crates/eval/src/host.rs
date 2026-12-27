@@ -7,6 +7,7 @@
 mod answers;
 mod calls;
 mod errors;
+mod json;
 mod numbers;
 mod values;
 
@@ -65,6 +66,7 @@ pub struct HostState {
     depth: u32,
     calls: calls::Log,
     answers: answers::Answers,
+    json: json::JsonState,
     /// The comments of the functions in each file, from `doc_comments`.
     docs: HashMap<FileId, HashMap<u32, (u32, u32)>>,
     errors: Vec<errors::Kept>,
@@ -109,6 +111,7 @@ impl HostState {
             depth: 0,
             calls: calls::Log::default(),
             answers: answers::Answers::default(),
+            json: json::JsonState::default(),
             docs: HashMap::new(),
             errors: Vec::new(),
             stored: HashMap::new(),
@@ -173,8 +176,11 @@ fn answer(question: &Question, is_nested: bool) -> u64 {
 
 fn quick(question: &Question) -> bool {
     let vm = main_vm();
+    if question.what == what::JSON {
+        return vm.settled_json(question);
+    }
     let Some(value) = vm.heap.settled(vm.host.own.word(question.id)) else { return false };
-    question.answer(vm.view(value));
+    vm.give(question, value);
     true
 }
 
@@ -212,6 +218,10 @@ fn counts() -> Vec<(&'static str, u64)> {
         ("bytes", vm.heap.bytes() as u64),
         ("sources", vm.files.len() as u64),
         ("values", vm.host.cells.len() as u64),
+        ("late-sets", vm.host.answers.late_sets),
+        ("attributes", vm.host.answers.attributes),
+        ("json", vm.host.json.count),
+        ("json-refused", vm.host.json.refused),
         ("threads", vm.options.threads.most as u64),
         ("passes", vm.host.passes),
     ]
@@ -334,11 +344,13 @@ impl Vm {
 
     fn answer(&mut self, question: &Question) -> Result<Word, Failed> {
         // Nobody here knows the place of the call that a thunk waits for.
-        let pos = if question.pos == layout::THUNK_POS { 0 } else { question.pos };
+        let pos = if matches!(question.pos, layout::THUNK_POS | layout::ALL_ATTRS) { 0 } else { question.pos };
         let asker = place_of_number(if pos == 0 { layout::ASKER } else { pos });
         let asker = asker.map_or(Place::Unknown, Place::Source);
         let before = std::mem::replace(&mut self.host.asker, pos);
+        let was_json = std::mem::replace(&mut self.host.json.is_asked, question.what == what::JSON);
         let result = self.answer_for(question, asker);
+        self.host.json.is_asked = was_json;
         self.host.asker = before;
         result
     }
@@ -358,6 +370,7 @@ impl Vm {
                 let result = self.called(self.host.own.word(question.id), &[argument]);
                 result.inspect_err(|_| self.error.set_step(Step::Called(asker)))
             }
+            what::JSON => self.json_of(question, asker),
             _ => {
                 let cell = self.host.own.word(question.id);
                 self.forced(cell).inspect_err(|_| {
@@ -372,11 +385,26 @@ impl Vm {
 
     fn finished(&mut self, question: &Question, result: Result<Word, Failed>) -> u64 {
         match result {
+            _ if std::mem::take(&mut self.host.json.is_for_host) => {
+                self.host.json.refused += 1;
+                layout::NOT_MINE
+            }
             Ok(value) => {
-                question.answer(self.view(value));
+                self.give(question, value);
                 0
             }
             Err(Failed) => self.keep_error(),
+        }
+    }
+
+    fn give(&mut self, question: &Question, value: Word) {
+        match question.what {
+            what::JSON => {}
+            what::ATTRIBUTE => {
+                let attribute = self.attribute(value, question.attribute().name);
+                question.answer_attribute(attribute);
+            }
+            _ => question.answer(self.view(value, question.pos != layout::ALL_ATTRS)),
         }
     }
 

@@ -138,7 +138,7 @@ fault("elem-collected", "none",
       ("eval/src/builtins/lists.rs", "        is_known = word != Some(HOLE) || was_done && vm.collections() == collections;",
        "        is_known = word != Some(HOLE) || was_done || collections == u64::MAX;"))
 fault("floor-only-main", "ways alias-of-an-alias caught-after-garbage",
-      ("eval/src/collect.rs", "        self.collector.floor = self.heap.ends_at_start::<true>().words();\n",
+      ("eval/src/collect.rs", "        self.collector.floor = if is_shared { self.heap.ends_at_start::<true>().words() } else { self.heap.own_ends() };\n",
        ""))
 fault("hull-end", "ways growing-with-garbage error-at-the-end",
       ("eval/src/collect/cut.rs", "*shown = shown.start.min(units.start)..shown.end.max(units.end);",

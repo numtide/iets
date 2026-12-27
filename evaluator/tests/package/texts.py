@@ -25,7 +25,11 @@ MIXED = r"""{ path = ./file.txt; text = "${./file.txt}"; drv = derivation { name
   floats = [ 1.0 0.1 1.0e300 1.0e-300 (0.1 + 0.2) 100000000000000000000.0 (-0.0) 1.5e10 3.0e15 1.0e16 ];
   ints = [ (-9223372036854775807) 9223372036854775807 ]; function = { __toString = self: "a${./file.txt}"; }; empty = { l = [ ]; };
   nested = { outPath = { outPath = [ 1 { outPath = ./file.txt; } ]; }; }; escapes = "\t\"\\é\n"; made = builtins.toFile "x" "y"; }"""
-WRONG_BYTES = [b'"\xff"', b'[ 1 { a = "x\xc3"; } ]', b'{ "\xff" = 1; }', b'"\xed\xa0\x80"', b'"\xf4\x90\x80\x80"', b'{ a = throw "x"; b = "\xff"; }', b'{ a = "\xff"; b = throw "x"; }']
+WRONG_BYTES = [b'"\xff"', b'[ 1 { a = "x\xc3"; } ]', b'{ "\xff" = 1; }', b'"\xed\xa0\x80"', b'"\xf4\x90\x80\x80"', b'{ a = throw "x"; b = "\xff"; }', b'{ a = "\xff"; b = throw "x"; }',
+    b'{ a = 1; b = [ { } [ ] "x\\"]" { c = 2; d = "y\\\\\xff"; } ]; c = "\xff"; }', b'[ 1 { a = [ { } ]; "z\xff" = 1; } ]', b'[ 1 [ { "\xff" = "x"; } ] ]',
+    b'[ { a = "%b\xff"; } ]' % (b"0\\n" * 900), b'[ [ 1 ] { __toString = self: builtins.trace "one time" "a\xff"; } (builtins.trace "after it" 2) ]',
+    b'let x = [ 1 "\xff" ]; in { a = [ x [ 2 { __toString = self: builtins.trace "one time" "a\xff"; } ] ]; b = { a = x; }; }',
+]
 ERRORS = [
     '[ (1 + "a") ]', '[ [ (throw "x") ] ]', '{ a = throw "x"; }', '{ outPath = [ (throw "x") ]; }', "{ __toString = 1; }", "{ __toString = x: 1; }",
     'builtins.fromJSON "tru"', '[ (builtins.fromJSON "tru") ]', "let x = [ x ]; in x", "let x = { a = x; }; in x", "let x = x; in x", "[ (let x = x; in x) ]",

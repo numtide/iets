@@ -92,6 +92,8 @@ need. LIBRARY is `target/release/libnixcore.a` (`cargo build --release -p embed`
 | `random/faults.py SEED COUNT` | nothing: it puts faults into the source, and the suites have to find them |
 | `faults/run.py [NAME..]` | the same for chosen faults: `faults/faults_list.py` says which test finds each one |
 | `access/run.sh PACKAGE` | what an expression, a repository or a flake can read and start, against a Nix with this evaluator |
+| `package/values.py json\|sets COUNT SEED PACKAGE` | commands about random values, with a Nix with this evaluator: JSON texts, and sets without their attributes. It counts the calls |
+| `package/texts.py PACKAGE` | JSON texts of such a Nix: closed pipes, Ctrl-C, bytes that are not UTF-8, copies to the store, and all places of errors |
 | `front/front.sh PROGRAM check SEED` | the parser and the checks against `nix-instantiate --parse`, and the parts of the front end with each other |
 | `fuzz/run.sh hunt SEED COUNT` | random programs in one process. See `fuzz/README.md` |
 | `sanitize.sh thread` | `quick.sh` with ThreadSanitizer and 8 threads: the races by place, in 5 minutes |

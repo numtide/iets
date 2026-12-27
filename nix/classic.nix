@@ -11,7 +11,7 @@ runCommand "iets-classic-${nix.version}" {
   meta.mainProgram = "nix";
 } ''
   mkdir -p $out/bin $out/share/iets
-  ${lndir}/bin/lndir -silent ${nix.out} $out
+  ${lndir}/bin/lndir -silent ${nix} $out
   # Nix's bin holds relative links to `nix`, which would reach iets here.
   for f in ${nix}/bin/*; do
     ln -sf $f $out/bin/

@@ -344,7 +344,7 @@ impl Vm {
 
     fn answer(&mut self, question: &Question) -> Result<Word, Failed> {
         // Nobody here knows the place of the call that a thunk waits for.
-        let pos = if matches!(question.pos, layout::THUNK_POS | layout::ALL_ATTRS) { 0 } else { question.pos };
+        let pos = if (layout::THUNK_POS..=layout::PEEK).contains(&question.pos) { 0 } else { question.pos };
         let asker = place_of_number(if pos == 0 { layout::ASKER } else { pos });
         let asker = asker.map_or(Place::Unknown, Place::Source);
         let before = std::mem::replace(&mut self.host.asker, pos);
@@ -371,6 +371,7 @@ impl Vm {
                 result.inspect_err(|_| self.error.set_step(Step::Called(asker)))
             }
             what::JSON => self.json_of(question, asker),
+            what::FORCE if question.pos == layout::PEEK => Ok(self.host.own.word(question.id)),
             _ => {
                 let cell = self.host.own.word(question.id);
                 self.forced(cell).inspect_err(|_| {
@@ -404,6 +405,11 @@ impl Vm {
                 let attribute = self.attribute(value, question.attribute().name);
                 question.answer_attribute(attribute);
             }
+            what::FORCE if question.pos == layout::PEEK => {
+                let cell = self.shared_cell(value);
+                let known = self.known_value(cell);
+                question.answer(known.map_or_else(layout::Value::default, |value| self.view(value, true)));
+            }
             _ => question.answer(self.view(value, question.pos != layout::ALL_ATTRS)),
         }
     }
@@ -425,6 +431,8 @@ impl Vm {
             state::DONE
         } else if self.runs(cell) {
             state::RUNNING
+        } else if self.is_late_or_alias(cell) {
+            state::LATE
         } else {
             state::WAITING
         }

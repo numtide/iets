@@ -42,6 +42,8 @@ And these numbers have no effect:
   the set. So `Bindings::get` and its iterator can throw, and no other code of Nix has to know this.
 - **A JSON text** comes from `json` in one piece, if Nix has not used a part of the value yet. The asking thread makes a small text of known values
   itself (`host/json.rs`). The answer is `EC_NOT_MINE` if only Nix knows the text or the error: a value of a plugin, or bytes that are not UTF-8.
+- **A literal is no thunk for a printer.** The evaluator reads a long value at its first use, and `b = a` waits for `a`. `look` says `EC_LATE` for
+  both, and `EC_PEEK` gives the value if Nix has one there.
 - An error is data: class, text, position, traces. Nix throws its own exception of the same class. An error of Nix comes back by its number.
 - The evaluator never prints. `message` gets each text on the asking thread, in the order of Nix.
 - `add` gets each object for the store one time, references first. The writer thread of the bridge writes them, and Nix waits for it after

@@ -440,6 +440,38 @@ static void attributes()
     check(core->attribute(core->self, error.value.id, text("a"), 0, 0, &other) != EC_OK, "an attribute of an error");
 }
 
+/// The evaluator reads a long value only if somebody needs it. A printer has to see a literal, and no thunk.
+static void literals()
+{
+    Session session;
+    auto core = session.bridge->core;
+    std::string words(200, 'w');
+    for (auto & [expression, isLiteral] : std::map<std::string, bool>{
+             {"\"" + words + "\"", true},
+             {"''\n  " + words + "\n''", true},
+             {"https://example.org/" + words, true},
+             {"\"" + words + "${\"x\"}\"", false},
+             {"{ a = \"" + words + "\"; }", false},
+             {"\"" + words + "\" + \"x\"", false},
+         }) {
+        auto id = valueOf(session, "rec { a = " + expression + "; }").attrs[0].value.id;
+        ec_value value;
+        check(core->values.look(core->self, id) == EC_LATE, fmt("%s: is late", expression));
+        session.bridge->ask(core->values.force(core->self, id, EC_PEEK, 0, &value));
+        check(isLiteral ? value.kind == EC_STRING && value.text.size >= words.size() : !value.kind, fmt("%s: is a literal", expression));
+        check(core->values.look(core->self, id) == EC_LATE, fmt("%s: nobody has evaluated it", expression));
+    }
+    auto names = valueOf(session, "rec { a = 1 + 1; b = a; }");
+    auto a = names.attrs[0].value.id, b = names.attrs[1].value.id;
+    for (auto isThere : {false, true}) {
+        ec_value value;
+        check(core->values.look(core->self, b) == EC_LATE, "another name for a value is late");
+        session.bridge->ask(core->values.force(core->self, b, EC_PEEK, 0, &value));
+        check(isThere ? value.kind == EC_INT && value.number == 2 : !value.kind, "another name has a value when the first one has it");
+        session.bridge->ask(core->values.force(core->self, a, 0, 0, &value));
+    }
+}
+
 /// The text of `json`, its contexts and the size of its largest part. Or the class and the message of the error.
 static std::string jsonOf(Session & session, std::string_view expression, uint32_t flags)
 {
@@ -496,6 +528,7 @@ static void questions()
 {
     placeOfThunk();
     attributes();
+    literals();
     json();
     Session session;
     session.force("map (i: i) [ 1 2 3 ]");

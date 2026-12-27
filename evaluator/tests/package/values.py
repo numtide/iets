@@ -7,8 +7,9 @@ sets  selections, updates and builtins of Nix with a set of the evaluator, which
 The values are in a file, so they come from the evaluator. They have parts of Nix inside: two functions and a value of the command.
 It compares the output, the messages and the exit status. Half of the commands write into a store, and with the others this fails.
 THREADS=N (default 7) is for the evaluator, JOBS=N for this script. VALUES=FOLDER (default: a new one) keeps the files of a difference.
-Two differences are `known`: an error shows a part of a set as «thunk», because the evaluator has not told Nix that it has evaluated it, and
-a line "from call site" is missing, because the evaluator does not use EC_THUNK_POS."""
+Three differences are `known`: an error shows a part of a set as «thunk», because the evaluator has not told Nix that it has evaluated it; a
+line "from call site" is missing, because the evaluator does not use EC_THUNK_POS; and without --show-trace, the list of traces ends at another
+trace, but the whole lists are the same. Nix leaves out a trace that it has shown, and it has two kinds of no place."""
 
 import collections
 import concurrent.futures
@@ -168,16 +169,21 @@ def compare(way, seed, number, folder, package):
     want, got = run(NIX, command, folder, stores[0]), run(package, command, folder, stores[1], log)
     lines = open(log).read() if os.path.exists(log) else ""
     counts = dict(re.findall(r"([a-z-]+) (\d+)", lines))
+    known = is_known(want, got)
+    if want != got and not known and "--show-trace" not in command and b"(stack trace truncated" in want[2] + got[2]:
+        both = [run(program, [*command, "--show-trace"], folder, store) for program, store in zip((NIX, package), stores)]
+        known = is_known(*both)
     if want == got:
         os.remove(path)
         state = "same"
     else:
-        state = "known" if is_known(want, got) else "different"
+        state = "known" if known else "different"
         with open(f"{folder}/{state}{number}", "wb") as file:
             file.write(repr(command).encode() + b"\n\n-- Nix %d\n%b%b\n-- now %d\n%b%b" % (*want, *got))
     if lines:
         os.remove(log)
-    return state, lines.startswith("on"), [int(counts.get(name, 0)) for name in COUNTS], number
+    again = re.search(r"^again .*", lines, re.M)
+    return state, lines.startswith("on"), again and re.sub(r"'.*'|/\S+", "..", again[0]), [int(counts.get(name, 0)) for name in COUNTS], number
 
 
 def main(way, count, seed, package):
@@ -190,12 +196,13 @@ def main(way, count, seed, package):
     # A new store has other messages.
     for name in ("one", "two"):
         run(NIX, ["nix-instantiate", "-E", 'derivation { name = "n"; builder = "b"; system = "s"; }'], folder, f"local?root={folder}/{name}")
-    states, bad, worked = collections.Counter(), [], 0
+    states, again, bad, worked = collections.Counter(), collections.Counter(), [], 0
     calls, users = [0] * len(COUNTS), [0] * len(COUNTS)
     with concurrent.futures.ThreadPoolExecutor(JOBS) as pool:
-        for state, is_on, counts, number in pool.map(lambda number: compare(way, seed, number, folder, f"{package}/bin"), range(count)):
+        for state, is_on, began_again, counts, number in pool.map(lambda number: compare(way, seed, number, folder, f"{package}/bin"), range(count)):
             states[state] += 1
             worked += is_on
+            again[began_again] += 1
             calls = [a + b for a, b in zip(calls, counts)]
             users = [a + (b > 0) for a, b in zip(users, counts)]
             if state == "different":
@@ -204,6 +211,9 @@ def main(way, count, seed, package):
         print(file)
     print(f"{way}: {count} commands, {states['same']} the same, {states['known']} known, {len(bad)} different. The evaluator worked in {worked}: "
           + ", ".join(f"{name} {n} in {commands}" for name, n, commands in zip(COUNTS, calls, users)))
+    for why, number in again.most_common():
+        if why:
+            print(f"  {number} times {why}")
     if not bad and not states["known"] and "VALUES" not in os.environ:
         subprocess.run(["chmod", "-R", "u+w", folder], check=True)
         shutil.rmtree(folder)

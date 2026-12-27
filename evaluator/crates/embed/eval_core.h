@@ -55,12 +55,15 @@ typedef struct ec_ref {
  *   EC_ASKER       only in an error of the core: the place where Nix asked for the value, if Nix gave the place 0.
  *   EC_THUNK_POS   only as `pos` of `force`: the place of the call that the thunk waits for.
  *   EC_ALL_ATTRS   only as `pos` of `force`, for a set that the core gave without its attributes: all of them.
+ *   EC_PEEK        only as `pos` of `force`, for a value in the state EC_LATE: the value, or the kind 0 if Nix has a thunk
+ *                  here. It evaluates nothing.
  *   EC_HOST_POS|n  a place of the host, n < 2^32. The core gives it back, or asks `place` where it is.
  *   else           a place of the core: EC_CORE_POS(file, byte). `file` starts at 1, and `byte` at 0. */
 typedef uint64_t ec_pos;
 #define EC_ASKER ((ec_pos)1)
 #define EC_THUNK_POS ((ec_pos)2)
 #define EC_ALL_ATTRS ((ec_pos)3)
+#define EC_PEEK ((ec_pos)4)
 #define EC_HOST_POS ((ec_pos)1 << 63)
 #define EC_CORE_POS(file, byte) ((ec_pos)(file) << 32 | (uint32_t)(byte))
 
@@ -136,7 +139,12 @@ typedef struct ec_value {
   const ec_function *function;
 } ec_value;
 
-enum ec_state { EC_WAITING, EC_DONE, EC_RUNNING };
+enum ec_state {
+  EC_WAITING,
+  EC_DONE,
+  EC_RUNNING,
+  EC_LATE, /* only of the core: as EC_WAITING, but Nix perhaps has no thunk here, as for a literal. A printer asks with EC_PEEK */
+};
 
 /* ---- Errors and messages ------------------------------------------------------------------------------------------- */
 

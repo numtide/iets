@@ -60,6 +60,8 @@ pub const ASKER: u64 = 1;
 pub const THUNK_POS: u64 = 2;
 /// `EC_ALL_ATTRS`
 pub const ALL_ATTRS: u64 = 3;
+/// `EC_PEEK`
+pub const PEEK: u64 = 4;
 /// `EC_HOST_POS`
 pub const HOST_POS: u64 = 1 << 63;
 
@@ -177,6 +179,7 @@ pub mod state {
     pub const WAITING: i32 = 0;
     pub const DONE: i32 = 1;
     pub const RUNNING: i32 = 2;
+    pub const LATE: i32 = 3;
 }
 
 /// `ec_class`

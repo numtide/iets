@@ -2,7 +2,7 @@
 """texts.py PACKAGE    JSON texts of PACKAGE, a Nix with the evaluator, against Nix 2.36.0
 
 closed pipes and Ctrl-C while a long text is made or written; bytes that are not UTF-8; floats, contexts and copies to the store;
-and the places of errors, which are complete only with `--log-format internal-json`."""
+long literals and second names in a printed value; and the places of errors, which are complete only with `--log-format internal-json`."""
 
 import concurrent.futures
 import os
@@ -29,9 +29,17 @@ WRONG_BYTES = [b'"\xff"', b'[ 1 { a = "x\xc3"; } ]', b'{ "\xff" = 1; }', b'"\xed
 ERRORS = [
     '[ (1 + "a") ]', '[ [ (throw "x") ] ]', '{ a = throw "x"; }', '{ outPath = [ (throw "x") ]; }', "{ __toString = 1; }", "{ __toString = x: 1; }",
     'builtins.fromJSON "tru"', '[ (builtins.fromJSON "tru") ]', "let x = [ x ]; in x", "let x = { a = x; }; in x", "let x = x; in x", "[ (let x = x; in x) ]",
-    "[ (x: x) ]", "x: x", "{ a = [ builtins.map ]; }", '[ (abort "x") ]', '[ ("${{ }}") ]', "[ ({ }.b) ]", "[ (assert false; 1) ]", "[ /missing ]",
+    "[ (x: x) ]", "x: x", "{ a = [ builtins.map ]; }", '[ (abort "x") ]', '[ ("${{ }}") ]', "[ ({ }.b) ]", "[ (assert false; 1) ]", "[ /missing ]", '{ a = "${./missing}"; }',
     "[ [ [ (import ./missing.nix) ] ] ]", 'builtins.genList (i: throw "x") 100', '{ __toString = self: throw "y"; }', '{ outPath = { outPath = throw "x"; }; }',
 ]
+# The evaluator reads a long literal only if somebody needs it, and `b = a` waits. For Nix, both are values.
+LITERALS = [
+    '{ a = "LONG"; b = "LONG${"x"}"; c = "LONG" + "x"; d = ("LONG"); }', '{ a = https://LONG.org/LONG; b = ./LONG; c = x: "LONG"; d = [ ]; LONG = { }; }',
+    '[ [ "LONG" ] { a = "LONG"; } "LONG" ]', 'let x = "LONG"; in { a = x; b = [ x ]; c = with { }; x; }', '{ __toString = 1; a = "LONG"; b = { outPath = "LONG"; }; }',
+    'rec { a = "LONG"; b = a; c = b; d = 1 + 1; e = d; f = "${"LONG"}"; }', "let v = rec { a = 1 + 1; b = a; c = b; d = [ a ]; }; in builtins.seq v.b v",
+]
+PRINT = [["nix-instantiate", "--eval", "-E"], ["nix-instantiate", "--eval", "--xml", "-E"], ["nix", "eval", "--impure", "--expr"]]
+AROUND_LITERALS = ["V", "[ V ]", 'V // { z = "own"; }', "toString V", "V + 1", "builtins.trace V 1", "builtins.elemAt V 0", "builtins.seq V.a V"]
 AROUND = ["V", "[ V ]", "{ a = V; }", "{ outPath = V; }", "{ __toString = self: V; }", "V.a", 'removeAttrs V [ "a" ]', "map (x: x) V", "builtins.toJSON V", '"${V}"']
 
 
@@ -87,6 +95,7 @@ def main(package):
         test = Test(folder, f"{os.path.realpath(package)}/bin")
         files = {"long.nix": LONG, "endless.nix": ENDLESS, "mixed.nix": MIXED, "file.txt": "text\n"}
         files |= {f"error{i}.nix": text for i, text in enumerate(ERRORS)} | {f"bytes{i}.nix": text for i, text in enumerate(WRONG_BYTES)}
+        files |= {f"literal{i}.nix": text.replace("LONG", "l" * 80) for i, text in enumerate(LITERALS)}
         for name, text in files.items():
             with open(f"{folder}/{name}", "wb") as file:
                 file.write(text if isinstance(text, bytes) else text.encode())
@@ -105,6 +114,7 @@ def main(package):
                     test.whole([*command, f"(import ./mixed.nix){part}"], places)
         commands = [[*command, around.replace("V", f"(import ./{name})")] for name in files if name.startswith(("error", "bytes")) for around in AROUND
                     for command in ([*FLAKE[:2], *SHOWN, *FLAKE[2:]], [*FLAKE[:2], "--show-trace", *FLAKE[2:]], OLD, [OLD[0], *SHOWN, *OLD[1:]], [OLD[0], *SHOWN, "--eval", "--strict", "--xml", "-E"])]
+        commands += [[*command, around.replace("V", f"(import ./literal{i}.nix)")] for i in range(len(LITERALS)) for around in AROUND_LITERALS for command in PRINT]
         with concurrent.futures.ThreadPoolExecutor(JOBS) as pool:
             list(pool.map(test.whole, commands))
         with open(f"{folder}/log") as file:

@@ -10,12 +10,13 @@ mod errors;
 mod numbers;
 mod values;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::time::Instant;
 
 use native::host::layout::{self, Failure, Functions, Question, Text, state, what};
-use native::host::{self, Other};
+use native::host::{self, Other, asking, there};
 
 use crate::builtins::internal_builtin;
 use crate::builtins::messages::quietly;
@@ -69,7 +70,22 @@ pub struct HostState {
     answers: answers::Answers,
     /// The comments of the functions in each file, from `doc_comments`.
     docs: HashMap<FileId, HashMap<u32, (u32, u32)>>,
-    errors: Vec<errors::Kept>,
+    /// The errors that the host has, and the last number of one. No number comes again.
+    errors: HashMap<u64, errors::Kept>,
+    last_error: u64,
+    /// The functions of the host with their numbers.
+    functions: Vec<(Word, u64)>,
+    /// Numbers of the host that had no word at some time. One can be here several times, or have a word again.
+    lost: Vec<u64>,
+    /// The origins of the sets of the host, by their places.
+    origins: HashMap<Places, OriginId>,
+    /// How many bytes the first collection after the last `take_back` left, and whether it is still to come.
+    left: usize,
+    was_released: bool,
+    questions: u32,
+    has_wish: bool,
+    /// The host has forgotten its files. What only they needed is garbage as soon as the numbers are back.
+    has_forgotten: bool,
     /// The answers of `host_has_object`.
     stored: HashMap<Sym, bool>,
     /// Who has to do the work in place of this evaluator, and why.
@@ -79,12 +95,15 @@ pub struct HostState {
     second: u32,
 }
 
+/// The places of names, in the order of the names.
+type Places = Arc<[(Sym, u32)]>;
+
 /// What helpers can use, too.
 #[derive(Default)]
 struct Known {
     functions: HashMap<u64, values::HostFunction>,
     /// The places of the names in the sets of the host.
-    places: Vec<HashMap<Sym, u32>>,
+    places: Vec<Places>,
     nix_path: Option<Word>,
     /// Answers of Nix that stay the same: `<name>` in its own search path, and variables of the environment.
     files: HashMap<Sym, Word>,
@@ -112,7 +131,16 @@ impl HostState {
             calls: calls::Log::default(),
             answers: answers::Answers::default(),
             docs: HashMap::new(),
-            errors: Vec::new(),
+            errors: HashMap::new(),
+            last_error: 0,
+            functions: Vec::new(),
+            lost: Vec::new(),
+            origins: HashMap::new(),
+            left: 0,
+            was_released: false,
+            questions: 0,
+            has_wish: false,
+            has_forgotten: false,
             stored: HashMap::new(),
             other: None,
             passes: 0,
@@ -135,7 +163,7 @@ impl HostState {
 
     /// The errors that the host can give back, by their numbers in `Errors`.
     pub(crate) fn raised(&self) -> impl Iterator<Item = u32> {
-        self.errors.iter().map(errors::Kept::number_in_errors)
+        self.errors.values().map(errors::Kept::number_in_errors)
     }
 
     /// The cells of values of the host are here only so that each has one. A cell that is done becomes its value then, unless
@@ -151,15 +179,36 @@ impl HostState {
     /// `renew` gives the new word of what is live.
     pub(crate) fn move_words(&mut self, renew: &dyn Fn(Word) -> Option<Word>) {
         self.own.moved();
-        self.errors.iter_mut().for_each(|error| error.move_words(renew));
-        self.cells.retain(|_, cell| renew(*cell).map(|new| *cell = new).is_some());
+        self.errors.values_mut().for_each(|error| error.move_words(renew));
+        let lost = &mut self.lost;
+        let mut stays = |id: u64, word: &mut Word| {
+            // What has no place in the heap does not need the host.
+            let new = renew(*word).filter(|&new| new < FIRST_IMMEDIATE);
+            new.map(|new| *word = new).or_else(|| Some(lost.push(id)).and(None)).is_some()
+        };
+        self.cells.retain(|&id, cell| stays(id, cell));
+        self.functions.retain_mut(|(function, id)| stays(*id, function));
         let numbers = std::mem::take(&mut self.numbers).into_iter();
         self.numbers = numbers.filter_map(|(word, number)| Some((renew(word)?, number))).collect();
         // The cell can be dead while its value lives.
-        let mut lost: Vec<(u64, Word)> = self.numbers.iter().map(|(&word, &number)| (number, word)).collect();
-        lost.retain(|(number, _)| !self.cells.contains_key(number));
-        lost.sort_unstable();
-        lost.into_iter().for_each(|(number, word)| _ = self.cells.entry(number).or_insert(word));
+        let functions = self.functions.iter().map(|&(word, number)| (number, word));
+        let mut alone: Vec<(u64, Word)> = self.numbers.iter().map(|(&word, &number)| (number, word)).collect();
+        alone.extend(functions);
+        alone.retain(|(number, _)| !self.cells.contains_key(number));
+        alone.sort_unstable();
+        alone.into_iter().for_each(|(number, word)| _ = self.cells.entry(number).or_insert(word));
+    }
+
+    /// About the memory of these tables, and of what the host keeps for them. An error counts so many times.
+    pub(crate) fn bytes(&self, error: usize) -> usize {
+        const CELL: usize = 90;
+        const NUMBER: usize = 24;
+        let errors = self.errors.len() + native::host::failures().len();
+        self.cells.len() * CELL
+            + self.own.count() * NUMBER
+            + self.functions.len() * size_of::<(Word, u64)>()
+            + self.lost.len() * size_of::<u64>()
+            + errors * calls::BYTES_OF_ERROR * error
     }
 }
 
@@ -268,6 +317,7 @@ impl Vm {
         match question.what {
             what::FORGET => {
                 self.forget_files();
+                self.host.has_forgotten = true;
                 self.host.stored.clear();
                 return 0;
             }
@@ -275,10 +325,18 @@ impl Vm {
                 self.options.show_trace = question.id as u32 & layout::flag::SHOW_TRACE != 0;
                 return 0;
             }
+            what::RELEASE => {
+                if self.take_back(question) {
+                    self.collect_all();
+                }
+                return 0;
+            }
             _ => {}
         }
         // Between two questions, nothing but the tables has words.
-        if self.heap.is_past_outer_limit() {
+        self.host.questions = self.host.questions.wrapping_add(1);
+        let is_past = self.heap.is_past_outer_limit();
+        if is_past || self.host.questions.is_multiple_of(64) && self.has_many_tables() {
             self.safe_point_now(Caller::Program, [], &mut []);
         }
         // For Nix, a call is a level of the depth before the function runs. Here it is one after that.
@@ -307,6 +365,12 @@ impl Vm {
         if self.needs_folder(question) {
             return layout::NOT_MINE;
         }
+        if question.what == what::RELEASE {
+            if self.take_back(question) {
+                self.collect_soon();
+            }
+            return 0;
+        }
         let calls = question.depth - (question.what == what::CALL) as u32;
         let more = calls.saturating_sub(self.host.depth);
         self.host.nested += 1;
@@ -325,6 +389,56 @@ impl Vm {
             self.stop();
             self.keep_error()
         })
+    }
+
+    /// The host does not have these numbers any more. It can say that inside of another question, too: the words that native code
+    /// has stay. Without a number, the host needs memory. The result is whether a collection is good now.
+    fn take_back(&mut self, question: &Question) -> bool {
+        let released = question.released();
+        released.errors.iter().for_each(|number| _ = self.host.errors.remove(number));
+        let has_values = !released.values.is_empty();
+        let before = self.host.own.count();
+        if has_values {
+            self.host.own.release(released.values);
+        }
+        let has_forgotten = std::mem::take(&mut self.host.has_forgotten);
+        let is_good = has_forgotten || self.host.has_wish || released.values.len() > before / 8;
+        if has_values || self.host.has_wish {
+            host::set_wishes(0);
+            (self.host.has_wish, self.host.was_released) = (false, true);
+        }
+        has_values && is_good || released.values.is_empty() && released.errors.is_empty()
+    }
+
+    /// After a collection. If much is left, perhaps the host has numbers that it does not need. A program that needs all of them gets
+    /// this question only a few times.
+    pub(crate) fn note_left(&mut self) {
+        const LEAST: usize = 256 << 20;
+        let left = self.heap.bytes() + self.bytes_of_tables();
+        if std::mem::take(&mut self.host.was_released) {
+            self.host.left = left;
+        } else if left > LEAST.max(self.host.left / 2 * 3) && self.host.own.count() != 0 {
+            host::set_wishes(layout::wish::RELEASE);
+            self.host.has_wish = true;
+        }
+    }
+
+    /// Gives the numbers back that nothing here has any more.
+    pub(crate) fn release_lost(&mut self) {
+        let mut lost = std::mem::take(&mut self.host.lost);
+        lost.sort_unstable();
+        lost.dedup();
+        lost.retain(|number| !self.host.cells.contains_key(number));
+        if !lost.is_empty() {
+            let called: HashSet<u64> = self.host.calls.functions().collect();
+            (self.host.lost, lost) = lost.into_iter().partition(|number| called.contains(number));
+            let _lock = self.host.known.lock();
+            lost.iter().for_each(|number| _ = self.host.known.functions.remove(number));
+        }
+        let errors = self.lost_errors();
+        if !lost.is_empty() || !errors.is_empty() {
+            there(|| asking::release(&lost, &errors));
+        }
     }
 
     /// Whether it is about a text that needs its folder, which only the host knows.

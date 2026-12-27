@@ -131,6 +131,8 @@ pub(crate) struct Collector {
     last_pause: u32,
     /// The last look that was too far inside: the first record of its `run`, and the bytes in the heap.
     tried: (usize, usize),
+    /// See `collect_all`.
+    wants_all: bool,
     /// How often the heap was collected, and how often a copy of it went back.
     count: u64,
     returns: u64,
@@ -195,6 +197,7 @@ impl Collector {
             single_until: EndWords { objects: Word::MAX, thunks: Word::MAX },
             last_pause: 0,
             tried: (usize::MAX, 0),
+            wants_all: false,
             count: 0,
             returns: 0,
             copy: None,
@@ -248,6 +251,12 @@ impl Vm {
     pub(crate) fn pull_with(&mut self, frame: *mut u32) -> *mut u32 {
         self.pull();
         frame
+    }
+
+    /// Lets the next start of a function look at the heap, also if it has not grown.
+    pub(crate) fn look_at_next_start(&mut self) {
+        self.collector.tried = (usize::MAX, 0);
+        self.pull();
     }
 
     /// If a look here is no use, the end of this `run` is the next chance.
@@ -390,6 +399,14 @@ impl Vm {
         words
     }
 
+    /// A collection of the whole heap, at once. Only the program itself can call it.
+    pub(crate) fn collect_all(&mut self) {
+        self.collector.wants_all = true;
+        self.collector.tried = (usize::MAX, 0);
+        self.safe_point_now(Caller::Program, [], &mut []);
+        self.collector.wants_all = false;
+    }
+
     /// Keeps a word for the program. See `Caller::Program`.
     pub fn hold(&mut self, word: Word) -> Handle {
         self.collector.handles.hold(word)
@@ -426,19 +443,22 @@ impl Vm {
         let (first, fence, births) = self.fence();
         let is_outside = self.is_outside(bytes_before(fence));
         let native = fence;
-        let fence = self.fence_after_survivors(fence, all);
+        let wants_all = self.collector.wants_all;
+        let fence = if wants_all { fence } else { self.fence_after_survivors(fence, all) };
         let old = bytes_before(fence);
         let is_full = sys::is_memory_full();
-        let is_due = is_full || self.is_due(is_outside);
+        let is_due = is_full || wants_all || self.is_due(is_outside);
         let (is_test, is_test_due) = self.look_in_test(all, old);
         if is_test && !is_due && !is_test_due {
             return self.look_later();
         }
         let settled = bytes_before(self.collector.settled);
         // The tables grow with the heap. If most of what is new lies before the fence, most of the new shapes and errors belong to it.
-        let tables = if all.saturating_sub(old) >= all.saturating_sub(settled) / 2 { self.new_tables() } else { 0 };
+        // The room that this thread has not filled yet is not new.
+        let used = self.heap.bytes().max(old);
+        let tables = if used - old >= used.saturating_sub(settled) / 2 { self.new_tables() } else { 0 };
         // A collection reads the old part, too. A helper can take a new part before the fence is there.
-        let is_good = is_full || is_due && all + tables >= Goal::least_after(old);
+        let is_good = is_full || wants_all || is_due && used + tables >= Goal::least_after(old);
         if is_good || is_test_due {
             let Some(seen) = self.alone(|vm| unsafe { vm.collect(first, fence, births, active) }) else { return };
             self.collector.goal.rest_helpers(all - settled, self.heap.take_paused_bytes());
@@ -447,6 +467,9 @@ impl Vm {
             }
             if is_full {
                 self.leave_room();
+            }
+            if native::host::is_there() {
+                self.note_left();
             }
         }
         if is_good || is_test && !is_due {
@@ -539,6 +562,9 @@ impl Vm {
                 self.collect_with::<false>(first, fence, births, active, crew)
             }
         };
+        if native::host::is_there() {
+            self.release_lost();
+        }
         self.collector.goal.tables = self.bytes_of_tables();
         seen
     }

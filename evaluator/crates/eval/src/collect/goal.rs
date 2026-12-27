@@ -10,6 +10,8 @@ use super::*;
 /// Nothing is freed before the heap has so many bytes. An ordinary system needs less, and Nix starts with nearly as much. After
 /// the first collection, half of it is enough: one that leaves little also costs little.
 pub(crate) const FIRST_GOAL: usize = 512 * MIB;
+/// The least memory that the rest of Nix needs, for a heap inside of Nix.
+const HOST: usize = 32 * MIB;
 /// The tables can grow by so much before a collection comes only for them. An ordinary system needs less.
 const LEAST_TABLES: usize = 64 * MIB;
 /// How many bytes are made between two looks at the heap, at most and at least.
@@ -177,13 +179,14 @@ impl Vm {
     }
 
     /// About the memory of what a collection can free outside of the heap. Nix needs little for a program that catches many errors,
-    /// so they count more.
-    pub(super) fn bytes_of_tables(&self) -> usize {
+    /// so they count more. The host has a part of the memory for its errors.
+    pub(crate) fn bytes_of_tables(&self) -> usize {
         const ERRORS: usize = 4;
         self.origins.bytes_made().0
             + self.error.bytes_of_kept() * ERRORS
             + self.shapes.bytes_made().0
             + self.slow.bytes_made()
+            + if native::host::is_there() { self.host.bytes(2 * ERRORS) } else { 0 }
     }
 
     /// The part of `bytes_of_tables` that came after the last collection.
@@ -191,16 +194,30 @@ impl Vm {
         self.bytes_of_tables().saturating_sub(self.collector.goal.tables)
     }
 
+    /// The next look that is not too far inside frees what it can.
+    pub(crate) fn collect_soon(&mut self) {
+        (self.collector.goal.bytes, self.collector.goal.low) = (0, 0);
+        self.look_at_next_start();
+    }
+
+    fn most_new_tables(&self) -> usize {
+        // With several threads, the main one takes more of the heap between two looks.
+        let least = if par::is_on() { LEAST_TABLES / 4 * 3 } else { LEAST_TABLES };
+        (bytes_before(self.collector.settled) / 4 + self.collector.goal.tables / 2).max(least)
+    }
+
+    /// The program itself makes no frame, so only this lets it look at the heap.
+    pub(crate) fn has_many_tables(&self) -> bool {
+        self.new_tables() >= self.most_new_tables()
+    }
+
     /// Whether the heap or the tables are large enough for a collection. For `is_outside`, see `Goal::low`.
     pub(super) fn is_due(&self, is_outside: bool) -> bool {
         let (ends, full, tables) = (self.heap.end_words(), self.collector.full, self.new_tables());
         let goal = &self.collector.goal;
         let least = if is_outside { goal.low } else { goal.bytes };
-        // With several threads, the main one takes more of the heap between two looks.
-        let least_tables = if par::is_on() { LEAST_TABLES / 4 * 3 } else { LEAST_TABLES };
-        let most_tables = (bytes_before(self.collector.settled) / 4 + goal.tables / 2).max(least_tables);
         bytes_before(ends) + tables >= least
-            || tables >= most_tables
+            || tables >= self.most_new_tables()
             || ends.objects >= full.objects
             || ends.thunks >= full.thunks
     }
@@ -212,6 +229,7 @@ impl Vm {
         // The helpers make more until the main thread is at a safe point. That is too much only for a program with garbage.
         let least = match par::is_on() {
             _ if self.collector.count > 0 => FIRST_GOAL / 2,
+            false if native::host::is_there() => FIRST_GOAL - HOST,
             false => FIRST_GOAL,
             true => FIRST_GOAL + sys::Part::BOTH_STEPS,
         };

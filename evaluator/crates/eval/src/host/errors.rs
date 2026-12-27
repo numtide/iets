@@ -1,5 +1,7 @@
 //! Errors of both sides.
 
+use std::collections::HashSet;
+
 use native::host::asking;
 use native::host::layout::{Failure, Text, Trace, class};
 
@@ -12,7 +14,7 @@ use crate::word::{NONE, Word};
 /// The errors of `native::host::desk` have the numbers below this one.
 const FIRST_NUMBER: u64 = 2;
 
-/// An error that the host can ask for until the end.
+/// An error that the host can ask for until it gives the number back.
 pub(super) struct Kept {
     failure: Failure,
     /// The number of the error in `Errors`.
@@ -40,6 +42,11 @@ pub(super) struct HostError {
 impl Kept {
     pub fn number_in_errors(&self) -> u32 {
         self.raised
+    }
+
+    /// The number of the error of the host that this one is, or 0.
+    pub fn origin(&self) -> u64 {
+        self.failure.origin
     }
 
     pub fn move_words(&mut self, renew: &dyn Fn(Word) -> Option<Word>) {
@@ -132,7 +139,9 @@ impl Vm {
             suggestions: similar.as_ptr(),
             distances: distances.as_ptr(),
         };
-        self.host.errors.push(Kept {
+        let number = self.host.last_error.max(FIRST_NUMBER - 1) + 1;
+        self.host.last_error = number;
+        let kept = Kept {
             failure,
             raised,
             cycle: self.error.cycle,
@@ -140,15 +149,16 @@ impl Vm {
             _traces: traces,
             _similar: similar,
             _distances: distances,
-        });
-        self.host.errors.len() as u64 - 1 + FIRST_NUMBER
+        };
+        self.host.errors.insert(number, kept);
+        number
     }
 
     /// The text of the current error. Of one of the host, `Errors` has only the number.
     pub(crate) fn text_of_error(&mut self) -> Vec<u8> {
         let error = &self.error.current;
         match self.host_number_of(error) {
-            // SAFETY: a text of an error stays until the end.
+            // SAFETY: the current error is one that `lost_errors` keeps.
             Some(number) => native::host::there(|| unsafe { asking::error(number).text.bytes().to_vec() }),
             None => error.msg.as_bytes().to_vec(),
         }
@@ -159,8 +169,22 @@ impl Vm {
         std::str::from_utf8(error.msg.as_bytes()).ok().filter(|_| is_of_host)?.parse().ok()
     }
 
+    /// The errors of the host that nothing here has any more.
+    pub(super) fn lost_errors(&self) -> Vec<u64> {
+        let mut failures = native::host::failures();
+        if failures.is_empty() {
+            return Vec::new();
+        }
+        let raised = self.error.errors().filter_map(|error| self.host_number_of(error));
+        let kept = self.host.errors.values().map(Kept::origin);
+        let needed: HashSet<u64> = raised.chain(kept).chain(self.host.calls.errors()).collect();
+        let (needed, lost) = failures.drain(..).partition(|number| needed.contains(number));
+        *failures = needed;
+        lost
+    }
+
     pub(super) fn kept_error(&self, number: u64) -> Failure {
-        self.host.errors[(number - FIRST_NUMBER) as usize].failure
+        self.host.errors.get(&number).unwrap_or_else(|| panic!("the host does not have the error {number}")).failure
     }
 
     /// Makes an error of the host the current one.
@@ -173,7 +197,7 @@ impl Vm {
             };
             return self.failed(class, error.number.to_string());
         }
-        let Kept { raised, cycle, .. } = self.host.errors[(error.origin - FIRST_NUMBER) as usize];
+        let Kept { raised, cycle, .. } = self.host.errors[&error.origin];
         self.error.repeat(raised);
         self.error.cycle = cycle;
         let of_host = |pos| place_of_number(pos).filter(|at| at.file != ASKER_FILE);

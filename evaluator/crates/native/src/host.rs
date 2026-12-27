@@ -12,11 +12,11 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::io::{Error, ErrorKind, Result};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread::JoinHandle;
 
 pub use crate::fault::{end, end_by_fault};
-pub use desk::{STOPPED_LIMIT, Seat, serve, there, unwatch, was_stopped, watch};
+pub use desk::{STOPPED_LIMIT, Seat, serve, set_wishes, there, unwatch, was_stopped, watch};
 pub(crate) use desk::{on_end, on_fault};
 use layout::{Core, Host, Object, Options, Text};
 
@@ -31,6 +31,7 @@ pub fn is_there() -> bool {
 /// The host is there, with this store folder and this folder for `~/`.
 pub fn start(store: &[u8], home: Vec<u8>) {
     *places() = Some(Places { store: [store, b"/"].concat(), home, known: HashMap::new() });
+    failures().clear();
     HAS_HOST.store(true, Relaxed);
 }
 
@@ -85,6 +86,14 @@ pub fn last_answer(why: &str) {
     desk::last_answer(why)
 }
 
+static FAILURES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// The numbers of all errors of the host that did not go back with `asking::release`. The host must not work for the owner of the
+/// lock: it can have a new error.
+pub fn failures() -> MutexGuard<'static, Vec<u64>> {
+    FAILURES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// An error of the host is an `Error` with a number below 0.
 pub fn number_of(error: &Error) -> Option<u64> {
     error.raw_os_error().filter(|&number| number < 0).map(|number| number.unsigned_abs() as u64)
@@ -93,6 +102,9 @@ pub fn number_of(error: &Error) -> Option<u64> {
 /// `EC_LATER` of rule 6 has no way to the asking thread yet, and as the number of an error it would be a missing file.
 fn now(failure: u64) -> u64 {
     assert!(failure != layout::LATER, "the host can answer this question only on its own thread");
+    if failure != 0 {
+        failures().push(failure);
+    }
     failure
 }
 
@@ -148,7 +160,8 @@ pub fn direct(path: &[u8]) -> Option<Cow<'_, [u8]>> {
 
 fn locate(folder: &[u8]) -> Option<Vec<u8>> {
     let mut found: Vec<Vec<u8>> = Vec::new();
-    let failure = desk::any_with(folder, |host, folder| (host.locate)(host.own, folder, address(&mut found), put_text));
+    let ask = |host: &Host, folder| (host.locate)(host.own, folder, address(&mut found), put_text);
+    let failure = now(desk::any_with(folder, ask));
     found.pop().filter(|_| failure == 0)
 }
 
@@ -305,14 +318,14 @@ pub fn need(path: &[u8]) {
 /// the next call of `force`, `call`, `builtin` or `realise`.
 pub mod asking {
     use super::layout::{Failure, Message, MessageKind, Ref, Text, Trace, Value};
-    use super::{address, desk, put_text};
+    use super::{address, desk, now, put_text};
 
     /// The value, or the number of an error of the host.
     pub type Answer = Result<Value, u64>;
 
     fn answer(ask: impl FnOnce(&mut Value) -> u64) -> Answer {
         let mut value = Value::default();
-        match ask(&mut value) {
+        match now(ask(&mut value)) {
             0 => Ok(value),
             number => Err(number),
         }
@@ -336,10 +349,19 @@ pub mod asking {
         let contexts: Vec<Text> = contexts.iter().map(|text| Text::new(text)).collect();
         let mut out: Vec<Vec<u8>> = Vec::new();
         let (at, count, to) = (contexts.as_ptr(), contexts.len(), address(&mut out));
-        match desk::asking(|host| (host.realise)(host.own, Text::new(text), at, count, to, put_text)) {
+        match now(desk::asking(|host| (host.realise)(host.own, Text::new(text), at, count, to, put_text))) {
             0 => Ok(out.pop().unwrap_or_default()),
             number => Err(number),
         }
+    }
+
+    /// This side has no use for these values and errors any more.
+    pub fn release(values: &[u64], errors: &[u64]) {
+        desk::asking(|host| {
+            if let Some(release) = host.values.release {
+                release(host.own, values.as_ptr(), values.len(), errors.as_ptr(), errors.len());
+            }
+        });
     }
 
     /// An `ec_state`.

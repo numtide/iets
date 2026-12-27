@@ -2,32 +2,40 @@
 //!
 //! A collection moves things, and the host keeps its numbers. So a number is a word and an age. Until the next collection the word
 //! is right, and nothing has to be looked up. The collection puts all numbers of its age into a table, and a new age begins. So
-//! an address that is used again gets another number.
+//! an address that is used again gets another number. The host can have millions of them, so the tables are sorted lists.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 
 use native::host::layout::{CORE, Ref};
 
 use crate::word::*;
 
 /// So many words can wait before equal ones become one.
-const LEAST: usize = 1 << 16;
+const LEAST: usize = 1 << 17;
 
 pub(super) struct Numbers {
     age: u32,
     /// The words that got a number of this age. One can be here several times.
     given: RefCell<Vec<Word>>,
-    /// How long `given` was after the last `tidy`.
-    tidied: usize,
-    /// Where the things are now that have a number of an earlier age.
-    old: HashMap<u64, Word>,
-    index: HashMap<Word, u64>,
+    /// `tidy` waits until `given` is so long.
+    next_tidy: usize,
+    /// The numbers of the earlier ages, and where their things are now.
+    old: Vec<u64>,
+    words: Vec<Word>,
+    /// The words that have such a number, each one time, with its place in `old`.
+    index: Vec<(Word, u32)>,
 }
 
 impl Default for Numbers {
     fn default() -> Numbers {
-        Numbers { age: 1, given: RefCell::default(), tidied: 0, old: HashMap::new(), index: HashMap::new() }
+        Numbers {
+            age: 1,
+            given: RefCell::default(),
+            next_tidy: LEAST,
+            old: Vec::new(),
+            words: Vec::new(),
+            index: Vec::new(),
+        }
     }
 }
 
@@ -40,8 +48,8 @@ impl Numbers {
     pub fn number(&self, word: Word) -> Ref {
         let id = if word >= FIRST_IMMEDIATE {
             word as u64
-        } else if let Some(&id) = self.index.get(&word) {
-            id
+        } else if let Ok(at) = self.index.binary_search_by_key(&word, |entry| entry.0) {
+            self.old[self.index[at].1 as usize]
         } else {
             self.given.borrow_mut().push(word);
             number_of(self.age, word)
@@ -54,7 +62,10 @@ impl Numbers {
         if age == 0 || age == self.age {
             return id as Word;
         }
-        *self.old.get(&id).unwrap_or_else(|| panic!("the host does not have the number {id:#x}"))
+        match self.old.binary_search(&id) {
+            Ok(at) => self.words[at],
+            Err(_) => panic!("the host does not have the number {id:#x}"),
+        }
     }
 
     /// For `forget_after`.
@@ -73,10 +84,12 @@ impl Numbers {
     /// The host can ask for the same thing again and again.
     pub fn tidy(&mut self) {
         let given = self.given.get_mut();
-        if given.len() >= LEAST.max(2 * self.tidied) {
+        let before = given.len();
+        if before >= self.next_tidy {
             given.sort_unstable();
             given.dedup();
-            self.tidied = given.len();
+            let is_poor = given.len() > before / 2;
+            self.next_tidy = LEAST.max(given.len() * if is_poor { 8 } else { 2 });
         }
     }
 
@@ -87,13 +100,17 @@ impl Numbers {
     /// The words are roots, and they change. After that comes `moved`.
     pub fn words(&mut self) -> impl Iterator<Item = &mut Word> {
         self.end_age();
-        self.old.values_mut()
+        self.words.iter_mut()
     }
 
     fn end_age(&mut self) {
-        let age = self.age;
-        self.old.extend(self.given.get_mut().drain(..).map(|word| (number_of(age, word), word)));
-        self.tidied = 0;
+        let mut given = self.given.take();
+        given.sort_unstable();
+        given.dedup();
+        self.old.extend(given.iter().map(|&word| number_of(self.age, word)));
+        self.words.append(&mut given);
+        debug_assert!(self.old.is_sorted());
+        self.next_tidy = LEAST;
     }
 
     pub fn moved(&mut self) {
@@ -104,15 +121,35 @@ impl Numbers {
 
     fn make_index(&mut self) {
         self.index.clear();
+        self.index.extend(self.words.iter().zip(0..).map(|(&word, at)| (word, at)));
+        self.index.sort_unstable();
         // A cell that is done has become its value, which can have a number, too. The host knows a set by that one.
-        let is_of_value = |id: u64| !is_thunk(id as Word);
-        for (&id, &word) in &self.old {
-            let known = self.index.entry(word).or_insert(id);
-            // One of two numbers, but always the same one.
-            if (is_of_value(id), *known) > (is_of_value(*known), id) {
-                *known = id;
+        let is_of_value = |at: u32| !is_thunk(self.old[at as usize] as Word);
+        self.index.dedup_by(|next, known| {
+            let is_equal = next.0 == known.0;
+            if is_equal && is_of_value(next.1) && !is_of_value(known.1) {
+                known.1 = next.1;
             }
-        }
+            is_equal
+        });
+    }
+
+    /// The host does not have these numbers any more.
+    pub fn release(&mut self, numbers: &[u64]) {
+        let mut numbers = numbers.to_vec();
+        numbers.sort_unstable();
+        let is_known = |id: u64| numbers.binary_search(&id).is_err();
+        let age = self.age;
+        self.given.get_mut().retain(|&word| is_known(number_of(age, word)));
+        let mut words = self.old.iter().map(|&id| is_known(id));
+        self.words.retain(|_| words.next() == Some(true));
+        self.old.retain(|&id| is_known(id));
+        let most = 2 * self.old.len();
+        self.old.shrink_to(most);
+        self.words.shrink_to(most);
+        self.index.clear();
+        self.index.shrink_to(most);
+        self.make_index();
     }
 }
 
@@ -165,5 +202,16 @@ mod tests {
         numbers.number(VALUE);
         numbers.forget_after(place, VALUE);
         assert_eq!(numbers.count(), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "does not have the number")]
+    fn a_number_that_came_back_has_no_word() {
+        let mut numbers = Numbers::default();
+        let ids = [CELL, VALUE].map(|word| numbers.number(word).id);
+        move_all(&mut numbers, |word| word);
+        numbers.release(&ids[..1]);
+        assert_eq!((numbers.word(ids[1]), numbers.count()), (VALUE, 1));
+        numbers.word(ids[0]);
     }
 }

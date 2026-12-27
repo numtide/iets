@@ -502,8 +502,8 @@ pub mod what {
     pub const CALL: u32 = 2;
     pub const FORGET: u32 = 3;
     pub const FLAGS: u32 = 4;
-    // Nobody asks these before the table of `ec_core` has their functions.
     pub const RELEASE: u32 = 5;
+    // Nobody asks these before the table of `ec_core` has their functions.
     pub const ATTRIBUTE: u32 = 6;
     pub const JSON: u32 = 7;
 }
@@ -520,6 +520,12 @@ pub struct Question {
     pub out: *mut Value,
     /// What only one kind of question has. `what` tells the type, and it stays until the answer.
     pub more: *const c_void,
+}
+
+/// What `release` gives back.
+pub struct Released<'n> {
+    pub values: &'n [u64],
+    pub errors: &'n [u64],
 }
 
 impl Default for Question {
@@ -544,6 +550,11 @@ impl Question {
 
     pub fn answer(&self, value: Value) {
         unsafe { *self.out = value };
+    }
+
+    pub fn released(&self) -> &Released<'_> {
+        assert!(self.what == what::RELEASE);
+        unsafe { &*self.more.cast::<Released>() }
     }
 }
 

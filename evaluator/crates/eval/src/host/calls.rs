@@ -21,6 +21,10 @@ use crate::word::*;
 #[derive(Default)]
 pub(super) struct Log {
     calls: Vec<Call>,
+    /// About the memory of `calls`, also in the host.
+    bytes: usize,
+    /// So many of these bytes stayed the last time that some calls went away.
+    kept: usize,
     /// The place after the last answer that was used again. The second pass has the order of the first one.
     next: usize,
     realised: HashMap<Vec<Vec<u8>>, Result<Vec<u8>, u64>>,
@@ -29,20 +33,64 @@ pub(super) struct Log {
 }
 
 struct Call {
-    /// Empty for a function of Nix, which is the first argument.
+    /// Empty for a function of Nix.
     name: String,
+    /// The number of this function, or 0.
+    function: u64,
     arguments: Vec<Word>,
     /// The value, or the number of the error.
     answer: Result<Word, u64>,
 }
 
+/// The memory of an error in the host.
+pub(super) const BYTES_OF_ERROR: usize = 2600;
+
+impl Call {
+    fn bytes(&self) -> usize {
+        150 + if self.answer.is_err() { BYTES_OF_ERROR } else { 0 }
+    }
+}
+
 impl Log {
+    /// A program can call a function of Nix millions of times. The oldest calls go away then: if an error asks for them again,
+    /// Nix does them again. What only a builtin of Nix can do stays.
+    fn push(&mut self, call: Call) {
+        const MOST: usize = 8 << 20;
+        self.bytes += call.bytes();
+        self.calls.push(call);
+        if self.bytes < MOST.max(2 * self.kept) {
+            return;
+        }
+        let (half, mut place) = (self.calls.len() / 2, 0);
+        self.calls.retain(|call| {
+            place += 1;
+            place > half || !call.name.is_empty()
+        });
+        self.bytes = self.calls.iter().map(Call::bytes).sum();
+        self.kept = self.bytes;
+        self.next = 0;
+    }
+
+    /// The numbers of functions of the host.
+    pub(super) fn functions(&self) -> impl Iterator<Item = u64> {
+        self.calls.iter().map(|call| call.function)
+    }
+
+    /// The numbers of errors of the host.
+    pub(super) fn errors(&self) -> impl Iterator<Item = u64> {
+        let of_calls = self.calls.iter().filter_map(|call| call.answer.err());
+        of_calls
+            .chain(self.realised.values().filter_map(|text| text.as_ref().err().copied()))
+            .chain(self.unread.values().copied())
+    }
+
     pub(super) fn words(&mut self) -> impl Iterator<Item = &mut Word> {
         self.calls.iter_mut().flat_map(|call| call.arguments.iter_mut().chain(call.answer.as_mut().ok()))
     }
 
     pub(super) fn clear(&mut self) {
         self.calls.clear();
+        (self.bytes, self.kept) = (0, 0);
         self.next = 0;
         self.realised.clear();
         self.unread.clear();
@@ -117,8 +165,7 @@ impl Vm {
     }
 
     pub(crate) fn call_host(&mut self, function: u64, argument: Word) -> Result<Word, Failed> {
-        let number = self.heap.int(function as i64);
-        self.ask_one_time("", &[number, argument]).inspect_err(|_| {
+        self.ask_one_time("", function, &[argument]).inspect_err(|_| {
             if self.options.show_trace && self.place_that_asks() == 0 {
                 self.trace_at(CALL_SITE, Place::PlacedCaller);
             }
@@ -127,7 +174,7 @@ impl Vm {
 
     /// Runs a builtin of Nix. `name` has no `__`.
     pub(crate) fn host_builtin(&mut self, name: &str, arguments: &[Word]) -> Result<Word, Failed> {
-        self.ask_one_time(name, arguments)
+        self.ask_one_time(name, 0, arguments)
     }
 
     /// `<name>`. Only the own search path of Nix stays the same.
@@ -175,10 +222,11 @@ impl Vm {
         self.host.known.files.clear();
     }
 
-    fn ask_one_time(&mut self, name: &str, arguments: &[Word]) -> Result<Word, Failed> {
+    /// `function` is for a call without a name.
+    fn ask_one_time(&mut self, name: &str, function: u64, arguments: &[Word]) -> Result<Word, Failed> {
         let depth = self.depth_to_ask()?;
         if self.asks_again()
-            && let Some(answer) = self.known_answer(name, arguments)?
+            && let Some(answer) = self.known_answer(name, function, arguments)?
         {
             return match answer {
                 Ok(value) => Ok(value),
@@ -190,11 +238,8 @@ impl Vm {
         }
         let refs: Vec<_> = arguments.iter().map(|&argument| self.ref_of(argument)).collect();
         let answer = match name {
-            "" => {
-                let function = self.heap.as_int(arguments[0]).expect("a number") as u64;
-                // Nix counts the call itself.
-                self.ask_host(depth.saturating_sub(1), |pos, depth| asking::call(function, refs[1], pos, depth))
-            }
+            // Nix counts the call itself.
+            "" => self.ask_host(depth.saturating_sub(1), |pos, depth| asking::call(function, refs[0], pos, depth)),
             _ => self.ask_host(depth, |pos, depth| asking::builtin(name, &refs, pos, depth)),
         };
         let known = match &answer {
@@ -203,7 +248,11 @@ impl Vm {
             Err(error) => error.number_if_of_host().map(Err),
         };
         if let Some(answer) = known {
-            self.host.calls.calls.push(Call { name: name.to_string(), arguments: arguments.to_vec(), answer });
+            self.host.calls.push(Call { name: name.to_string(), function, arguments: arguments.to_vec(), answer });
+            // The heap can be small while the tables of both sides grow.
+            if self.host.calls.calls.len().is_multiple_of(256) && self.has_many_tables() {
+                self.look_at_next_start();
+            }
         }
         self.answer_or_fail(answer)
     }
@@ -226,11 +275,16 @@ impl Vm {
     }
 
     /// The answer of the first time.
-    fn known_answer(&mut self, name: &str, arguments: &[Word]) -> Result<Option<Result<Word, u64>>, Failed> {
+    fn known_answer(
+        &mut self,
+        name: &str,
+        function: u64,
+        arguments: &[Word],
+    ) -> Result<Option<Result<Word, u64>>, Failed> {
         let (next, count) = (self.host.calls.next, self.host.calls.calls.len());
         for i in (next..count).chain(0..next) {
             let call = &self.host.calls.calls[i];
-            if call.name != name || call.arguments.len() != arguments.len() {
+            if call.name != name || call.function != function || call.arguments.len() != arguments.len() {
                 continue;
             }
             let (old, answer) = (call.arguments.clone(), call.answer);

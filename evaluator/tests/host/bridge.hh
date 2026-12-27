@@ -65,10 +65,21 @@ struct ExprCallCore : Expr
     void show(const SymbolTable &, std::ostream & str) const override { str << "<body in the core>"; }
 };
 
+/// The errors of the core that no exception has any more. Exceptions can end after the bridge.
+struct DeadErrors
+{
+    std::mutex lock;
+    std::vector<ec_failure> numbers;
+};
+
 struct CoreNumber
 {
-    ec_failure number;
-    explicit CoreNumber(ec_failure number) : number(number) {}
+    std::shared_ptr<const ec_failure> number;
+    CoreNumber(ec_failure number, std::shared_ptr<DeadErrors> dead) : number(new ec_failure(number), [dead](const ec_failure * n) {
+        std::lock_guard l(dead->lock);
+        dead->numbers.push_back(*n);
+        delete n;
+    }) {}
     virtual ~CoreNumber() = default;
 };
 
@@ -76,7 +87,7 @@ struct CoreNumber
 template<class T>
 struct CoreError final : T, CoreNumber
 {
-    CoreError(const T & e, ec_failure number) : T(e), CoreNumber(number) {}
+    CoreError(const T & e, CoreNumber number) : T(e), CoreNumber(std::move(number)) {}
     void throwClone() const override { throw CoreError(*this); }
 };
 
@@ -103,13 +114,22 @@ struct Bridge
 
     template<typename K, typename V>
     using GcMap = boost::unordered_flat_map<K, V, std::hash<K>, std::equal_to<K>, traceable_allocator<std::pair<const K, V>>>;
-    GcMap<uint64_t, Value *> known;
+    /// What Nix has for a number of the core. Only `env` has the number.
+    struct Known
+    {
+        Value * value = nullptr;
+        Env * env = nullptr;
+    };
+    GcMap<uint64_t, Known> known;
     GcMap<const Bindings *, uint64_t> homes;
     GcMap<uint64_t, const Bindings *> sets;
     boost::unordered_flat_map<uint64_t, ExprLambda *> codes;
     boost::unordered_flat_map<uint32_t, Symbol> names;
     boost::unordered_flat_map<uint32_t, PosTable::Origin> origins;
-    std::vector<Value *, traceable_allocator<Value *>> shown;
+    boost::unordered_flat_set<Value *, std::hash<Value *>, std::equal_to<Value *>, traceable_allocator<Value *>> shown;
+    /// With `_NIX_EVAL_CORE_STRESS`, each question looks for numbers that nobody has.
+    bool isStressed = getEnv("_NIX_EVAL_CORE_STRESS").value_or("0") != "0";
+    size_t questions = 0;
 
     /// If it is set, this host cannot begin again, and this file changes each time after the evaluator has read it.
     std::string grows;
@@ -125,7 +145,9 @@ struct Bridge
     }
 
     std::mutex failuresLock;
-    std::vector<std::exception_ptr> failures{nullptr};
+    std::map<ec_failure, std::exception_ptr> failures;
+    ec_failure lastFailure = 0;
+    std::shared_ptr<DeadErrors> deadErrors = std::make_shared<DeadErrors>();
 
     /// What the last answer points to.
     std::vector<ec_attr> attrs;
@@ -156,7 +178,7 @@ struct Bridge
 
     explicit Bridge(EvalState & state) : state(state)
     {
-        for (auto name : {"type", "read", "list", "locate", "references", "add", "message", "builtin", "realise", "place", "force", "call"}) counts[name] = 0;
+        for (auto name : {"type", "read", "list", "locate", "references", "add", "message", "builtin", "realise", "place", "force", "call", "scan", "given-back", "taken-back"}) counts[name] = 0;
         host = {
             .version = EC_VERSION,
             .size = sizeof(ec_host),
@@ -166,7 +188,8 @@ struct Bridge
                     auto & c = of(self);
                     c.counts["force"]++;
                     return c.nested(depth, [&] {
-                        auto & v = *(Value *) value;
+                        auto & v = c.valueOf(value);
+                        c.beginQuestion();
                         c.state.forceValue(v, c.fromPos(pos));
                         c.toCore(v, *out);
                     });
@@ -175,18 +198,24 @@ struct Bridge
                     auto & c = of(self);
                     c.counts["call"]++;
                     return c.nested(depth, [&] {
+                        auto & f = c.valueOf(function);
+                        auto & argument = *c.fromRef(*arg);
+                        c.beginQuestion();
                         auto v = c.state.allocValue();
-                        c.state.callFunction(*(Value *) function, *c.fromRef(*arg), *v, c.fromPos(pos));
+                        c.state.callFunction(f, argument, *v, c.fromPos(pos));
                         c.state.forceValue(*v, c.fromPos(pos));
                         c.toCore(*v, *out);
                     });
                 },
-                .look = [](void *, uint64_t value) {
-                    auto & v = *(Value *) value;
+                .look = [](void * self, uint64_t value) {
+                    auto & v = of(self).valueOf(value);
                     return int(v.isBlackhole() ? EC_RUNNING : v.isThunk() || v.isApp() ? EC_WAITING : EC_DONE);
                 },
                 .name = [](void * self, uint32_t name) { return text(of(self).state.symbols[std::bit_cast<Symbol>(name)]); },
                 .error = [](void * self, ec_failure number, ec_error * out) { of(self).describe(number, *out); },
+                .release = [](void * self, const uint64_t * values, size_t count, const ec_failure * errors, size_t errorCount) {
+                    of(self).takeBack({values, count}, {errors, errorCount});
+                },
             },
             .type = [](void * self, ec_text path, uint32_t * out) {
                 auto & c = of(self);
@@ -271,6 +300,7 @@ struct Bridge
                     auto f = c.primOp(view(name));
                     ValueVector vArgs;
                     for (size_t i = 0; i < n; i++) vArgs.push_back(c.fromRef(args[i]));
+                    c.beginQuestion();
                     auto v = c.state.allocValue();
                     f->primOp()->impl(c.state, CallSite{c.fromPos(pos)}, vArgs.data(), *v);
                     c.state.forceValue(*v, noPos);
@@ -411,8 +441,8 @@ struct Bridge
             return EC_OK;
         } catch (...) {
             std::lock_guard l(failuresLock);
-            failures.push_back(std::current_exception());
-            return failures.size() - 1;
+            failures.emplace(++lastFailure, std::current_exception());
+            return lastFailure;
         }
     }
 
@@ -459,7 +489,7 @@ struct Bridge
         try {
             std::rethrow_exception(e);
         } catch (BaseError & e) {
-            if (auto own = dynamic_cast<const CoreNumber *>(&e)) out.origin = own->number;
+            if (auto own = dynamic_cast<const CoreNumber *>(&e)) out.origin = *own->number;
             out.error_class = classOf(e);
             out.status = e.info().status;
             out.text = text(texts.emplace_back(e.info().msg.str()));
@@ -485,6 +515,7 @@ struct Bridge
 
     [[noreturn]] void fail(ec_failure number)
     {
+        CoreNumber owner(number, deadErrors);
         ec_error in;
         core->values.error(core->self, number, &in);
         if (in.error_class >= EC_CAREFUL) coreStopped(state, CoreStopped(in.error_class, view(in.text)));
@@ -513,7 +544,7 @@ struct Bridge
             info.suggestions.suggestions.insert({in.distances[n], std::string(view(in.suggestions[n]))});
         auto raise = [&]<typename T> [[noreturn]] (T e) {
             e.unsafeInfo() = info;
-            throw CoreError<T>(e, number);
+            throw CoreError<T>(e, owner);
         };
         switch (in.error_class) {
         case EC_EVAL_BASE: raise(EvalBaseError(state, ""));
@@ -709,10 +740,104 @@ struct Bridge
 
     Env * numberEnv(uint64_t id)
     {
-        auto & env = state.mem.allocEnv(1);
-        env.up = nullptr;
-        env.values[0] = (Value *) id;
-        return &env;
+        auto & known = this->known[id].env;
+        if (!known) {
+            known = &state.mem.allocEnv(1);
+            known->up = nullptr;
+            known->values[0] = (Value *) id;
+        }
+        return known;
+    }
+
+    /// A value of Nix that the core has. A number that came back is a fault of the core.
+    Value & valueOf(uint64_t id)
+    {
+        if (!shown.contains((Value *) id)) wrong(fmt("the core uses the number %x, which it does not have", id));
+        return *(Value *) id;
+    }
+
+    [[noreturn]] static void wrong(const std::string & what)
+    {
+        writeFull(2, "BRIDGE: " + what + "\n");
+        abort();
+    }
+
+    /* ---- Numbers that go back ---- */
+
+    /// The caller reads the number for its question only after this.
+    void beginQuestion()
+    {
+        if (isStressed && core && (++questions <= 1000 || questions % 1000 == 0)) giveBack();
+    }
+
+    /// A pointer that the collector of Nix clears. It is not in the memory of the collector.
+    struct Weak
+    {
+        uint64_t id;
+        void * value, * env, * set;
+        void link()
+        {
+            for (auto at : {&value, &env, &set})
+                if (*at) GC_general_register_disappearing_link(at, *at);
+        }
+        void unlink()
+        {
+            for (auto at : {&value, &env, &set}) GC_unregister_disappearing_link(at);
+        }
+    };
+
+    void giveBack()
+    {
+        counts["scan"]++;
+        // The strong tables stay until all links are there, because a link needs memory.
+        std::vector<Weak> all;
+        for (auto & [id, k] : known) {
+            auto set = sets.find(id);
+            all.push_back({id, k.value, k.env, set == sets.end() ? nullptr : (void *) set->second});
+        }
+        for (auto & [id, set] : sets)
+            if (!known.contains(id)) all.push_back({id, nullptr, nullptr, (void *) set});
+        for (auto & weak : all) weak.link();
+        // `clear` leaves the pointers in memory that the collector reads.
+        decltype(known)().swap(known);
+        decltype(homes)().swap(homes);
+        decltype(sets)().swap(sets);
+        GC_gcollect();
+        for (auto & weak : all) weak.unlink();
+        std::vector<uint64_t> dead;
+        for (auto & weak : all) {
+            if (!weak.value && !weak.env && !weak.set) {
+                dead.push_back(weak.id);
+                continue;
+            }
+            if (weak.value || weak.env) known[weak.id] = {(Value *) weak.value, (Env *) weak.env};
+            if (weak.set) {
+                sets.emplace(weak.id, (const Bindings *) weak.set);
+                homes.emplace((const Bindings *) weak.set, weak.id);
+            }
+        }
+        std::vector<ec_failure> errors;
+        {
+            std::lock_guard l(deadErrors->lock);
+            errors.swap(deadErrors->numbers);
+        }
+        counts["given-back"] += dead.size() + errors.size();
+        if (!dead.empty() || !errors.empty()) core->values.release(core->self, dead.data(), dead.size(), errors.data(), errors.size());
+    }
+
+    void takeBack(std::span<const uint64_t> values, std::span<const ec_failure> errors)
+    {
+        counts["taken-back"] += values.size() + errors.size();
+        for (auto id : values)
+            if (!shown.erase((Value *) id)) wrong(fmt("the number %x comes back, but the core does not have it", id));
+        std::vector<std::exception_ptr> ended;
+        std::lock_guard l(failuresLock);
+        for (auto number : errors) {
+            auto i = failures.find(number);
+            if (i == failures.end()) wrong(fmt("the error %d comes back a second time", number));
+            ended.push_back(i->second);
+            failures.erase(i);
+        }
     }
 
     Symbol fromName(uint32_t name)
@@ -725,13 +850,11 @@ struct Bridge
 
     Value * fromRef(const ec_ref & ref)
     {
-        if (ref.side == EC_HOST) return (Value *) ref.id;
-        auto [i, isNew] = known.try_emplace(ref.id);
-        if (isNew) {
-            i->second = state.allocValue();
-            i->second->mkThunk(numberEnv(ref.id), exprForce);
-        }
-        return i->second;
+        if (ref.side == EC_HOST) return &valueOf(ref.id);
+        if (auto v = known[ref.id].value) return v;
+        auto v = state.allocValue();
+        v->mkThunk(numberEnv(ref.id), exprForce);
+        return known[ref.id].value = v;
     }
 
     Value * primOp(std::string_view name)
@@ -766,7 +889,7 @@ struct Bridge
     void fromCore(const ec_value & in, Value & v)
     {
         if (in.self.side == EC_HOST) {
-            v = *(Value *) in.self.id;
+            v = valueOf(in.self.id);
             return;
         }
         switch (in.kind) {
@@ -809,11 +932,9 @@ struct Bridge
             break;
         }
         case EC_FUNCTION:
-            if (in.self.side == EC_HOST) v = *(Value *) in.self.id;
-            else v.mkLambda(numberEnv(in.self.id), lambdaOf(in));
+            v.mkLambda(numberEnv(in.self.id), lambdaOf(in));
             break;
         case EC_BUILTIN: {
-            if (in.self.side == EC_HOST) { v = *(Value *) in.self.id; break; }
             Value res = *primOp(view(in.text));
             for (size_t n = 0; n < in.count; n++) {
                 auto left = state.allocValue();
@@ -836,7 +957,7 @@ struct Bridge
             if (dynamic_cast<ExprCallCore *>(v->lambda().fun->body)) return {(uint64_t) v->lambda().env->values[0], EC_CORE};
         if (v->type</*invalidIsThunk=*/true>() == nAttrs)
             if (auto i = homes.find(v->attrs()); i != homes.end()) return {i->second, EC_CORE};
-        shown.push_back(v);
+        shown.insert(v);
         return {(uint64_t) v, EC_HOST};
     }
 
@@ -929,6 +1050,7 @@ struct Bridge
     {
         ec_value out;
         ec_failure number;
+        beginQuestion();
         giveNames();
         if (path.accessor == state.rootFS) {
             auto name = path.path.abs();
@@ -959,15 +1081,14 @@ struct Bridge
     void forgetFiles()
     {
         core->forget_files(core->self);
-        known = {};
-        homes = {};
-        sets = {};
+        giveBack();
     }
 };
 
 inline void ExprForceCore::eval(EvalState & state, Env & env, Value & v)
 {
     ec_value out;
+    bridge.beginQuestion();
     bridge.ask(bridge.core->values.force(bridge.core->self, (uint64_t) env.values[0], 0, depthOf(state), &out));
     bridge.fromCore(out, v);
 }
@@ -986,6 +1107,7 @@ inline void ExprCallCore::eval(EvalState & state, Env & env, Value & v)
         arg = state.allocValue();
         arg->mkAttrs(attrs);
     }
+    bridge.beginQuestion();
     auto a = bridge.toRef(bridge.onHeap(arg));
     ec_value out;
     bridge.ask(bridge.core->values.call(bridge.core->self, (uint64_t) env.up->values[0], &a, 0, depthOf(state), &out));

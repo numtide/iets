@@ -274,6 +274,8 @@ static void collections()
       garbage = n: builtins.foldl' (a: i: a + builtins.stringLength (toString (i + n))) 0 (builtins.genList (i: i) 1000000);
       same = f: g: [ (f == g) ([ f ] == [ g ]) ];
       apply = f: x: f x;
+      fails = i: throw "error ${toString i}";
+      caught = f: n: builtins.foldl' (a: i: if (builtins.tryEval (f i)).success then a else a + 1) 0 (builtins.genList (i: i) n);
     })");
     EvalState nix(LookupPath{}, openStore(), fetchSettings, evalSettings);
     Session session;
@@ -323,9 +325,33 @@ static void collections()
     for (int i = 0; i < 60; i++) {
         auto got = step(state, ours, *ownOurs, i), want = step(nix, theirs, *ownTheirs, i);
         check(got == want, fmt("step %d gives %s, but Nix gives %s", i, got.substr(0, 300), want.substr(0, 300)));
+        if (i % 4 == 3) session.bridge->giveBack();
     }
+    // The errors of each side that the other one has caught.
+    auto caught = [&](Value & set, int count) {
+        auto f = state.allocValue(), n = state.allocValue();
+        state.eval(state.parseExprFromString("i: throw \"error ${toString i}\"", state.rootPath(CanonPath::root)), *f);
+        n->mkInt(count);
+        check(json(state, *applied(state, part(state, set, "caught"), {f, n})) == std::to_string(count), "the number of caught errors");
+        for (int i = 0; i < count; i++) {
+            n = state.allocValue();
+            n->mkInt(i);
+            try {
+                applied(state, part(state, set, "fails"), {n});
+                check(false, "a call without its error");
+            } catch (ThrownError & e) {
+                if (e.info().msg.str() != fmt("error %d", i)) check(false, "another error");
+            }
+        }
+    };
+    caught(ours, 20000);
+    session.bridge->giveBack();
+    check(session.bridge->failures.size() < 5000, fmt("the evaluator keeps %d errors of Nix", session.bridge->failures.size()));
+    check(session.bridge->deadErrors->numbers.empty(), "errors that nobody gave back");
     auto counts = countsOf(session);
     check(counts["collections"] >= 3, "too few collections");
+    check(counts["numbers"] < 2000, fmt("Nix keeps %d numbers", counts["numbers"]));
+    check(session.bridge->counts["given-back"] > 20000 && session.bridge->counts["taken-back"] > 10000, fmt("only %d and %d numbers went back", session.bridge->counts["given-back"].load(), session.bridge->counts["taken-back"].load()));
     // A number that nobody gave to Nix.
     ec_value out;
     auto number = session.bridge->core->values.force(session.bridge->core->self, uint64_t(1) << 63 | 1u << 20, 0, 1, &out);

@@ -12,7 +12,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::layout::{
-    Core, EC_VERSION, Failure, Functions, Host, Options, PutNumber, Question, Ref, Text, Value, Values,
+    Core, EC_VERSION, Failure, Functions, Host, Options, PutNumber, Question, Ref, Released, Text, Value, Values,
 };
 use super::layout::{class, items, state, what};
 use super::way_out;
@@ -480,6 +480,12 @@ extern "C" fn call(_: *mut c_void, id: u64, argument: *const Ref, pos: u64, dept
     ask(Question { what: what::CALL, id, argument, pos, depth, out, ..Question::default() })
 }
 
+extern "C" fn release(_: *mut c_void, values: *const u64, count: usize, errors: *const u64, error_count: usize) {
+    // SAFETY: the host gives arrays with so many items, and they stay until the return.
+    let released = unsafe { Released { values: items(values, count), errors: items(errors, error_count) } };
+    ask(Question { what: what::RELEASE, more: (&raw const released).cast(), ..Question::default() });
+}
+
 extern "C" fn file(_: *mut c_void, path: Text, text: *const Text, depth: u32, out: *mut Value) -> u64 {
     ask(Question { what: what::FILE, path, text, depth, out, ..Question::default() })
 }
@@ -543,6 +549,18 @@ extern "C" fn stop(_: *mut c_void) {
     lower(&LIMITS[0]);
 }
 
+/// Bits of `wish`.
+static WISHES: AtomicU32 = AtomicU32::new(0);
+
+/// What the evaluator wants from the host between two questions.
+pub fn set_wishes(wishes: u32) {
+    WISHES.store(wishes, Relaxed);
+}
+
+extern "C" fn wishes(_: *mut c_void) -> u32 {
+    WISHES.load(Relaxed)
+}
+
 extern "C" fn close_core(_: *mut c_void) {
     if !is_whole() {
         // The threads that are left never come back to the host. Their memory stays.
@@ -570,7 +588,7 @@ static OWN: Core = Core {
     version: EC_VERSION,
     size: size_of::<Core>() as u32,
     own: null_mut(),
-    values: Values { force, call, look, name, error, release: None },
+    values: Values { force, call, look, name, error, release: Some(release) },
     file,
     source,
     names,
@@ -579,7 +597,7 @@ static OWN: Core = Core {
     statistics,
     stop,
     end: close_core,
-    wishes: None,
+    wishes: Some(wishes),
     text: None,
     attribute: None,
     json: None,
@@ -604,6 +622,7 @@ pub(super) fn open(
     DESK.turn.store(CORE as u32, SeqCst);
     [&ASKED, &CROSSED, &NESTED].iter().for_each(|count| count.0.store(0, Relaxed));
     ACTIVE.store(0, Relaxed);
+    WISHES.store(0, Relaxed);
     DESK.awake.iter().for_each(|awake| awake.store(LONG_WAIT, Relaxed));
     HAS_ONE_PROCESSOR.store(std::thread::available_parallelism().is_ok_and(|count| count.get() == 1), Relaxed);
     fault::catch_for_host();

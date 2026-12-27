@@ -113,7 +113,10 @@ nothing else has words, so a collection comes there, too: it can free what the l
 
 - A number has the count of the collections before it, so the word of a number that Nix gave back never looks like another value. Each question
   with such a number ends the evaluator (`EC_DEAD`).
-- The cells for values of Nix (`HostState::cells`) are not roots. If one has its value, the value takes its place.
+- After Nix gave numbers back between two questions, the whole heap is collected at once if this can free much (`Vm::take_back`). Inside of a question, the next
+  safe point does it.
+- The cells for values of Nix (`HostState::cells`) are not roots. If one has its value, the value takes its place. If nothing has the cell, its number
+  goes back to Nix. Only a function, a list or a set keeps the number for its value, because it can go to Nix again.
 - If the process has nearly as much memory as `max_bytes` allows, the next safe point collects, and what it freed goes back to the system.
 
 A helper that is in a function of the host can stay there for ever: a pipe can have no writer. The main thread waits for it 20 ms, and

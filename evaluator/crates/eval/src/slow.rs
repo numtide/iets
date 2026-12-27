@@ -148,7 +148,7 @@ impl Vm {
         unsafe { (*cs).pc = Code::RETURN };
         let top = self.records().len() - 1;
         let top = self.kind_at(top);
-        if state == state::FAILED {
+        if state == state::FAILED && self.is_second_pass() {
             self.look_for_first_failure(thunk);
         }
         // Nix gives only this error the place where it needs the value again.
@@ -571,9 +571,9 @@ impl Vm {
                     }
                     let has_passed = self.error.current.class.is_passing() && !self.has_second_pass();
                     let body = if par::is_on() && !has_passed {
-                        self.fail_shared(top.kind)
+                        self.fail_shared(top.kind, top.pc)
                     } else {
-                        self.fail_thunk(top.kind)
+                        self.fail_thunk(top.kind, top.pc)
                     };
                     self.add_waiting(top.pc, top.fp, body);
                     continue;
@@ -619,7 +619,17 @@ impl Vm {
         }
     }
 
-    /// The second pass has only its own steps of an error that a `tryEval` caught in the first pass.
+    /// A number for the code that waits for a thunk inside of the nearest `tryEval`: it makes the lines around the error.
+    fn place_in_try(&mut self, waits: u32) -> u64 {
+        const MOST: usize = 16;
+        let outer = self.records().iter().rev().take_while(|record| record.kind != record::TRY).take(MOST);
+        std::iter::once(waits)
+            .chain(outer.map(|record| record.pc))
+            .fold(1, |sum, pc| (sum ^ pc as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+    }
+
+    /// A `tryEval` that the first pass has finished does not run in the second one. So an error that it caught has other steps
+    /// now, or none.
     fn look_for_first_failure(&mut self, thunk: Word) {
         if !self.is_caught() && self.par.team.was_caught(thunk) {
             self.note_order();
@@ -647,8 +657,12 @@ impl Vm {
         }
     }
 
-    /// Writes the current error to a thunk that runs. The result is the body that failed.
-    unsafe fn fail_thunk(&mut self, thunk: Word) -> Option<BodyId> {
+    /// Writes the current error to a thunk that runs. The result is the body that failed. `waits` = the `pc` that waits for it.
+    unsafe fn fail_thunk(&mut self, thunk: Word, waits: u32) -> Option<BodyId> {
+        if self.is_second_pass() && self.is_caught() {
+            let place = self.place_in_try(waits);
+            self.par.team.catch_again(thunk, place);
+        }
         let body = self.heap.busy_body(thunk);
         let state = unsafe { *at(thunk) };
         if self.error.current.class.is_passing() && par::is_busy(state) {
@@ -660,11 +674,13 @@ impl Vm {
     }
 
     /// Writes the current error to a thunk that this thread runs, or gives the thunk back. The result is the body that failed.
-    unsafe fn fail_shared(&mut self, thunk: Word) -> Option<BodyId> {
+    /// `waits` = the `pc` that waits for it.
+    unsafe fn fail_shared(&mut self, thunk: Word, waits: u32) -> Option<BodyId> {
         let state = unsafe { par::read(at(thunk)) };
         let waiting = if par::is_busy(state) { par::unclaimed(state) } else { state };
-        if !self.is_second_pass() && self.is_caught() {
-            self.par.team.note_caught(thunk);
+        if self.is_caught() {
+            let place = self.place_in_try(waits);
+            self.par.team.note_caught(thunk, place);
         }
         if self.is_helper() {
             self.release_own(thunk);

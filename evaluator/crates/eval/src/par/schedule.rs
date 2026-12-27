@@ -3,7 +3,7 @@
 //! There are more threads than may run at the same time, because some of them wait for a thunk of another one. A thread that
 //! may run has a turn, and with it a part of the heap. A thread that waits or has no task gives both away.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
@@ -256,7 +256,7 @@ pub struct Team {
     /// See `is_new_walk`.
     walked: Shared<HashSet<Word>>,
     /// See `note_caught`.
-    caught: Shared<HashSet<Word>>,
+    caught: Shared<HashMap<Word, Option<u64>>>,
     signs: Shared<Signs>,
 }
 
@@ -424,7 +424,7 @@ impl Team {
             turns: Shared::new(turns),
             queue: Shared::new(Queue::new()),
             walked: Shared::new(HashSet::new()),
-            caught: Shared::new(HashSet::new()),
+            caught: Shared::new(HashMap::new()),
             signs: Shared::new(signs),
         }
     }
@@ -843,22 +843,32 @@ impl Team {
     }
 
     /// Remembers a thunk whose error a `tryEval` catches. If the thunk fails again, Nix shows the traces of the first time, too.
-    pub fn note_caught(&mut self, thunk: Word) {
+    /// `place` = where it failed.
+    pub fn note_caught(&mut self, thunk: Word, place: u64) {
         let _lock = self.caught.lock();
-        self.caught.insert(thunk);
+        let known = self.caught.entry(thunk).or_insert(Some(place));
+        *known = known.filter(|&known| known == place);
+    }
+
+    /// The same in the second pass. If there was only one place, the thunk has the right traces now.
+    pub fn catch_again(&mut self, thunk: Word, place: u64) {
+        let _lock = self.caught.lock();
+        if self.caught.get(&thunk) == Some(&Some(place)) {
+            self.caught.remove(&thunk);
+        }
     }
 
     /// During a pause. `renew` gives the new word of what is live. Nobody needs a task for a dead value.
     pub fn move_words(&mut self, renew: &dyn Fn(Word) -> Option<Word>) {
         self.walked.clear();
         let caught = std::mem::take(&mut *self.caught);
-        *self.caught = caught.into_iter().filter_map(renew).collect();
+        *self.caught = caught.into_iter().filter_map(|(thunk, place)| Some((renew(thunk)?, place))).collect();
         self.queue.tasks.retain_mut(|task| renew(task.source).map(|source| task.source = source).is_some());
     }
 
     pub fn was_caught(&self, thunk: Word) -> bool {
         let _lock = self.caught.lock();
-        self.caught.contains(&thunk)
+        self.caught.contains_key(&thunk)
     }
 
     /// The oldest task, or `None` if there is none or another thread uses the queue. The caller gives back what is too much for

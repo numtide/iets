@@ -620,3 +620,5 @@ d=$(scratch); touch $d/{100..399}; chmod 0 $d/250; nix --eval -E "builtins.path 
 nix --eval -E $'1 @\f '
 nix --eval -E $'throw "a\f \n\f"'
 nix --eval -E $'builtins.warn "a\v\f \n" 1'
+nix --eval --strict --json -E '[ 1 (builtins.deepSeq [ 1 { a = throw "x"; } ] 1) ]'
+nix --eval --strict -E '[ 1 (builtins.deepSeq [ 1 { a = throw "x"; } ] 1) ]'

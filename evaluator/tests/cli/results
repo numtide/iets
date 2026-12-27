@@ -4816,3 +4816,38 @@ $ nix --eval -E $'builtins.warn "a\v\f \n" 1'
 > 1
 ! evaluation warning: a
 = 0
+$ nix --eval --strict --json -E '[ 1 (builtins.deepSeq [ 1 { a = throw "x"; } ] 1) ]'
+! error:
+!        … while evaluating list element at index 1
+! 
+!        … while calling the 'deepSeq' builtin
+!          at «string»:1:6:
+!             1| [ 1 (builtins.deepSeq [ 1 { a = throw "x"; } ] 1) ]
+!              |      ^
+! 
+!        … while evaluating list element at index 1
+! 
+!        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+! 
+!        error: x
+= 1
+$ nix --eval --strict -E '[ 1 (builtins.deepSeq [ 1 { a = throw "x"; } ] 1) ]'
+! error:
+!        … while evaluating list element at index 1
+! 
+!        … while calling the 'deepSeq' builtin
+!          at «string»:1:6:
+!             1| [ 1 (builtins.deepSeq [ 1 { a = throw "x"; } ] 1) ]
+!              |      ^
+! 
+!        … while evaluating list element at index 1
+! 
+!        … while evaluating the attribute 'a'
+!          at «string»:1:29:
+!             1| [ 1 (builtins.deepSeq [ 1 { a = throw "x"; } ] 1) ]
+!              |                             ^
+! 
+!        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+! 
+!        error: x
+= 1

@@ -14,6 +14,8 @@ use crate::word::BodyId;
 pub(crate) struct Line {
     pub text: Vec<u8>,
     pub at: Option<Pos>,
+    /// See `Place::Nowhere`.
+    is_nowhere: bool,
     pub always: bool,
 }
 
@@ -94,7 +96,7 @@ impl Vm {
             if is_cut && !line.always {
                 continue;
             }
-            if !seen.insert((&line.text, line.at.map(|at| (at.file, at.byte)))) {
+            if !seen.insert((&line.text, line.at.map(|at| (at.file, at.byte)), line.is_nowhere)) {
                 repeated.push(line);
                 continue;
             }
@@ -220,7 +222,7 @@ fn position_of(vm: &mut Vm, at: Place) -> Option<Pos> {
             vm.note_order();
             None
         }
-        Place::Unknown | Place::Caller | Place::PlacedCaller | Place::Operand => None,
+        Place::Unknown | Place::Nowhere | Place::Caller | Place::PlacedCaller | Place::Operand => None,
         Place::Source(position) => Some(position),
         Place::Code(pc) => vm.code_pos(pc),
         Place::Used(pc) => vm.used_pos(pc),
@@ -241,7 +243,7 @@ impl Lines {
             Place::Operand => self.named.push(self.lines.len()),
             _ => {}
         }
-        self.lines.push(Line { text: text.to_vec(), at: position, always: false });
+        self.lines.push(Line { text: text.to_vec(), at: position, is_nowhere: at == Place::Nowhere, always: false });
     }
 
     fn step(&mut self, vm: &mut Vm, step: Step) {

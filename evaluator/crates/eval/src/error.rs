@@ -123,6 +123,8 @@ impl From<Vec<u8>> for Msg {
 pub enum Place {
     /// Nix gives no position.
     Unknown,
+    /// The same. But for Nix, a line with this place is not equal to one that has the same text and an unknown position.
+    Nowhere,
     /// The address of an operation.
     Code(u32),
     Source(Pos),

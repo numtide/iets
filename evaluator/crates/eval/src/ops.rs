@@ -1448,7 +1448,7 @@ impl Vm {
             let list = deep.next(self)?;
             let cell = self.heap.item(list, i);
             if self.deep_new(cell, deep).is_err() {
-                self.trace(Msg::new("while evaluating list element at index ").shown(i), None);
+                self.trace_at(Msg::new("while evaluating list element at index ").shown(i), Place::Nowhere);
                 return Err(Failed);
             }
         }

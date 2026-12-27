@@ -1006,6 +1006,18 @@ fn a_pinned_revision_reads_its_submodules_from_the_repository(bin: Iets) {
     assert!(at("repo/.git/worktrees/wt/modules/sub").is_dir());
     assert_eq!(name("wt", &pinned), "sub-first");
 
+    // a `GIT_DIR` that a hook or a caller set moves no query
+    let out = ok(bin
+        .cmd()
+        .env("GIT_DIR", ".git")
+        .args(["eval-jobs", "--no-instantiate", "--flake"])
+        .arg(format!(
+            "git+file://{}?{pinned}#checks.x86_64-linux",
+            at("repo").display()
+        )));
+    let row: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(row["name"], "sub-first");
+
     // a commit of the submodule that no `git submodule update` fetched
     write("dep/data", "third");
     let third = commit("dep", "third");

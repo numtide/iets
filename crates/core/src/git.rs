@@ -40,9 +40,24 @@ fn is_git_dir(dir: &Path) -> bool {
         && dir.join("objects").is_dir()
 }
 
+/// The variables that move git away from the repository at `dir`. libgit2,
+/// which Nix reads with, takes none of them, and `--bare` does not override
+/// a `GIT_DIR` that a hook or a caller set.
+const LOCATION: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+];
+
 fn git(dir: &Path) -> Command {
     let mut c = Command::new(sys::program(OsStr::new("git")));
     c.arg("-C").arg(dir);
+    for k in LOCATION {
+        c.env_remove(k);
+    }
     // git looks above `dir` when the `.git` there is not a repository
     if let Ok(real) = sys::fs::canonicalize(dir) {
         match env::join_paths(real.parent()) {

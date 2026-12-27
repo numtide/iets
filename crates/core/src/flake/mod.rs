@@ -788,11 +788,6 @@ fn refetch_self(
                 "input attribute '{name}' is not a Boolean"
             ),
         };
-        // a flag the tree already has, or the default of one it lacks, is
-        // no reason to read it again
-        if source::bool_attr(&root.attrs, name).unwrap_or(false) == flag {
-            continue;
-        }
         attrs.insert(name.into(), AttrVal::Bool(flag));
     }
     if !git || attrs == root.attrs {

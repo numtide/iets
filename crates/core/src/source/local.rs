@@ -203,7 +203,7 @@ pub fn commit_tree(
                 let top = git::common_dir(root).and_then(|d| sys::fs::canonicalize(&d).ok());
                 let top = top
                     .ok_or_else(|| format!("iets: '{}' is not a Git repository", root.display()))?;
-                mount_local_submodules(root, &top, root, b"", c).map(Some)
+                mount_local_submodules(ev.trace(), root, &top, root, b"", c, lfs).map(Some)
             }
             (c, _) => Ok(c),
         })
@@ -307,13 +307,16 @@ fn mount_submodules(
 /// path, with its own submodules, as `git submodule update --init` left them
 /// in the Git directories below `top`. `prefix` is the path of `repo` in
 /// the tree of `root`, the working tree a message names. A commit that is
-/// not there is an error: a root flake is never fetched.
+/// not there is an error: a root flake is never fetched. With `lfs`, each
+/// submodule's files are smudged, as a fetched submodule's are.
 fn mount_local_submodules(
+    trace: &Trace,
     root: &Path,
     top: &Path,
     repo: &Path,
     prefix: &[u8],
     mut commit: Commit,
+    lfs: bool,
 ) -> Result<Commit, String> {
     let git = scm::named("git").expect("iets knows git");
     for sub in git::submodules_at(repo, &commit.rev)? {
@@ -339,7 +342,7 @@ fn mount_local_submodules(
                 break;
             }
         }
-        let Some((dir, got)) = found else {
+        let Some((dir, mut got)) = found else {
             return Err(format!(
                 "iets: revision {} of the submodule '{shown}' is not in the Git directory of '{}', \
                  and iets fetches no submodule of a root flake; run `git submodule update --init \
@@ -348,7 +351,11 @@ fn mount_local_submodules(
                 root.display()
             ));
         };
-        let got = mount_local_submodules(root, top, &dir, &[&path[..], b"/"].concat(), got)?;
+        if lfs {
+            fetch::lfs::smudge(trace, &dir, &sub.rev, &mut got.entries)?;
+        }
+        let prefix = [&path[..], b"/"].concat();
+        let got = mount_local_submodules(trace, root, top, &dir, &prefix, got, lfs)?;
         commit.entries.retain(|(p, _)| p != &sub.path);
         if got.entries.is_empty() {
             commit.entries.push((sub.path.clone(), Entry::Empty));
@@ -634,7 +641,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let within = sys::fs::canonicalize(&top.join(".git")).unwrap();
-        match mount_local_submodules(&top, &within, &top, b"", at) {
+        match mount_local_submodules(&Trace::default(), &top, &within, &top, b"", at, false) {
             Ok(c) => {
                 assert!(error.is_empty(), "no error, want {error}");
                 let data = c.entries.iter().find(|(p, _)| p == b"sub/data");

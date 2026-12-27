@@ -148,6 +148,9 @@ impl Vm {
         unsafe { (*cs).pc = Code::RETURN };
         let top = self.records().len() - 1;
         let top = self.kind_at(top);
+        if state == state::FAILED {
+            self.look_for_first_failure(thunk);
+        }
         // Nix gives only this error the place where it needs the value again.
         let has_place = self.error.current.class != Class::Recursion;
         if has_place || !is_thunk(top) || !self.is_extra_step(top, pc) {
@@ -616,11 +619,16 @@ impl Vm {
         }
     }
 
-    /// Adds what Nix says about a thunk that fails now.
-    fn explain_thunk(&mut self, thunk: Word) {
+    /// The second pass has only its own steps of an error that a `tryEval` caught in the first pass.
+    fn look_for_first_failure(&mut self, thunk: Word) {
         if !self.is_caught() && self.par.team.was_caught(thunk) {
             self.note_order();
         }
+    }
+
+    /// Adds what Nix says about a thunk that fails now.
+    fn explain_thunk(&mut self, thunk: Word) {
+        self.look_for_first_failure(thunk);
         if self.error.cycle == thunk {
             self.add_note(Msg::default().shown("entering the infinite recursion"), Place::Unknown);
         }
@@ -655,7 +663,7 @@ impl Vm {
     unsafe fn fail_shared(&mut self, thunk: Word) -> Option<BodyId> {
         let state = unsafe { par::read(at(thunk)) };
         let waiting = if par::is_busy(state) { par::unclaimed(state) } else { state };
-        if self.is_caught() {
+        if !self.is_second_pass() && self.is_caught() {
             self.par.team.note_caught(thunk);
         }
         if self.is_helper() {

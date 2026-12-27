@@ -96,7 +96,7 @@ thread or without the library, if nobody could see the first part. Otherwise it 
   `host::Known` have words that `move_tables` does not renew. The number of a span (`SPAN` in `height.rs`) looks like the word of an object. `attrs` of
   a derivation can be `NONE` after a collection. `host.errors[].raised` are numbers of errors that `Errors::free_unused` does not know.
 - If the evaluator gives the whole evaluation back to Nix, Nix opens a named pipe a second time. A new start also runs a builtin of a plugin again.
-- A failed derivation has two times the same warning, if one of its attributes prints a trace and an input needs an experimental feature.
+- A derivation gives the same warning two times, if one of its attributes prints a trace and one of its inputs uses an experimental feature.
 - An error in a flake in a Git repository shows the store path of a file, and Nix shows its place in the repository (`tests/access/known`).
 - After `fork`, the child cannot use a value that the parent imported.
 

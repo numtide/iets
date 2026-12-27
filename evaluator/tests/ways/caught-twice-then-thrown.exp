@@ -1,0 +1,12 @@
+! error:
+!        … while evaluating list element at index 1
+! 
+!        … while evaluating list element at index 1
+! 
+!        error: assertion 'false' failed
+!        at /pwd/caught-twice-then-thrown.nix:6:12:
+!             5|   work = i: builtins.foldl' (a: b: a + b) i (builtins.genList (x: x) 300);
+!             6|   shared = assert false; 1;
+!              |            ^
+!             7|   item = i: [
+= 1

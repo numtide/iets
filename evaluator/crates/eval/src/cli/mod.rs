@@ -8,10 +8,13 @@ mod settings;
 mod stats;
 mod threads;
 
+use std::ffi::OsString;
 use std::io::Write;
+use std::os::unix::ffi::OsStringExt;
 
 use args::{Command, Stop};
 use evaluation::Evaluation;
+use native::cache::{self, Folder, Place};
 use nixeval::builtins::messages::{self, log};
 use nixeval::check::CheckMode;
 use nixeval::error::Class;
@@ -82,6 +85,7 @@ fn execute(command: &Command, mut options: Options, program: &str) -> Result<(),
             eprint!("{}", stats::text(&mut evaluation.vm));
         }
         let is_usage = class == Class::Usage;
+        evaluation.vm.keep_image();
         par::wait_idle(&mut evaluation.vm);
         // Nobody needs the memory again, so do not spend time on each table.
         std::mem::forget(evaluation);
@@ -118,10 +122,14 @@ fn number_in(variable: &[u8]) -> Option<usize> {
     String::from_utf8(sys::env(variable)?).ok()?.parse().ok()
 }
 
+/// A folder for compiled code. See `image.rs`.
+const CODE: &[u8] = b"NIXEVAL_CODE";
+
 /// `Options::collect_stress`.
 const COLLECT_STRESS: &[u8] = b"NIXEVAL_COLLECT_STRESS";
 
 fn options(command: &Command) -> Result<Options, Stop> {
+    cache::set_place(sys::env(CODE).map(|folder| Place::Folder(Folder::new(OsString::from_vec(folder).into()))));
     let default = Options::default();
     let mut options = Options {
         late: command.late,

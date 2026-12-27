@@ -308,6 +308,17 @@ impl Syms {
         }
     }
 
+    /// Gives new names the next numbers. False if one of them has a number already. `ends` are the ends of the names in `texts`.
+    pub(crate) fn add_all(&mut self, ends: &[u32], texts: &[u8]) -> bool {
+        let (mut start, mut next) = (0, self.len() as Sym);
+        ends.iter().all(|&end| {
+            let text = texts.get(start..end as usize);
+            let is_new = text.is_some_and(|text| self.intern(text) == next);
+            (start, next) = (end as usize, next + 1);
+            is_new
+        })
+    }
+
     /// The number of a text that has one.
     pub fn find(&self, bytes: &[u8]) -> Option<Sym> {
         let hash = if bytes.len() > SHORT { hash(bytes) } else { Short::new(bytes).hash() };

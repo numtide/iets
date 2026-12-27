@@ -11,6 +11,7 @@ use crate::ctx::{Elem, Union, tag};
 use crate::error::{Class, Failed, Msg, Place};
 use crate::heap::Heap;
 use crate::host::HOST_FILE;
+use crate::image::Kept;
 use crate::internal::{self, plain_path};
 use crate::maps::HashMap;
 use crate::nar::Known;
@@ -60,11 +61,13 @@ pub struct Files {
     /// For each path that was imported, before and after the links are resolved.
     imported: HashMap<Vec<u8>, Import>,
     /// The code of files that `forget_files` forgot, by path. A file that changes and changes back has its first code.
-    compiled: HashMap<Vec<u8>, Vec<Import>>,
+    compiled: HashMap<Vec<u8>, Vec<(FileId, BodyId)>>,
     /// The results of the search, by the path that was tried.
     searched: HashMap<Vec<u8>, Option<Vec<u8>>>,
     /// Whether an entry of the search path exists.
     entries: HashMap<Vec<u8>, bool>,
+    /// All files with code that can go into an image.
+    kept: Vec<Kept>,
     copied: HashMap<Vec<u8>, (Sym, CtxId)>,
     /// Files of complete store objects, by their paths on the disk. Each is a regular file.
     pub(crate) known: HashMap<&'static [u8], Known>,
@@ -93,6 +96,7 @@ impl Files {
             ended_imports: AtomicU32::new(0),
             imported: HashMap::default(),
             compiled: HashMap::default(),
+            kept: Vec::new(),
             searched: HashMap::default(),
             entries: HashMap::default(),
             copied: HashMap::default(),
@@ -113,6 +117,10 @@ impl Files {
             let cell = renewed.entry(import.cell).or_insert_with(|| heap.thunk(import.body, heap.root_frame));
             import.cell = *cell;
         }
+    }
+
+    pub(crate) fn kept_code(&self) -> &[Kept] {
+        &self.kept
     }
 
     /// The memory for small files, and for the paths of all files.
@@ -267,23 +275,37 @@ impl Vm {
             return Ok(known);
         }
         let f = if is_plain { self.add_plain(file, source) } else { self.add_source(file, source) };
-        let cell = self.compiled(f, &[])?;
-        let body = self.heap.waiting_body(cell).expect("a new thunk");
-        Ok(Import { cell, body, file: f })
+        let body = self.code_of_file(f)?;
+        Ok(Import { cell: self.heap.thunk(body, self.heap.root_frame), body, file: f })
+    }
+
+    /// The code of a file, from `image.rs` if it can be.
+    fn code_of_file(&mut self, f: FileId) -> Result<BodyId, Failed> {
+        let Some(hash) = self.hash_for_image(f) else { return self.compile(f, &[]) };
+        let body = match self.code_from_image(f, hash) {
+            Some(body) => {
+                self.ranks.note_file(f);
+                body
+            }
+            None => self.compile(f, &[])?,
+        };
+        let _lock = self.files.lock();
+        self.files.kept.push(Kept { file: f, body, hash });
+        Ok(body)
     }
 
     /// A new cell for the code that this text at this path has. The new copy of the text goes away.
     fn compiled_before(&mut self, path: &[u8], source: &SourceText) -> Option<Import> {
-        let before = {
+        let (file, body) = {
             let _lock = self.files.lock();
             let mut all = self.files.compiled.get(path)?.iter();
-            *all.find(|before| self.files.text(before.file) == source.text)?
+            *all.find(|before| self.files.text(before.0) == source.text)?
         };
-        if self.has_finding(before.file) {
+        if self.has_finding(file) {
             return None;
         }
         self.texts.as_mut().unwrap_or(&mut self.files.texts).take_back(source);
-        Some(Import { cell: self.heap.thunk(before.body, self.heap.root_frame), ..before })
+        Some(Import { cell: self.heap.thunk(body, self.heap.root_frame), body, file })
     }
 
     /// Reads a store file that is no link and no folder, without a question for its status. `None` is any other path.
@@ -302,7 +324,8 @@ impl Vm {
     pub fn main_file(&mut self, path: &[u8]) -> Result<Word, Failed> {
         let file = self.resolve_import(path)?;
         let f = self.read_source(&file)?;
-        self.compiled(f, &[])
+        let body = self.code_of_file(f)?;
+        Ok(self.heap.thunk(body, self.heap.root_frame))
     }
 
     /// The cell of a text from the host. `name` is what positions show, and the text has no relative paths.
@@ -329,8 +352,8 @@ impl Vm {
             // Not for a text without a path, and not for the path of a link.
             if path.starts_with(b"/") && files.files[import.file as usize].path == path {
                 let all = files.compiled.entry(path).or_default();
-                if all.iter().all(|other| other.body != import.body) {
-                    all.push(import);
+                if all.iter().all(|other| other.0 != import.file) {
+                    all.push((import.file, import.body));
                 }
             }
         }
@@ -398,12 +421,14 @@ impl Vm {
     }
 
     fn compiled(&mut self, f: FileId, extra: &[(Sym, Word)]) -> Result<Word, Failed> {
+        let body = self.compile(f, extra)?;
+        Ok(self.heap.thunk(body, self.heap.root_frame))
+    }
+
+    fn compile(&mut self, f: FileId, extra: &[(Sym, Word)]) -> Result<BodyId, Failed> {
         let names: Vec<Sym> = extra.iter().map(|entry| entry.0).collect();
         self.check_file(f, &names)?;
-        match self.compile_file(f, extra) {
-            Ok(body) => Ok(self.heap.thunk(body, self.heap.root_frame)),
-            Err(error) => Err(self.fail_syntax(f, error)),
-        }
+        self.compile_file(f, extra).map_err(|error| self.fail_syntax(f, error))
     }
 
     #[cold]

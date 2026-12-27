@@ -144,6 +144,8 @@ static THE_CORE: OnceLock<&'static Functions> = OnceLock::new();
 static DEAD: AtomicU32 = AtomicU32::new(0);
 /// Threads of the evaluator are left that nobody can end.
 static IS_BROKEN: AtomicBool = AtomicBool::new(false);
+/// See `is_copy`.
+static IS_COPY: AtomicBool = AtomicBool::new(false);
 /// How many threads of the evaluator run a function of the host.
 static INSIDE: AtomicUsize = AtomicUsize::new(0);
 /// Questions that wait for their answer.
@@ -281,7 +283,7 @@ fn wait_for_ever() -> ! {
 }
 
 /// Runs code of the evaluator on the asking thread. None if the evaluator ended there.
-fn on_this_thread<T, F: FnOnce() -> T>(work: F) -> Option<T> {
+pub(super) fn on_this_thread<T, F: FnOnce() -> T>(work: F) -> Option<T> {
     extern "C" fn run<T, F: FnOnce() -> T>(state: *mut c_void) {
         run_work::<T, F>(state)
     }
@@ -311,11 +313,22 @@ extern "C" fn on_fork() {
         set_why("this process is a copy");
         DEAD.store(class::DEAD, SeqCst);
         IS_BROKEN.store(true, SeqCst);
+        IS_COPY.store(true, SeqCst);
         INSIDE.store(0, SeqCst);
     }
 }
 
 // ---- For the evaluator ----
+
+/// Whether the host has what `look` finds. It stays so.
+pub(super) fn has(look: impl FnOnce(&Host) -> bool) -> bool {
+    look(the_host())
+}
+
+/// Whether this process is a copy that has only one thread of the evaluator or of the host. See `on_fork`.
+pub(super) fn is_copy() -> bool {
+    IS_COPY.load(Relaxed)
+}
 
 /// The questions from now on have no other answer than an error of this class. The threads are in order.
 pub(super) fn refuse(class: u32, why: &str) {

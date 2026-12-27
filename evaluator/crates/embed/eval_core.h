@@ -31,7 +31,7 @@ extern "C" {
 
 /* It changes with each change of this file. Each side compares `version` and `size` of the tables of the other side for
  * equality. If one is different, there is no core. */
-#define EC_VERSION 5
+#define EC_VERSION 6
 
 typedef struct ec_text {
   const char *data;
@@ -341,9 +341,11 @@ typedef struct ec_host {
    * The core tests the bytes, because anybody can have written them.
    * recall: any thread. It writes up to `size` bytes from `offset` on to `to`, and returns how many. 0: nothing is there. The
    * bytes for a key stay the same until `end`.
-   * keep: the asking thread, only inside `end`. The bytes are all parts, one after the other. */
+   * keep: the asking thread, only inside `end`. `write(from, to, put)` gives the bytes to `put`, in parts, and returns 0 if it
+   * gave all of them. The host calls it one time or never, before `keep` returns or in a copy of the process that it made
+   * inside `keep`. In a copy, only `recall` can follow, and the copy must end without the end of the core. */
   size_t (*recall)(void *self, const unsigned char *key, uint64_t offset, void *to, size_t size);
-  void (*keep)(void *self, const unsigned char *key, const ec_text *parts, size_t count);
+  void (*keep)(void *self, const unsigned char *key, void *from, int (*write)(void *from, void *to, ec_put put));
 } ec_host;
 
 /* ---- The start ----------------------------------------------------------------------------------------------------- */

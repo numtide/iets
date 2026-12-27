@@ -296,6 +296,19 @@ pub fn add(path: &[u8], references: &[&[u8]], source: Source, is_early: bool) ->
     }
 }
 
+/// Whether the host keeps bytes for later processes.
+pub fn has_cache() -> bool {
+    desk::has(|host| host.recall.is_some())
+}
+
+/// See `cache.rs`.
+pub(crate) fn recall(key: &[u8; 32], offset: u64, to: &mut [u8]) -> usize {
+    let (room, size) = (to.as_mut_ptr().cast(), to.len());
+    let ask = |host: &Host| host.recall.map_or(0, |recall| recall(host.own, key.as_ptr(), offset, room, size));
+    let count = if desk::is_copy() { desk::asking(ask) } else { desk::any(ask) };
+    count.min(size)
+}
+
 /// Says that the evaluation needs an object that was early.
 pub fn need(path: &[u8]) {
     desk::any(|host| (host.need)(host.own, Text::new(path)))
@@ -304,8 +317,11 @@ pub fn need(path: &[u8]) {
 /// What only the asking thread can call: in `there`, or in one of `Functions` that says so. What an answer points to stays until
 /// the next call of `force`, `call`, `builtin` or `realise`.
 pub mod asking {
-    use super::layout::{Failure, Message, MessageKind, Ref, Text, Trace, Value};
+    use std::ffi::c_void;
+
+    use super::layout::{Failure, Message, MessageKind, Put, Ref, Text, Trace, Value};
     use super::{address, desk, put_text};
+    use crate::cache::Write;
 
     /// The value, or the number of an error of the host.
     pub type Answer = Result<Value, u64>;
@@ -340,6 +356,21 @@ pub mod asking {
             0 => Ok(out.pop().unwrap_or_default()),
             number => Err(number),
         }
+    }
+
+    /// See `cache.rs`.
+    pub(crate) fn keep(key: &[u8; 32], mut write: &mut Write) {
+        extern "C" fn write_parts(from: *mut c_void, to: *mut c_void, put: Put) -> i32 {
+            // SAFETY: the host calls it only while `keep` waits, or in a copy of the process that was made then.
+            let write = unsafe { &mut *from.cast::<&mut Write>() };
+            let is_whole = desk::on_this_thread(|| write(&mut |part| put(to, Text::new(part))));
+            if is_whole == Some(true) { 0 } else { 1 }
+        }
+        desk::asking(|host| {
+            if let Some(keep) = host.keep {
+                keep(host.own, key.as_ptr(), address(&mut write), write_parts)
+            }
+        })
     }
 
     /// An `ec_state`.

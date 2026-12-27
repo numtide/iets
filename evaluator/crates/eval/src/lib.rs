@@ -36,6 +36,7 @@ pub mod hash;
 pub mod heap;
 mod height;
 pub mod host;
+pub mod image;
 pub mod internal;
 pub mod json;
 #[cfg(target_feature = "avx2")]

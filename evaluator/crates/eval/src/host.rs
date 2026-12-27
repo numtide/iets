@@ -161,6 +161,7 @@ pub fn serve(options: Options, home: Vec<u8>) {
     vm.watch_limit();
     MAIN.store(&mut *vm, Ordering::Release);
     host::serve(&FUNCTIONS);
+    vm.keep_image();
     MAIN.store(std::ptr::null_mut(), Ordering::Release);
     drop(vm);
     crate::sys::give_all_back();
@@ -211,6 +212,8 @@ fn counts() -> Vec<(&'static str, u64)> {
     vec![
         ("bytes", vm.heap.bytes() as u64),
         ("sources", vm.files.len() as u64),
+        ("loaded", vm.files_of_image().0 as u64),
+        ("refused", vm.files_of_image().1 as u64),
         ("values", vm.host.cells.len() as u64),
         ("threads", vm.options.threads.most as u64),
         ("passes", vm.host.passes),

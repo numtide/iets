@@ -15,12 +15,11 @@ writes, prints and has the settings.
 sides compare the version and the sizes. `native::host::desk` moves the work between the threads, `host.rs` answers questions, and `host/*`
 translates values, calls and errors.
 
-Version 5 has more than both sides use. These functions are NULL on both sides:
+Version 6 has more than both sides use. These functions are NULL on both sides:
 
 | Function | What happens without it |
 |---|---|
 | `shown` | the evaluator shows a path as it knows it |
-| `recall`, `keep` | each process compiles each file |
 | `text`, `walk` | Nix evaluates a text itself, and asks for one level of a value after the other |
 | `attribute`, `json` | the same |
 | `reads` | nobody knows what the evaluator read below a folder of `locate` |
@@ -106,6 +105,21 @@ nothing without this log.** `nix-instantiate --eval FILE` evaluates FILE with Ni
 | `fetch-tree` `flakes` `fetch-closure` `dynamic-derivations` | more builtins, all from Nix |
 | `ca-derivations` `impure-derivations` `dynamic-derivations` `git-hashing` | Nix makes a derivation that uses one, or that depends on such a derivation: see `Vm::gives_features_to_host` |
 | all others | nothing |
+
+## Compiled code for the next process
+
+`keep` gives Nix an image of the compiled code at the end of a session, and `recall` reads it in the next one. `image.rs` has the rules. Nix
+chooses the folder (`eval-core` in its cache folder), and it cares for the owner, the modes, the size of the folder and a write that stops in the
+middle. The evaluator checks what is in the file. Each failure means only that a file is compiled.
+
+- An image has files by path and text: files of the store, and all others. The text is read first, after the rules for access.
+- After a change of the source of the evaluator, of a setting or of the builtins, the image has another name.
+- A file with a warning, and code of `scopedImport`, is never in an image.
+- An image with new code has to have 1 part in 64 of new code, or nobody writes it: a small change does not pay for the write.
+- `write` of `keep` can run in a copy of the process that has only one thread. So it takes no lock of another thread, and asks the host nothing.
+- An image has no word of the heap. `load.rs` takes the present words of the globals, and makes new objects for the texts of a file. **A
+  collector that moves objects has to renew these words in the code, for loaded code as for new code.**
+- `eval-cache = false` and `NIX_EVAL_CORE=off` switch it off.
 
 ## When it cannot go on
 

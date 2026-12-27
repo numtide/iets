@@ -186,6 +186,54 @@ pub struct Syms {
     all: Shared<Names>,
 }
 
+/// How much an image has.
+#[derive(Clone, Copy)]
+pub(crate) struct NameSizes {
+    pub count: u32,
+    pub bytes: u32,
+}
+
+/// The size of the table in an image. It has room for new names.
+pub(crate) fn slots_for(names: usize) -> usize {
+    (2 * names).next_power_of_two()
+}
+
+/// The table for these names, which have the numbers from 0 on.
+pub(crate) fn slots_of<'t>(names: impl ExactSizeIterator<Item = &'t [u8]>) -> Vec<u64> {
+    let mut slots = vec![0; slots_for(names.len())];
+    let mask = slots.len() - 1;
+    for (number, name) in names.enumerate() {
+        let hash = hash_of_name(name);
+        let mut at = hash as usize & mask;
+        while slots[at] != 0 {
+            at = (at + 1) & mask;
+        }
+        slots[at] = slot_of(hash, number as Sym);
+    }
+    slots
+}
+
+/// The hash of a name in `Names`.
+#[inline(always)]
+fn hash_of_name(bytes: &[u8]) -> u32 {
+    if bytes.len() > SHORT { hash(bytes) } else { Short::new(bytes).hash() }
+}
+
+/// Whether each search in the table ends, at one of the first `count` names or at a free place.
+fn is_table(slots: &[u64], count: u32) -> bool {
+    let (mut used, mut most) = (0, 0);
+    for &slot in slots {
+        used += (slot as u32 != 0) as u32;
+        most = most.max(slot as u32);
+    }
+    most <= count && used as usize <= slots.len() / 4 * 3
+}
+
+#[inline(always)]
+fn slot_of(hash: u32, symbol: Sym) -> u64 {
+    (hash as u64) << 32 | (symbol + 1) as u64
+}
+
 struct Names {
     /// `hash << 32 | symbol + 1`, or 0.
     slots: Slots<u64>,
@@ -308,10 +356,46 @@ impl Syms {
         }
     }
 
+    /// Gives the names of an image the next numbers, all at once: an image can have a hundred thousand. `read` fills the ends of
+    /// the names, their bytes, and the table for all names of this evaluator. If it says that this is wrong, or if a number is,
+    /// nothing changes. Before other threads start.
+    pub(crate) fn add_stored(
+        &mut self,
+        sizes: NameSizes,
+        read: impl FnOnce(&mut [u32], &mut [u8], &mut [u64]) -> bool,
+    ) -> bool {
+        let _lock = self.all.lock();
+        let names = &mut *self.all;
+        let (first, start) = (names.spans.len(), names.text.len());
+        let (count, bytes) = (sizes.count as usize, sizes.bytes as usize);
+        if first as usize + count > MOST || start as usize + bytes > u32::MAX as usize {
+            return false;
+        }
+        let mut ends = vec![0; count];
+        names.text.fill_up(start as usize + bytes, 0);
+        let mut slots = Slots::new(slots_for(first as usize + count), 0);
+        let is_good = read(&mut ends, &mut names.text.all_mut()[start as usize..], slots.all_mut())
+            && ends.is_sorted()
+            && ends.last().is_none_or(|&end| end <= sizes.bytes)
+            && is_table(slots.all_mut(), first + sizes.count);
+        if !is_good {
+            names.text.truncate(start);
+            return false;
+        }
+        let spans = names.spans.len() as usize;
+        names.spans.fill_up(spans + count, Span { start, end: start });
+        let mut last = start;
+        for (span, end) in names.spans.all_mut()[spans..].iter_mut().zip(ends) {
+            *span = Span { start: last, end: start + end };
+            last = start + end;
+        }
+        names.slots = slots;
+        true
+    }
+
     /// The number of a text that has one.
     pub fn find(&self, bytes: &[u8]) -> Option<Sym> {
-        let hash = if bytes.len() > SHORT { hash(bytes) } else { Short::new(bytes).hash() };
-        self.look(bytes, hash).ok()
+        self.look(bytes, hash_of_name(bytes)).ok()
     }
 
     /// The number of a text, or the free place for it.
@@ -352,7 +436,7 @@ impl Names {
         let start = self.text.extend(bytes);
         self.spans.push(Span { start, end: self.text.len() });
         // SAFETY: a free place. A reader that sees the symbol finds its text.
-        unsafe { par::publish_both(place as *mut u32, (hash as u64) << 32 | (symbol + 1) as u64) };
+        unsafe { par::publish_both(place as *mut u32, slot_of(hash, symbol)) };
         if self.spans.len() as usize * 4 > self.slots.len() * 3 {
             self.slots.grow(0, |old, new| {
                 for at in 0..=old.mask {

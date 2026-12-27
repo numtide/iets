@@ -18,6 +18,7 @@ use crate::r#gen::{GenState, Parser};
 use crate::heap::Heap;
 use crate::height::Heights;
 use crate::host::{HostBuiltin, HostState};
+use crate::image::Images;
 use crate::ops::OpsState;
 use crate::origin::Origins;
 use crate::par::{self, Settings, Shared};
@@ -143,6 +144,7 @@ pub struct Vm {
     pub(crate) depth: Depth,
     pub(crate) heights: Heights,
     pub(crate) early: Early,
+    pub(crate) images: Images,
     pub drvs: Shared<Drvs>,
     pub(crate) drafts: Drafts,
     pub flakes: Flakes,
@@ -206,6 +208,7 @@ impl Vm {
             depth: Depth::default(),
             heights: Heights::default(),
             early: Early::new(),
+            images: Images::default(),
             drvs: Shared::new(Drvs::new()),
             drafts: Drafts::default(),
             flakes: Flakes::default(),
@@ -216,6 +219,7 @@ impl Vm {
         vm.set_max_calls(vm.options.max_call_depth);
         vm.define_builtins();
         vm.keep_all();
+        vm.open_image();
         vm.start_looking();
         Ok(vm)
     }
@@ -247,6 +251,7 @@ impl Vm {
             depth: Depth::default(),
             heights: Heights::default(),
             early: self.early.again(helper),
+            images: self.images.again(),
             drvs: self.drvs.again(helper),
             drafts: Drafts::default(),
             flakes: Flakes::default(),

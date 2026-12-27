@@ -13,6 +13,10 @@ path = "src/main.rs"
 name = "batch"
 path = "batch/main.rs"
 
+[[bin]]
+name = "images"
+path = "images/main.rs"
+
 [dependencies]
 nixeval = { path = "../../crates/eval" }
 native = { path = "../../crates/native" }

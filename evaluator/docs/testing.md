@@ -97,6 +97,7 @@ need. LIBRARY is `target/release/libnixcore.a` (`cargo build --release -p embed`
 | `access/run.sh PACKAGE` | what an expression, a repository or a flake can read and start, against a Nix with this evaluator |
 | `front/front.sh PROGRAM check SEED` | the parser and the checks against `nix-instantiate --parse`, and the parts of the front end with each other |
 | `fuzz/run.sh hunt SEED COUNT` | random programs in one process. See `fuzz/README.md` |
+| `images FOLDER SEED COUNT FILE..`, a program of `fuzz` | changed images of compiled code with a right hash: no access to a wrong address |
 | `sanitize.sh thread` | `quick.sh` with ThreadSanitizer and 8 threads: the races by place, in 5 minutes |
 | `sanitize.sh miri` | the unit tests in the file `miri` under Miri. `sanitize.sh miri-all` tries all of them |
 
@@ -111,6 +112,10 @@ settings change that for each program that a script starts:
 - `NIXEVAL_WORKERS=8`: the number of threads. The option `--workers` of `eval` is stronger.
 - `NIXEVAL_START=0 NIXEVAL_BATCH=1`: the helpers start at the first cell and not after 100 of them, and each cell with work goes to
   a helper, not a group of 4. A small program tests nothing of the threads without this.
+
+`NIXEVAL_CODE=FOLDER` keeps the compiled code there for the next run. The suites have the same results without a folder, with an empty one and with
+a full one. A debug build compiles each unit of an image again, and compares. But `garbage` measures the memory of the first run too, and
+there the program itself writes the image. With Nix, a copy of the process does that.
 
 Before a change of `par*`, `team`, `offer`, `heap` or a shared table is ready, `gate.sh` has to be good. Its last part is `races`: only
 ThreadSanitizer finds a wrong order of memory, because the processors of the tests do not show it.

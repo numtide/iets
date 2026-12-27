@@ -102,9 +102,12 @@ impl Code {
     /// Takes a new block, if little is left of the old one.
     fn make_room(&mut self) {
         let is_low = |(cursor, size): (&mut Cursor, u32)| cursor.end - cursor.next < size / LEAST_LEFT;
-        if self.is_alone || !self.cursors().into_iter().zip(BLOCK).any(is_low) {
-            return;
+        if !self.is_alone && self.cursors().into_iter().zip(BLOCK).any(is_low) {
+            self.take_block();
         }
+    }
+
+    fn take_block(&mut self) {
         let _lock = self.blocks.lock();
         self.start_block();
         for (cursor, size) in self.cursors().into_iter().zip(BLOCK) {
@@ -160,21 +163,40 @@ impl Code {
     }
 
     /// Makes a unit of all that was made since `first`. The result is its number.
-    pub(crate) fn end_unit(&mut self, of: UnitText, calls_for_names: bool, first: &Ends) -> u32 {
+    pub(crate) fn end_unit(&mut self, of: UnitText, calls_for_names: bool, operators: u32, first: &Ends) -> u32 {
         let number = self.units.push(Unit {
             pc: Code::address(first[table::WORDS]),
             body: first[table::BODIES],
             lit: first[table::LITS],
             late: first[table::LATES],
             name: first[table::NAMES],
+            scope: first[table::SCOPES],
+            pc_end: self.end(),
+            lit_end: self.lits.len(),
             body_end: self.bodies.len(),
             late_end: self.lates.len(),
             name_end: self.names.len(),
+            scope_end: self.scopes.len(),
             of,
+            is_loaded: false,
             calls_for_names,
+            operators,
         });
         self.units_end.store(self.units.len(), Ordering::Release);
         number
+    }
+
+    /// Lets all threads find these units, whose entries this thread has made since the last unit.
+    pub(crate) fn end_units(&mut self, units: &[Unit]) {
+        self.units.extend(units);
+        self.units_end.store(self.units.len(), Ordering::Release);
+    }
+
+    /// The numbers of all units that are complete.
+    pub(crate) fn all_units(&self) -> Vec<u32> {
+        let _lock = self.blocks.lock();
+        let of_block = |block: &Block| block.start[table::UNITS]..block.units.load(Ordering::Acquire);
+        self.blocks.all.iter().flat_map(of_block).collect()
     }
 
     /// The unit with an entry of a table, which `start` gives for the start of a unit.
@@ -244,11 +266,29 @@ impl Vm {
         made
     }
 
+    /// As `in_block`, for a known number of entries. So `make` runs one time, and it can make some units.
+    pub(crate) fn in_block_for<T>(&mut self, needs: &Ends, make: impl FnOnce(&mut Vm, &Ends) -> T) -> T {
+        self.code.make_room();
+        let fits = |(cursor, &needed): (&mut Cursor, &u32)| cursor.end - cursor.next >= needed;
+        let mut has_room = self.code.cursors().into_iter().zip(needs).all(fits);
+        if !has_room && !self.code.is_alone && needs.iter().zip(BLOCK).all(|(&needed, size)| needed <= size) {
+            self.code.take_block();
+            has_room = self.code.cursors().into_iter().zip(needs).all(fits);
+        }
+        let kept = (!has_room && !self.code.is_alone).then(|| self.code.take_rest());
+        let first = self.code.ends();
+        let made = make(self, &first);
+        if let Some(kept) = kept {
+            self.code.give_rest_back(kept);
+        }
+        made
+    }
+
     /// As `in_block`, for a body that comes from no file.
     pub(crate) fn add_body(&mut self, add: impl Fn(&mut Code) -> BodyId) -> BodyId {
         self.in_block(|vm, first| {
             let body = add(&mut vm.code);
-            vm.code.end_unit(UnitText { file: NONE, late: NONE, scope: 0, leaves_out: false }, false, first);
+            vm.code.end_unit(UnitText { file: NONE, late: NONE, scope: 0, leaves_out: false }, false, 0, first);
             body
         })
     }

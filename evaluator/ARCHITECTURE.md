@@ -38,6 +38,7 @@ the steps, after a second evaluation of what failed (`details.rs`).
 | `word` `sys` `lanes*` `maps` `heap` `heap/*` `sym` `shape` `set` `table` | words, memory, names, sets |
 | `lex` `strings` `scan` `lanes_scan` `skip` `parse` `exact` `grammar` `quick` `show` `check` `passed` `words` `tree_text` | the front end. `../grammar` has the grammar of Nix |
 | `code` `room` `gen` `source` `verify` `disasm` `origin` `pos` | code and positions |
+| `image` `image/*` | code from another process |
 | `run` `slow` `ops` `equal` `error` `assert` `details` `report` `rank` `alias` `depth` `dynamic_function` | evaluation and errors |
 | `builtins/*` `regex` `escape` `json` `toml` `version` | builtins |
 | `ctx` `hash` `spath` `nar` `pipe` `drv` `files` `internal` `added` `store` `daemon` `sqlite` `git` `flake` `settings` | derivations, files, stores |
@@ -52,7 +53,7 @@ and files; its `examples/speed.rs` measures them.
 `vm.rs` has the struct `Vm`. Each module has a struct of its own there (`SetState`, `Drvs`, `Files`, ..): add a field to that struct, and
 not to `Vm`. An option goes to `Options`.
 
-`unsafe` is in the files of the heap, the sets, the tables, the loop, the threads, the collector and the host, and in no other file of
+`unsafe` is in the files of the heap, the sets, the tables, the loop, the threads, the collector, the images and the host, and in no other file of
 this crate. `docs/heap.md` has its rules.
 
 ## What is fixed

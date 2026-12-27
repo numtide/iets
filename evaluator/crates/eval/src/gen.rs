@@ -29,7 +29,7 @@ use crate::vm::Vm;
 use crate::word::*;
 
 /// What a name means now, in `GenState::names`.
-mod entry {
+pub(crate) mod entry {
     pub const UNKNOWN: u64 = 0;
     /// With a word in the low half.
     pub const CONSTANT: u64 = 1 << 63;
@@ -51,9 +51,9 @@ pub(crate) fn slot_of_name(entry: u64) -> Option<(u32, u32)> {
 const LARGE_LITERAL: u32 = 1024;
 
 /// At most this many arguments go to one frame, for `a: b: c: …`.
-const MAX_ARITY: u16 = 6;
+pub(crate) const MAX_ARITY: u16 = 6;
 /// A larger frame could jump over the guard at the end of the operand stack.
-const MAX_STACK_FRAME: u32 = 0xFFFF;
+pub(crate) const MAX_STACK_FRAME: u32 = 0xFFFF;
 
 /// The fields of `Vm` for this module.
 pub struct GenState {
@@ -78,6 +78,8 @@ pub struct GenState {
     globals: Vec<(Sym, u64)>,
     /// See `Unit::calls_for_names`.
     calls_for_names: bool,
+    /// See `Unit::operators`.
+    operators: u32,
     /// The ends of the tables before the last unit.
     pub(crate) first: Ends,
 }
@@ -117,6 +119,7 @@ impl GenState {
             literal_names: Vec::new(),
             globals: Vec::new(),
             calls_for_names: false,
+            operators: 0,
             first: Ends::default(),
         }
     }
@@ -141,6 +144,16 @@ impl GenState {
         self.names[name] = entry;
         self.globals.retain(|global| global.0 != name);
         self.globals.push((name, entry));
+    }
+
+    /// The names that `define` got, with their words.
+    pub(crate) fn globals(&self) -> impl Iterator<Item = (Sym, Word)> {
+        self.globals.iter().map(|&(name, entry)| (name, entry as Word))
+    }
+
+    /// The word that `define` got for this name.
+    pub(crate) fn global(&self, name: Sym) -> Option<Word> {
+        self.globals().find(|global| global.0 == name).map(|global| global.1)
     }
 
     /// The names that `define` got, by symbol.
@@ -253,14 +266,23 @@ impl Vm {
         Ok(if of.late == NONE { made } else { self.code.place_late(of.late, made) })
     }
 
+    /// Whether so many bodies leave enough numbers. See `has_room_for_unit`.
+    pub(crate) fn has_room_for_bodies(&self, count: u32) -> bool {
+        self.code.all_ends()[table::BODIES] < par::MAX_BODIES - MOST_IN_UNIT - count.min(MOST_IN_UNIT)
+    }
+
     /// The second value is the number of the unit.
     fn add_unit(&mut self, tree: &Tree, of: UnitText) -> std::result::Result<(u32, u32), SyntaxError> {
         self.in_block(|vm, first| {
             vm.generator.first = *first;
             vm.generator.calls_for_names = false;
+            vm.generator.operators = 0;
             let made = vm.with_gen(tree, &of, None, |r#gen| r#gen.unit(of.late));
             match made {
-                Ok((made, _)) => Ok((made, vm.code.end_unit(of, vm.generator.calls_for_names, first))),
+                Ok((made, _)) => {
+                    let GenState { calls_for_names, operators, .. } = vm.generator;
+                    Ok((made, vm.code.end_unit(of, calls_for_names, operators, first)))
+                }
                 Err(error) => {
                     if !vm.code.is_over() {
                         vm.code.drop_unit(first);
@@ -289,8 +311,22 @@ impl Vm {
         (self.code.word(pc) & 0xFF != op::LATE).then_some(pc)
     }
 
-    /// Compiles a unit again, calls `look` with the ends of the tables before the new code, then drops this code.
+    /// Compiles a unit again, calls `look` with the ends of the tables before the new code, then drops this code. The
+    /// positions are those of the new code, and somebody reads the frames of the old one with them, so both must be the same.
     pub(crate) fn compile_again(&mut self, number: u32, look: impl FnOnce(&mut Vm, &Ends)) -> UnitSource {
+        self.compile_new_again(number, |vm, second| {
+            let unit = vm.code.units.get(number);
+            if unit.is_loaded
+                && let Err(error) = vm.compare_units(&unit, second)
+            {
+                panic!("the image has other code than the text: {error}");
+            }
+            look(vm, second)
+        })
+    }
+
+    /// As `compile_again`, for a unit that this process has compiled.
+    pub(crate) fn compile_new_again(&mut self, number: u32, look: impl FnOnce(&mut Vm, &Ends)) -> UnitSource {
         let unit = self.code.units.get(number);
         let mut look = Some(look);
         self.in_block(|vm, now| {
@@ -430,7 +466,7 @@ impl Vm {
 
     /// Nobody uses the unit now, so no other thread gives code to its late values. `made` is as for `verify_unit`.
     fn check_unit(&mut self, number: u32, made: u32) {
-        if let Err((body, error)) = self.code.verify_unit(number, made, &self.shapes) {
+        if let Err((body, error)) = self.code.verify_unit(number, made, &self.heap, &self.shapes) {
             panic!("{error}\n{}", self.show_body(body));
         }
         self.check_second_compile(number);
@@ -1661,6 +1697,7 @@ impl Gen<'_> {
     fn operands(&mut self, make: impl FnOnce(&mut Self) -> Result<()>) -> Result<u32> {
         let first = self.words.len();
         self.operators += 1;
+        self.state.operators = self.state.operators.max(self.operators);
         self.code.note_operators(self.operators);
         make(self)?;
         self.operators -= 1;

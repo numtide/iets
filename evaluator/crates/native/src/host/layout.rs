@@ -2,7 +2,7 @@
 
 use std::ffi::c_void;
 
-pub const EC_VERSION: u32 = 5;
+pub const EC_VERSION: u32 = 6;
 
 /// `ec_text`
 #[repr(C)]
@@ -378,6 +378,8 @@ impl Builtin {
 
 /// Functions that add something to a value of the caller. The first argument is its address.
 pub type Put = extern "C" fn(*mut c_void, Text);
+/// Gives all bytes of a `keep` to the function, in parts. 0 if it gave all of them.
+pub type Write = extern "C" fn(*mut c_void, *mut c_void, Put) -> i32;
 pub type PutEntry = extern "C" fn(*mut c_void, Text, u32);
 pub type PutNumber = extern "C" fn(*mut c_void, Text, u64);
 pub type PutEvents = extern "C" fn(*mut c_void, *const Event, usize);
@@ -467,7 +469,7 @@ pub struct Host {
     pub shown: Option<extern "C" fn(*mut c_void, Text, *mut c_void, Put)>,
     pub reads: Option<extern "C" fn(*mut c_void, *const Read, usize)>,
     pub recall: Option<extern "C" fn(*mut c_void, *const u8, u64, *mut c_void, usize) -> usize>,
-    pub keep: Option<extern "C" fn(*mut c_void, *const u8, *const Text, usize)>,
+    pub keep: Option<extern "C" fn(*mut c_void, *const u8, *mut c_void, Write)>,
 }
 
 /// `ec_core`

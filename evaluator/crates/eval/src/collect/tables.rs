@@ -59,6 +59,7 @@ impl Vm {
             early: _,
             flakes: _,
             heights: _,
+            images: _,
             options: _,
             parser: _,
             printer: _,

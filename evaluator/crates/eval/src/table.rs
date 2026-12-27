@@ -98,6 +98,12 @@ impl<T: Copy> Slots<T> {
         self.len() * size_of::<T>()
     }
 
+    /// All places, for a table that no other thread knows.
+    pub fn all_mut(&mut self) -> &mut [T] {
+        // SAFETY: `filled` has made them.
+        unsafe { std::slice::from_raw_parts_mut(self.start, self.len()) }
+    }
+
     /// Makes the table twice as large. `fill` copies the entries from the first view to the second one.
     pub fn grow(&mut self, unused: T, fill: impl FnOnce(View<T>, View<T>)) {
         let old = self.view();

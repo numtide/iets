@@ -83,6 +83,8 @@ pub struct HostState {
     left: usize,
     was_released: bool,
     questions: u32,
+    /// The numbers of the host that the open questions have as arguments. Each pass of an answer reads them again.
+    arguments: Vec<u64>,
     has_wish: bool,
     /// The host has forgotten its files. What only they needed is garbage as soon as the numbers are back.
     has_forgotten: bool,
@@ -139,6 +141,7 @@ impl HostState {
             left: 0,
             was_released: false,
             questions: 0,
+            arguments: Vec::new(),
             has_wish: false,
             has_forgotten: false,
             stored: HashMap::new(),
@@ -311,6 +314,7 @@ fn counts() -> Vec<(&'static str, u64)> {
 impl Vm {
     /// A question that is no part of another one.
     fn answer_first(&mut self, question: &Question) -> u64 {
+        self.host.arguments = question.argument_of_host().into_iter().collect();
         if self.needs_folder(question) {
             return layout::NOT_MINE;
         }
@@ -371,6 +375,8 @@ impl Vm {
             }
             return 0;
         }
+        let arguments = self.host.arguments.len();
+        self.host.arguments.extend(question.argument_of_host());
         let calls = question.depth - (question.what == what::CALL) as u32;
         let more = calls.saturating_sub(self.host.depth);
         self.host.nested += 1;
@@ -383,6 +389,7 @@ impl Vm {
             Some(self.finished(question, result))
         };
         self.count_calls_outside(more, false);
+        self.host.arguments.truncate(arguments);
         self.host.nested -= 1;
         number.unwrap_or_else(|| {
             self.need_other_for_order();
@@ -428,7 +435,7 @@ impl Vm {
         let mut lost = std::mem::take(&mut self.host.lost);
         lost.sort_unstable();
         lost.dedup();
-        lost.retain(|number| !self.host.cells.contains_key(number));
+        lost.retain(|number| !self.host.cells.contains_key(number) && !self.host.arguments.contains(number));
         if !lost.is_empty() {
             let called: HashSet<u64> = self.host.calls.functions().collect();
             (self.host.lost, lost) = lost.into_iter().partition(|number| called.contains(number));

@@ -274,6 +274,7 @@ static void collections()
       garbage = n: builtins.foldl' (a: i: a + builtins.stringLength (toString (i + n))) 0 (builtins.genList (i: i) 1000000);
       same = f: g: [ (f == g) ([ f ] == [ g ]) ];
       apply = f: x: f x;
+      first = x: x.back;
       fails = i: throw "error ${toString i}";
       caught = f: n: builtins.foldl' (a: i: if (builtins.tryEval (f i)).success then a else a + 1) 0 (builtins.genList (i: i) n);
     })");
@@ -320,6 +321,8 @@ static void collections()
         auto & same = part(state, *applied(state, part(state, set, "apply"), {&own, &f}), "back");
         text += json(state, *applied(state, part(state, set, "same"), {&f, &same}));
         auto back = applied(state, part(state, set, "apply"), {&own, n});
+        // The evaluator can give the number of `back` to Nix just before the second of these calls, which has it again.
+        for (int i = 0; i < 2; i++) text += json(state, *applied(state, part(state, set, "first"), {back}));
         return text + json(state, *back);
     };
     for (int i = 0; i < 60; i++) {

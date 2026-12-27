@@ -544,6 +544,12 @@ impl Question {
         unsafe { self.text.as_ref().map(|text| text.bytes().to_vec()) }
     }
 
+    /// The number of the argument, if it is a value of the host.
+    pub fn argument_of_host(&self) -> Option<u64> {
+        let argument = unsafe { self.argument.as_ref() }?;
+        (argument.side == HOST).then_some(argument.id)
+    }
+
     pub fn argument(&self) -> Ref {
         *unsafe { self.argument.as_ref() }.expect("a call has an argument")
     }

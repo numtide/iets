@@ -750,12 +750,14 @@ pub struct SourceText {
     pub executable: bool,
     /// `None` if the text is a copy.
     pub map: Option<FileMap>,
+    /// `Texts::read` has made the copy.
+    is_read: bool,
 }
 
 impl SourceText {
     /// A text that `Texts` keeps, or one of the program.
     pub fn kept(text: &'static [u8]) -> SourceText {
-        SourceText { text, is_stored: false, executable: false, map: None }
+        SourceText { text, is_stored: false, executable: false, map: None, is_read: false }
     }
 }
 
@@ -978,16 +980,27 @@ impl Texts {
             let (is_stored, executable) = (in_store && facts.changed == STORE_TIME, facts.mode & OWNER_RUNS != 0);
             if size <= limit {
                 self.advance(size);
-                return Ok(SourceText { text: &room[..size], is_stored, executable, map: None });
+                return Ok(SourceText { text: &room[..size], is_stored, executable, map: None, is_read: true });
             }
             if size > MAX_SOURCE {
                 return Err(ErrorKind::FileTooLarge.into());
             }
             if let Some(path) = own.filter(|_| is_stored) {
                 let text = unsafe { native::files::map(&path) }?;
-                return Ok(SourceText { text, is_stored, executable, map: Some(FileMap(text)) });
+                return Ok(SourceText { text, is_stored, executable, map: Some(FileMap(text)), is_read: false });
             }
             limit = size;
+        }
+    }
+
+    /// Nobody has this text, so the next one takes its place if it was the last one.
+    pub fn take_back(&mut self, SourceText { text, map, is_read, .. }: &SourceText) {
+        let (start, bytes) = (text.as_ptr().addr(), text.len());
+        if *is_read && self.next == start + (bytes + AFTER).next_multiple_of(TEXT_ALIGN) {
+            self.next = start;
+        }
+        if let Some(map) = map {
+            map.let_go();
         }
     }
 

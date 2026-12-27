@@ -53,6 +53,8 @@ pub struct Checks {
     findings: Vec<Finding>,
     /// Files where `skip_value` gives a wrong end.
     exact_files: Vec<FileId>,
+    /// Files with a warning, which each new import has to give again.
+    warned: Vec<FileId>,
     /// The first file with an error.
     error: Option<(FileId, SyntaxError)>,
     /// Only with `Cached`.
@@ -272,8 +274,11 @@ impl Vm {
     fn check_now(&mut self, text: Text, extra: &[Sym], shared: &Shared) -> Result<(), Failed> {
         let base: Vec<Sym> = shared.global_symbols.iter().chain(extra).copied().collect();
         let reading = exact::read(text.bytes, shared.dialect, &mut self.syms, &base);
-        if !reading.warnings.is_empty() && self.may_print() {
-            self.print_warnings(text.file, &reading.warnings);
+        if !reading.warnings.is_empty() {
+            self.note_warned(text.file);
+            if self.may_print() {
+                self.print_warnings(text.file, &reading.warnings);
+            }
         }
         self.go_on()?;
         self.go_on_ahead()?;
@@ -286,6 +291,17 @@ impl Vm {
             self.note_exact(text.file);
         }
         Ok(())
+    }
+
+    fn note_warned(&mut self, file: FileId) {
+        let _lock = self.checks.lock();
+        self.checks.warned.push(file);
+    }
+
+    /// Whether the check of this file has to run again for each new import.
+    pub(crate) fn has_finding(&self, f: FileId) -> bool {
+        let _lock = self.checks.lock();
+        self.checks.exact_files.contains(&f) || self.checks.warned.contains(&f)
     }
 
     fn note_exact(&mut self, file: FileId) {
@@ -352,6 +368,9 @@ impl Vm {
         for Finding { text, reading } in findings {
             if self.checks.error.is_some() {
                 break;
+            }
+            if !reading.warnings.is_empty() {
+                self.note_warned(text.file);
             }
             // With several threads, the files do not come in the order of Nix.
             if !reading.warnings.is_empty() && self.need_order().is_ok() {

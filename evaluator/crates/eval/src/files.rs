@@ -59,6 +59,8 @@ pub struct Files {
     ended_imports: AtomicU32,
     /// For each path that was imported, before and after the links are resolved.
     imported: HashMap<Vec<u8>, Import>,
+    /// The code of files that `forget_files` forgot, by path. A file that changes and changes back has its first code.
+    compiled: HashMap<Vec<u8>, Vec<Import>>,
     /// The results of the search, by the path that was tried.
     searched: HashMap<Vec<u8>, Option<Vec<u8>>>,
     /// Whether an entry of the search path exists.
@@ -74,6 +76,7 @@ struct Import {
     /// The result.
     cell: Word,
     body: BodyId,
+    file: FileId,
 }
 
 impl Files {
@@ -89,6 +92,7 @@ impl Files {
             importing: Vec::new(),
             ended_imports: AtomicU32::new(0),
             imported: HashMap::default(),
+            compiled: HashMap::default(),
             searched: HashMap::default(),
             entries: HashMap::default(),
             copied: HashMap::default(),
@@ -254,13 +258,32 @@ impl Vm {
 
     fn import_file(&mut self, file: &[u8], plain: Option<SourceText>) -> Result<Import, Failed> {
         self.tell_file(file)?;
-        let f = match plain {
-            Some(source) => self.add_plain(file, source),
-            None => self.read_source(file)?,
+        let is_plain = plain.is_some();
+        let source = match plain {
+            Some(source) => source,
+            None => self.source_text(file)?,
         };
+        if let Some(known) = self.compiled_before(file, &source) {
+            return Ok(known);
+        }
+        let f = if is_plain { self.add_plain(file, source) } else { self.add_source(file, source) };
         let cell = self.compiled(f, &[])?;
         let body = self.heap.waiting_body(cell).expect("a new thunk");
-        Ok(Import { cell, body })
+        Ok(Import { cell, body, file: f })
+    }
+
+    /// A new cell for the code that this text at this path has. The new copy of the text goes away.
+    fn compiled_before(&mut self, path: &[u8], source: &SourceText) -> Option<Import> {
+        let before = {
+            let _lock = self.files.lock();
+            let mut all = self.files.compiled.get(path)?.iter();
+            *all.find(|before| self.files.text(before.file) == source.text)?
+        };
+        if self.has_finding(before.file) {
+            return None;
+        }
+        self.texts.as_mut().unwrap_or(&mut self.files.texts).take_back(source);
+        Some(Import { cell: self.heap.thunk(before.body, self.heap.root_frame), ..before })
     }
 
     /// Reads a store file that is no link and no folder, without a question for its status. `None` is any other path.
@@ -293,7 +316,7 @@ impl Vm {
         // For `file_of`.
         let path = self.files.file(f).path.to_vec();
         let _lock = self.files.lock();
-        self.files.imported.insert(path, Import { cell, body });
+        self.files.imported.insert(path, Import { cell, body, file: f });
         Ok(cell)
     }
 
@@ -302,7 +325,15 @@ impl Vm {
         self.forget_files_of_host();
         let _lock = self.files.lock();
         let files = &mut *self.files;
-        files.imported.clear();
+        for (path, import) in files.imported.drain() {
+            // Not for a text without a path, and not for the path of a link.
+            if path.starts_with(b"/") && files.files[import.file as usize].path == path {
+                let all = files.compiled.entry(path).or_default();
+                if all.iter().all(|other| other.body != import.body) {
+                    all.push(import);
+                }
+            }
+        }
         files.searched.clear();
         files.entries.clear();
         files.copied.clear();
@@ -427,7 +458,12 @@ impl Vm {
     }
 
     pub(crate) fn read_source(&mut self, path: &[u8]) -> Result<FileId, Failed> {
-        let text = match self.access(path, true)? {
+        let source = self.source_text(path)?;
+        Ok(self.add_source(path, source))
+    }
+
+    fn source_text(&mut self, path: &[u8]) -> Result<SourceText, Failed> {
+        Ok(match self.access(path, true)? {
             Located::Disk(real) => {
                 let in_store = spath::split(&self.options.store_dir, &real).is_some();
                 self.ask_to_read(&real, MOST_CODE)?;
@@ -442,8 +478,7 @@ impl Vm {
             }
             Located::Text(text) => SourceText::kept(text),
             Located::Names(_) | Located::Nothing => return Err(self.fail_absent(path)),
-        };
-        Ok(self.add_source(path, text))
+        })
     }
 
     fn add_source(&mut self, path: &[u8], source: SourceText) -> FileId {
@@ -688,6 +723,35 @@ mod tests {
         hashes.sort_unstable();
         hashes.dedup();
         assert_eq!(hashes.len(), count);
+    }
+
+    #[test]
+    fn a_file_keeps_its_code() {
+        let folder = std::env::temp_dir().join(format!("nixeval-files-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("a folder");
+        let path = folder.join("file.nix");
+        let options = crate::vm::Options { check: CheckMode::Import, ..Default::default() };
+        let (_lock, mut vm) = crate::testing::vm_with(options);
+        let mut value_of = |text: &str| {
+            std::fs::write(&path, text).expect("a file");
+            vm.forget_files();
+            let cell = vm.import(path.as_os_str().as_encoded_bytes());
+            let value = vm.forced(cell).unwrap_or(ERR);
+            let line = vm.heap.as_int(value).expect("a number");
+            (line, vm.files.len(), vm.code.bodies.len(), vm.files.text_bytes())
+        };
+        let text = "(builtins.unsafeGetAttrPos \"a\" { a = [ (x: x) ]; }).line";
+        let first = value_of(text);
+        let moved = value_of(&format!("\n\n{text}"));
+        assert_eq!((first.0, moved.0), (1, 3));
+        for i in 0..100 {
+            let (text, line) = if i % 2 == 0 { (text.to_string(), 1) } else { (format!("\n\n{text}"), 3) };
+            assert_eq!(value_of(&text), (line, moved.1, moved.2, moved.3));
+        }
+        // A warning comes again for each import, so this file is new each time.
+        let old = "let or = 1; f = x: x; in builtins.length [ f or ]";
+        assert!(value_of(old).1 < value_of(old).1);
+        std::fs::remove_dir_all(folder).expect("the folder goes away");
     }
 
     #[test]

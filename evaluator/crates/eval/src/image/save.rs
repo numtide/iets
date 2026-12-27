@@ -168,7 +168,8 @@ impl<'v> Saver<'v> {
         self.units.push(unit.scope_end - unit.scope);
         self.units.push(unit.lit_end - unit.lit);
         self.units.push(unit.body_end - unit.body);
-        self.units.push(flags.iter().filter(|flag| flag.0).map(|flag| flag.1).sum());
+        let flags: u32 = flags.iter().filter(|flag| flag.0).map(|flag| flag.1).sum();
+        self.units.push(flags | unit.operators << unit::OPERATORS);
         for scope in unit.scope..unit.scope_end {
             self.scope(scope)?;
         }
@@ -531,7 +532,6 @@ impl Vm {
             first,
             names: NameSizes { count: ends.len() as u32, bytes: end },
             entries: (old.len() + tapes.len()) as u32,
-            most_operators: self.code.most_operators(),
             hash: [0; 2],
         };
         let [.., mut at] = head.parts();

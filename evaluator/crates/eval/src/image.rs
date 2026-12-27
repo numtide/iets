@@ -173,7 +173,6 @@ struct Head {
     first: Sym,
     names: NameSizes,
     entries: u32,
-    most_operators: u32,
     hash: Hash,
 }
 
@@ -182,7 +181,7 @@ impl Head {
         let mut words = [0; HEAD_WORDS];
         words[..2].copy_from_slice(&START);
         let NameSizes { count, bytes } = self.names;
-        words[2..7].copy_from_slice(&[self.first, count, bytes, self.entries, self.most_operators]);
+        words[2..6].copy_from_slice(&[self.first, count, bytes, self.entries]);
         for (to, key) in words[8..16].as_chunks_mut().0.iter_mut().zip(self.keys.0) {
             *to = [key as u32, (key >> 32) as u32];
         }
@@ -192,10 +191,10 @@ impl Head {
 
     /// `None` if a size is wrong. The caller compares `words`.
     fn of(words: &[u32; HEAD_WORDS]) -> Option<Head> {
-        let &[_, _, first, count, bytes, entries, most_operators, _] = words.first_chunk()?;
+        let &[_, _, first, count, bytes, entries, _, _] = words.first_chunk()?;
         let keys = Keys([8, 10, 12, 14].map(|i| words[i] as u64 | (words[i + 1] as u64) << 32));
         let names = NameSizes { count, bytes };
-        let head = Head { keys, first, names, entries, most_operators, hash: whole(&words[16..]) };
+        let head = Head { keys, first, names, entries, hash: whole(&words[16..]) };
         let is_small = [first, count, bytes, entries].iter().all(|&size| size as usize <= MOST_BYTES / 4);
         is_small.then_some(head)
     }
@@ -320,7 +319,6 @@ impl Vm {
         image.entries = is_good.then(|| entries_in(&entries))??;
         image.keys = head.keys;
         image.symbols.1 = self.syms.len() as Sym;
-        self.code.note_operators(head.most_operators.min(crate::depth::MAX_OPERATORS));
         Some(())
     }
 

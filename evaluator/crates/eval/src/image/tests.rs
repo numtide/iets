@@ -174,3 +174,25 @@ fn damage_costs_only_time() {
     assert!(seal(&mut other));
     assert_eq!(value_with(&files, &other), (texts[0].clone(), (0, 0)));
 }
+
+/// This number decides whether a value of a helper could have too many calls. If it is too high, the program starts again.
+#[test]
+fn the_code_of_another_file_does_not_count() {
+    let files = Files::new("operators");
+    files.write("a.nix", "{ result = 1 - (2 - (3 - (4 - 5))); }");
+    files.write("b.nix", "{ result = 1 - 2; }");
+    let operators = |names: &[&str]| {
+        let place = || Some(Place::Folder(Folder::new(files.images())));
+        let (_lock, mut vm) = files.vm(place());
+        let before = vm.code.most_operators();
+        set_place(place());
+        names.iter().for_each(|name| drop(text_of(&mut vm, &files.folder, name)));
+        vm.keep_image_if(|new, _| new != 0);
+        set_place(None);
+        (before, vm.code.most_operators(), vm.files_of_image().0)
+    };
+    let (start, most, _) = operators(&["a.nix", "b.nix"]);
+    assert!(most > start + 1);
+    assert_eq!(operators(&["b.nix"]), (start, start + 1, 1));
+    assert_eq!(operators(&["a.nix"]), (start, most, 1));
+}

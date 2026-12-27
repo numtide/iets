@@ -163,7 +163,7 @@ impl Code {
     }
 
     /// Makes a unit of all that was made since `first`. The result is its number.
-    pub(crate) fn end_unit(&mut self, of: UnitText, calls_for_names: bool, first: &Ends) -> u32 {
+    pub(crate) fn end_unit(&mut self, of: UnitText, calls_for_names: bool, operators: u32, first: &Ends) -> u32 {
         let number = self.units.push(Unit {
             pc: Code::address(first[table::WORDS]),
             body: first[table::BODIES],
@@ -180,6 +180,7 @@ impl Code {
             of,
             is_loaded: false,
             calls_for_names,
+            operators,
         });
         self.units_end.store(self.units.len(), Ordering::Release);
         number
@@ -287,7 +288,7 @@ impl Vm {
     pub(crate) fn add_body(&mut self, add: impl Fn(&mut Code) -> BodyId) -> BodyId {
         self.in_block(|vm, first| {
             let body = add(&mut vm.code);
-            vm.code.end_unit(UnitText { file: NONE, late: NONE, scope: 0, leaves_out: false }, false, first);
+            vm.code.end_unit(UnitText { file: NONE, late: NONE, scope: 0, leaves_out: false }, false, 0, first);
             body
         })
     }

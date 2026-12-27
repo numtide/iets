@@ -7,6 +7,7 @@ use super::save::units_of;
 use super::*;
 use crate::code::desc::{self, Desc};
 use crate::code::{self, *};
+use crate::depth::MAX_OPERATORS;
 use crate::dynamic_function::NAMED_LATER;
 use crate::r#gen::entry;
 use crate::heap::header;
@@ -37,6 +38,8 @@ pub(super) mod body {
 pub(super) mod unit {
     pub const LEAVES_OUT: u32 = 1;
     pub const CALLS_FOR_NAMES: u32 = 2;
+    /// The first bit of `Unit::operators`.
+    pub const OPERATORS: u32 = 8;
 }
 
 struct Tape<'t> {
@@ -279,6 +282,9 @@ impl<'v, 't> Loader<'v, 't> {
 
     fn unit(&mut self, number: u32) -> Result<()> {
         let &[late, scopes, lits, bodies, flags] = self.tape.take(5)?.first_chunk().ok_or("no unit")?;
+        let operators = flags >> unit::OPERATORS;
+        ensure(operators <= MAX_OPERATORS, "too many operators")?;
+        self.vm.code.note_operators(operators);
         let ends = self.vm.code.ends();
         let bodies = Range { first: ends[table::BODIES], count: bodies };
         let lits = Range { first: ends[table::LITS], count: lits };
@@ -331,6 +337,7 @@ impl<'v, 't> Loader<'v, 't> {
             of,
             is_loaded: true,
             calls_for_names: flags & unit::CALLS_FOR_NAMES != 0,
+            operators,
         });
         Ok(())
     }

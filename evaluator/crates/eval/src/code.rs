@@ -404,6 +404,8 @@ pub struct Unit {
     pub is_loaded: bool,
     /// Whether a dynamic name in a selection can call a function.
     pub calls_for_names: bool,
+    /// How many of the operators that `depth.rs` counts lie in each other, at most.
+    pub operators: u32,
 }
 
 /// The numbers of the tables. `sys.rs` has their addresses.

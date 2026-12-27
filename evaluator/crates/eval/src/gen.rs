@@ -78,6 +78,8 @@ pub struct GenState {
     globals: Vec<(Sym, u64)>,
     /// See `Unit::calls_for_names`.
     calls_for_names: bool,
+    /// See `Unit::operators`.
+    operators: u32,
     /// The ends of the tables before the last unit.
     pub(crate) first: Ends,
 }
@@ -117,6 +119,7 @@ impl GenState {
             literal_names: Vec::new(),
             globals: Vec::new(),
             calls_for_names: false,
+            operators: 0,
             first: Ends::default(),
         }
     }
@@ -273,9 +276,13 @@ impl Vm {
         self.in_block(|vm, first| {
             vm.generator.first = *first;
             vm.generator.calls_for_names = false;
+            vm.generator.operators = 0;
             let made = vm.with_gen(tree, &of, None, |r#gen| r#gen.unit(of.late));
             match made {
-                Ok((made, _)) => Ok((made, vm.code.end_unit(of, vm.generator.calls_for_names, first))),
+                Ok((made, _)) => {
+                    let GenState { calls_for_names, operators, .. } = vm.generator;
+                    Ok((made, vm.code.end_unit(of, calls_for_names, operators, first)))
+                }
                 Err(error) => {
                     if !vm.code.is_over() {
                         vm.code.drop_unit(first);
@@ -1690,6 +1697,7 @@ impl Gen<'_> {
     fn operands(&mut self, make: impl FnOnce(&mut Self) -> Result<()>) -> Result<u32> {
         let first = self.words.len();
         self.operators += 1;
+        self.state.operators = self.state.operators.max(self.operators);
         self.code.note_operators(self.operators);
         make(self)?;
         self.operators -= 1;

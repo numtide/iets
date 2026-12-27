@@ -271,6 +271,20 @@ impl Vm {
         }
     }
 
+    /// The thunks of helpers that are in a function of the host for ever become as they were. No other helper runs now.
+    pub(crate) fn take_thunks(&mut self) {
+        for (owner, vm) in self.par.team.take_gone() {
+            // SAFETY: its thread never uses it again.
+            let vm = unsafe { &mut *vm };
+            for place in 0..vm.records().len() {
+                let kind = vm.kind_at(place);
+                if is_thunk(kind) {
+                    self.release(kind, owner);
+                }
+            }
+        }
+    }
+
     /// Notes a thunk that has the state `FAILED` now, for the second pass.
     pub(crate) fn note_failure(&mut self, thunk: Word, before: u64) {
         let (state, second) = (before as u32, (before >> 32) as Word);
@@ -451,7 +465,7 @@ impl Vm {
     pub fn prepare_to_show(&mut self) {
         par::wait_idle(self);
         // The thunks of a helper that has left are still busy.
-        self.par.needs_order |= self.par.team.has_lost();
+        self.par.needs_order |= self.par.team.has_left();
     }
 
     /// Calls a function that goes through so many cells of a set in any order. Its result does not depend on the order, but its

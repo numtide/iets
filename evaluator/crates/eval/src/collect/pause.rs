@@ -32,6 +32,7 @@ impl Vm {
             self.heap.stop_looking();
             return None;
         };
+        self.take_thunks();
         crate::ahead::start_pause(self.heap.rest());
         self.heap.join(areas);
         let needs_locks = par::need_locks(false);

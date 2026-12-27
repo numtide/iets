@@ -114,6 +114,16 @@ struct Bridge
     /// If it is set, this host cannot begin again, and this file changes each time after the evaluator has read it.
     std::string grows;
 
+    /// If it is set, the first read of this file ends when another thread reads it, too, or after a minute.
+    std::string waits;
+    std::atomic<int> waiting = 0;
+
+    void wait()
+    {
+        if (waiting++ != 0) return;
+        for (int i = 0; i < 6000 && waiting < 2; i++) usleep(10000);
+    }
+
     std::mutex failuresLock;
     std::vector<std::exception_ptr> failures{nullptr};
 
@@ -190,6 +200,7 @@ struct Bridge
                 auto & c = of(self);
                 c.counts["read"]++;
                 if (view(path).ends_with(getEnv("BRIDGE_ABORTS").value_or("//"))) abort();
+                if (!c.waits.empty() && view(path).ends_with(c.waits)) c.wait();
                 return c.guarded([&] {
                     CanonPath p(view(path));
                     auto s = c.state.rootFS->maybeLstat(p);

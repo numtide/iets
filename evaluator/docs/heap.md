@@ -116,6 +116,10 @@ nothing else has words, so a collection comes there, too: it can free what the l
 - The cells for values of Nix (`HostState::cells`) are not roots. If one has its value, the value takes its place.
 - If the process has nearly as much memory as `max_bytes` allows, the next safe point collects, and what it freed goes back to the system.
 
+A helper that is in a function of the host can stay there for ever: a pipe can have no writer. The main thread waits for it 20 ms, and
+then takes its part of the heap and its thunks (`Team::take_from_those_away`). The thread sleeps when it comes back, and another one gets its
+turn. So such a function gets no address of the heap from a helper (`desk::any_with`), and one that has a lock always comes back.
+
 A collection reads the old part from one object to the next. So no object and no thunk may start before the place that `Heap::new_border` gave
 and end after it, and the words after the last one in a part have to be 0 or the pattern of freed words.
 

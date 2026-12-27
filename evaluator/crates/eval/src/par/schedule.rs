@@ -5,16 +5,19 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use native::host::Seat;
 use native::park::Parker;
 
 use super::{MAX_THREADS, Shared, WAITED, is_busy, owner_of};
 use crate::ahead::pace;
 use crate::heap::{Area, at, state};
 use crate::sys::Part;
+use crate::vm::Vm;
 use crate::word::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -43,6 +46,11 @@ impl Settings {
         Settings { width: count, most: count, spare, batch: 4, start: 100 }
     }
 }
+
+/// The main thread waits so long for a helper that is in a function of the host.
+pub(super) const MOST_AWAY: Duration = Duration::from_millis(20);
+/// The same at the end: after that, the host frees what these functions use.
+const MOST_AWAY_AT_END: Duration = Duration::from_secs(2);
 
 /// What a helper does with a cell.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -105,6 +113,16 @@ pub enum Waited {
     Cycle,
 }
 
+/// What the main thread knows of a helper.
+pub struct Helper {
+    pub(crate) thread: JoinHandle<()>,
+    pub(crate) seat: Arc<Seat>,
+    pub(crate) vm: *mut Vm,
+}
+
+// SAFETY: only the main thread uses `vm`, and only while its thread is away for ever.
+unsafe impl Send for Helper {}
+
 /// Who runs. It is behind its lock.
 struct Turns {
     /// The threads of the collector read it without the lock.
@@ -122,9 +140,13 @@ struct Turns {
     /// The heap part of a thread that somebody has woken.
     handed: [Option<Area>; MAX_THREADS],
     /// `None`: a thread starts this helper now, or the system refused it.
-    helpers: Vec<Option<JoinHandle<()>>>,
-    /// A bit for each helper that has left. See `Team::leave`.
+    helpers: Vec<Option<Helper>>,
+    /// A bit for each helper that never goes on. See `Team::leave` and `Team::take_from_those_away`.
     lost: u64,
+    /// Those of them whose part of the heap and whose thunks nobody has.
+    left: u64,
+    /// Those whose thunks the main thread has to take. See `Vm::take_thunks`.
+    gone: u64,
     /// A bit for each thread with a new turn that still sleeps. See `Team::arrange`.
     woken: u64,
     /// A bit for each helper that rests. See `Team::rest`.
@@ -395,6 +417,8 @@ impl Team {
             handed: [const { None }; MAX_THREADS],
             helpers: Vec::new(),
             lost: 0,
+            left: 0,
+            gone: 0,
             woken: 0,
             resting: 0,
             lent: 0,
@@ -588,8 +612,9 @@ impl Team {
         })
     }
 
-    /// Nobody needs the cells that are not done. The helpers stop soon.
+    /// Nobody needs the cells that are not done. The helpers stop soon. After it, the caller needs `Vm::take_thunks`.
     pub fn end_asked(&mut self) {
+        let start = Instant::now();
         self.signs.needed.store(0, Ordering::SeqCst);
         let is_asked = |giver: Giver, given: u32| giver.thread == 0 && giver.number + 1 == given;
         loop {
@@ -618,6 +643,9 @@ impl Team {
                 turns.show(signs);
             });
             self.signs.parkers[0].sleep_for(Duration::from_millis(1));
+            if start.elapsed() > MOST_AWAY {
+                self.take_from_those_away(self.signs.asked.load(Ordering::SeqCst));
+            }
         }
     }
 
@@ -635,10 +663,14 @@ impl Team {
 
     /// For a helper that had a cell of `ask`.
     pub fn answer_asked(&mut self, is_decided: bool, has_value: bool, is_thrown: bool) {
+        self.end_asked_cell(self.me, is_decided, has_value, is_thrown);
+    }
+
+    fn end_asked_cell(&mut self, helper: u32, is_decided: bool, has_value: bool, is_thrown: bool) {
         let _lock = self.queue.lock();
-        self.queue.givers[self.me as usize] = None;
-        self.signs.asked.fetch_and(!(1 << self.me), Ordering::SeqCst);
-        self.signs.needed.fetch_and(!(1 << self.me), Ordering::SeqCst);
+        self.queue.givers[helper as usize] = None;
+        self.signs.asked.fetch_and(!(1 << helper), Ordering::SeqCst);
+        self.signs.needed.fetch_and(!(1 << helper), Ordering::SeqCst);
         let asked = &mut self.queue.asked;
         asked.running -= 1;
         asked.open += !has_value as u32;
@@ -739,7 +771,8 @@ impl Team {
     pub fn needs_helper(&mut self) -> Option<u32> {
         let _lock = self.turns.lock();
         let turns = &mut *self.turns;
-        let helpers = turns.helpers.len() as u32;
+        let number = turns.helpers.len() as u32 + 1;
+        let helpers = number - 1 - turns.lost.count_ones();
         let is_asking = self.signs.is_asking.load(Ordering::SeqCst);
         let has_nobody = turns.idle.is_empty() && turns.ready.is_empty();
         let has_tasks = self.signs.queued.load(Ordering::Relaxed) != 0;
@@ -748,17 +781,17 @@ impl Team {
             true => (has_nobody && turns.free > 0, self.settings.spare * 2),
             false => (helpers + 1 < width || has_nobody && has_tasks, self.settings.spare),
         };
-        if !is_needed || helpers + 1 >= (width + spare).min(MAX_THREADS as u32) {
+        if !is_needed || helpers + 1 >= width + spare || number >= MAX_THREADS as u32 {
             return None;
         }
         turns.helpers.push(None);
-        Some(helpers + 1)
+        Some(number)
     }
 
     /// Keeps a new helper for `end`.
-    pub fn add_helper(&mut self, number: u32, thread: JoinHandle<()>) {
+    pub fn add_helper(&mut self, number: u32, helper: Helper) {
         let _lock = self.turns.lock();
-        self.turns.helpers[number as usize - 1] = Some(thread);
+        self.turns.helpers[number as usize - 1] = Some(helper);
     }
 
     /// Lets more threads run, for a set of many results.
@@ -1037,6 +1070,7 @@ impl Team {
         let me = self.me;
         self.arrange(|turns, signs| {
             turns.lost |= 1 << me;
+            turns.left |= 1 << me;
             // Those that wait for this thread look at its thunk again.
             turns.end_waits(|_| true);
             turns.release(signs, Area::default());
@@ -1055,9 +1089,49 @@ impl Team {
         self.turns.lost != 0
     }
 
-    /// See `par::wait_idle`.
-    pub(super) fn wait_idle(&mut self) {
-        self.stop_all();
+    /// Whether a helper has left in the middle of an operation.
+    pub fn has_left(&self) -> bool {
+        self.turns.left != 0
+    }
+
+    /// Helpers that are in a function of the host for a long time do not come back, and others get their turns. `only` has a bit for
+    /// each helper that has to end.
+    #[cold]
+    fn take_from_those_away(&mut self, only: u64) {
+        let away: Vec<(u32, *mut Vm)> = {
+            let _lock = self.turns.lock();
+            let turns = &*self.turns;
+            let helpers = (1..).zip(&turns.helpers).filter(|&(number, _)| only & !turns.lost & 1 << number != 0);
+            let away = helpers.filter_map(|(number, helper)| Some((number, helper.as_ref()?)));
+            away.filter(|(_, helper)| helper.seat.take()).map(|(number, helper)| (number, helper.vm)).collect()
+        };
+        for (number, vm) in away {
+            // SAFETY: its thread sleeps for ever, and never dropped it.
+            let area = unsafe { (*vm).heap.take_area() };
+            if self.signs.asked.load(Ordering::SeqCst) >> number & 1 == 1 {
+                self.end_asked_cell(number, false, false, false);
+            }
+            self.signs.guesses.fetch_and(!(1 << number), Ordering::SeqCst);
+            self.arrange(|turns, signs| {
+                turns.lost |= 1 << number;
+                turns.gone |= 1 << number;
+                turns.release(signs, area);
+            });
+        }
+    }
+
+    /// The helpers that `take_from_those_away` ended after the last call. The main thread takes their thunks.
+    pub(crate) fn take_gone(&mut self) -> Vec<(u32, *mut Vm)> {
+        let _lock = self.turns.lock();
+        let gone = std::mem::take(&mut self.turns.gone);
+        threads_in(gone)
+            .filter_map(|thread| Some((thread, self.turns.helpers[thread as usize - 1].as_ref()?.vm)))
+            .collect()
+    }
+
+    /// See `par::wait_idle`, and `stop_all`.
+    pub(super) fn wait_idle(&mut self, patience: Duration) {
+        self.stop_all(patience);
         {
             let _lock = self.queue.lock();
             self.queue.tasks.clear();
@@ -1072,22 +1146,25 @@ impl Team {
         self.open();
     }
 
-    /// Until `go_on`, no helper works.
-    fn stop_all(&mut self) {
+    /// Until `go_on`, no helper works. One that is in a function of the host for longer than `patience` is lost.
+    fn stop_all(&mut self, patience: Duration) {
         self.signs.stops.iter().for_each(|stops| _ = stops.fetch_or(stop::ALL, Ordering::SeqCst));
         {
             let _lock = self.queue.lock();
             self.queue.is_closed = true;
             self.queue.show(&self.signs);
         }
-        let mut tries = 0;
+        let (mut tries, start) = (0, Instant::now());
         while !self.is_idle() {
             self.wake_all();
             tries += 1;
             if tries < 100 {
                 std::thread::yield_now();
             } else {
-                std::thread::sleep(std::time::Duration::from_micros(50));
+                std::thread::sleep(Duration::from_micros(50));
+                if tries % 32 == 0 && start.elapsed() > patience {
+                    self.take_from_those_away(u64::MAX);
+                }
             }
         }
         // The memory of these values can have others after this, and nobody has ended these walks.
@@ -1113,8 +1190,8 @@ impl Team {
     /// Only the main thread goes on. It can be in the middle of an evaluation, and has no lock. The result is the parts of the
     /// heap that nobody has now, or `None` if a helper has left and kept its part.
     pub fn pause(&mut self) -> Option<Vec<Area>> {
-        self.stop_all();
-        if self.has_lost() {
+        self.stop_all(MOST_AWAY);
+        if self.has_left() {
             self.go_on();
             return None;
         }
@@ -1163,7 +1240,7 @@ impl Team {
         if std::mem::replace(&mut self.has_ended, true) {
             return;
         }
-        self.wait_idle();
+        self.wait_idle(MOST_AWAY_AT_END);
         let helpers = {
             let _lock = self.turns.lock();
             std::mem::take(&mut self.turns.helpers)
@@ -1175,7 +1252,7 @@ impl Team {
             if !self.turns.is_lost(i as u32 + 1)
                 && let Some(helper) = helper
             {
-                let _ = helper.join();
+                let _ = helper.thread.join();
             }
         }
         super::set_on(false);

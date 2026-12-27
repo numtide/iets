@@ -235,6 +235,44 @@ thread_local! {
     static WAY_OUT: Cell<*mut c_void> = const { Cell::new(null_mut()) };
     /// Whether this thread is one of `INSIDE`.
     static IS_INSIDE: Cell<bool> = const { Cell::new(false) };
+    /// For a helper. See `Seat`.
+    static SEAT: Cell<Option<(*const Seat, fn() -> bool)>> = const { Cell::new(None) };
+}
+
+/// Whether a helper is in a function of the host. That can last for ever: a pipe can have no writer. The main thread does not
+/// have to wait for it.
+#[derive(Default)]
+pub struct Seat(AtomicU32);
+
+const HERE: u32 = 0;
+const AWAY: u32 = 1;
+const GONE: u32 = 2;
+
+impl Seat {
+    /// This thread has the seat, which stays as long as the thread. `may_leave` says whether it can end in a function of the host
+    /// that starts now.
+    pub fn sit(&self, may_leave: fn() -> bool) {
+        SEAT.set(Some((self, may_leave)));
+    }
+
+    /// If the thread is in a function of the host, it sleeps for ever after that, and never uses the heap or its stacks again.
+    pub fn take(&self) -> bool {
+        self.0.compare_exchange(AWAY, GONE, SeqCst, SeqCst).is_ok()
+    }
+}
+
+/// The seat of a thread that goes to the host now.
+fn leave_seat() -> Option<&'static Seat> {
+    let (seat, may_leave) = SEAT.get()?;
+    // SAFETY: see `sit`.
+    let seat = may_leave().then(|| unsafe { &*seat })?;
+    seat.0.store(AWAY, SeqCst);
+    Some(seat)
+}
+
+/// Whether the seat is still there.
+fn is_back(seat: Option<&Seat>) -> bool {
+    seat.is_none_or(|seat| seat.0.compare_exchange(AWAY, HERE, SeqCst, SeqCst).is_ok())
 }
 
 /// Ends the evaluator. Any thread of it calls this, also in a handler of a signal.
@@ -331,10 +369,22 @@ pub(super) fn any<T>(call: impl FnOnce(&Host) -> T) -> T {
         wait_for_ever()
     }
     IS_INSIDE.set(true);
+    let seat = leave_seat();
     let result = call(the_host());
+    let is_back = is_back(seat);
     IS_INSIDE.set(false);
     INSIDE.fetch_sub(1, SeqCst);
+    if !is_back {
+        wait_for_ever();
+    }
     result
+}
+
+/// `any` for a function with a path. A collection can move the path if the main thread takes the seat.
+pub(super) fn any_with<T>(path: &[u8], call: impl FnOnce(&Host, Text) -> T) -> T {
+    let copy = SEAT.get().map(|_| path.to_vec());
+    let path = Text::new(copy.as_deref().unwrap_or(path));
+    any(|host| call(host, path))
 }
 
 /// For the functions of the host that only the asking thread can call: in `there`, or in one of `Functions` that says so.

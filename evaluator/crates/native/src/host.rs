@@ -16,7 +16,7 @@ use std::sync::{Mutex, RwLock};
 use std::thread::JoinHandle;
 
 pub use crate::fault::{end, end_by_fault};
-pub use desk::{STOPPED_LIMIT, serve, there, unwatch, was_stopped, watch};
+pub use desk::{STOPPED_LIMIT, Seat, serve, there, unwatch, was_stopped, watch};
 pub(crate) use desk::{on_end, on_fault};
 use layout::{Core, Host, Object, Options, Text};
 
@@ -148,7 +148,7 @@ pub fn direct(path: &[u8]) -> Option<Cow<'_, [u8]>> {
 
 fn locate(folder: &[u8]) -> Option<Vec<u8>> {
     let mut found: Vec<Vec<u8>> = Vec::new();
-    let failure = desk::any(|host| (host.locate)(host.own, Text::new(folder), address(&mut found), put_text));
+    let failure = desk::any_with(folder, |host, folder| (host.locate)(host.own, folder, address(&mut found), put_text));
     found.pop().filter(|_| failure == 0)
 }
 
@@ -164,7 +164,7 @@ const UNKNOWN: i32 = 6;
 /// An `ec_file_type`.
 pub fn kind(path: &[u8]) -> Result<i32> {
     let mut kind = 0;
-    checked(desk::any(|host| (host.kind)(host.own, Text::new(path), &mut kind)))?;
+    checked(desk::any_with(path, |host, path| (host.kind)(host.own, path, &mut kind)))?;
     if kind == 0 { Err(ErrorKind::NotFound.into()) } else { Ok(kind as i32) }
 }
 
@@ -186,7 +186,7 @@ pub fn read_parts(path: &[u8], most: usize, to: &mut dyn FnMut(usize, &[u8])) ->
     let all = &raw mut parts;
     // SAFETY: it is a field of `parts`.
     let size = unsafe { &raw mut (*all).size };
-    checked(desk::any(|host| (host.read)(host.own, Text::new(path), most as u64, size, all.cast(), put)))?;
+    checked(desk::any_with(path, |host, path| (host.read)(host.own, path, most as u64, size, all.cast(), put)))?;
     let size = parts.size as usize;
     if parts.count == 0 && size <= most {
         (parts.to)(size, b"");
@@ -219,7 +219,7 @@ pub fn read(path: &[u8], to: &mut [u8]) -> Result<usize> {
 /// already, so only one of an unknown type is asked for.
 pub fn list(path: &[u8]) -> Result<Vec<(Vec<u8>, i32)>> {
     let mut names: Vec<(Vec<u8>, i32)> = Vec::new();
-    checked(desk::any(|host| (host.list)(host.own, Text::new(path), address(&mut names), put_entry)))?;
+    checked(desk::any_with(path, |host, path| (host.list)(host.own, path, address(&mut names), put_entry)))?;
     for (name, kind) in names.iter_mut().filter(|(_, kind)| *kind == UNKNOWN) {
         *kind = self::kind(&[path, b"/", name].concat())?;
     }
@@ -236,8 +236,8 @@ pub struct Valid {
 /// `None` if the store object is not valid.
 pub fn references(path: &[u8]) -> Result<Option<Valid>> {
     let (mut texts, mut is_valid): (Vec<Vec<u8>>, u32) = (Vec::new(), 0);
-    checked(desk::any(|host| {
-        (host.references)(host.own, Text::new(path), &mut is_valid, address(&mut texts), put_text)
+    checked(desk::any_with(path, |host, path| {
+        (host.references)(host.own, path, &mut is_valid, address(&mut texts), put_text)
     }))?;
     Ok((is_valid != 0).then_some(Valid { references: texts, is_only_shown: is_valid == 2 }))
 }

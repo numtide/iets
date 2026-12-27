@@ -6,6 +6,7 @@
 //   host dead                too little memory: Nix goes on without the evaluator
 //   host full-tables         the same if the names of sets need it
 //   host collections         values that Nix has while the evaluator frees others
+//   host away                a helper that waits in a function of the host, perhaps for ever
 //   host abort PROGRAM FILE  a thread of the evaluator ends in a function of the host
 //   host fork FILE           children of a process with an evaluator
 //   host questions           many small questions: how much memory each one keeps
@@ -252,6 +253,15 @@ static void dead(size_t limit, const std::string & program)
     std::cout << what << fmt(" with %d MB\n", use.ru_maxrss >> 10);
 }
 
+static std::map<std::string, uint64_t> countsOf(Session & session)
+{
+    std::map<std::string, uint64_t> counts;
+    session.bridge->core->statistics(session.bridge->core->self, &counts, [](void * to, ec_text name, uint64_t count) {
+        (*static_cast<std::map<std::string, uint64_t> *>(to))[std::string(view(name))] = count;
+    });
+    return counts;
+}
+
 /// Nix has values from before and from after each collection, and asks for more of them.
 static void collections()
 {
@@ -314,10 +324,7 @@ static void collections()
         auto got = step(state, ours, *ownOurs, i), want = step(nix, theirs, *ownTheirs, i);
         check(got == want, fmt("step %d gives %s, but Nix gives %s", i, got.substr(0, 300), want.substr(0, 300)));
     }
-    std::map<std::string, uint64_t> counts;
-    session.bridge->core->statistics(session.bridge->core->self, &counts, [](void * to, ec_text name, uint64_t count) {
-        (*static_cast<std::map<std::string, uint64_t> *>(to))[std::string(view(name))] = count;
-    });
+    auto counts = countsOf(session);
     check(counts["collections"] >= 3, "too few collections");
     // A number that nobody gave to Nix.
     ec_value out;
@@ -326,6 +333,67 @@ static void collections()
     session.bridge->core->values.error(session.bridge->core->self, number, &error);
     check(error.error_class == EC_DEAD, fmt("a wrong number gives an error of class %d", error.error_class));
     std::cout << fmt("%d collections, %d numbers, %d MB\n", counts["collections"], counts["numbers"], residentMB());
+    std::filesystem::remove_all(folder);
+}
+
+/// The main thread has to collect, to fail, to stop and to end while a helper reads a file for a very long time.
+static void away()
+{
+    settings.readOnlyMode = true;
+    auto folder = std::filesystem::path(getEnv("TMPDIR").value_or("/tmp")) / fmt("away-%d", getpid());
+    createDirs(folder);
+    writeFile(folder / "slow", "a slow text");
+    // The main thread has the first item of a list, and a helper soon comes to the last one.
+    std::string start = "let garbage = n: builtins.foldl' (a: i: a + builtins.stringLength (toString (i + n))) 0 (builtins.genList (i: i) 1000000);"
+        " long = count: builtins.foldl' (a: i: a + garbage i) 0 (builtins.genList (i: i) count);"
+        " small = builtins.genList (i: builtins.foldl' (a: b: a + b) i (builtins.genList (x: x) 100)) 200;"
+        " slow = builtins.readFile " + (folder / "slow").string() + "; in ";
+    std::map<std::string, std::string> programs{
+        {"needs", start + "builtins.toJSON ([ (long 20) ] ++ small ++ [ slow ])"},
+        {"fails", start + "builtins.deepSeq ([ (long 2) ] ++ small ++ [ (throw \"the end\") slow ]) 1"},
+        {"stops", start + "builtins.deepSeq ([ (long 100000) ] ++ small ++ [ slow ]) 1"},
+        {"caught", start + "[ (builtins.tryEval (builtins.deepSeq ([ (long 2) ] ++ small ++ [ (throw \"x\") slow ]) 1)) (long 20) ]"},
+        {"ends", start + "builtins.tryEval (builtins.deepSeq ([ (long 2) ] ++ small ++ [ (throw \"x\") slow ]) 1)"},
+    };
+    for (auto & [name, program] : programs) {
+        auto file = folder / (name + ".nix");
+        writeFile(file, program);
+        auto want = name == "fails" || name == "stops" ? "" : byNix(file.string());
+        // Its thread never ends.
+        auto & session = *new Session;
+        session.bridge->waits = "/slow";
+        auto start = Clock::now();
+        std::string got;
+        std::thread other;
+        if (name == "stops")
+            other = std::thread([&] {
+                sleep(4);
+                session.bridge->core->stop(session.bridge->core->self);
+            });
+        try {
+            got = session.file(file.string());
+        } catch (Interrupted &) {
+            got = "interrupted";
+        } catch (Error & e) {
+            got = e.info().msg.str();
+        } catch (CoreStopped & e) {
+            got = fmt("stopped: %s", e.what());
+        }
+        if (other.joinable()) other.join();
+        if (name == "fails") want = "the end";
+        if (name == "stops") want = "interrupted";
+        check(got == want, fmt("%s gives '%s', but Nix gives '%s'", name, got.substr(0, 300), want.substr(0, 300)));
+        int reads = session.bridge->waiting;
+        check(reads == (name == "needs" ? 2 : 1), fmt("%s: %d reads of the slow file", name, reads));
+        auto collections = countsOf(session)["collections"];
+        check(collections >= (name == "fails" || name == "ends" ? 0 : 2), fmt("%s: %d collections", name, collections));
+        check(session.result("1") == "", "a question after it fails");
+        auto took = since(start);
+        auto end = Clock::now();
+        session.bridge->core->end(session.bridge->core->self);
+        check(took < 30000 && since(end) < 3000, fmt("%s takes %.0f ms, and the end %.0f ms", name, took, since(end)));
+        std::cout << fmt("%s: %d collections, %.0f ms, the end %.0f ms\n", name, collections, took, since(end));
+    }
     std::filesystem::remove_all(folder);
 }
 
@@ -755,6 +823,7 @@ int main(int argc, char ** argv)
             dead(1500000000, "(builtins.foldl' (a: i: { s = a.s // { \"k${toString i}\" = i; }; n = a.n + builtins.length (builtins.attrValues a.s); before = a; })"
                  " { s = { }; n = 0; } (builtins.genList (i: i) 25000)).n");
         else if (mode == "collections") collections();
+        else if (mode == "away") away();
         else if (mode == "fork") children(args.front());
         else if (mode == "questions") questions();
         else if (mode == "after-error") afterError();

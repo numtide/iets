@@ -512,6 +512,7 @@ impl Vm {
         self.par.team.end_asked();
         let area = self.par.team.take_turn_back();
         self.set_area(area);
+        self.take_thunks();
         self.let_helpers_use_again();
         thrown
     }

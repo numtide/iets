@@ -18,7 +18,7 @@ parts=(
   questions
   after-error abort missing-argument session
   memory unwritten changes pipes stored
-  collections
+  collections away
   language workloads ahead
 )
 [ $# -gt 0 ] || set -- "${parts[@]}"
@@ -149,6 +149,7 @@ for part; do
     processors) processors ;;
     again | fork) mode "$part" "$HOST/file.nix" ;;
     after-error) BRIDGE_THREADS=4 mode "$part" ;;
+    away) BRIDGE_THREADS=8 mode "$part" ;;
     abort)
       # One time on the main thread of the evaluator, and one time on a helper.
       echo 1 >"$HOST/one.nix"

@@ -386,16 +386,22 @@ pub struct UnitText {
 /// The code of one file or of one late value. A late value has the body `Late::body`, too.
 #[derive(Clone, Copy, Debug)]
 pub struct Unit {
-    /// The first of its words, bodies and sets, and of its entries in `lates` and `names`.
+    /// The first of its words, bodies and sets, and of its entries in `lates`, `names` and `scopes`.
     pub pc: u32,
     pub body: BodyId,
     pub lit: LitId,
     pub late: u32,
     pub name: u32,
+    pub scope: u32,
+    pub pc_end: u32,
+    pub lit_end: LitId,
     pub body_end: BodyId,
     pub late_end: u32,
     pub name_end: u32,
+    pub scope_end: u32,
     pub of: UnitText,
+    /// Another process has made it: see `image.rs`.
+    pub is_loaded: bool,
     /// Whether a dynamic name in a selection can call a function.
     pub calls_for_names: bool,
 }

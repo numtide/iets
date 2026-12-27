@@ -266,8 +266,11 @@ impl Vm {
     /// Compares the last unit of this thread with the code that a second compile gives.
     pub(crate) fn check_second_compile(&mut self, number: u32) {
         let unit = self.code.units.get(number);
-        self.compile_again(number, |vm, second| {
-            if let Err(error) = vm.compare_units(&unit, second) {
+        self.compile_new_again(number, |vm, second| {
+            let first = vm.generator.first;
+            let starts = (Code::address(first[table::WORDS]), first[table::BODIES], first[table::LITS]);
+            let is_here = same("unit", (unit.pc, unit.body, unit.lit), starts);
+            if let Err(error) = is_here.and_then(|()| vm.compare_units(&unit, second)) {
                 let path = String::from_utf8_lossy(vm.files.file(unit.of.file).path);
                 panic!("{path}, late {}: the second compile is different: {error}", unit.of.late as i32);
             }
@@ -279,7 +282,6 @@ impl Vm {
 struct Compare<'v> {
     vm: &'v Vm,
     unit: &'v Unit,
-    first: &'v Ends,
     second: &'v Ends,
 }
 
@@ -290,11 +292,8 @@ fn same<T: PartialEq + std::fmt::Debug>(what: &str, a: T, b: T) -> Check {
 }
 
 impl Vm {
-    fn compare_units(&self, unit: &Unit, second: &Ends) -> Check {
-        let first = &self.generator.first;
-        let starts = (Code::address(first[table::WORDS]), first[table::BODIES], first[table::LITS]);
-        same("unit", (unit.pc, unit.body, unit.lit), starts)?;
-        Compare { vm: self, unit, first, second }.run()
+    pub(crate) fn compare_units(&self, unit: &Unit, second: &Ends) -> Check {
+        Compare { vm: self, unit, second }.run()
     }
 
     fn same_constant(&self, a: Word, b: Word) -> bool {
@@ -329,17 +328,28 @@ impl Compare<'_> {
         (0..count(table::BODIES)).try_for_each(|i| self.body(i))?;
         same("late values", unit.late_end - unit.late, count(table::LATES))?;
         (0..count(table::LATES)).try_for_each(|i| self.late(i))?;
+        same("scopes", unit.scope_end - unit.scope, count(table::SCOPES))?;
         (0..count(table::SCOPES)).try_for_each(|i| self.scope(i))
+    }
+
+    fn first(&self, table: usize) -> u32 {
+        match table {
+            table::BODIES => self.unit.body,
+            table::LITS => self.unit.lit,
+            table::LATES => self.unit.late,
+            table::SCOPES => self.unit.scope,
+            _ => unreachable!("a unit does not say where its entries of table {table} start"),
+        }
     }
 
     /// The numbers of entry `i` in both compiles.
     fn both(&self, table: usize, i: u32) -> (u32, u32) {
-        (self.first[table] + i, self.second[table] + i)
+        (self.first(table) + i, self.second[table] + i)
     }
 
     /// Whether two numbers mean the same entry of the unit.
     fn same_entry(&self, what: &str, table: usize, a: u32, b: u32) -> Check {
-        same(what, a.wrapping_sub(self.first[table]), b.wrapping_sub(self.second[table]))
+        same(what, a.wrapping_sub(self.first(table)), b.wrapping_sub(self.second[table]))
     }
 
     /// The length of the operation in bytes.
@@ -358,7 +368,8 @@ impl Compare<'_> {
         for (i, (&a, &b)) in operands_a.iter().zip(&operands_b).enumerate() {
             match operation.operands.get(i).copied().unwrap_or(Operand::Desc) {
                 Operand::Desc => self.descriptor(a, b)?,
-                Operand::Cache => self.same_entry("cache", table::CACHES, a, b)?,
+                // Each operation has its own one.
+                Operand::Cache => {}
                 Operand::Word if self.vm.same_constant(a, b) => {}
                 _ => same(operation.name, a, b)?,
             }
@@ -395,7 +406,10 @@ impl Compare<'_> {
         let (first, second) = self.both(table::BODIES, i);
         let (a, b) = (code.body(first), code.body(second));
         same("body", (a.header, a.arity, a.in_heap), (b.header, b.arity, b.in_heap))?;
-        same("start of a body", a.pc - self.unit.pc, b.pc - Code::address(self.second[table::WORDS]))?;
+        // The code of a late value is in a unit of its own.
+        if code.word(b.pc) & 0xFF != op::LATE {
+            same("start of a body", a.pc - self.unit.pc, b.pc - Code::address(self.second[table::WORDS]))?;
+        }
         let name = code.name_between(self.second[table::NAMES], code.names.len(), second);
         same("name", code.first_name_of(first), name)?;
         if a.form == NONE || b.form == NONE {

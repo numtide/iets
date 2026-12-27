@@ -1482,7 +1482,6 @@ impl Heap {
 }
 
 /// Whether a word is the one of an object that lies outside of the heap, see `Code::objects`.
-#[cfg(test)]
 pub(crate) fn is_constant(w: Word) -> bool {
     w != 0 && w < FIRST_OBJECT
 }

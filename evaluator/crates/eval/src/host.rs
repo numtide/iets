@@ -165,9 +165,12 @@ pub fn serve(options: Options, home: Vec<u8>) {
     MAIN.store(&mut *vm, Ordering::Release);
     host::serve(&FUNCTIONS);
     MAIN.store(std::ptr::null_mut(), Ordering::Release);
+    vm.par.team.end();
+    host::last_answer("");
+    // Most programs end now, and then the system takes all memory at once. The next session does not wait: see `host::open`.
+    std::thread::park_timeout(std::time::Duration::from_millis(50));
     drop(vm);
     crate::sys::give_all_back();
-    host::last_answer("");
 }
 
 fn answer(question: &Question, is_nested: bool) -> u64 {

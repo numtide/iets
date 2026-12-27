@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::io::{Error, ErrorKind, Result};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;
 
 pub use crate::fault::{end, end_by_fault};
@@ -32,6 +32,12 @@ pub fn is_there() -> bool {
 pub fn start(store: &[u8], home: Vec<u8>) {
     *places() = Some(Places { store: [store, b"/"].concat(), home, known: HashMap::new() });
     HAS_HOST.store(true, Relaxed);
+}
+
+/// How many processors the evaluator can use. The library of Rust reads files of /sys for each answer.
+pub fn processors() -> usize {
+    static COUNT: OnceLock<usize> = OnceLock::new();
+    *COUNT.get_or_init(|| std::thread::available_parallelism().map_or(1, |count| count.get()))
 }
 
 /// The folder of `~/`.
@@ -57,6 +63,7 @@ pub fn open(
 fn join() {
     let thread = THREAD.lock().map(|mut thread| thread.take());
     if let Ok(Some(thread)) = thread {
+        thread.thread().unpark();
         // A panic does not come here: it ends in `end`.
         let _ = thread.join();
     }

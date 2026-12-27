@@ -113,7 +113,7 @@ fn threads(from: &layout::Options) -> Settings {
     let has_order = from.flags & flag::IN_ORDER != 0 || nixeval::sys::has_address_limit();
     match from.threads {
         _ if has_order => Settings::with_threads(1),
-        0 => Settings::for_processors(std::thread::available_parallelism().map_or(1, |count| count.get())),
+        0 => Settings::for_processors(host::processors()),
         count => Settings::with_threads(count),
     }
 }

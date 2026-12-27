@@ -139,6 +139,8 @@ impl Desk {
 static THE_HOST: AtomicPtr<Host> = AtomicPtr::new(null_mut());
 /// From the start of `open` to the end of `close`.
 static IS_USED: AtomicBool = AtomicBool::new(false);
+/// The host has let the evaluator go, and its main thread still gives the memory back. The next `open` waits for it.
+static IS_ENDING: AtomicBool = AtomicBool::new(false);
 static THE_CORE: OnceLock<&'static Functions> = OnceLock::new();
 
 /// 0, or the class of all errors from now on.
@@ -308,7 +310,7 @@ fn run_work<T, F: FnOnce() -> T>(state: *mut c_void) {
 
 /// A copy of the process has only the thread that made it.
 extern "C" fn on_fork() {
-    if !THE_HOST.load(SeqCst).is_null() {
+    if !THE_HOST.load(SeqCst).is_null() || IS_ENDING.load(SeqCst) {
         set_why("this process is a copy");
         DEAD.store(class::DEAD, SeqCst);
         IS_BROKEN.store(true, SeqCst);
@@ -374,8 +376,9 @@ pub fn serve(functions: &'static Functions) {
     }
 }
 
-/// The last act of that thread. `why` is not empty if it did not start.
+/// After this, the thread and its helpers have no contact with the host. `why` is not empty if it did not start.
 pub(super) fn last_answer(why: &str) {
+    LIMITS.iter().for_each(|limit| limit.store(null_mut(), SeqCst));
     set_why(why);
     DESK.give(HOST, Message::Answer(u64::from(!why.is_empty())));
 }
@@ -532,7 +535,11 @@ extern "C" fn close_core(_: *mut c_void) {
     }
     DESK.give(CORE, Message::End);
     answered();
-    close();
+    if is_whole() {
+        fault::uncatch();
+        THE_HOST.store(null_mut(), SeqCst);
+        IS_ENDING.store(true, SeqCst);
+    }
 }
 
 fn close() {
@@ -540,7 +547,7 @@ fn close() {
         super::join();
         fault::uncatch();
         THE_HOST.store(null_mut(), SeqCst);
-        LIMITS.iter().for_each(|limit| limit.store(null_mut(), SeqCst));
+        IS_ENDING.store(false, SeqCst);
         IS_USED.store(false, SeqCst);
     }
 }
@@ -572,6 +579,9 @@ pub(super) fn open(
     start: impl FnOnce(&Options) -> Result<(), String>,
 ) -> Result<&'static Core, String> {
     refusal(host, options).map_or(Ok(()), |reason| Err(reason.to_string()))?;
+    if IS_ENDING.load(SeqCst) {
+        close();
+    }
     if IS_USED.swap(true, SeqCst) {
         return Err("another evaluation of this process has the core".to_string());
     }
@@ -584,7 +594,7 @@ pub(super) fn open(
     [&ASKED, &CROSSED, &NESTED].iter().for_each(|count| count.0.store(0, Relaxed));
     ACTIVE.store(0, Relaxed);
     DESK.awake.iter().for_each(|awake| awake.store(LONG_WAIT, Relaxed));
-    HAS_ONE_PROCESSOR.store(std::thread::available_parallelism().is_ok_and(|count| count.get() == 1), Relaxed);
+    HAS_ONE_PROCESSOR.store(super::processors() == 1, Relaxed);
     fault::catch_for_host();
     let result = start(options).and_then(|()| match answered() {
         0 => Ok(&OWN),

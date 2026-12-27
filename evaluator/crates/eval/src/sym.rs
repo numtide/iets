@@ -165,7 +165,7 @@ struct Span {
 }
 
 /// The number of short names that `Syms` can find without its large table. It is a power of two.
-const RECENT: usize = 4096;
+const RECENT: usize = 1024;
 
 const SLOTS: usize = 1 << 17;
 /// A symbol has 28 bits in a word.
@@ -200,9 +200,9 @@ impl Syms {
         Syms::empty(SLOTS).with_fixed()
     }
 
-    /// For one thread, and for a part of the names.
-    pub fn small() -> Syms {
-        Syms::empty(1 << 13).with_fixed()
+    /// For one thread and one text.
+    pub fn for_text(text: &[u8]) -> Syms {
+        Syms::empty((text.len() / 4).next_power_of_two().clamp(1 << 10, SLOTS)).with_fixed()
     }
 
     /// For all threads of an evaluation.

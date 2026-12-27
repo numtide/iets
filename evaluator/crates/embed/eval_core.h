@@ -481,7 +481,7 @@ struct ec_core {
 
   /* ---- The asking thread, not inside another question. ---- */
 
-  /* The end. No thread runs code of the host after it, and the memory is free. */
+  /* The end. No thread runs code of the host after it. The memory is free soon after it, or at the next eval_core_open. */
   void (*end)(void *self);
 
   /* ---- The asking thread. They can be NULL: then the host uses `file`, `force` and `call`. ---- */

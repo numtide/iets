@@ -1,7 +1,5 @@
 //! Values of this evaluator, as the host gets them.
 
-use std::collections::HashMap;
-
 use native::host::layout::{Attr, Attribute, Formal, Function, HOST, Ref, Text, Value, found, kind};
 
 use super::{Sym, Vm, number_of_place};
@@ -174,9 +172,10 @@ impl Vm {
     fn doc_of_function(&mut self, Pos { file, byte }: Pos) -> [u64; 2] {
         if !self.host.docs.contains_key(&file) {
             let (text, dialect) = (self.files.text(file), self.dialect());
-            let has_docs = text.windows(3).any(|bytes| bytes == b"/**");
-            let docs = if has_docs { doc_comments(text, dialect) } else { HashMap::new() };
-            self.host.docs.insert(file, docs);
+            if !text[..byte as usize].windows(3).any(|bytes| bytes == b"/**") {
+                return [0; 2];
+            }
+            self.host.docs.insert(file, doc_comments(text, dialect));
         }
         let place = |byte| number_of_place(Some(Pos { file, byte }));
         self.host.docs[&file].get(&byte).map_or([0; 2], |&(from, to)| [place(from), place(to)])

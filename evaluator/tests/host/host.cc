@@ -262,19 +262,31 @@ static std::map<std::string, uint64_t> countsOf(Session & session)
     return counts;
 }
 
-/// Nix has values from before and from after each collection, and asks for more of them.
-static void collections()
+/// Nix has values from before and from after each collection, and asks for more of them. In the stress mode, only a program with
+/// little garbage has a collection at each safe point.
+static void collections(std::string_view mode)
 {
+    bool isLarge = mode == "collections";
     settings.readOnlyMode = true;
     auto folder = std::filesystem::path(getEnv("TMPDIR").value_or("/tmp")) / fmt("collections-%d", getpid());
     createDirs(folder);
     auto file = folder / "file.nix";
-    writeFile(file, R"({
+    writeFile(file, fmt("let SIZE = %d; in ", isLarge ? 1000000 : 10) + R"({
       items = builtins.genList (i: { a = i; b = [ "text ${toString i}" (i + 0.5) ./x ]; f = x: { inherit x; y = i; }; }) 400;
-      garbage = n: builtins.foldl' (a: i: a + builtins.stringLength (toString (i + n))) 0 (builtins.genList (i: i) 1000000);
+      garbage = n: builtins.foldl' (a: i: a + builtins.stringLength (toString (i + n))) 0 (builtins.genList (i: i) SIZE);
       same = f: g: [ (f == g) ([ f ] == [ g ]) ];
       apply = f: x: f x;
       first = x: x.back;
+      hold = x: builtins.seq x (if builtins.isAttrs x then builtins.seq x.back { get = x; } else let r = { get = if true then x else 0; }; in builtins.seq r.get r);
+      grab = s: builtins.deepSeq s { get = s; };
+      small = i: [ (i * 3) [ ] { } ];
+      made = f: { get = f 1; };
+      once = f: n: let text = "late ${f n}"; long = builtins.concatStringsSep "" (builtins.genList (i: "0123456789") 10000);
+        loop = i: x: if i == 0 then throw text else loop (i - 1) { a = x; }; in
+        if text != "" && builtins.deepSeq (builtins.genList (i: builtins.hashString "sha256" "${toString i} ${long}") 400) true
+        then loop 3000 n else 0;
+      failing = f: { x = f 7; };
+      again = set: set.x;
       fails = i: throw "error ${toString i}";
       caught = f: n: builtins.foldl' (a: i: if (builtins.tryEval (f i)).success then a else a + 1) 0 (builtins.genList (i: i) n);
     })");
@@ -325,17 +337,103 @@ static void collections()
         for (int i = 0; i < 2; i++) text += json(state, *applied(state, part(state, set, "first"), {back}));
         return text + json(state, *back);
     };
-    for (int i = 0; i < 60; i++) {
+    // The second pass takes the answer of the first one.
+    auto namer = state.allocValue();
+    state.eval(state.parseExprFromString("i: \"answer ${toString i}\"", state.rootPath(CanonPath::root)), *namer);
+    for (int i = 0; i < (mode == "numbers" ? 0 : 6); i++) {
+        auto n = state.allocValue();
+        n->mkInt(i);
+        auto & calls = session.bridge->counts["call"];
+        size_t before = calls, passes = countsOf(session)["passes"];
+        std::string got = "a value";
+        try {
+            applied(state, part(state, ours, "once"), {namer, n});
+        } catch (ThrownError & e) {
+            got = e.info().msg.str();
+        }
+        check(got == fmt("late answer %d", i) && calls == before + 1, fmt("'%s' after %d calls", got, calls - before));
+        if (mode == "answers") check(countsOf(session)["passes"] >= passes + 2, "no second pass");
+    }
+    if (mode == "answers") return;
+    // The evaluator holds these values of Nix while collections move them. They have to come back as the same ones.
+    std::vector<std::pair<Value *, Value *>, traceable_allocator<std::pair<Value *, Value *>>> held;
+    // They die before the values after them, which then move.
+    std::vector<Value *, traceable_allocator<Value *>> before;
+    auto hold = [&](int i) {
+        auto n = state.allocValue(), f = own(state);
+        n->mkInt(i);
+        for (int k = 0; k < 20; k++) before.push_back(applied(state, part(state, ours, "small"), {n}));
+        for (auto v : {f, applied(state, *f, {n})}) held.push_back({v, applied(state, part(state, ours, "hold"), {v})});
+    };
+    auto look = [&](int i) {
+        for (auto & [want, holder] : held) {
+            auto & got = part(state, *holder, "get");
+            state.forceValue(got, noPos);
+            bool isSame = want->type() == nAttrs ? got.type() == nAttrs && got.attrs() == want->attrs() : got.isLambda() && got.lambda().fun == want->lambda().fun && got.lambda().env == want->lambda().env;
+            check(isSame, fmt("after step %d, a value of Nix is another one", i));
+            if (want->isLambda()) {
+                auto n = state.allocValue();
+                n->mkInt(i);
+                check(json(state, part(state, *applied(state, part(state, ours, "apply"), {holder->attrs()->begin()->value, n}), "back")) == std::to_string(i), "the call of a value that came back");
+            }
+        }
+        held.clear();
+    };
+    // The stress mode ends after 10,000 collections.
+    for (int i = 0; i < (isLarge ? 60 : 9); i++) {
+        hold(i);
+        if (i % 3 == 2) look(i);
         auto got = step(state, ours, *ownOurs, i), want = step(nix, theirs, *ownTheirs, i);
         check(got == want, fmt("step %d gives %s, but Nix gives %s", i, got.substr(0, 300), want.substr(0, 300)));
-        if (i % 4 == 3) session.bridge->giveBack();
+        decltype(before)().swap(before);
+        if (!isLarge || i % 4 == 3) session.bridge->giveBack();
+    }
+    // A function of Nix that never had a cell.
+    auto maker = state.allocValue();
+    state.eval(state.parseExprFromString("i: x: { back = x + i; }", state.rootPath(CanonPath::root)), *maker);
+    std::vector<Value *, traceable_allocator<Value *>> makers;
+    for (int i = 0; i < 20; i++) {
+        makers.push_back(applied(state, part(state, ours, "made"), {maker}));
+        state.forceValue(part(state, *makers.back(), "get"), noPos);
+        auto n = state.allocValue();
+        n->mkInt(i);
+        for (auto holder : makers)
+            check(json(state, part(state, *applied(state, part(state, ours, "apply"), {holder->attrs()->begin()->value, n}), "back")) == std::to_string(i + 1), "the call of a function that a function made");
+    }
+    // A small value of Nix becomes one of the evaluator, which has the same word in other places.
+    auto late = state.allocValue();
+    state.eval(state.parseExprFromString("i: { a = i * 3; b = builtins.filter (x: x != i) [ i ]; c = removeAttrs { x = i; } [ \"x\" ]; }", state.rootPath(CanonPath::root)), *late);
+    std::vector<Value *, traceable_allocator<Value *>> grabbed;
+    for (int i = 0; i < 20; i++) {
+        auto n = state.allocValue();
+        n->mkInt(i);
+        grabbed.push_back(applied(state, part(state, ours, "grab"), {applied(state, *late, {n})}));
+        applied(state, part(state, ours, "garbage"), {n});
+        session.bridge->giveBack();
+        check(json(state, *applied(state, part(state, ours, "small"), {n})) == fmt("[%d,[],{}]", i * 3), "values that Nix had too");
+    }
+    // An error of Nix that a thunk of the evaluator has.
+    auto thrower = state.allocValue();
+    state.eval(state.parseExprFromString("i: throw \"error ${toString i}\"", state.rootPath(CanonPath::root)), *thrower);
+    auto failing = applied(state, part(state, ours, "failing"), {thrower});
+    for (int i = 0; i < 4; i++) {
+        std::string got = "a value";
+        try {
+            applied(state, part(state, ours, "again"), {failing});
+        } catch (ThrownError & e) {
+            got = e.info().msg.str();
+        }
+        check(got == "error 7", fmt("round %d of an error of Nix: %s", i, got));
+        auto n = state.allocValue();
+        n->mkInt(i);
+        applied(state, part(state, ours, "garbage"), {n});
+        session.bridge->giveBack();
     }
     // The errors of each side that the other one has caught.
     auto caught = [&](Value & set, int count) {
-        auto f = state.allocValue(), n = state.allocValue();
-        state.eval(state.parseExprFromString("i: throw \"error ${toString i}\"", state.rootPath(CanonPath::root)), *f);
+        auto n = state.allocValue();
         n->mkInt(count);
-        check(json(state, *applied(state, part(state, set, "caught"), {f, n})) == std::to_string(count), "the number of caught errors");
+        check(json(state, *applied(state, part(state, set, "caught"), {thrower, n})) == std::to_string(count), "the number of caught errors");
         for (int i = 0; i < count; i++) {
             n = state.allocValue();
             n->mkInt(i);
@@ -347,14 +445,17 @@ static void collections()
             }
         }
     };
-    caught(ours, 20000);
+    caught(ours, isLarge ? 20000 : 200);
+    if (isLarge)
+        for (int i = 0; i < 20000; i++) state.forceValue(part(state, *applied(state, part(state, ours, "made"), {maker}), "get"), noPos);
     session.bridge->giveBack();
+    check(session.bridge->shown.size() < 5000, fmt("the evaluator keeps %d values of Nix", session.bridge->shown.size()));
     check(session.bridge->failures.size() < 5000, fmt("the evaluator keeps %d errors of Nix", session.bridge->failures.size()));
     check(session.bridge->deadErrors->numbers.empty(), "errors that nobody gave back");
     auto counts = countsOf(session);
-    check(counts["collections"] >= 3, "too few collections");
+    if (isLarge) check(counts["collections"] >= 3, "too few collections");
     check(counts["numbers"] < 2000, fmt("Nix keeps %d numbers", counts["numbers"]));
-    check(session.bridge->counts["given-back"] > 20000 && session.bridge->counts["taken-back"] > 10000, fmt("only %d and %d numbers went back", session.bridge->counts["given-back"].load(), session.bridge->counts["taken-back"].load()));
+    if (isLarge) check(session.bridge->counts["given-back"] > 20000 && session.bridge->counts["taken-back"] > 10000, fmt("only %d and %d numbers went back", session.bridge->counts["given-back"].load(), session.bridge->counts["taken-back"].load()));
     // A number that nobody gave to Nix.
     ec_value out;
     auto number = session.bridge->core->values.force(session.bridge->core->self, uint64_t(1) << 63 | 1u << 20, 0, 1, &out);
@@ -851,7 +952,7 @@ int main(int argc, char ** argv)
         else if (mode == "full-tables")
             dead(1500000000, "(builtins.foldl' (a: i: { s = a.s // { \"k${toString i}\" = i; }; n = a.n + builtins.length (builtins.attrValues a.s); before = a; })"
                  " { s = { }; n = 0; } (builtins.genList (i: i) 25000)).n");
-        else if (mode == "collections") collections();
+        else if (mode == "collections" || mode == "numbers" || mode == "answers") collections(mode);
         else if (mode == "away") away();
         else if (mode == "fork") children(args.front());
         else if (mode == "questions") questions();

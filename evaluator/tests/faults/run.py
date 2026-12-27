@@ -73,6 +73,15 @@ def one_test(kind, rest, folder):
     if kind == "ahead":
         code, text = faults.run([sys.executable, f"{TESTS}/ahead/table.py", rest[0], binary, *rest[1:]], TESTS, LIMIT, **variables)
         return {f"exit {code}"} if code != 0 else set()
+    if kind == "host":
+        command = ["nix", "develop", faults.FLAKE, "-c", "cargo", "build", "--profile", "quick", "-p", "embed"]
+        code, text = faults.run(command, folder, LIMIT, CARGO_TARGET_DIR=out)
+        if code != 0:
+            return {f"exit {code}"}
+        variables |= {"HOST": f"{out}/host", "_NIX_EVAL_CORE_STRESS": "1", "SLOWER": "2"}
+        code, text = faults.run([f"{TESTS}/host/run.sh", f"{out}/quick/libnixcore.a", *rest], TESTS, LIMIT, **variables)
+        bad = {f"wrong {line.split()[0]}" for line in text.splitlines() if line.split()[1:2] == ["BAD"]}
+        return bad if code in (0, 1) else {f"exit {code}"}
     if kind in ("ways", "garbage"):
         code, text = faults.run([f"{TESTS}/{kind}/run.sh", "check", binary, *rest], TESTS, LIMIT, SLOW="1", **variables)
         found = open(states).read().splitlines() if os.path.exists(states) else []

@@ -18,7 +18,7 @@ parts=(
   questions
   after-error abort missing-argument session
   memory unwritten changes pipes stored
-  collections away
+  numbers answers collections away
   language workloads ahead
 )
 [ $# -gt 0 ] || set -- "${parts[@]}"
@@ -149,6 +149,8 @@ for part; do
     processors) processors ;;
     again | fork) mode "$part" "$HOST/file.nix" ;;
     after-error) BRIDGE_THREADS=4 mode "$part" ;;
+    answers) _NIX_EVAL_CORE_STRESS=1 BRIDGE_THREADS=4 mode "$part" ;;
+    numbers) for stress in 1 3; do _NIX_EVAL_CORE_STRESS=$stress BRIDGE_THREADS=1 mode "$part" || return; done ;;
     away) BRIDGE_THREADS=8 mode "$part" ;;
     abort)
       # One time on the main thread of the evaluator, and one time on a helper.

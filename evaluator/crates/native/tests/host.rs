@@ -75,6 +75,8 @@ fn quick(question: &Question) -> bool {
     if question.id == KILLED {
         let command = format!("kill -ABRT {}", std::process::id());
         Command::new("sh").args(["-c", &command]).status().unwrap();
+        // The signal can come some time after `kill` has ended, and the answer ends the process.
+        std::thread::sleep(std::time::Duration::from_secs(10));
     }
     if question.id == QUICK {
         question.answer(number(7));

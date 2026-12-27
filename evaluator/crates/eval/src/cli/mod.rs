@@ -130,7 +130,8 @@ const CODE: &[u8] = b"NIXEVAL_CODE";
 const COLLECT_STRESS: &[u8] = b"NIXEVAL_COLLECT_STRESS";
 
 fn options(command: &Command) -> Result<Options, Stop> {
-    cache::set_place(sys::env(CODE).map(|folder| Place::Folder(Folder::new(OsString::from_vec(folder).into()))));
+    let code = sys::env(CODE).filter(|folder| !folder.is_empty());
+    cache::set_place(code.map(|folder| Place::Folder(Folder::new(OsString::from_vec(folder).into()))));
     let default = Options::default();
     let mut options = Options {
         late: command.late,

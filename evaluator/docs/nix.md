@@ -50,6 +50,8 @@ And these numbers have no effect:
 - **A literal is no thunk for a printer.** The evaluator reads a long value at its first use, and `b = a` waits for `a`. `look` says `EC_LATE` for
   both, and `EC_PEEK` gives the value if Nix has one there. It says so for a value that only a helper has used, too: the answer to `EC_PEEK` is then a
   new start in order, because nobody knows whether Nix has the value.
+- **An empty set** says with `attrs` NULL that it is the one constant of the language. A printer shows only this one as `«repeated»`.
+- **The place of a question for JSON** is that of `printValueAsJSON`, and 0 is no place. For all other questions, 0 means that only Nix knows the place.
 - An error is data: class, text, position, traces. Nix throws its own exception of the same class. An error of Nix comes back by its number.
 - The evaluator never prints. `message` gets each text on the asking thread, in the order of Nix.
 - `add` gets each object for the store one time, references first. The writer thread of the bridge writes them, and Nix waits for it after
@@ -78,6 +80,11 @@ processors: `nix-env -qaA python3Packages` then needed 2.4 times the time of Nix
 - If the evaluator ends in the middle, the asking thread goes to its last way out on the stack of Nix (`way_out`). A helper that ends the
   evaluator cannot do that. The asking thread looks for this at its limit of calls and each 50 ms while it waits for a helper. If it does nothing for
   200 ms, for example at a lock of the helper that ended, the helper sends it a signal (`desk::wake_asker`).
+- The end waits for a function of Nix that a helper is in. Nobody can stop such a function in the middle.
+- If the stack of Nix is full, the error is that of Nix, also in the middle of the change to the other stack. A thread counts as one of the evaluator
+  (`fault::set_own`) only while it has a way out (`package/orders.py stack`).
+- Both evaluators count their calls. The evaluator here counts one more for each nested question, so it reaches `max-call-depth` before Nix. At this error in a
+  nested question, Nix starts again without it. `nix repl` cannot do so: there, 4,900 nested calls through both give an error.
 
 ## What stays in Nix
 
@@ -100,7 +107,7 @@ nothing without this log.** `nix-instantiate --eval FILE` evaluates FILE with Ni
   a `trace` in it prints two times. It also calls a function again if the argument of the first pass has no value, or another one: an answer can
   contain its argument (`Vm::known_answer`).
 - **No huge pages**, and memory from the system in small pieces (`embed/src/memory.rs`).
-- **A stop.** At Ctrl-C, the desk makes the limit of the control stack low (`Machine::limit`, an atomic), so the next call notices it. A
+- **A stop.** Nix looks for Ctrl-C before each question, because a stop counts only for the questions that are open. At Ctrl-C, the desk makes the limit of the control stack low (`Machine::limit`, an atomic), so the next call notices it. A
   long native loop asks `native::host::was_stopped()`, through `Pace`.
 
 ## Rules for code that asks the host
@@ -135,7 +142,9 @@ middle. The evaluator checks what is in the file. Each failure means only that a
 
 - An image has files by path and text: files of the store, and all others. The text is read first, after the rules for access.
 - After a change of the source of the evaluator, of a setting or of the builtins, the image has another name.
-- A file with a warning, and code of `scopedImport`, is never in an image.
+- A file with a warning, a file that others cannot read, and code of `scopedImport` are never in an image.
+- After 14 days, the next run writes an image with only the files that it used. So the text of a file that is gone does not stay for ever.
+- If the evaluator ends with a fault (`EC_DEAD`), Nix deletes the image that it used. `load.rs` finds damage, but not each wrong image.
 - An image with new code has to have 1 part in 64 of new code, or nobody writes it: a small change does not pay for the write.
 - `write` of `keep` can run in a copy of the process that has only one thread. So it takes no lock of another thread, and asks the host nothing.
 - An image has no word of the heap. `load.rs` takes the present words of the globals. The texts of a file become constants of the code, as those of

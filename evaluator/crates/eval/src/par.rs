@@ -356,6 +356,40 @@ impl<T> DerefMut for Shared<T> {
     }
 }
 
+/// A table in parts that have a lock each, for work that is too long for a lock of all threads. The owner of a part evaluates
+/// nothing.
+pub(crate) struct Parts<T> {
+    parts: Box<[Part<T>; PARTS]>,
+}
+
+struct Part<T> {
+    lock: Lock,
+    table: UnsafeCell<T>,
+}
+
+const PARTS: usize = 64;
+
+// SAFETY: only the owner of its lock uses a part, or the one thread that there is.
+unsafe impl<T: Send> Sync for Parts<T> {}
+
+impl<T: Default> Parts<T> {
+    pub fn new() -> Parts<T> {
+        let part = |_| Part { lock: Lock::new(), table: UnsafeCell::new(T::default()) };
+        Parts { parts: Box::new(std::array::from_fn(part)) }
+    }
+
+    /// Runs `work` with the part for a key. `me` = the thread, which has none of the parts.
+    pub fn with<R>(&self, me: u32, key: u32, work: impl FnOnce(&mut T) -> R) -> R {
+        let part = &self.parts[key as usize % PARTS];
+        let _lock = Guard(is_on().then(|| {
+            part.lock.lock(me);
+            &raw const part.lock
+        }));
+        // SAFETY: see above.
+        work(unsafe { &mut *part.table.get() })
+    }
+}
+
 /// A lock for some lines of code.
 #[repr(align(64))]
 struct Lock {

@@ -99,3 +99,28 @@ impl PaddedCopy {
         Padded::new(&self.0)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::panic::catch_unwind;
+
+    use super::*;
+
+    #[test]
+    fn a_text_ends_with_zeros() {
+        for size in [0, 1, 31, 32, 33, 63, 64, 65] {
+            let bytes: Vec<u8> = (1..=size).collect();
+            let copy = PaddedCopy::new(&bytes);
+            let text = copy.text();
+            assert_eq!(*text, bytes);
+            let last = bytes.len() + MORE;
+            for at in 0..=last {
+                let lane: [u8; LANE] = std::array::from_fn(|i| bytes.get(at + i).copied().unwrap_or(0));
+                assert_eq!((text.byte(at), text.lane(at)), (lane[0], Some(&lane)));
+            }
+            for at in [last + 1, usize::MAX] {
+                assert!(catch_unwind(|| text.byte(at)).is_err() && catch_unwind(|| text.lane(at).is_some()).is_err());
+            }
+        }
+    }
+}

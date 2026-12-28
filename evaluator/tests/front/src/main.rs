@@ -13,7 +13,7 @@ use nixeval::parse::{SyntaxError, Tree, parse, parse_to_show};
 use nixeval::pos::line_col;
 use nixeval::quick::Quick;
 use nixeval::show::show;
-use nixeval::skip::groups_are_right;
+use nixeval::skip::{groups_are_right, is_short_value, skip_group, skip_value};
 use nixeval::sym::Syms;
 use nixeval::word::{NONE, Sym};
 use nixeval::words::each_name;
@@ -23,6 +23,7 @@ const USAGE: &str = "usage: frontprobe show|check FILE..   the tree, or the erro
        frontprobe change SEED COUNT DIR FILE..  writes changed files as DIR/N.nix
        frontprobe compare FILE..       compares `show` for A.nix with the output of Nix in A.out
        frontprobe agree FILE..         the files where two parts of the front end disagree
+       frontprobe ends SEED COUNT FILE..  pieces of changed files: the searches with and without zeros after a text agree
        frontprobe speed PART ROUNDS FILE..  the time for tokens, parse, late (a parse that skips) or check
   `--pipes` as the first word turns pipe operators on. NIX_GLOBALS names a file with the names that are defined
   everywhere.";
@@ -64,6 +65,9 @@ impl Probe {
             }
             ("change", [seed, count, dir, files @ ..]) => {
                 change(seed.parse().expect("a number"), count.parse().expect("a number"), dir, files);
+            }
+            ("ends", [seed, count, files @ ..]) => {
+                self.ends(seed.parse().expect("a number"), count.parse().expect("a number"), files);
             }
             ("compare", files) => self.compare(files),
             ("agree", files) => self.agree(files),
@@ -171,6 +175,28 @@ impl Probe {
         println!("bindings: {:?}", self.quick.skips);
     }
 
+    fn ends(&mut self, seed: u64, count: usize, files: &[String]) {
+        let texts: Vec<Vec<u8>> = files.iter().map(|path| std::fs::read(path).expect("a file")).collect();
+        let (mut random, mut tree, mut different) = (fuzz::Random(seed | 1 << 40), Tree::new(), 0);
+        for i in 0..count {
+            let mut text = fuzz::change(&texts[random.below(texts.len())], &mut random);
+            text.drain(..random.below(text.len() + 1));
+            let most = if random.below(4) == 0 { text.len() } else { 130 };
+            text.truncate(random.below(most + 1));
+            let padded = PaddedCopy::new(&text);
+            if !has_same_parts(&text, padded.text()) {
+                println!("/{i}: {}", text.escape_ascii());
+                different += 1;
+            }
+            // These have to end, with any result.
+            let mut syms = Syms::new();
+            let _ = parse_to_show(padded.text(), &mut syms, b"/", &mut tree);
+            let _ = parse(padded.text(), &mut syms, b"/", true, &mut tree);
+            self.quick.check(padded.text(), self.dialect, &[]);
+        }
+        println!("{different} of {count} files are different");
+    }
+
     fn speed(&mut self, part: &str, rounds: u32, files: &[String]) {
         let read = |path: &String| PaddedCopy::new(&std::fs::read(path).expect("a file"));
         let texts: Vec<PaddedCopy> = files.iter().map(read).collect();
@@ -213,6 +239,23 @@ fn words_are_found(text: &[u8], made: &[Sym], syms: &Syms) -> bool {
 
 fn is_free_name(error: &SyntaxError) -> bool {
     error.msg.as_bytes().starts_with(b"undefined variable")
+}
+
+/// Compares the tokens, and the ends of the groups and values that start at them.
+fn has_same_parts(text: &[u8], padded: Padded) -> bool {
+    let (mut one, mut other) = (Lexer::new(text, 0), Lexer::new(padded, 0));
+    let (mut syms, mut other_syms) = (Syms::new(), Syms::new());
+    loop {
+        let (x, y) = (one.token(&mut syms), other.token(&mut other_syms));
+        let is_group = matches!(x.kind, Tok::ParenOpen | Tok::BraceOpen | Tok::BracketOpen | Tok::Str);
+        let is_same = (x.kind, x.at, x.end, x.sym, one.next) == (y.kind, y.at, y.end, y.sym, other.next)
+            && (!is_group || skip_group(text, x.at) == skip_group(padded, x.at))
+            && skip_value(text, x.at) == skip_value(padded, x.at)
+            && is_short_value(text, x.at, 48) == is_short_value(padded, x.at, 48);
+        if x.kind == Tok::Eof || !is_same {
+            return is_same;
+        }
+    }
 }
 
 /// The inside of strings goes through the lexer too, so the numbers of tokens are not exact.

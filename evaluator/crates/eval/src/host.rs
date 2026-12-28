@@ -512,7 +512,8 @@ impl Vm {
 
     fn need_other_for_order(&mut self) {
         if self.needs_order() {
-            self.host.other.get_or_insert((Other::InOrder, "the order of the evaluation is not known".to_string()));
+            let why = format!("the order of the evaluation is not known ({})", self.reason_for_order());
+            self.host.other.get_or_insert((Other::InOrder, why));
         }
     }
 

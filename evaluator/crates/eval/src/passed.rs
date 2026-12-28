@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// All that decides whether a text passes, so that another check has another cache.
-const SOURCES: [&str; 15] = [
+const SOURCES: [&str; 16] = [
     include_str!("check.rs"),
     include_str!("exact.rs"),
     include_str!("grammar.rs"),
@@ -17,6 +17,7 @@ const SOURCES: [&str; 15] = [
     include_str!("lanes_16.rs"),
     include_str!("lanes_scan.rs"),
     include_str!("lex.rs"),
+    include_str!("padded.rs"),
     include_str!("parse.rs"),
     include_str!("passed.rs"),
     include_str!("quick.rs"),

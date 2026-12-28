@@ -2,6 +2,7 @@
 
 use crate::exact::{self, Warning};
 use crate::lex::Dialect;
+use crate::padded::PaddedCopy;
 use crate::parse::{SyntaxError, Tree, parse_to_show};
 use crate::pos::line_col;
 use crate::quick::Quick;
@@ -41,7 +42,11 @@ fn answer(text: &[u8]) -> String {
     match reading.result {
         Ok(()) => {
             let (mut tree, mut syms, mut printed) = (Tree::new(), Syms::new(), Vec::new());
-            assert!(parse_to_show(text, &mut syms, b"/x/y", &mut tree).is_ok(), "{}", text.escape_ascii());
+            assert!(
+                parse_to_show(PaddedCopy::new(text).text(), &mut syms, b"/x/y", &mut tree).is_ok(),
+                "{}",
+                text.escape_ascii()
+            );
             show(&tree, &syms, &mut printed);
             out.push_str(&format!("  {}\n", str::from_utf8(&printed).unwrap()));
         }
@@ -89,7 +94,7 @@ fn each_case_has_the_answer_of_nix() {
         assert_eq!(got.trim_end(), want.trim_end(), "{text}");
         let is_fine = !want.contains("  error: ") && !want.contains("  warning at ");
         let wrong = quick.skips.wrong;
-        let is_good = quick.check(text.as_bytes(), Dialect::default(), &[]);
+        let is_good = quick.check(PaddedCopy::new(text.as_bytes()).text(), Dialect::default(), &[]);
         assert!(is_fine || !is_good, "{text}");
         assert!(!is_fine || quick.skips.wrong == wrong, "{text}");
         assert_eq!(names_not_found(text), Vec::<String>::new(), "{text}");
@@ -126,8 +131,8 @@ fn a_text_can_nest_deeper_than_the_stack_allows() {
         let mut syms = Syms::new();
         assert!(exact::read(&text, Dialect::default(), &mut syms, &[SUB]).result.is_ok(), "{open}");
         let mut quick = Quick::new([&b"__sub"[..]].into_iter());
-        assert!(!quick.check(&text, Dialect::default(), &[]), "{open}");
-        assert!(quick.check(b"1", Dialect::default(), &[]));
+        assert!(!quick.check(PaddedCopy::new(&text).text(), Dialect::default(), &[]), "{open}");
+        assert!(quick.check(PaddedCopy::new(b"1").text(), Dialect::default(), &[]));
     }
 }
 

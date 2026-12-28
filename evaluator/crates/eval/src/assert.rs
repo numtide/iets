@@ -60,7 +60,9 @@ impl Vm {
     fn tree_of(&mut self, file: File, part: Span) -> Option<Tree> {
         let mut tree = Tree::new();
         // `sides` has no end for a part that a helper did not read.
-        for_others(|| parse_at_to_show(file.text, part, &mut self.syms, file.dir, &mut tree)).ok().map(|()| tree)
+        for_others(|| file.with_text(|text| parse_at_to_show(text, part, &mut self.syms, file.dir, &mut tree)))
+            .ok()
+            .map(|()| tree)
     }
 
     /// Both sides of an `==` at `operator`. The tree has no parentheses, so this function looks for those around the whole.
@@ -68,7 +70,7 @@ impl Vm {
     /// The parser would read on after the left side. So this side has a file of its own that ends there.
     fn sides(&mut self, assert: Assert, (mut start, mut end): Span, operator: u32) -> (Late, Late) {
         let file = self.files.file(assert.file);
-        let left = File { text: &file.text[..operator as usize], ..file };
+        let left = File { end: operator, ..file };
         while self.tree_of(left, (start, operator)).is_none() {
             let mut lexer = Lexer::new(file.text, start as usize);
             lexer.skip_space();
@@ -79,7 +81,7 @@ impl Vm {
         let Assert { file: number, scope, level, .. } = assert;
         let left = {
             let _lock = self.files.lock();
-            self.files.add_start(file, left.text)
+            self.files.add_start(file, operator)
         };
         let right = operator + "==".len() as u32;
         (

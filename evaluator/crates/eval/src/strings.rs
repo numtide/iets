@@ -1,6 +1,7 @@
 //! The inside of strings, as N/lexer.l cuts it, and the indentation of `''…''`.
 
 use crate::lex::Lexer;
+use crate::padded::Text;
 use crate::scan::next_of;
 use crate::skip::indented_mark;
 
@@ -14,7 +15,7 @@ pub fn unescape(c: u8) -> u8 {
 }
 
 /// The end of the next text token of `"…"`. It is `at` if no text starts there.
-pub fn text_end(lexer: &Lexer, mut at: usize) -> usize {
+pub fn text_end<T: Text>(lexer: &Lexer<T>, mut at: usize) -> usize {
     let size = lexer.text.len();
     while at < size {
         let length = match (lexer.text[at], lexer.byte(at + 1)) {
@@ -74,7 +75,7 @@ pub enum Indented {
 
 /// The token of `''…''` that starts here, and its end.
 #[inline(always)]
-pub fn indented_token(lexer: &Lexer, start: usize) -> (Indented, usize) {
+pub fn indented_token<T: Text>(lexer: &Lexer<T>, start: usize) -> (Indented, usize) {
     let text = lexer.text;
     let mut at = start;
     loop {
@@ -108,7 +109,7 @@ pub fn indented_token(lexer: &Lexer, start: usize) -> (Indented, usize) {
 }
 
 /// The start of the first token after `''`: the rest of the first line does not count if it has only spaces.
-pub fn indented_start(lexer: &Lexer, quotes_end: usize) -> usize {
+pub fn indented_start<T: Text>(lexer: &Lexer<T>, quotes_end: usize) -> usize {
     let mut at = quotes_end;
     while lexer.byte(at) == b' ' {
         at += 1;
@@ -130,7 +131,12 @@ pub enum Piece {
 ///
 /// Two texts in a row stay two calls. There is no call for a text that is empty.
 #[inline(always)]
-pub fn strip_indentation(text: &[u8], pieces: &[Piece], out: &mut Vec<u8>, mut part: impl FnMut(Part, &mut Vec<u8>)) {
+pub fn strip_indentation<T: Text>(
+    text: T,
+    pieces: &[Piece],
+    out: &mut Vec<u8>,
+    mut part: impl FnMut(Part, &mut Vec<u8>),
+) {
     let mut line = Line { is_start: true, dropped: 0, indentation: common_indentation(text, pieces) };
     for (i, piece) in pieces.iter().enumerate() {
         let start = out.len();
@@ -142,7 +148,7 @@ pub fn strip_indentation(text: &[u8], pieces: &[Piece], out: &mut Vec<u8>, mut p
             }
             Piece::Plain(from, to) => line.trim(text, from as usize, to as usize, out),
             Piece::Escaped(escaped) => line.trim(escaped, 0, escaped.len(), out),
-            Piece::Byte(c) => line.trim(&[c], 0, 1, out),
+            Piece::Byte(c) => line.trim(&[c][..], 0, 1, out),
         }
         if i + 1 == pieces.len() {
             drop_last_spaces(out, start);
@@ -163,14 +169,14 @@ static NEWLINE: [[u8; 32]; 3] = [[b'\n'; 32]; 3];
 
 /// The end of the run of spaces, but not other white space.
 #[inline(always)]
-fn spaces_end(text: &[u8], mut at: usize, end: usize) -> usize {
+fn spaces_end<T: Text>(text: T, mut at: usize, end: usize) -> usize {
     while at < end && text[at] == b' ' {
         at += 1;
     }
     at
 }
 
-fn common_indentation(text: &[u8], pieces: &[Piece]) -> usize {
+fn common_indentation<T: Text>(text: T, pieces: &[Piece]) -> usize {
     let (mut lowest, mut current, mut is_start) = (usize::MAX, 0, true);
     for piece in pieces {
         let Piece::Plain(start, end) = *piece else {
@@ -208,7 +214,7 @@ struct Line {
 }
 
 impl Line {
-    fn trim(&mut self, text: &[u8], mut at: usize, end: usize, out: &mut Vec<u8>) {
+    fn trim<T: Text>(&mut self, text: T, mut at: usize, end: usize, out: &mut Vec<u8>) {
         while at < end {
             let mut from = at;
             if self.is_start {
@@ -314,7 +320,7 @@ mod tests {
             }
             let mut found = Vec::new();
             let mut out = b"before".to_vec();
-            strip_indentation(&text, &pieces, &mut out, |part, out| match part {
+            strip_indentation(&text[..], &pieces, &mut out, |part, out| match part {
                 Part::Text(start) => found.push((out.split_off(start), 0)),
                 Part::Value(value) => found.push((Vec::new(), value)),
             });

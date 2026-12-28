@@ -139,7 +139,7 @@ impl Vm {
         let end = skip_group(file.text, open).unwrap_or(file.text.len() as u32);
         let (start, end) = if is_string { (open, end) } else { (open + 1, end - 1) };
         // A space can follow, and then the next token is not at `end`.
-        let file = File { text: &file.text[..end as usize], ..file };
+        let file = File { end, ..file };
         self.expression_text(file, (start, end)).unwrap_or_default()
     }
 

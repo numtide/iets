@@ -299,7 +299,7 @@ enum Mode {
 }
 
 struct Tokens<'t> {
-    lexer: Lexer<'t>,
+    lexer: Lexer<&'t [u8]>,
     modes: Vec<Mode>,
     dialect: Dialect,
     /// The start and the end of the last token, and of the token or the space before it.

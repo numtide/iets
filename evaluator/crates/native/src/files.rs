@@ -40,8 +40,8 @@ pub fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
-/// After each text, `map` keeps this many readable bytes, for code that reads whole lanes.
-pub const AFTER: usize = 32;
+/// After each text, `map` has this many zeros, for code that reads whole lanes.
+pub const AFTER: usize = 64;
 
 /// Nix refuses each file that isn't regular with one text, so all of them get the error of a folder.
 fn open(path: &[u8], follow: bool) -> Result<(File, Metadata)> {
@@ -106,8 +106,8 @@ impl FileReader {
     }
 }
 
-/// Maps a large file for the rest of the process. It has to be not empty. `vm::discard` gives its memory back,
-/// and the next access reads the file again.
+/// Maps a large file for the rest of the process, with `AFTER` zeros after its bytes. It has to be not empty. `vm::discard` gives
+/// its memory back, and the next access reads the file again.
 ///
 /// # Safety
 /// Nobody changes the file. If it becomes shorter, an access ends the process.
@@ -121,7 +121,7 @@ pub unsafe fn map(path: &[u8]) -> Result<&'static [u8]> {
         flags |= MAP_FIXED;
     }
     let at = area(at, size, flags, file.as_raw_fd())?;
-    Ok(unsafe { std::slice::from_raw_parts(at, size) })
+    Ok(unsafe { std::slice::from_raw_parts(at, size + AFTER) })
 }
 
 fn area(at: *mut u8, bytes: usize, flags: i32, file: i32) -> Result<*mut u8> {
@@ -178,11 +178,10 @@ mod tests {
     #[test]
     fn maps_with_zeros_after_the_end() {
         let path = format!("/tmp/native-map-{}", std::process::id());
-        for size in [1, 4063, 4064, 4065, 4096, 8192, 100_000] {
+        for size in [1, 4031, 4032, 4033, 4096, 8192, 100_000] {
             std::fs::write(&path, vec![7; size]).unwrap();
-            let bytes = unsafe { map(path.as_bytes()).unwrap() };
+            let (bytes, after) = unsafe { map(path.as_bytes()).unwrap() }.split_at(size);
             assert!(bytes == vec![7; size]);
-            let after = unsafe { std::slice::from_raw_parts(bytes.as_ptr().add(size), AFTER) };
             assert_eq!(after, [0; AFTER]);
         }
         std::fs::remove_file(&path).unwrap();

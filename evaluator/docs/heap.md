@@ -65,7 +65,7 @@ is an object that is no value: the room outside of the part in use has no meanin
 | U7 | The code reads only slots that are filled | `gen.rs`, the verifier |
 | U8 | `pc` stays in one body, and jumps go forward | `gen.rs`, the verifier |
 | U9 | A table never moves. An entry does not change, but for caches and the address of late code | `code.rs` |
-| U10 | Each text and each name array has 32 readable bytes after its end. They can have any value | `shape.rs`, `files.rs` |
+| U10 | Each name array has 32 readable bytes after its end. They can have any value. Each source text has 64 zeros | `shape.rs`, `padded.rs` |
 | U11 | A slice of the heap ends at the next call that can evaluate or allocate. Copy the word or the text first | the signatures |
 | U12 | A thunk that is done or failed does not change again. A busy one has one control record | `run.rs`, `team.rs` |
 | U13 | A builtin gets its arguments as an index into the operand stack, and `sp` is above them | `run.rs` |

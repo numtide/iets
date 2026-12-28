@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use nixeval::exact::{self, Reading, Warning};
 use nixeval::lex::{Dialect, Lexer, Tok};
+use nixeval::padded::{Padded, PaddedCopy};
 use nixeval::parse::{SyntaxError, Tree, parse, parse_to_show};
 use nixeval::pos::line_col;
 use nixeval::quick::Quick;
@@ -89,7 +90,7 @@ impl Probe {
         match result {
             Ok(()) if with_tree => {
                 let (mut syms, mut tree) = (Syms::new(), Tree::new());
-                match parse_to_show(text, &mut syms, dir, &mut tree) {
+                match parse_to_show(PaddedCopy::new(text).text(), &mut syms, dir, &mut tree) {
                     Ok(()) => show(&tree, &syms, out),
                     Err(error) => write_error(text, &error, out),
                 }
@@ -127,9 +128,10 @@ impl Probe {
             let (Reading { warnings, result, skips_are_right, made }, syms) = self.read_exactly(&text);
             let is_fine = warnings.is_empty() && result.is_ok();
             let mut tree = Tree::new();
-            let parsed = parse_to_show(&text, &mut Syms::new(), b"/", &mut tree);
+            let padded = PaddedCopy::new(&text);
+            let parsed = parse_to_show(padded.text(), &mut Syms::new(), b"/", &mut tree);
             let wrong = self.quick.skips.wrong;
-            let accepts = self.quick.check(&text, self.dialect, &[]);
+            let accepts = self.quick.check(padded.text(), self.dialect, &[]);
             match (accepts, is_fine) {
                 (true, true) => {}
                 (true, false) => println!("{path}: quick.rs accepts it, exact.rs does not"),
@@ -170,12 +172,13 @@ impl Probe {
     }
 
     fn speed(&mut self, part: &str, rounds: u32, files: &[String]) {
-        let texts: Vec<Vec<u8>> = files.iter().map(|path| std::fs::read(path).expect("a file")).collect();
-        let bytes: usize = texts.iter().map(Vec::len).sum();
+        let read = |path: &String| PaddedCopy::new(&std::fs::read(path).expect("a file"));
+        let texts: Vec<PaddedCopy> = files.iter().map(read).collect();
+        let bytes: usize = texts.iter().map(|text| text.text().len()).sum();
         let (mut syms, mut tree) = (Syms::new(), Tree::new());
         let dialect = self.dialect;
         let quick = &mut self.quick;
-        let mut work: Box<dyn FnMut(&[u8])> = match part {
+        let mut work: Box<dyn FnMut(Padded)> = match part {
             "tokens" => Box::new(|text| read_tokens(text, &mut syms)),
             "parse" => Box::new(|text| drop(parse_to_show(text, &mut syms, b"/", &mut tree))),
             "late" => Box::new(|text| drop(parse(text, &mut syms, b"/", true, &mut tree))),
@@ -185,7 +188,7 @@ impl Probe {
         let mut best = f64::MAX;
         for _ in 0..rounds {
             let start = Instant::now();
-            texts.iter().for_each(|text| work(text));
+            texts.iter().for_each(|text| work(text.text()));
             best = best.min(start.elapsed().as_nanos() as f64);
         }
         println!("{part:<7} {:8.2} ms  {:6.0} MB/s", best / 1e6, bytes as f64 * 1e3 / best);
@@ -213,7 +216,7 @@ fn is_free_name(error: &SyntaxError) -> bool {
 }
 
 /// The inside of strings goes through the lexer too, so the numbers of tokens are not exact.
-fn read_tokens(text: &[u8], syms: &mut Syms) {
+fn read_tokens(text: Padded, syms: &mut Syms) {
     let mut lexer = Lexer::new(text, 0);
     while lexer.token(syms).kind != Tok::Eof {}
 }

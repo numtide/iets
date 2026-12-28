@@ -17,6 +17,7 @@ use native::vm::PAGE;
 
 use crate::ahead::{self, Pace};
 use crate::hash::{Algo, Digest, Hasher};
+use crate::padded::Padded;
 use crate::par::MAX_THREADS;
 use crate::sym::MOST;
 use crate::word::{BASE, Sym};
@@ -752,7 +753,7 @@ pub(crate) const OWNER_RUNS: u32 = 0o100;
 
 /// A source that stays for the rest of the process.
 pub struct SourceText {
-    pub text: &'static [u8],
+    pub text: Padded<'static>,
     /// The file has the time that Nix gives to each file in its store.
     pub is_stored: bool,
     pub executable: bool,
@@ -763,13 +764,13 @@ pub struct SourceText {
 }
 
 impl SourceText {
-    /// A text that `Texts` keeps, or one of the program.
-    pub fn kept(text: &'static [u8]) -> SourceText {
+    /// A text that `Texts` keeps.
+    pub fn kept(text: Padded<'static>) -> SourceText {
         SourceText { text, is_stored: false, executable: false, map: None, is_read: false }
     }
 }
 
-/// Texts that stay for the rest of the process. Each one has `AFTER` readable bytes after its end.
+/// Texts that stay for the rest of the process.
 pub struct Texts {
     start: usize,
     next: usize,
@@ -956,6 +957,7 @@ impl Texts {
         self.next - self.start
     }
 
+    /// Room for a text and the zeros after it.
     fn room(&mut self, bytes: usize) -> &'static mut [u8] {
         if self.end - self.next < bytes + AFTER {
             exit_full("text area");
@@ -966,12 +968,16 @@ impl Texts {
             self.ready += step;
         }
         // The region is never given back, and `advance` keeps the next caller away from these bytes.
-        unsafe { std::slice::from_raw_parts_mut(pointer(self.next), bytes) }
+        unsafe { std::slice::from_raw_parts_mut(pointer(self.next), bytes + AFTER) }
     }
 
-    fn advance(&mut self, bytes: usize) {
+    /// The text of `bytes` bytes that lies in `room`. `take_back` or a read that failed can leave other bytes there.
+    fn text(&mut self, room: &'static mut [u8], bytes: usize) -> Padded<'static> {
+        let room = &mut room[..bytes + AFTER];
+        room[bytes..].fill(0);
         self.next += (bytes + AFTER).next_multiple_of(TEXT_ALIGN);
         self.ready = self.ready.max(self.next.next_multiple_of(PAGE));
+        Padded::new(room)
     }
 
     /// Reads a file, or maps a large one. `in_store` says that the path is in the store folder.
@@ -982,20 +988,21 @@ impl Texts {
             let room = self.room(limit);
             let own = own_path(path);
             let (size, facts) = match &own {
-                Some(path) => native::files::read_with_facts(path, room, follow)?,
-                None => (host::read(path, room)?, Facts::default()),
+                Some(path) => native::files::read_with_facts(path, &mut room[..limit], follow)?,
+                None => (host::read(path, &mut room[..limit])?, Facts::default()),
             };
             let (is_stored, executable) = (in_store && facts.changed == STORE_TIME, facts.mode & OWNER_RUNS != 0);
             if size <= limit {
-                self.advance(size);
-                return Ok(SourceText { text: &room[..size], is_stored, executable, map: None, is_read: true });
+                let text = self.text(room, size);
+                return Ok(SourceText { text, is_stored, executable, map: None, is_read: true });
             }
             if size > MAX_SOURCE {
                 return Err(ErrorKind::FileTooLarge.into());
             }
             if let Some(path) = own.filter(|_| is_stored) {
-                let text = unsafe { native::files::map(&path) }?;
-                return Ok(SourceText { text, is_stored, executable, map: Some(FileMap(text)), is_read: false });
+                let all = unsafe { native::files::map(&path) }?;
+                let (text, map) = (Padded::new(all), Some(FileMap(all)));
+                return Ok(SourceText { text, is_stored, executable, map, is_read: false });
             }
             limit = size;
         }
@@ -1012,11 +1019,10 @@ impl Texts {
         }
     }
 
-    pub fn keep(&mut self, text: &[u8]) -> &'static [u8] {
+    pub fn keep(&mut self, text: &[u8]) -> Padded<'static> {
         let room = self.room(text.len());
-        room.copy_from_slice(text);
-        self.advance(text.len());
-        room
+        room[..text.len()].copy_from_slice(text);
+        self.text(room, text.len())
     }
 }
 
@@ -1262,9 +1268,9 @@ mod tests {
         std::fs::File::options().write(true).open(&file).unwrap().set_modified(time).unwrap();
         assert!(!texts.read(path, false, true).unwrap().is_stored);
         let read = texts.read(path, true, true).unwrap();
-        assert!(read.is_stored && read.text == expected);
+        assert!(read.is_stored && read.text.bytes() == expected);
         read.map.expect("a map").let_go();
-        assert!(read.text == expected);
+        assert!(read.text.bytes() == expected);
         assert!(SourceText::kept(texts.keep(b"small")).map.is_none());
         std::fs::remove_file(&file).unwrap();
     }

@@ -7,6 +7,7 @@ use std::mem::take;
 
 use crate::error::Msg;
 use crate::lex::{Lexer, Tok, Token, parse_float, parse_integer};
+use crate::padded::{Padded, PaddedCopy};
 use crate::scan::{Tables, tables, two_classes};
 use crate::skip::{is_short_value, plain_end, skip_group, skip_value};
 use crate::strings::{Indented, Part, Piece, indented_start, indented_token, strip_indentation, unescape};
@@ -422,7 +423,7 @@ struct Bad;
 type Result<T> = std::result::Result<T, Bad>;
 
 struct Parser<'t> {
-    lexer: Lexer<'t>,
+    lexer: Lexer<Padded<'t>>,
     token: Token,
     syms: &'t mut Syms,
     dir: &'t [u8],
@@ -435,7 +436,7 @@ struct Parser<'t> {
 /// Reads a whole file. A relative path starts at `dir`. If this is empty, such a path is an error.
 ///
 /// It accepts pipe operators and home paths, also if a setting forbids them: that is for `check.rs`.
-pub fn parse(t: &[u8], y: &mut Syms, dir: &[u8], late: bool, out: &mut Tree) -> std::result::Result<(), SyntaxError> {
+pub fn parse(t: Padded, y: &mut Syms, dir: &[u8], late: bool, out: &mut Tree) -> std::result::Result<(), SyntaxError> {
     run(Lexer::new(t, 0), y, dir, late, false, out, |token| token.kind == Tok::Eof)
 }
 
@@ -444,19 +445,19 @@ pub fn has_relative_path(t: &[u8]) -> bool {
     if !t.contains(&b'/') {
         return false;
     }
-    let (mut syms, mut tree) = (Syms::for_text(t), Tree::new());
-    let mut fails = |dir| parse(t, &mut syms, dir, false, &mut tree).is_err();
+    let (text, mut syms, mut tree) = (PaddedCopy::new(t), Syms::for_text(t), Tree::new());
+    let mut fails = |dir| parse(text.text(), &mut syms, dir, false, &mut tree).is_err();
     fails(b"") && !fails(b"/")
 }
 
 /// Reads a whole file for `show`.
-pub fn parse_to_show(t: &[u8], y: &mut Syms, dir: &[u8], out: &mut Tree) -> std::result::Result<(), SyntaxError> {
+pub fn parse_to_show(t: Padded, y: &mut Syms, dir: &[u8], out: &mut Tree) -> std::result::Result<(), SyntaxError> {
     run(Lexer::new(t, 0), y, dir, false, true, out, |token| token.kind == Tok::Eof)
 }
 
 /// Reads the value from `start` to `end`, which an earlier parse did not read. Values inside of it can be late again.
 pub fn parse_at(
-    t: &[u8],
+    t: Padded,
     start: u32,
     end: u32,
     y: &mut Syms,
@@ -468,7 +469,7 @@ pub fn parse_at(
 
 /// As `parse_at`, but the parts of a string stay apart, as in the messages of Nix.
 pub fn parse_at_to_show(
-    t: &[u8],
+    t: Padded,
     (start, end): (u32, u32),
     y: &mut Syms,
     dir: &[u8],
@@ -478,7 +479,7 @@ pub fn parse_at_to_show(
 }
 
 fn run(
-    lexer: Lexer,
+    lexer: Lexer<Padded>,
     syms: &mut Syms,
     dir: &[u8],
     late: bool,
@@ -499,7 +500,7 @@ fn run(
         parser.tree.root = root;
         return Ok(());
     }
-    Err(crate::exact::grammar_error(parser.lexer.text))
+    Err(crate::exact::grammar_error(&parser.lexer.text))
 }
 
 /// How an operator after a value binds: its level, the lowest level on its right side, and whether it can stand beside itself.
@@ -1016,7 +1017,7 @@ impl<'t> Parser<'t> {
 
     #[inline(always)]
     fn source(&self, start: u32, end: u32) -> &'t [u8] {
-        &self.lexer.text[start as usize..end as usize]
+        &self.lexer.text.bytes()[start as usize..end as usize]
     }
 
     fn list(&mut self) -> Result<NodeId> {
@@ -1482,7 +1483,7 @@ impl<'t> Parser<'t> {
     }
 }
 
-fn is_pattern_end(mut lexer: Lexer) -> bool {
+fn is_pattern_end(mut lexer: Lexer<Padded>) -> bool {
     matches!(lexer.skip_token(), Tok::Colon | Tok::At)
 }
 

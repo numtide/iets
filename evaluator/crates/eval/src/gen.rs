@@ -14,6 +14,7 @@ use crate::error::Msg;
 use crate::heap::{Heap, header};
 use crate::lex::{Lexer, class, is_class};
 use crate::origin::Origins;
+use crate::padded::Padded;
 use crate::par;
 use crate::parse::*;
 use crate::pos::{Lines, Pos};
@@ -207,7 +208,7 @@ struct Gen<'v> {
     state: &'v mut GenState,
     tree: &'v Tree,
     file: FileId,
-    text: &'static [u8],
+    text: Padded<'static>,
     /// The path of the file, or something that is no path for the text of `-E`.
     path: &'static [u8],
     is_in_file: bool,
@@ -391,7 +392,7 @@ impl Vm {
         let file = self.files.file(of.file);
         if of.late != NONE {
             let Late { start, end, .. } = self.code.lates.get(of.late);
-            return parse_at(file.text, start, end, &mut self.syms, file.dir, tree);
+            return file.with_text(|text| parse_at(text, start, end, &mut self.syms, file.dir, tree));
         }
         let parsed = parse(file.text, &mut self.syms, file.dir, of.leaves_out, tree);
         if let Some(map) = file.map {
@@ -1538,7 +1539,7 @@ impl Gen<'_> {
         }
         let (line, column) = {
             let mut known = self.origins.lines.borrow_mut();
-            known.entry(self.file).or_insert_with(|| Lines::new(self.text)).line_col(at)
+            known.entry(self.file).or_insert_with(|| Lines::new(&self.text)).line_col(at)
         };
         let path = self.code.text_constant(Kind::Str, self.path);
         let mut entries = [

@@ -4,6 +4,8 @@
 
 use std::collections::HashSet;
 
+use crate::padded::Text;
+
 /// The words that are no names, and `or`, which is one only as an attribute.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Keyword {
@@ -80,27 +82,24 @@ const MASKS: [(u64, u64); SHORT + 1] = {
 };
 
 #[inline(always)]
-fn two_words(text: &[u8], at: usize) -> (u64, u64) {
-    let Some(bytes) = text.get(at..).and_then(|rest| rest.first_chunk::<SHORT>()) else {
-        return two_words_at_end(text, at);
-    };
-    let (first, last) = (bytes.first_chunk::<8>().expect("8 bytes"), bytes.last_chunk::<8>().expect("8 bytes"));
-    (u64::from_le_bytes(*first), u64::from_le_bytes(*last))
+fn two_words<T: Text>(text: T, at: usize) -> (u64, u64) {
+    let Some(lane) = text.lane(at) else { return two_words_at_end(&text[at..]) };
+    let words = lane.as_chunks::<8>().0;
+    (u64::from_le_bytes(words[0]), u64::from_le_bytes(words[1]))
 }
 
 #[cold]
 #[inline(never)]
-fn two_words_at_end(text: &[u8], at: usize) -> (u64, u64) {
-    let mut bytes = [0; SHORT];
-    let rest = &text[at..];
-    bytes[..rest.len()].copy_from_slice(rest);
-    two_words(&bytes, 0)
+fn two_words_at_end(rest: &[u8]) -> (u64, u64) {
+    let mut lane = [0; 32];
+    lane[..rest.len()].copy_from_slice(rest);
+    two_words(&lane[..], 0)
 }
 
 impl Key {
     /// The name from a byte to another one.
     #[inline(always)]
-    pub fn new(text: &[u8], at: usize, end: usize) -> Key {
+    pub fn new<T: Text>(text: T, at: usize, end: usize) -> Key {
         let size = end - at;
         if size.wrapping_sub(1) >= SHORT {
             return Key::long(&text[at..end]);
@@ -246,7 +245,7 @@ impl Names {
 
     /// The place of a name. If the table is full after that, all numbers are wrong.
     #[inline(always)]
-    pub fn number(&mut self, text: &[u8], at: usize, end: usize, key: Key) -> Name {
+    pub fn number<T: Text>(&mut self, text: T, at: usize, end: usize, key: Key) -> Name {
         let mut place = (key.hash() >> 32) as usize & self.mask;
         loop {
             let entry = &self.entries[place];
@@ -263,7 +262,7 @@ impl Names {
     /// The place of a name with escapes. `None` means "not sure".
     pub fn number_of_escaped(&mut self, name: &[u8]) -> Option<Name> {
         let key = Key::new(name, 0, name.len());
-        key.is_ascii().then(|| self.number(&[], 0, 0, key))
+        key.is_ascii().then(|| self.number(&[][..], 0, 0, key))
     }
 
     /// Whether no other name can have the same number. A long name with escapes has only its hash.
@@ -274,7 +273,7 @@ impl Names {
     }
 
     #[inline(never)]
-    fn add(&mut self, place: usize, text: &[u8], at: usize, end: usize, key: Key) -> Name {
+    fn add<T: Text>(&mut self, place: usize, text: T, at: usize, end: usize, key: Key) -> Name {
         if self.count * 4 > self.mask * 3 {
             // Without places that are free, a search takes too long.
             self.entries[..=self.mask].fill(UNUSED);
@@ -316,7 +315,7 @@ impl Names {
 }
 
 #[inline(never)]
-fn is_same(text: &[u8], entry: &Entry, at: usize, end: usize) -> bool {
+fn is_same<T: Text>(text: T, entry: &Entry, at: usize, end: usize) -> bool {
     entry.end == 0 || end == 0 || text[entry.at as usize..entry.end as usize] == text[at..end]
 }
 

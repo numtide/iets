@@ -247,7 +247,7 @@ def count_of_wrong_ends(package, folder):
 
 def count_without_end(package, folder):
     """Nix alone does not stop in a long evaluation, so this has no comparison. The work of Nix here is between the questions."""
-    text = "let c = import ./both.nix (f: n: f n); in builtins.foldl' (a: i: a + c 1 + builtins.length (builtins.sort builtins.lessThan (builtins.genList (x: -x) 200))) 0 (builtins.genList (i: i) 100000000)"
+    text = "let c = import ./both.nix (f: n: f n); in builtins.foldl' (a: i: a + c 1 + builtins.length (builtins.sort builtins.lessThan (builtins.genList (x: -x) 200))) 0 (builtins.genList (i: i) 2000000)"
 
     def has_end(i):
         log = f"{folder}/log-stop-{i}"

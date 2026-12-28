@@ -642,7 +642,8 @@ impl Vm {
         if self.error.cycle == thunk {
             self.add_note(Msg::default().shown("entering the infinite recursion"), Place::Unknown);
         }
-        if self.is_caught() {
+        // See `add_details`.
+        if self.is_caught() && !self.options.show_trace {
             return;
         }
         if let Some((function, args)) = self.heap.busy_call(thunk)

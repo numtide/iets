@@ -236,6 +236,8 @@ struct Failure {
     /// For each selection around the operation, from the inside out: the operations that take its names.
     paths: Vec<Vec<usize>>,
     is_caught: bool,
+    /// Nobody can see the traces.
+    is_quick: bool,
 }
 
 impl Failure {
@@ -258,20 +260,22 @@ pub(crate) struct Copied {
 
 impl Vm {
     /// Adds the step for what the operation before `end` had. `frame` is its frame.
-    /// If a `tryEval` catches the error, only a dynamic name that runs again can have an effect.
+    /// If a `tryEval` catches the error, only a dynamic name that runs again can have an effect. But a thunk that failed keeps its
+    /// error with these traces, and another use of it can show them.
     pub(crate) fn add_details(&mut self, end: u32, frame: ActiveFrame, waiting: Waiting, is_caught: bool) {
         let copied =
             self.slow.copied.iter().rev().find(|copied| (1..=copied.length).contains(&end.wrapping_sub(copied.copy)));
         let part = copied.map(|copied| copied.original..copied.original + copied.length);
         let end = copied.map_or(end, |copied| end - copied.copy + copied.original);
-        if is_caught && !self.code.unit_of(end).is_some_and(|unit| self.code.units.get(unit).calls_for_names) {
+        let is_quick = is_caught && !self.options.show_trace;
+        if is_quick && !self.code.unit_of(end).is_some_and(|unit| self.code.units.get(unit).calls_for_names) {
             return;
         }
         let Some(body) = end.checked_sub(4).and_then(|pc| self.code.body_of(pc)) else { return };
         let operations = Operations::of(&self.code, body);
         let Some(failed) = operations.ending_at(end) else { return };
         let paths = self.paths_around(body, &operations, failed, part);
-        let failure = Failure { operations, failed, frame, paths, is_caught };
+        let failure = Failure { operations, failed, frame, paths, is_caught, is_quick };
         if failure.operations.0[failed].kind == op::CALL && waiting != Waiting::Not {
             self.add_called_builtin(&failure);
         }
@@ -311,7 +315,7 @@ impl Vm {
 
     /// The builtin whose result the call waits for.
     fn add_called_builtin(&mut self, failure: &Failure) {
-        if failure.is_caught {
+        if failure.is_quick {
             return;
         }
         let function = self.selected_function(failure).or_else(|| self.function_again(failure));
@@ -504,7 +508,7 @@ impl Vm {
     /// The value of the expression that a selection starts with. `last` is its last operation.
     fn start_again(&mut self, failure: &Failure, last: usize) -> Option<Word> {
         let operations = &failure.operations;
-        if failure.is_caught {
+        if failure.is_quick {
             return None;
         }
         let end = last + 1;

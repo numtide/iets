@@ -137,6 +137,7 @@ fn options(command: &Command) -> Result<Options, Stop> {
         late: command.late,
         check: command.check.unwrap_or(CheckMode::Cached),
         read_only: command.read_only,
+        show_trace: command.settings.show_trace,
         heap_step: heap_step().unwrap_or(default.heap_step),
         store_dir: directory(b"NIX_STORE_DIR", &directory(b"NIX_STORE", &default.store_dir)),
         store: command.settings.store(command.eval_store.as_deref())?,

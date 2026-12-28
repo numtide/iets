@@ -249,6 +249,7 @@ impl Vm {
     /// How many bytes of objects can come before the next look. Thunks and tables have no limit of their own, so this expects as many
     /// of them as there were since the last look. `old` is what lies before the fence.
     pub(super) fn next_step(&mut self, old: usize) -> usize {
+        self.heap.look_at_huge_pages();
         let ends = self.heap.end_words();
         let last = std::mem::replace(&mut self.collector.goal.last, ends);
         let objects = ends.objects.saturating_sub(last.objects) as usize * 8;

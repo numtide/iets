@@ -762,6 +762,13 @@ impl Heap {
         (self.object_limit, self.outer_limit) = (self.object_end.saturating_sub(MARGIN), usize::MAX);
     }
 
+    pub(crate) fn look_at_huge_pages(&mut self) {
+        let bytes = self.bytes();
+        if let Some(region) = &mut self.region {
+            region.look_at_huge_pages(bytes);
+        }
+    }
+
     /// The next look comes after so many bytes of new objects. Native code between two evaluations looks at once, if it is
     /// `outside_now`. With several threads, it comes when any thread takes a new part.
     pub(crate) fn look_after(&mut self, bytes: usize, outside_now: bool) {

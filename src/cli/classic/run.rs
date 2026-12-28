@@ -101,7 +101,7 @@ fn run(mut r: Run, classic: Option<&[String]>) -> i32 {
             })
             .encode()
         {
-            c.write(ev, &entry, false);
+            c.write(ev.recorded(), &entry);
         }
         Ok((app, plan))
     }) {

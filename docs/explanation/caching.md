@@ -132,8 +132,8 @@ the store directory, the compile-time lint levels, and `pure-eval`. Without
 constant is stored by name and looked up in the live tables on load, so the
 search path follows the run.
 
-`eval-jobs` uses no other cache, so its effect is easy to see. On
-`nixos/release-small.nix` with four workers on a 16-core EPYC:
+With `--no-tracing-cache`, `eval-jobs` uses no other cache, so its effect is
+easy to see. On `nixos/release-small.nix` with four workers on a 16-core EPYC:
 
 | tool | run | wall | max RSS |
 |---|---|---|---|
@@ -158,6 +158,10 @@ the result and skips evaluation entirely. `print-dev-env`, `search` and the
 `nix` subcommands and `nix-build` iets serves in classic mode do the
 same, each with a key of its own ([Classic mode](../reference/classic.md)
 says what each entry holds).
+
+`iets eval-jobs` has one entry per `--chunk` slice, merged from the read sets
+of its workers; a hit starts no workers. Instantiation, `--check-cache-status`,
+`--gc-roots-dir` and `--constituents` still go to the live daemon.
 
 Every primop that looks at the world records one observation.
 

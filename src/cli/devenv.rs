@@ -479,9 +479,8 @@ pub fn dev_env(
         let env = dev_env_build(ev, a, &d)?;
         if let Some(c) = cache {
             c.write(
-                ev,
+                ev.recorded(),
                 format!("{}\n{}", env.out_path, env.builder).as_bytes(),
-                false,
             );
         }
         Ok(env)
@@ -536,14 +535,13 @@ fn dev_env_full(
     output.push(b'\n');
     if let Some(c) = &cache {
         c.write(
-            ev,
+            ev.recorded(),
             &CachedResult {
                 out_path: built.out_path.clone(),
                 files,
                 bytes: output.clone(),
             }
             .encode(),
-            false,
         );
     }
     if timings {

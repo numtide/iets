@@ -3,6 +3,7 @@
 //! It gives the tokens outside of strings and paths. The parser reads the inside of those itself.
 
 use crate::ahead::{is_helper, must_end};
+use crate::padded::Text;
 use crate::scan::{self, Tables, next_in, next_not_in, tables, two_classes};
 use crate::sym::{self, Syms};
 use crate::vm::Lint;
@@ -81,6 +82,10 @@ pub struct Token {
     pub end: u32,
     /// The symbol of an identifier or a keyword.
     pub sym: Sym,
+}
+
+impl Token {
+    pub(crate) const NONE: Token = Token { kind: Tok::Eof, at: 0, end: 0, sym: 0 };
 }
 
 /// The settings of Nix that change what a text means.
@@ -215,13 +220,13 @@ static COMMENTS: Tables = tables([(b"\n\r", wide::LINE_END), (b"*", wide::STAR)]
 
 /// The end of the comment `# …` that starts here.
 #[inline(never)]
-pub fn line_end(text: &[u8], at: usize) -> usize {
+pub fn line_end<T: Text>(text: T, at: usize) -> usize {
     next_in(text, at, &COMMENTS, wide::LINE_END)
 }
 
 /// The end of the comment `/* … */` that starts here. Without its end it is no comment, but operators.
 #[inline(never)]
-pub fn comment_end(text: &[u8], start: usize) -> Option<usize> {
+pub fn comment_end<T: Text>(text: T, start: usize) -> Option<usize> {
     let mut at = start + 2;
     loop {
         at = next_in(text, at, &COMMENTS, wide::STAR) + 1;
@@ -235,8 +240,8 @@ pub fn comment_end(text: &[u8], start: usize) -> Option<usize> {
 }
 
 #[derive(Clone, Copy)]
-pub struct Lexer<'t> {
-    pub text: &'t [u8],
+pub struct Lexer<T> {
+    pub text: T,
     /// Where the next token starts, or space before it.
     pub next: usize,
     /// No path and no URI starts before this byte. So the parts of `a.b.c` do not read the same text again.
@@ -248,13 +253,13 @@ pub struct Lexer<'t> {
 /// A helper asks after so many bytes if it has to end. This takes less than 1 ms.
 pub(crate) const ASK_BYTES: usize = 4096;
 
-impl<'t> Lexer<'t> {
-    pub fn new(text: &'t [u8], start: usize) -> Lexer<'t> {
+impl<T: Text> Lexer<T> {
+    pub fn new(text: T, start: usize) -> Lexer<T> {
         Lexer { text, next: start, plain: start as u32, ask: u32::MAX }
     }
 
     /// After this, `go_on` ends the text if this thread is a helper that has to end. Then `is_cut` says so.
-    pub(crate) fn asks(self) -> Lexer<'t> {
+    pub(crate) fn asks(self) -> Lexer<T> {
         // 0 is for a text that is cut.
         Lexer { ask: if is_helper() { self.next.max(1) as u32 } else { u32::MAX }, ..self }
     }
@@ -284,7 +289,7 @@ impl<'t> Lexer<'t> {
     /// The byte at an index, or 0 after the end.
     #[inline(always)]
     pub fn byte(&self, at: usize) -> u8 {
-        if at < self.text.len() { self.text[at] } else { 0 }
+        self.text.byte(at)
     }
 
     #[inline(always)]
@@ -342,7 +347,7 @@ impl<'t> Lexer<'t> {
     /// The end of the word that starts here, and the next byte after it that is no space.
     #[inline(always)]
     fn word(&self, at: usize) -> (usize, usize) {
-        if let Some(bytes) = self.text.get(at..).and_then(|rest| rest.first_chunk::<32>()) {
+        if let Some(bytes) = self.text.lane(at) {
             let (words, spaces) = two_classes(bytes, &WORDS, wide::ID, wide::SPACE);
             let end = (!words).trailing_zeros();
             let after = !(spaces as u64) >> end;
@@ -407,6 +412,14 @@ impl<'t> Lexer<'t> {
     }
 
     pub fn token(&mut self, y: &mut Syms) -> Token {
+        let mut token = Token::NONE;
+        self.token_to(y, &mut token);
+        token
+    }
+
+    /// As `token`. A result would go through memory twice, because it does not fit into a register.
+    #[inline(always)]
+    pub(crate) fn token_to(&mut self, y: &mut Syms, to: &mut Token) {
         self.skip_space();
         let at = self.next;
         let first = self.byte(at);
@@ -416,7 +429,8 @@ impl<'t> Lexer<'t> {
                 Some(found) => found,
                 None => {
                     self.next = next;
-                    return self.word_token(at, end, y);
+                    self.word_token(at, end, y, to);
+                    return;
                 }
             }
         } else if ALONE[first as usize] {
@@ -425,15 +439,15 @@ impl<'t> Lexer<'t> {
             self.scan_other(at, first)
         };
         self.next = end;
-        Token { kind, at: at as u32, end: end as u32, sym: 0 }
+        *to = Token { kind, at: at as u32, end: end as u32, sym: 0 };
     }
 
     #[inline(always)]
-    fn word_token(&self, at: usize, end: usize, y: &mut Syms) -> Token {
+    fn word_token(&self, at: usize, end: usize, y: &mut Syms, to: &mut Token) {
         let sym = y.intern_here(&self.text[at..end]);
         let keyword = sym.wrapping_sub(sym::FIRST_KEYWORD) as usize;
         let kind = if keyword < KEYWORDS.len() { KEYWORDS[keyword] } else { Tok::Id };
-        Token { kind, at: at as u32, end: end as u32, sym }
+        *to = Token { kind, at: at as u32, end: end as u32, sym };
     }
 
     /// The token that starts at a byte, and its end. A keyword is an `Id` here.

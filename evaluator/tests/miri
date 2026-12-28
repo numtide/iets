@@ -47,6 +47,7 @@ nixeval lex::tests::space_and_comments
 nixeval lex::tests::wide_classes_are_the_same
 nixeval origin::tests::a_dead_list_gives_its_number_back
 nixeval origin::tests::a_loop_makes_few_entries
+nixeval padded::tests::a_text_ends_with_zeros
 nixeval par::schedule::tests::threads_for_a_computer
 nixeval par::tests::a_claim_keeps_the_state
 nixeval passed::tests::a_damaged_file_has_no_wrong_entry

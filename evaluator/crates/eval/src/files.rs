@@ -16,6 +16,7 @@ use crate::internal::{self, plain_path};
 use crate::maps::HashMap;
 use crate::nar::Known;
 use crate::ops::Coerce;
+use crate::padded::{Padded, PaddedCopy};
 use crate::par;
 use crate::parse::{SyntaxError, canonical_path};
 use crate::pos::Pos;
@@ -35,13 +36,23 @@ pub struct File {
     pub shown: &'static [u8],
     /// The folder for relative paths in the text.
     pub dir: &'static [u8],
-    pub text: &'static [u8],
-    /// The text in messages. `text` can be only its start.
-    pub whole: &'static [u8],
+    pub text: Padded<'static>,
+    /// Where the text ends for the parser. For the left side of an assertion, this is not the end of `text`.
+    pub end: u32,
     /// For a file in the store: a hash of its text, or 0 if nobody needs it.
     pub stored: u64,
     /// See `FileMap::let_go`.
     pub(crate) map: Option<FileMap>,
+}
+
+impl File {
+    /// Gives the text to a parser. It gets a copy if it may not read all of it.
+    pub(crate) fn with_text<T>(&self, parse: impl FnOnce(Padded) -> T) -> T {
+        if self.end as usize == self.text.len() {
+            return parse(self.text);
+        }
+        parse(PaddedCopy::new(&self.text[..self.end as usize]).text())
+    }
 }
 
 /// The limit of Nix for a chain of links.
@@ -134,7 +145,7 @@ impl Files {
     }
 
     pub fn text(&self, f: FileId) -> &'static [u8] {
-        self.file(f).text
+        self.file(f).text.bytes()
     }
 
     pub fn len(&self) -> usize {
@@ -142,7 +153,7 @@ impl Files {
     }
 
     pub(crate) fn keep_text(&mut self, text: &[u8]) -> &'static [u8] {
-        self.texts.keep(text)
+        self.texts.keep(text).bytes()
     }
 
     /// A text that is not in a file. `dir` is the folder for its relative paths.
@@ -152,20 +163,20 @@ impl Files {
     }
 
     fn add(&mut self, path: &[u8], dir: &[u8], SourceText { text, map, .. }: SourceText, stored: u64) -> FileId {
-        let dir = self.texts.keep(dir);
         let (path, shown) = match internal::find(path) {
             Some(file) => (file.inner, file.shown),
             None => {
-                let path = self.texts.keep(path);
+                let path = self.texts.keep_path(path);
                 (path, path)
             }
         };
-        self.files.push(File { path, shown, dir, text, whole: text, stored, map })
+        let dir = if path.starts_with(dir) { &path[..dir.len()] } else { self.texts.keep_path(dir) };
+        self.files.push(File { path, shown, dir, text, end: text.len() as u32, stored, map })
     }
 
     /// The first part of another file as a file. Its positions are positions of that file.
-    pub(crate) fn add_start(&mut self, of: File, text: &'static [u8]) -> FileId {
-        self.files.push(File { text, ..of })
+    pub(crate) fn add_start(&mut self, of: File, end: u32) -> FileId {
+        self.files.push(File { end, ..of })
     }
 }
 
@@ -299,12 +310,12 @@ impl Vm {
         let (file, body) = {
             let _lock = self.files.lock();
             let mut all = self.files.compiled.get(path)?.iter();
-            *all.find(|before| self.files.text(before.0) == source.text)?
+            *all.find(|before| *self.files.text(before.0) == *source.text)?
         };
         if self.has_finding(file) {
             return None;
         }
-        self.texts.as_mut().unwrap_or(&mut self.files.texts).take_back(source);
+        self.own_texts().take_back(source);
         Some(Import { cell: self.heap.thunk(body, self.heap.root_frame), body, file })
     }
 
@@ -501,7 +512,7 @@ impl Vm {
                     }
                 }
             }
-            Located::Text(text) => SourceText::kept(text),
+            Located::Text(text) => SourceText::kept(self.own_texts().keep(text)),
             Located::Names(_) | Located::Nothing => return Err(self.fail_absent(path)),
         })
     }
@@ -509,14 +520,14 @@ impl Vm {
     fn add_source(&mut self, path: &[u8], source: SourceText) -> FileId {
         // The path and the size say too little: another store, or a later build, can have other bytes there.
         let is_hashed = source.is_stored && self.options.check == CheckMode::Cached;
-        let stored = if is_hashed { hash_of_text(source.text) } else { 0 };
+        let stored = if is_hashed { hash_of_text(&source.text) } else { 0 };
         let _lock = self.files.lock();
         self.files.add(path, parent(path), source, stored)
     }
 
     /// Adds what `read_plain` gave.
     fn add_plain(&mut self, path: &[u8], source: SourceText) -> FileId {
-        let known = Known { text: source.text, executable: source.executable };
+        let known = Known { text: source.text.bytes(), executable: source.executable };
         // Another read of a map would bring its pages back.
         let is_known = source.is_stored && source.map.is_none();
         let f = self.add_source(path, source);
@@ -529,11 +540,12 @@ impl Vm {
     }
 
     /// Each thread has an area of its own for the texts, so the others do not wait for the disk.
+    fn own_texts(&mut self) -> &mut Texts {
+        self.texts.as_mut().unwrap_or(&mut self.files.texts)
+    }
+
     fn read_text(&mut self, path: &[u8], stays: bool, follow: bool) -> IoResult<SourceText> {
-        match &mut self.texts {
-            Some(texts) => texts.read(path, stays, follow),
-            None => self.files.texts.read(path, stays, follow),
-        }
+        self.own_texts().read(path, stays, follow)
     }
 
     #[cold]

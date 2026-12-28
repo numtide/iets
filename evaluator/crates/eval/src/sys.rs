@@ -18,6 +18,7 @@ use native::vm::PAGE;
 
 use crate::ahead::{self, Pace};
 use crate::hash::{Algo, Digest, Hasher};
+use crate::padded::Padded;
 use crate::par::MAX_THREADS;
 use crate::sym::MOST;
 use crate::word::{BASE, Sym};
@@ -817,24 +818,24 @@ pub(crate) const OWNER_RUNS: u32 = 0o100;
 
 /// A source that stays for the rest of the process.
 pub struct SourceText {
-    pub text: &'static [u8],
+    pub text: Padded<'static>,
     /// The file has the time that Nix gives to each file in its store.
     pub is_stored: bool,
     pub executable: bool,
     /// `None` if the text is a copy.
     pub map: Option<FileMap>,
-    /// `Texts::read` has made the copy.
-    is_read: bool,
+    /// `Texts` has made the copy.
+    is_copy: bool,
 }
 
 impl SourceText {
-    /// A text that `Texts` keeps, or one of the program.
-    pub fn kept(text: &'static [u8]) -> SourceText {
-        SourceText { text, is_stored: false, executable: false, map: None, is_read: false }
+    /// A text that `Texts` keeps.
+    pub fn kept(text: Padded<'static>) -> SourceText {
+        SourceText { text, is_stored: false, executable: false, map: None, is_copy: true }
     }
 }
 
-/// Texts that stay for the rest of the process. Each one has `AFTER` readable bytes after its end.
+/// Texts that stay for the rest of the process.
 pub struct Texts {
     start: usize,
     next: usize,
@@ -1018,11 +1019,19 @@ impl Texts {
         Ok(Texts { start, next: start, ready: start, end: start + bytes })
     }
 
+    /// Up to the place of the next text.
     pub fn bytes(&self) -> usize {
-        self.next - self.start
+        self.next.next_multiple_of(TEXT_ALIGN) - self.start
     }
 
+    /// Room for a text and the zeros after it.
     fn room(&mut self, bytes: usize) -> &'static mut [u8] {
+        self.next = self.next.next_multiple_of(TEXT_ALIGN);
+        self.more(bytes)
+    }
+
+    /// Room for so many bytes and `AFTER` more.
+    fn more(&mut self, bytes: usize) -> &'static mut [u8] {
         if self.end - self.next < bytes + AFTER {
             exit_full("text area");
         }
@@ -1032,11 +1041,19 @@ impl Texts {
             self.ready += step;
         }
         // The region is never given back, and `advance` keeps the next caller away from these bytes.
-        unsafe { std::slice::from_raw_parts_mut(pointer(self.next), bytes) }
+        unsafe { std::slice::from_raw_parts_mut(pointer(self.next), bytes + AFTER) }
+    }
+
+    /// The text of `bytes` bytes that lies in `room`. `take_back` or a read that failed can leave other bytes there.
+    fn text(&mut self, room: &'static mut [u8], bytes: usize) -> Padded<'static> {
+        let room = &mut room[..bytes + AFTER];
+        room[bytes..].fill(0);
+        self.advance(bytes + AFTER);
+        Padded::new(room)
     }
 
     fn advance(&mut self, bytes: usize) {
-        self.next += (bytes + AFTER).next_multiple_of(TEXT_ALIGN);
+        self.next += bytes;
         self.ready = self.ready.max(self.next.next_multiple_of(PAGE));
     }
 
@@ -1048,29 +1065,30 @@ impl Texts {
             let room = self.room(limit);
             let own = own_path(path);
             let (size, facts) = match &own {
-                Some(path) => native::files::read_with_facts(path, room, follow)?,
-                None => (host::read(path, room)?, Facts::default()),
+                Some(path) => native::files::read_with_facts(path, &mut room[..limit], follow)?,
+                None => (host::read(path, &mut room[..limit])?, Facts::default()),
             };
             let (is_stored, executable) = (in_store && facts.changed == STORE_TIME, facts.mode & OWNER_RUNS != 0);
             if size <= limit {
-                self.advance(size);
-                return Ok(SourceText { text: &room[..size], is_stored, executable, map: None, is_read: true });
+                let text = self.text(room, size);
+                return Ok(SourceText { text, is_stored, executable, map: None, is_copy: true });
             }
             if size > MAX_SOURCE {
                 return Err(ErrorKind::FileTooLarge.into());
             }
             if let Some(path) = own.filter(|_| is_stored) {
-                let text = unsafe { native::files::map(&path) }?;
-                return Ok(SourceText { text, is_stored, executable, map: Some(FileMap(text)), is_read: false });
+                let all = unsafe { native::files::map(&path) }?;
+                let (text, map) = (Padded::new(all), Some(FileMap(all)));
+                return Ok(SourceText { text, is_stored, executable, map, is_copy: false });
             }
             limit = size;
         }
     }
 
     /// Nobody has this text, so the next one takes its place if it was the last one.
-    pub fn take_back(&mut self, SourceText { text, map, is_read, .. }: &SourceText) {
-        let (start, bytes) = (text.as_ptr().addr(), text.len());
-        if *is_read && self.next == start + (bytes + AFTER).next_multiple_of(TEXT_ALIGN) {
+    pub fn take_back(&mut self, SourceText { text, map, is_copy, .. }: &SourceText) {
+        let start = text.as_ptr().addr();
+        if *is_copy && self.next == start + text.len() + AFTER {
             self.next = start;
         }
         if let Some(map) = map {
@@ -1078,11 +1096,18 @@ impl Texts {
         }
     }
 
-    pub fn keep(&mut self, text: &[u8]) -> &'static [u8] {
-        let room = self.room(text.len());
-        room.copy_from_slice(text);
-        self.advance(text.len());
+    /// For the path of a file. Other bytes can follow it.
+    pub fn keep_path(&mut self, path: &[u8]) -> &'static [u8] {
+        let room = &mut self.more(path.len())[..path.len()];
+        room.copy_from_slice(path);
+        self.advance(path.len());
         room
+    }
+
+    pub fn keep(&mut self, text: &[u8]) -> Padded<'static> {
+        let room = self.room(text.len());
+        room[..text.len()].copy_from_slice(text);
+        self.text(room, text.len())
     }
 }
 
@@ -1341,9 +1366,9 @@ mod tests {
         std::fs::File::options().write(true).open(&file).unwrap().set_modified(time).unwrap();
         assert!(!texts.read(path, false, true).unwrap().is_stored);
         let read = texts.read(path, true, true).unwrap();
-        assert!(read.is_stored && read.text == expected);
+        assert!(read.is_stored && read.text.bytes() == expected);
         read.map.expect("a map").let_go();
-        assert!(read.text == expected);
+        assert!(read.text.bytes() == expected);
         assert!(SourceText::kept(texts.keep(b"small")).map.is_none());
         std::fs::remove_file(&file).unwrap();
     }

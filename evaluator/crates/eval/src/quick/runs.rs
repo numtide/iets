@@ -5,6 +5,7 @@
 use crate::ahead::must_end;
 use crate::lanes_scan::two_classes;
 use crate::lex::{WORDS, wide};
+use crate::padded::{Padded, Text};
 
 /// The bytes of a part. It is a multiple of 64.
 const PART: usize = 4096;
@@ -39,14 +40,14 @@ impl Runs {
         Runs { start: 0, words: [0; ROOM], spaces: [0; ROOM], is_over: false }
     }
 
-    pub fn begin(&mut self, text: &[u8]) {
+    pub fn begin(&mut self, text: Padded) {
         self.is_over = false;
         self.fill(text, 0);
     }
 
     /// The end of the word that starts at a byte, and the first byte after it that is no space.
     #[inline(always)]
-    pub fn word(&mut self, text: &[u8], at: usize) -> (usize, usize) {
+    pub fn word(&mut self, text: Padded, at: usize) -> (usize, usize) {
         let place = self.place(text, at);
         let size = ones(&self.words, place);
         let spaces = from_bit(&self.spaces, place) >> (size % 64);
@@ -56,14 +57,14 @@ impl Runs {
 
     #[cold]
     #[inline(never)]
-    fn long_word(&mut self, text: &[u8], at: usize) -> (usize, usize) {
+    fn long_word(&mut self, text: Padded, at: usize) -> (usize, usize) {
         let end = self.word_end(text, at);
         (end, self.space_end(text, end))
     }
 
     /// The end of a word, from a byte inside of it.
     #[inline(always)]
-    pub fn word_end(&mut self, text: &[u8], at: usize) -> usize {
+    pub fn word_end(&mut self, text: Padded, at: usize) -> usize {
         let place = self.place(text, at);
         let count = ones(&self.words, place);
         if count < SURE { at.wrapping_add(count) } else { self.long_word_end(text, at) }
@@ -71,7 +72,7 @@ impl Runs {
 
     /// The first byte that is no space.
     #[inline(always)]
-    pub fn space_end(&mut self, text: &[u8], at: usize) -> usize {
+    pub fn space_end(&mut self, text: Padded, at: usize) -> usize {
         let place = self.place(text, at);
         let count = ones(&self.spaces, place);
         if count < SURE { at.wrapping_add(count) } else { self.long_space_end(text, at) }
@@ -79,7 +80,7 @@ impl Runs {
 
     #[cold]
     #[inline(never)]
-    fn long_word_end(&mut self, text: &[u8], mut at: usize) -> usize {
+    fn long_word_end(&mut self, text: Padded, mut at: usize) -> usize {
         loop {
             let place = self.place(text, at);
             let count = ones(&self.words, place).min(SURE);
@@ -92,7 +93,7 @@ impl Runs {
 
     #[cold]
     #[inline(never)]
-    fn long_space_end(&mut self, text: &[u8], mut at: usize) -> usize {
+    fn long_space_end(&mut self, text: Padded, mut at: usize) -> usize {
         loop {
             let place = self.place(text, at);
             let count = ones(&self.spaces, place).min(SURE);
@@ -105,7 +106,7 @@ impl Runs {
 
     /// The bit of a byte.
     #[inline(always)]
-    fn place(&mut self, text: &[u8], at: usize) -> usize {
+    fn place(&mut self, text: Padded, at: usize) -> usize {
         let place = at.wrapping_sub(self.start);
         if place < PART {
             return place;
@@ -116,23 +117,18 @@ impl Runs {
 
     /// Makes the bits of the part that starts near this byte.
     #[inline(never)]
-    fn fill(&mut self, text: &[u8], at: usize) {
+    fn fill(&mut self, text: Padded, at: usize) {
         self.is_over |= must_end();
         self.start = at - at % 64;
-        let rest = &text[self.start.min(text.len())..];
-        let (blocks, end) = rest.as_chunks::<32>();
-        let count = blocks.len().min(ROOM / 4);
-        for (i, block) in blocks[..count].iter().enumerate() {
-            self.set(i, block);
+        for block in 0..ROOM / 4 {
+            let from = self.start + 32 * block;
+            if from >= text.len() {
+                self.words[4 * block..].fill(0);
+                self.spaces[4 * block..].fill(0);
+                return;
+            }
+            self.set(block, text.lane(from).expect("zeros after the end"));
         }
-        if count == ROOM / 4 {
-            return;
-        }
-        let mut last = [0; 32];
-        last[..end.len()].copy_from_slice(end);
-        self.set(count, &last);
-        self.words[4 * count + 4..].fill(0);
-        self.spaces[4 * count + 4..].fill(0);
     }
 
     #[inline(always)]
@@ -147,6 +143,7 @@ impl Runs {
 mod tests {
     use super::*;
     use crate::lex::{class, is_class};
+    use crate::padded::PaddedCopy;
 
     fn slow_end(text: &[u8], at: usize, class: u8) -> usize {
         text[at.min(text.len())..].iter().position(|&c| !is_class(c, class)).map_or(text.len().max(at), |n| at + n)
@@ -165,10 +162,11 @@ mod tests {
             }
             text.truncate(size);
             let mut runs = Runs::new();
-            runs.begin(&text);
+            let padded = PaddedCopy::new(&text);
+            runs.begin(padded.text());
             for at in (0..=size).chain((0..=size).rev().step_by(97)) {
-                assert_eq!(runs.word_end(&text, at), slow_end(&text, at, class::ID), "{size} {at}");
-                assert_eq!(runs.space_end(&text, at), slow_end(&text, at, class::SPACE), "{size} {at}");
+                assert_eq!(runs.word_end(padded.text(), at), slow_end(&text, at, class::ID), "{size} {at}");
+                assert_eq!(runs.space_end(padded.text(), at), slow_end(&text, at, class::SPACE), "{size} {at}");
             }
         }
     }

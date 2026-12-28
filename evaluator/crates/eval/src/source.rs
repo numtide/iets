@@ -7,6 +7,7 @@
 use crate::ahead::for_others;
 use crate::code::desc::Desc;
 use crate::code::*;
+use crate::padded::Padded;
 use crate::parse::{DYNAMIC, NodeKind, Tree, parse_at};
 use crate::pos::Pos;
 use crate::print::write_name;
@@ -188,7 +189,7 @@ fn split_from(entries: &mut Vec<(u32, Byte)>, start: u32) -> Vec<(u32, Byte)> {
 }
 
 /// `Expr::getPos` of N/nixexpr.hh. Literals and `let` have no position there.
-pub(crate) fn position_of(tree: &Tree, text: &[u8], n: u32) -> Byte {
+pub(crate) fn position_of(tree: &Tree, text: Padded, n: u32) -> Byte {
     let node = tree.node(n);
     match node.kind {
         NodeKind::Int | NodeKind::Float | NodeKind::Text | NodeKind::LongText | NodeKind::Path | NodeKind::Let => NONE,
@@ -209,7 +210,7 @@ pub(crate) fn position_of(tree: &Tree, text: &[u8], n: u32) -> Byte {
 
 /// The first byte of an expression that ends before `end`, with the parentheses around it. The node of a binary operator
 /// has the position of the operator, and parentheses have no node.
-pub(crate) fn start_of(tree: &Tree, text: &[u8], n: u32, end: u32) -> Byte {
+pub(crate) fn start_of(tree: &Tree, text: Padded, n: u32, end: u32) -> Byte {
     let node = tree.node(n);
     let is_binary = (NodeKind::Equal as u32..=NodeKind::Concat as u32).contains(&(node.kind as u32));
     let has_left_side = is_binary || node.kind == NodeKind::Has;
@@ -225,7 +226,7 @@ pub(crate) fn start_of(tree: &Tree, text: &[u8], n: u32, end: u32) -> Byte {
 }
 
 /// The `${` before the expression of an interpolation.
-pub(crate) fn interpolation_of(tree: &Tree, text: &[u8], n: u32) -> Byte {
+pub(crate) fn interpolation_of(tree: &Tree, text: Padded, n: u32) -> Byte {
     let start = start_of(tree, text, n, NONE) as usize;
     text[..start].windows(2).rposition(|two| two == b"${").map_or(NONE, |at| at as u32)
 }

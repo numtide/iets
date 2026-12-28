@@ -2,8 +2,8 @@
 
 ## The way of a file
 
-1. **Text.** `files.rs` finds the file and reads it. Files up to 128 KiB are read, larger ones are mapped. A text has 32 readable bytes
-   after its end, because the scans read whole lanes.
+1. **Text.** `files.rs` finds the file and reads it. Files up to 128 KiB are read, larger ones are mapped. A text has 64 zeros after its
+   end (`padded.rs`). So a scan reads whole lanes, and it stops at the end of the text without a question for it.
 2. **Parser.** `lex` and `parse` make a tree in memory that is used again for the next file. A value that is longer than 48 bytes is only
    skipped (`skip.rs`): it becomes a *late body*, and its text is read when the evaluation needs it. A server needs about a third of them.
 3. **Check.** Nix finds a syntax error or an unknown variable at the import, also in code that nobody uses. `quick.rs` says if a

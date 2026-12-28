@@ -4,6 +4,7 @@
 //! means "not sure"; then the parser reads the text at once.
 
 use crate::lex::{Lexer, Tok, class, comment_end, is_class, line_end};
+use crate::padded::Text;
 use crate::scan::{CodeTables, Tables, code_classes, next_in, next_of, tables};
 use crate::table::Table;
 
@@ -34,19 +35,19 @@ static CODE: CodeTables = {
 
 /// The next byte that has a meaning in a string.
 #[inline(always)]
-pub fn plain_end(text: &[u8], at: usize) -> usize {
+pub fn plain_end<T: Text>(text: T, at: usize) -> usize {
     next_in(text, at, &MARKS, inside::STRING | inside::RETURN | inside::ZERO)
 }
 
 /// The next byte that has a meaning for the end of a string.
 #[inline(always)]
-pub fn string_mark(text: &[u8], at: usize) -> usize {
+pub fn string_mark<T: Text>(text: T, at: usize) -> usize {
     next_in(text, at, &MARKS, inside::STRING | inside::ZERO)
 }
 
 /// The next byte that has a meaning in an indented string.
 #[inline(always)]
-pub fn indented_mark(text: &[u8], at: usize) -> usize {
+pub fn indented_mark<T: Text>(text: T, at: usize) -> usize {
     next_in(text, at, &MARKS, inside::INDENTED | inside::ZERO)
 }
 
@@ -178,7 +179,7 @@ pub fn groups_are_right(text: &[u8]) -> bool {
 }
 
 /// `open` is the index of an opening bracket or quote. The result is the index after its partner.
-pub fn skip_group(text: &[u8], open: u32) -> Option<u32> {
+pub fn skip_group<T: Text>(text: T, open: u32) -> Option<u32> {
     group(text, open as usize).map(|end| end as u32)
 }
 
@@ -187,7 +188,7 @@ const DEEPEST: usize = 16;
 
 /// It counts the brackets of 32 bytes at once, because their kinds do not matter.
 #[inline(never)]
-fn group(text: &[u8], open: usize) -> Option<usize> {
+fn group<T: Text>(text: T, open: usize) -> Option<usize> {
     // For each string with an open `${`: whether it is an indented one, and the number of open brackets around it.
     let (mut outer, mut strings) = ([(false, 0); DEEPEST], 0);
     let (mut at, mut depth) = (open, 0);
@@ -210,10 +211,13 @@ fn group(text: &[u8], open: usize) -> Option<usize> {
                 depth = now;
                 if others == 0 {
                     at += 32;
+                    if at >= text.len() {
+                        return None;
+                    }
                     continue;
                 }
                 at += others.trailing_zeros() as usize;
-                let next = byte(text, at + 1);
+                let next = text.byte(at + 1);
                 match text[at] {
                     b'"' => is_indented = false,
                     b'\'' if next == b'\'' && !is_in_word(text, floor, at) => is_indented = true,
@@ -247,7 +251,7 @@ fn group(text: &[u8], open: usize) -> Option<usize> {
 
 /// The end of something that is no bracket, no string and no `/* */` comment.
 #[inline(always)]
-fn end_of_other(text: &[u8], at: usize, mark: u8) -> usize {
+fn end_of_other<T: Text>(text: T, at: usize, mark: u8) -> usize {
     match mark {
         b'#' => line_end(text, at),
         b'\'' => Lexer::new(text, at).word_end(at),
@@ -255,17 +259,12 @@ fn end_of_other(text: &[u8], at: usize, mark: u8) -> usize {
     }
 }
 
-#[inline(always)]
-fn byte(text: &[u8], at: usize) -> u8 {
-    if at < text.len() { text[at] } else { 0 }
-}
-
 /// The brackets that open, those that close, and the other marks, in the 32 bytes from here on.
 #[inline(always)]
-fn code_marks(text: &[u8], at: usize) -> Option<(u32, u32, u32)> {
-    match text.get(at..).and_then(|rest| rest.first_chunk::<32>()) {
+fn code_marks<T: Text>(text: T, at: usize) -> Option<(u32, u32, u32)> {
+    match text.lane(at) {
         Some(bytes) => Some(code_classes(bytes, &CODE)),
-        None => classes_at_end(text, at),
+        None => classes_at_end(&text, at),
     }
 }
 
@@ -274,7 +273,7 @@ fn classes_at_end(text: &[u8], at: usize) -> Option<(u32, u32, u32)> {
     let rest = text.get(at..).filter(|rest| !rest.is_empty())?;
     let mut bytes = [0; 32];
     bytes[..rest.len()].copy_from_slice(rest);
-    code_marks(&bytes, 0)
+    Some(code_classes(&bytes, &CODE))
 }
 
 enum Brackets {
@@ -308,10 +307,10 @@ static IN_INDENTED: [[u8; 32]; 3] = [[b'\''; 32], [b'$'; 32], [b'$'; 32]];
 
 /// From inside of a string to its end or to the next `${`: whether it is the end, and the index after it.
 #[inline(always)]
-fn string_part(text: &[u8], mut at: usize) -> Option<(bool, usize)> {
+fn string_part<T: Text>(text: T, mut at: usize) -> Option<(bool, usize)> {
     loop {
         at = next_of(text, at, &IN_STRING);
-        match (*text.get(at)?, byte(text, at + 1)) {
+        match (*text.get(at)?, text.byte(at + 1)) {
             (b'"', _) => return Some((true, at + 1)),
             (b'$', b'{') => return Some((false, at + 2)),
             (b'\\', _) | (_, b'$') => at += 2,
@@ -322,10 +321,10 @@ fn string_part(text: &[u8], mut at: usize) -> Option<(bool, usize)> {
 
 /// The same for an indented string.
 #[inline(always)]
-fn indented_part(text: &[u8], mut at: usize) -> Option<(bool, usize)> {
+fn indented_part<T: Text>(text: T, mut at: usize) -> Option<(bool, usize)> {
     loop {
         at = next_of(text, at, &IN_INDENTED);
-        at += match (*text.get(at)?, byte(text, at + 1), byte(text, at + 2)) {
+        at += match (*text.get(at)?, text.byte(at + 1), text.byte(at + 2)) {
             (b'$', b'{', _) => return Some((false, at + 2)),
             (b'$', b'$', _) => 2,
             (b'\'', b'\'', b'\'' | b'$') => 3,
@@ -338,13 +337,13 @@ fn indented_part(text: &[u8], mut at: usize) -> Option<(bool, usize)> {
 
 /// Whether `at` is inside a token that starts before it: a name (`a''`), a URI (`x:/*`), but not a number or a path.
 #[inline(always)]
-pub fn is_in_word(text: &[u8], floor: usize, at: usize) -> bool {
+pub fn is_in_word<T: Text>(text: T, floor: usize, at: usize) -> bool {
     at > floor && is_class(text[at - 1], class::URI | class::ID) && token_covers(text, floor, at)
 }
 
 #[cold]
 #[inline(never)]
-fn token_covers(text: &[u8], floor: usize, at: usize) -> bool {
+fn token_covers<T: Text>(text: T, floor: usize, at: usize) -> bool {
     let mut start = at;
     while start > floor && is_class(text[start - 1], class::URI | class::ID) {
         start -= 1;
@@ -364,18 +363,18 @@ fn token_covers(text: &[u8], floor: usize, at: usize) -> bool {
 ///
 /// `skip_value` finds the end of any value, but it reads each token, and the parser then reads a short value again.
 #[inline(always)]
-pub fn is_short_value(text: &[u8], from: u32, limit: usize) -> bool {
+pub fn is_short_value<T: Text>(text: T, from: u32, limit: usize) -> bool {
     let from = from as usize;
-    let at = if byte(text, from) == b'"' {
+    let at = if text.byte(from) == b'"' {
         let end = next_of(text, from + 1, &IN_STRING);
-        if byte(text, end) != b'"' {
+        if text.byte(end) != b'"' {
             return false;
         }
         end + 1
     } else {
         next_in(text, from, &ENDS, 1 | 2 | 4)
     };
-    byte(text, at) == b';' && at - from <= limit
+    text.byte(at) == b';' && at - from <= limit
 }
 
 /// `;` and what can hide one.
@@ -384,7 +383,7 @@ static ENDS: Tables = tables([(b"{}[]", 1), (b"()'\"#/", 2), (b";", 4)]);
 /// The index of the `;` that ends the value of a binding. The value starts at `from`.
 ///
 /// `let` works as a bracket that `in` closes, and `with` and `assert` have one `;` each.
-pub fn skip_value(t: &[u8], from: u32) -> Option<u32> {
+pub fn skip_value<T: Text>(t: T, from: u32) -> Option<u32> {
     const LONGEST_KEYWORD: usize = "assert".len();
     let mut lexer = Lexer::new(t, from as usize);
     let (mut open_lets, mut own_semicolons) = (0u32, 0u32);
@@ -418,7 +417,7 @@ pub fn skip_value(t: &[u8], from: u32) -> Option<u32> {
 }
 
 /// The end of a path with interpolations. `at` is the end of its first token.
-fn path_end(lexer: &Lexer, at: usize) -> Option<usize> {
+fn path_end<T: Text>(lexer: &Lexer<T>, at: usize) -> Option<usize> {
     let mut at = lexer.path_rest(at);
     while lexer.starts_interpolation(at) {
         at = lexer.path_rest(group(lexer.text, at + 1)?);
@@ -513,7 +512,7 @@ mod tests {
         check_group("( a/* ) */ )");
         check_group("( # )\n )");
         check_group("''''\\''(''");
-        assert_eq!(skip_group(b"( a", 0), None);
-        assert_eq!(skip_group(&b"(".repeat(600), 0), None);
+        assert_eq!(skip_group(&b"( a"[..], 0), None);
+        assert_eq!(skip_group(&b"(".repeat(600)[..], 0), None);
     }
 }

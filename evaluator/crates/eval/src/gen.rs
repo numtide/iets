@@ -14,6 +14,7 @@ use crate::error::Msg;
 use crate::heap::{Heap, header};
 use crate::lex::{Lexer, class, is_class};
 use crate::origin::Origins;
+use crate::padded::Padded;
 use crate::par;
 use crate::parse::*;
 use crate::pos::{Lines, Pos};
@@ -72,6 +73,8 @@ pub struct GenState {
     /// For descriptors, and for names with their descriptors.
     descs: Spare<u32>,
     pairs: Spare<(Sym, u32)>,
+    /// For the names of a `rec` or a `let`.
+    bindings: Spare<(Binding, u32)>,
     /// For `push_literal`.
     literal_names: Vec<Sym>,
     /// The names of all files, with their entries.
@@ -116,6 +119,7 @@ impl GenState {
             sources: Vec::new(),
             descs: Spare::default(),
             pairs: Spare::default(),
+            bindings: Spare::default(),
             literal_names: Vec::new(),
             globals: Vec::new(),
             calls_for_names: false,
@@ -188,11 +192,6 @@ enum Meaning {
     Unknown,
 }
 
-/// The slots of a frame: how many are in use.
-struct Frame {
-    slots: u32,
-}
-
 /// The error is in `Gen::error`.
 struct Bad;
 
@@ -207,7 +206,7 @@ struct Gen<'v> {
     state: &'v mut GenState,
     tree: &'v Tree,
     file: FileId,
-    text: &'static [u8],
+    text: Padded<'static>,
     /// The path of the file, or something that is no path for the text of `-E`.
     path: &'static [u8],
     is_in_file: bool,
@@ -215,7 +214,8 @@ struct Gen<'v> {
     words: Vec<u32>,
     level: u32,
     scope: u32,
-    frames: Vec<Frame>,
+    /// How many slots the frame of this body has in use.
+    slots: u32,
     /// This body has a frame of its own.
     has_frame: bool,
     /// The position of the next operations. Only a trail reads it.
@@ -391,7 +391,7 @@ impl Vm {
         let file = self.files.file(of.file);
         if of.late != NONE {
             let Late { start, end, .. } = self.code.lates.get(of.late);
-            return parse_at(file.text, start, end, &mut self.syms, file.dir, tree);
+            return file.with_text(|text| parse_at(text, start, end, &mut self.syms, file.dir, tree));
         }
         let parsed = parse(file.text, &mut self.syms, file.dir, of.leaves_out, tree);
         if let Some(map) = file.map {
@@ -442,7 +442,7 @@ impl Vm {
             is_in_file: file.path.starts_with(b"/"),
             words,
             scope: of.scope,
-            frames: Vec::new(),
+            slots: 0,
             has_frame: false,
             at: NONE,
             trail,
@@ -661,10 +661,15 @@ impl Gen<'_> {
 
     /// `name` is the name of a function, if the value is one.
     fn thunk(&mut self, n: NodeId, name: Sym) -> Result<BodyId> {
+        self.thunk_with(|this| this.named_expr(n, name, true))
+    }
+
+    #[inline(always)]
+    fn thunk_with(&mut self, make: impl FnOnce(&mut Self) -> Result<()>) -> Result<BodyId> {
         let start = self.words.len();
         let had_frame = std::mem::replace(&mut self.has_frame, false);
         let operators = std::mem::take(&mut self.operators);
-        self.named_expr(n, name, true)?;
+        make(self)?;
         self.has_frame = had_frame;
         self.operators = operators;
         Ok(self.finish(start))
@@ -678,9 +683,8 @@ impl Gen<'_> {
     // Names.
 
     fn new_slot(&mut self) -> u32 {
-        let frame = self.frames.last_mut().expect("a frame");
-        frame.slots += 1;
-        frame.slots - 1
+        self.slots += 1;
+        self.slots - 1
     }
 
     fn bind(&mut self, name: Sym, slot: u32, ready: bool) {
@@ -800,7 +804,10 @@ impl Gen<'_> {
         if let Some(descriptor) = known {
             return Ok(descriptor);
         }
-        Ok(desc::thunk(self.thunk(n, name)?))
+        let can_be_constant = matches!(node.kind, NodeKind::Set | NodeKind::Text | NodeKind::LongText);
+        Ok(desc::thunk(self.thunk_with(|this| {
+            if can_be_constant { this.expr(n, true) } else { this.named_code(n, node, name, true) }
+        })?))
     }
 
     /// As `named_desc`, for a name of a `let`, a `rec` or a set pattern whose slots are not filled yet.
@@ -874,12 +881,12 @@ impl Gen<'_> {
         let operators = std::mem::take(&mut self.operators);
         let mark = self.open_mark();
         self.level += 1;
-        self.frames.push(Frame { slots: 0 });
+        let outer_slots = std::mem::take(&mut self.slots);
         let lambda = self.tree.lambdas[node.a as usize];
         let (mut body, inner) =
             if lambda.formals.0 == NONE { self.arguments(lambda, &mark) } else { self.pattern(lambda, &mark)? };
         self.named_expr(inner, name, true)?;
-        let slots = self.frames.pop().expect("a frame").slots;
+        let slots = std::mem::replace(&mut self.slots, outer_slots);
         self.check_frame(slots, node.at)?;
         body.header = header(Kind::Frame, slots);
         body.in_heap = (slots > MAX_STACK_FRAME || self.captures_frame(start)) as u16;
@@ -939,7 +946,7 @@ impl Gen<'_> {
             self.bind(formal.name, slot, false);
         }
         self.open_scope(mark);
-        let mut defaults = Vec::with_capacity(formals.len());
+        let mut defaults = self.state.descs.take();
         for formal in formals {
             defaults.push(if formal.default == NONE {
                 NONE
@@ -950,8 +957,11 @@ impl Gen<'_> {
         for formal in formals {
             self.set_ready(formal.name);
         }
-        let names: Vec<Sym> = formals.iter().map(|formal| formal.name).collect();
-        let form = self.code.push_form(&names, &defaults, lambda.ellipsis);
+        let names = &mut self.state.literal_names;
+        names.clear();
+        names.extend(formals.iter().map(|formal| formal.name));
+        let form = self.code.push_form(names, &defaults, lambda.ellipsis);
+        self.state.descs.put(defaults);
         Ok((Body { arity: 1, form, ..Body::THUNK }, lambda.body))
     }
 
@@ -991,11 +1001,11 @@ impl Gen<'_> {
         }
         self.has_frame = true;
         self.level += 1;
-        self.frames.push(Frame { slots: 0 });
+        let outer_slots = std::mem::take(&mut self.slots);
         let enter = self.words.len();
         self.emit(op::ENTER, 0);
         make(self)?;
-        let slots = self.frames.pop().expect("a frame").slots;
+        let slots = std::mem::replace(&mut self.slots, outer_slots);
         self.check_frame(slots, at)?;
         // `LEAVE` does not lower the operand stack. So only a frame that the end of the body removes can be on it.
         let in_heap = !tail || slots > MAX_STACK_FRAME;
@@ -1178,14 +1188,18 @@ impl Gen<'_> {
     fn recursive_set(&mut self, set: u32) -> Result<LitId> {
         let has_overrides = self.tree.bindings_of(set).any(|binding| binding.name == sym::OVERRIDES);
         let slots = self.recursive_names(set, true, has_overrides)?;
-        let entries: Vec<(Sym, u32)> =
-            slots.iter().map(|&(name, slot)| (name, self.local_desc(Local { level: self.level, slot }))).collect();
+        let mut entries = self.state.pairs.take();
+        for &(name, slot) in &slots {
+            entries.push((name, self.local_desc(Local { level: self.level, slot })));
+        }
         let literal = self.push_literal(set, &entries);
-        if !has_overrides {
+        self.state.pairs.put(entries);
+        let overrides = slots.iter().find(|entry| entry.0 == sym::OVERRIDES).map(|entry| entry.1);
+        self.state.pairs.put(slots);
+        let Some(overrides) = overrides else {
             self.emit(op::SET, literal);
             return Ok(literal);
-        }
-        let overrides = slots.iter().find(|entry| entry.0 == sym::OVERRIDES).expect("__overrides").1;
+        };
         self.at = NONE;
         self.load(Local { level: self.level, slot: overrides });
         self.emit(op::OVERRIDE, literal);
@@ -1194,18 +1208,19 @@ impl Gen<'_> {
 
     /// Gives each name of a `rec` or a `let` a slot, and fills the slots.
     ///
-    /// `__overrides` can change a slot, so with it, no other slot may have a copy of a value.
+    /// `__overrides` can change a slot, so with it, no other slot may have a copy of a value. The caller gives the result back to
+    /// `pairs`.
     fn recursive_names(&mut self, set: u32, is_set: bool, all_thunks: bool) -> Result<Vec<(Sym, u32)>> {
         let mark = self.open_mark();
         let tree = self.tree;
-        let mut names = Vec::with_capacity(tree.sets[set as usize].count as usize);
+        let mut names = self.state.bindings.take();
         for binding in tree.bindings_of(set).filter(|binding| binding.name & DYNAMIC == 0) {
             // `inherit x` means the `x` outside, so it comes before the new names.
             let outer = if binding.kind == BindingKind::Inherited { self.desc(binding.value)? } else { NONE };
             names.push((binding, outer));
         }
         names.sort_unstable_by_key(|(binding, _)| binding.name);
-        let mut slots = Vec::with_capacity(names.len());
+        let mut slots = self.state.pairs.take();
         for (binding, _) in &names {
             let slot = self.new_slot();
             self.bind(binding.name, slot, false);
@@ -1214,10 +1229,11 @@ impl Gen<'_> {
         self.open_scope(&mark);
         self.fill_sources(set)?;
         if names.is_empty() {
+            self.state.bindings.put(names);
             return Ok(slots);
         }
         let mut descs = self.state.descs.take();
-        for (binding, outer) in names {
+        for &(binding, outer) in &names {
             self.go_on(descs.len())?;
             let descriptor = match binding.kind {
                 BindingKind::Inherited => outer,
@@ -1237,6 +1253,7 @@ impl Gen<'_> {
         self.operand(slots[0].1);
         self.words.extend_from_slice(&descs);
         self.state.descs.put(descs);
+        self.state.bindings.put(names);
         Ok(slots)
     }
 
@@ -1378,8 +1395,14 @@ impl Gen<'_> {
     /// As `expr`. A function gets the name, as in `ExprLambda::setName` of N/nixexpr.cc.
     fn named_expr(&mut self, n: NodeId, name: Sym, tail: bool) -> Result<()> {
         let node = self.tree.node(n);
+        if node.kind == NodeKind::Lambda { self.named_code(n, node, name, tail) } else { self.expr(n, tail) }
+    }
+
+    /// As `named_expr`, for a node that is no constant.
+    #[inline(always)]
+    fn named_code(&mut self, n: NodeId, node: Node, name: Sym, tail: bool) -> Result<()> {
         if node.kind != NodeKind::Lambda {
-            return self.expr(n, tail);
+            return self.code(n, node, tail);
         }
         let body = self.function(node, name)?;
         self.at = node.at;
@@ -1403,6 +1426,10 @@ impl Gen<'_> {
             }
             return self.end(tail);
         }
+        self.code(n, node, tail)
+    }
+
+    fn code(&mut self, n: NodeId, node: Node, tail: bool) -> Result<()> {
         self.at = node.at;
         match node.kind {
             NodeKind::Var => self.variable(node)?,
@@ -1416,7 +1443,7 @@ impl Gen<'_> {
                     Ok(vec![path, text])
                 })?;
             }
-            NodeKind::Lambda => return self.named_expr(n, NONE, tail),
+            NodeKind::Lambda => return self.named_code(n, node, NONE, tail),
             NodeKind::If => return self.choice(node, tail),
             NodeKind::Let => return self.let_in(node, tail),
             NodeKind::With => return self.with(node, tail),
@@ -1538,7 +1565,7 @@ impl Gen<'_> {
         }
         let (line, column) = {
             let mut known = self.origins.lines.borrow_mut();
-            known.entry(self.file).or_insert_with(|| Lines::new(self.text)).line_col(at)
+            known.entry(self.file).or_insert_with(|| Lines::new(&self.text)).line_col(at)
         };
         let path = self.code.text_constant(Kind::Str, self.path);
         let mut entries = [
@@ -1775,7 +1802,8 @@ impl Gen<'_> {
     fn let_in(&mut self, node: Node, tail: bool) -> Result<()> {
         self.framed(tail, node.at, |this| {
             let mark = this.open_mark();
-            this.recursive_names(node.a, false, false)?;
+            let slots = this.recursive_names(node.a, false, false)?;
+            this.state.pairs.put(slots);
             this.expr(node.b, tail)?;
             this.close_scope(mark);
             Ok(())

@@ -759,14 +759,14 @@ pub struct SourceText {
     pub executable: bool,
     /// `None` if the text is a copy.
     pub map: Option<FileMap>,
-    /// `Texts::read` has made the copy.
-    is_read: bool,
+    /// `Texts` has made the copy.
+    is_copy: bool,
 }
 
 impl SourceText {
     /// A text that `Texts` keeps.
     pub fn kept(text: Padded<'static>) -> SourceText {
-        SourceText { text, is_stored: false, executable: false, map: None, is_read: false }
+        SourceText { text, is_stored: false, executable: false, map: None, is_copy: true }
     }
 }
 
@@ -953,12 +953,19 @@ impl Texts {
         Ok(Texts { start, next: start, ready: start, end: start + bytes })
     }
 
+    /// Up to the place of the next text.
     pub fn bytes(&self) -> usize {
-        self.next - self.start
+        self.next.next_multiple_of(TEXT_ALIGN) - self.start
     }
 
     /// Room for a text and the zeros after it.
     fn room(&mut self, bytes: usize) -> &'static mut [u8] {
+        self.next = self.next.next_multiple_of(TEXT_ALIGN);
+        self.more(bytes)
+    }
+
+    /// Room for so many bytes and `AFTER` more.
+    fn more(&mut self, bytes: usize) -> &'static mut [u8] {
         if self.end - self.next < bytes + AFTER {
             exit_full("text area");
         }
@@ -975,9 +982,13 @@ impl Texts {
     fn text(&mut self, room: &'static mut [u8], bytes: usize) -> Padded<'static> {
         let room = &mut room[..bytes + AFTER];
         room[bytes..].fill(0);
-        self.next += (bytes + AFTER).next_multiple_of(TEXT_ALIGN);
-        self.ready = self.ready.max(self.next.next_multiple_of(PAGE));
+        self.advance(bytes + AFTER);
         Padded::new(room)
+    }
+
+    fn advance(&mut self, bytes: usize) {
+        self.next += bytes;
+        self.ready = self.ready.max(self.next.next_multiple_of(PAGE));
     }
 
     /// Reads a file, or maps a large one. `in_store` says that the path is in the store folder.
@@ -994,7 +1005,7 @@ impl Texts {
             let (is_stored, executable) = (in_store && facts.changed == STORE_TIME, facts.mode & OWNER_RUNS != 0);
             if size <= limit {
                 let text = self.text(room, size);
-                return Ok(SourceText { text, is_stored, executable, map: None, is_read: true });
+                return Ok(SourceText { text, is_stored, executable, map: None, is_copy: true });
             }
             if size > MAX_SOURCE {
                 return Err(ErrorKind::FileTooLarge.into());
@@ -1002,21 +1013,29 @@ impl Texts {
             if let Some(path) = own.filter(|_| is_stored) {
                 let all = unsafe { native::files::map(&path) }?;
                 let (text, map) = (Padded::new(all), Some(FileMap(all)));
-                return Ok(SourceText { text, is_stored, executable, map, is_read: false });
+                return Ok(SourceText { text, is_stored, executable, map, is_copy: false });
             }
             limit = size;
         }
     }
 
     /// Nobody has this text, so the next one takes its place if it was the last one.
-    pub fn take_back(&mut self, SourceText { text, map, is_read, .. }: &SourceText) {
-        let (start, bytes) = (text.as_ptr().addr(), text.len());
-        if *is_read && self.next == start + (bytes + AFTER).next_multiple_of(TEXT_ALIGN) {
+    pub fn take_back(&mut self, SourceText { text, map, is_copy, .. }: &SourceText) {
+        let start = text.as_ptr().addr();
+        if *is_copy && self.next == start + text.len() + AFTER {
             self.next = start;
         }
         if let Some(map) = map {
             map.let_go();
         }
+    }
+
+    /// For the path of a file. Other bytes can follow it.
+    pub fn keep_path(&mut self, path: &[u8]) -> &'static [u8] {
+        let room = &mut self.more(path.len())[..path.len()];
+        room.copy_from_slice(path);
+        self.advance(path.len());
+        room
     }
 
     pub fn keep(&mut self, text: &[u8]) -> Padded<'static> {

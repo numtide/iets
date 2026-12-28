@@ -163,14 +163,14 @@ impl Files {
     }
 
     fn add(&mut self, path: &[u8], dir: &[u8], SourceText { text, map, .. }: SourceText, stored: u64) -> FileId {
-        let dir = self.texts.keep(dir).bytes();
         let (path, shown) = match internal::find(path) {
             Some(file) => (file.inner, file.shown),
             None => {
-                let path = self.texts.keep(path).bytes();
+                let path = self.texts.keep_path(path);
                 (path, path)
             }
         };
+        let dir = if path.starts_with(dir) { &path[..dir.len()] } else { self.texts.keep_path(dir) };
         self.files.push(File { path, shown, dir, text, end: text.len() as u32, stored, map })
     }
 

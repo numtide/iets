@@ -6,6 +6,7 @@ printed  a value without --strict: which parts have a value
 results  more output after a new start of the program, for commands with several results
 repeated empty sets in a printed value: the second one of the same set is «repeated», and another one is not
 reload   `nix repl`: a file with an error keeps this error until `:r`
+stack    the stack of Nix is full at each place of the change between the two evaluators
 busy     many questions while other programs use the processors: at most 1.3 times the time of Nix. It needs NIXPKGS
 limits   work that must not grow with the square of the number of values, against the time of Nix
 
@@ -16,6 +17,7 @@ JOBS=N (default 5) is for this script, ROUNDS=N (default 2) runs each command so
 import collections
 import concurrent.futures
 import contextlib
+import ctypes
 import math
 import os
 import re
@@ -76,6 +78,9 @@ FILES = {
     "holder.nix": "{ x = import ./broken.nix; }",
     "nested.nix": """n: let f = n: if n == 0 then 1 else [ (f (n - 1)) ]; v = builtins.listToAttrs (builtins.genList (i: { name = "a${toString i}"; value = i; }) 5) // { z = f n; }; in
       builtins.deepSeq v v""",
+    "json.nix": """n: { r = n.json [ 1 (throw "x") ]; deep = n.json [ [ [ [ [ (throw "x") ] ] ] ] ]; many = [ [ [ [ [ (throw "x") ] ] ] ] ]; text = { outPath = [ (throw "x") ]; };
+      wrong = { a = [ { b = [ (throw "x") ]; } ]; }; }""",
+    "both.nix": "g: let f = n: if n == 0 then 0 else 1 + g f (n - 1); in f",
     "parts.nix": """{ n, f, g }: builtins.foldl' (a: i: a + builtins.length (g (f i))) 0 (builtins.genList (i: i) n)""",
     "held.nix": "n: builtins.genList (i: { x = i; }) n",
 }
@@ -93,6 +98,9 @@ def answers():
     yield from ([*STRICT, "--show-trace", "-E", f"(import ./place.nix {OF_NIX}).{part}"] for part in "rs")
     yield [*NEW, f"(import ./value-for-error.nix {HOLD}).q"]
     yield from ([*STRICT, "--show-trace", "-E", f"(import ./{name}.nix {HOLD}).q"] for name in ("other-error", "context"))
+    # A list in a JSON text has the place that Nix gave with the question, or none.
+    yield from ([*STRICT, "--show-trace", "-E", f"(import ./json.nix {{ json = x: builtins.toJSON x; }}).{part}"] for part in ("r", "deep"))
+    yield from ([*STRICT, "--json", "-E", f"(import ./json.nix null).{part}"] for part in ("text", "wrong", "many"))
     # The lines of a caught error come when the same thunk fails again.
     yield from ([*STRICT, "--show-trace", "-E", f"(import ./caught.nix).{part}"] for part in "abe")
 
@@ -120,6 +128,8 @@ def results():
         yield [*STRICT, *form, "results.nix", "-A", "long", "-A", "b", "-A", "long"]
     yield [*STRICT, "--xml", "-E", "let x = import ./loud.nix; in [ 1 2 (builtins.tryEval x.q).success 3 ]"]
     yield ["nix-instantiate", "--store", "STORE", "results.nix", "-A", "d", "-A", "e"]
+    # Calls through both evaluators, below and above the limit. Each side finds the last call in one of the two forms.
+    yield from ([*STRICT, "--show-trace", "-E", f"import ./both.nix ({function}) {count}"] for function in ("f: n: f n", "f: n: 1 + f n") for count in (3000, 4900, 20000))
     # The text of a small value has the limit for nested values.
     deep = 'let v = import ./nested.nix 20; g = n: if n == 0 then builtins.stringLength (builtins.toJSON v) else 0 + g (n - 1); in builtins.seq v (g 30)'
     yield from ([*STRICT, "--option", "max-call-depth", most, "-E", deep] for most in ("45", "54", "60", "200"))
@@ -211,6 +221,28 @@ def has_error_until_reload(program, folder):
     return shown
 
 
+def count_of_wrong_ends(package, folder):
+    """The stack of Nix is full at each place of the change between the two evaluators: no random addresses, and an environment that gets longer."""
+    system = ctypes.CDLL(None)
+    ADDR_NO_RANDOMIZE = 0x0040000
+    command = [f"{package}/nix-instantiate", "--option", "max-call-depth", "100000", "--eval", "-E", "import ./both.nix (f: n: f n) 20000"]
+
+    def prepare():
+        system.personality(ADDR_NO_RANDOMIZE)
+        resource.setrlimit(resource.RLIMIT_STACK, (1 << 20, resource.getrlimit(resource.RLIMIT_STACK)[1]))
+
+    def is_good(longer):
+        env = environment(folder, "1", f"{folder}/log-full-{longer}") | {"LONGER": "x" * longer}
+        try:
+            result = subprocess.run(command, capture_output=True, cwd=folder, env=env, preexec_fn=prepare, timeout=30)
+        except subprocess.TimeoutExpired:
+            return False
+        return result.returncode == 1 and b"stack overflow (possible infinite recursion)" in result.stderr
+
+    with concurrent.futures.ThreadPoolExecutor(JOBS) as pool:
+        return list(pool.map(is_good, range(1, 4097, 16))).count(False)
+
+
 @contextlib.contextmanager
 def busy_processors(count):
     """Two other programs want each of these processors, and the work inside may use only them."""
@@ -249,7 +281,7 @@ def seconds(program, text, folder):
 
 def main(arguments):
     package = f"{os.path.realpath(arguments[0])}/bin"
-    parts = arguments[1:] or ["answers", "printed", "repeated", "results", "reload", "busy", "limits"]
+    parts = arguments[1:] or ["answers", "printed", "repeated", "results", "reload", "stack", "busy", "limits"]
     folder = tempfile.mkdtemp(prefix="orders-")
     for name, text in FILES.items():
         with open(f"{folder}/{name}", "w") as file:
@@ -266,6 +298,10 @@ def main(arguments):
         kept, calls = count_of_kept(package, folder)
         bad += kept > calls
         print(f"{'good' if kept <= calls else 'BAD'} parts that nothing uses: Nix keeps {kept} numbers after {calls} calls")
+    if "stack" in parts:
+        wrong = count_of_wrong_ends(package, folder)
+        bad += wrong > 0
+        print(f"{'BAD' if wrong else 'good'} a full stack at 256 places: {wrong} programs did not end with the error of Nix")
     if "busy" in parts:
         bad += not is_fast_enough(package, folder)
     if "reload" in parts:

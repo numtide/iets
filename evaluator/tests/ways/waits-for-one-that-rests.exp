@@ -1,17 +1,17 @@
 ! error:
 !        … while calling the 'seq' builtin
-!          at /pwd/waits-for-one-that-rests.nix:15:1:
-!            14| in
-!            15| seq text (helpers (deepSeq (set [ "a" "b" "c" ] value) 1))
+!          at /pwd/waits-for-one-that-rests.nix:16:1:
+!            15| in
+!            16| seq loops (helpers (deepSeq (set [ "a" "b" "c" ] value) 1))
 !              | ^
-!            16|
+!            17|
 ! 
 !        … while calling the 'deepSeq' builtin
-!          at /pwd/waits-for-one-that-rests.nix:15:11:
-!            14| in
-!            15| seq text (helpers (deepSeq (set [ "a" "b" "c" ] value) 1))
-!              |           ^
-!            16|
+!          at /pwd/waits-for-one-that-rests.nix:16:12:
+!            15| in
+!            16| seq loops (helpers (deepSeq (set [ "a" "b" "c" ] value) 1))
+!              |            ^
+!            17|
 ! 
 !        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
 ! 

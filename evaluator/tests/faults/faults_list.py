@@ -169,7 +169,7 @@ fault("old-source", "none",
 fault("frame-words", "none",
       ("eval/src/collect/old.rs", "if is_mixed && kind == Kind::Frame as u8 {",
        "if false && is_mixed && kind == Kind::Frame as u8 {"))
-fault("crossings", "ways*8 error-at-the-end forgotten-function",
+fault("crossings", "checked*8 error-at-the-end",
       ("eval/src/collect/old.rs", "let crossing = pieces.into_iter().filter(|piece| piece.crosses.load(Ordering::Relaxed));",
        "let crossing = pieces.into_iter().filter(|piece| piece.crosses.load(Ordering::Relaxed) && !piece.is_mixed);"))
 fault("late-fences", "ways*12 forgotten-function error-at-the-end",

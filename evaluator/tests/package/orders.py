@@ -7,7 +7,7 @@ results  more output after a new start of the program, for commands with several
 limits   work that must not grow with the square of the number of values, and memory
 
 Each command runs with 1, 2 and 8 threads. The output, the messages and the exit status have to be those of Nix. It is good only if the
-evaluator worked, and if some commands had a second pass and some a new start.
+evaluator worked, and if some commands began again.
 JOBS=N (default 5) is for this script, ROUNDS=N (default 2) runs each command so many times. NIXPKGS=FOLDER prints packages, too."""
 
 import collections
@@ -16,6 +16,7 @@ import os
 import re
 import resource
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -74,6 +75,7 @@ def answers():
     yield [*LAZY, "-E", f"(import ./long-log.nix {{ n = 55000; m = 2000; f = x: x + 1; g = {WHEN}; }}).q"]
     yield from ([*STRICT, "--show-trace", "-E", f"(import ./place.nix {OF_NIX}).{part}"] for part in "rs")
     yield [*NEW, f"(import ./value-for-error.nix {HOLD}).q"]
+    yield from ([*STRICT, "--show-trace", "-E", f"(import ./{name}.nix {HOLD}).q"] for name in ("other-error", "context"))
 
 
 def printed():
@@ -91,8 +93,8 @@ def results():
         yield [*STRICT, *form, "results.nix", "-A", "a", "-A", "b"]
         yield [*STRICT, *form, "results.nix", "-A", "long", "-A", "b", "-A", "long"]
     yield [*STRICT, "--xml", "-E", "let x = import ./loud.nix; in [ 1 2 (builtins.tryEval x.q).success 3 ]"]
-    yield ["nix-instantiate", "results.nix", "-A", "d", "-A", "e"]
-    yield ["nix-instantiate", "results.nix", "-A", "d", "-A", "e", "--add-root", "root", "--indirect"]
+    yield ["nix-instantiate", "--store", "STORE", "results.nix", "-A", "d", "-A", "e"]
+    yield ["nix-instantiate", "--readonly-mode", "results.nix", "-A", "d", "-A", "e"]
 
 
 # The instructions of the package, against the same command with so many values.
@@ -112,7 +114,8 @@ def run(program, command, folder, threads=None, number=0):
     log = f"{folder}/log{number}-{threads}"
     env = environment(folder, threads, log)
     try:
-        result = subprocess.run([f"{program}/{command[0]}", *command[1:]], capture_output=True, cwd=folder, env=env, timeout=120, stdin=subprocess.DEVNULL)
+        arguments = [f"{folder}/store{number}-{threads}" if part == "STORE" else part for part in command[1:]]
+        result = subprocess.run([f"{program}/{command[0]}", *arguments], capture_output=True, cwd=folder, env=env, timeout=120, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         return ("no end",), ""
     text = ""
@@ -121,6 +124,20 @@ def run(program, command, folder, threads=None, number=0):
             text = file.read()
         os.remove(log)
     return (result.returncode, result.stdout, result.stderr), text
+
+
+def is_other_output_found(package, folder):
+    """Starts the program as after a first run that wrote another output: with other bytes, or with more."""
+    statuses = []
+    for size, code in ((0, 0), (5, 1), (100000, 1)):
+        file = os.memfd_create("seen")
+        os.write(file, struct.pack("<QQ", size, 1))
+        os.lseek(file, 0, os.SEEK_SET)
+        env = environment(folder, "8", f"{folder}/log") | {"_NIX_EVAL_CORE_MODE": f"in-order {file}"}
+        result = subprocess.run([f"{package}/nix-instantiate", "--eval", "--strict", "-E", "import ./early.nix 3"], capture_output=True, cwd=folder, env=env, pass_fds=[file])
+        os.close(file)
+        statuses.append(result.returncode == code and (b"not the same as before" in result.stderr) == bool(code) and bool(result.stdout) != bool(code))
+    return all(statuses)
 
 
 def seconds(program, text, folder):
@@ -146,8 +163,11 @@ def main(arguments):
             is_good = has_end and large < most * max(small, 0.2)
             bad += not is_good
             print(f"{'good' if is_good else 'BAD'} {name}: {few} need {small:.2f} s of the processor, and {many} {large:.2f} s. The limit is {most} times")
+    if "results" in parts and not is_other_output_found(package, folder):
+        bad += 1
+        print("BAD: after a new start, another output is not an error")
     with concurrent.futures.ThreadPoolExecutor(JOBS) as pool:
-        wanted = [pool.submit(run, NIX, command, folder) for command in commands]
+        wanted = [pool.submit(run, NIX, command, folder, number=i) for i, command in enumerate(commands)]
         found = [(i, threads, pool.submit(run, package, commands[i], folder, threads, f"{i}-{k}")) for i in range(len(commands)) for threads in THREADS for k in range(ROUNDS)]
         shown = set()
         for i, threads, result in found:
@@ -156,8 +176,6 @@ def main(arguments):
             counts["worked"] += bool(re.search("^on$", log, re.M))
             counts["again in order"] += "again in order" in log
             counts["again without"] += "again without" in log
-            passes = re.findall(r"passes (\d+)", log)
-            counts["passes"] += int(passes[-1]) if passes else 0
             if got != want:
                 counts["different"] += 1
                 if i not in shown:
@@ -166,7 +184,8 @@ def main(arguments):
     shutil.rmtree(folder)
     print(f"{len(commands)} commands, {counts['runs']} runs, {counts['different']} different. The evaluator worked in {counts['worked']}, "
           f"it began again in order in {counts['again in order']} and without the evaluator in {counts['again without']}")
-    return bool(bad or counts["different"] or counts["worked"] < counts["runs"])
+    has_starts = counts["again in order"] > 0 or not {"printed", "results"} & set(parts)
+    return bool(bad or counts["different"] or counts["worked"] < counts["runs"] or not has_starts)
 
 
 if __name__ == "__main__":

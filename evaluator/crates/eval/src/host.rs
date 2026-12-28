@@ -36,6 +36,11 @@ pub(crate) const HOST_FILE: FileId = FileId::MAX - 1;
 /// The file of the place `EC_ASKER`.
 pub(crate) const ASKER_FILE: FileId = FileId::MAX - 2;
 
+/// Whether only the host knows the place, which it did not give. Its errors have this place then, but not its traces.
+pub(crate) fn is_asker(at: Place) -> bool {
+    matches!(at, Place::Source(Pos { file: ASKER_FILE, .. }))
+}
+
 /// A builtin of the host: an `ec_builtin`.
 #[derive(Clone, Debug)]
 pub struct HostBuiltin {
@@ -507,7 +512,7 @@ impl Vm {
         }
         let second = std::mem::replace(&mut self.par, Par::new(settings));
         if self.host.nested != 0 {
-            self.par.go_on_after(&second);
+            self.par.go_on_after(second);
         }
         if self.par.team.settings.most > 1 {
             self.heap.share();
@@ -598,9 +603,11 @@ impl Vm {
         Failed
     }
 
-    /// Whether Nix has a value for a cell now.
+    /// Whether Nix has a value for a cell now. If only a helper knows it, a printer has to ask: see `known_value`.
     fn state_for_host(&mut self, cell: Word) -> i32 {
-        if self.heap.settled(cell).is_some() {
+        if self.is_early(cell) {
+            state::LATE
+        } else if self.heap.settled(cell).is_some() {
             state::DONE
         } else if self.runs(cell) {
             state::RUNNING

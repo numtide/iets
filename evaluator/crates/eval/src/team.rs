@@ -104,7 +104,9 @@ impl Par {
     }
 
     /// For the evaluation that has the second pass inside.
-    pub(crate) fn go_on_after(&mut self, second: &Par) {
+    pub(crate) fn go_on_after(&mut self, second: Par) {
+        // The outer second pass needs the recipes of these, too.
+        self.failed = second.failed;
         self.needs_order = second.needs_order;
         self.has_mixed = second.has_mixed;
         self.has_new_texts = second.has_new_texts;

@@ -11,6 +11,7 @@ use crate::ctx::Union;
 use crate::error::{Class, Failed, Msg, Place};
 use crate::escape::{write_integer, write_json_string};
 use crate::heap::Pending;
+use crate::host::is_asker;
 use crate::offer::Size;
 use crate::ops::Peeled;
 use crate::par::{self, How};
@@ -388,7 +389,8 @@ impl Vm {
         let length = self.length(list);
         self.write_parts(list, length, to, |vm, list, i, to| {
             if vm.write_json(vm.heap.item(list, i), copy, at, to).is_err() {
-                vm.trace_at(Msg::new("while evaluating list element at index ").shown(i), at);
+                let of_list = if is_asker(at) { Place::Unknown } else { at };
+                vm.trace_at(Msg::new("while evaluating list element at index ").shown(i), of_list);
                 return Err(Failed);
             }
             Ok(())

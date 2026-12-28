@@ -97,10 +97,10 @@ impl Log {
     }
 }
 
-/// So many parts of two arguments are compared. After this, they are not the same.
+/// So many parts of two arguments are compared. After this, they are not the same. For a function, all its calls together get
+/// so many.
 const MOST_PARTS: u32 = 100_000;
 
-/// The address of the code that waits for a record, if it has one.
 /// Where the code of a record goes on, and whether it waits for a thunk.
 fn place_of_record(of: &Record) -> Option<(u32, bool)> {
     let is_thunk = is_thunk(of.kind);
@@ -281,17 +281,30 @@ impl Vm {
         function: u64,
         arguments: &[Word],
     ) -> Result<Option<Result<Word, u64>>, Failed> {
+        /// A function of Nix that is not among so many calls runs again.
+        const MOST_CALLS: usize = 1000;
+        let is_function = name.is_empty();
         let (next, count) = (self.host.calls.next, self.host.calls.calls.len());
-        for i in (next..count).chain(0..next) {
-            let call = &self.host.calls.calls[i];
-            if call.name != name || call.function != function || call.arguments.len() != arguments.len() {
+        let most = if is_function { MOST_CALLS } else { usize::MAX };
+        let mut parts = MOST_PARTS;
+        for i in (next..count).chain(0..next).take(most) {
+            // The comparison can ask Nix, which changes the log.
+            let Some(call) = self.host.calls.calls.get(i) else { break };
+            let is_other = match is_function {
+                true => call.function != function || !self.can_be_same(call.arguments[0], arguments[0]),
+                false => call.name != name || call.arguments.len() != arguments.len(),
+            };
+            if is_other {
                 continue;
             }
             let (old, answer) = (call.arguments.clone(), call.answer);
-            let mut parts = MOST_PARTS;
+            // To run a function again is cheap, to build something again is not.
+            if !is_function {
+                parts = MOST_PARTS;
+            }
             let mut is_same = true;
             for (old, &new) in old.into_iter().zip(arguments) {
-                is_same = is_same && self.is_same(old, new, &mut parts)?;
+                is_same = is_same && self.is_same(old, new, is_function, &mut parts)?;
             }
             if is_same {
                 self.host.calls.next = i + 1;
@@ -301,13 +314,25 @@ impl Vm {
         Ok(None)
     }
 
+    /// The quick part of `is_same` for the argument of a function.
+    fn can_be_same(&self, old: Word, new: Word) -> bool {
+        let values = self.heap.done(old).zip(self.heap.done(new));
+        old == new || values.is_some_and(|(old, new)| old == new || is_obj(old) && is_obj(new))
+    }
+
     /// Whether `new` is what `old` was in the first pass. What nobody needed then has no meaning.
-    fn is_same(&mut self, old: Word, new: Word, parts: &mut u32) -> Result<bool, Failed> {
-        let Some(old_value) = self.heap.done(old) else { return Ok(true) };
+    ///
+    /// The answer of a function of Nix can have its argument inside, and perhaps nobody ever needs this argument.
+    fn is_same(&mut self, old: Word, new: Word, is_function: bool, parts: &mut u32) -> Result<bool, Failed> {
         if old == new {
             return Ok(true);
         }
-        let new_value = self.forced(new)?;
+        let Some(old_value) = self.heap.done(old) else { return Ok(!is_function) };
+        let new_value = match self.heap.done(new) {
+            Some(value) => value,
+            None if is_function => return Ok(false),
+            None => self.forced(new)?,
+        };
         if old_value == new_value {
             return Ok(true);
         }
@@ -321,7 +346,7 @@ impl Vm {
                 return Ok(false);
             }
             for i in 0..count {
-                if !self.is_same(self.heap.item(old_value, i), self.heap.item(new_value, i), parts)? {
+                if !self.is_same(self.heap.item(old_value, i), self.heap.item(new_value, i), is_function, parts)? {
                     return Ok(false);
                 }
             }
@@ -335,7 +360,7 @@ impl Vm {
             for k in 0..self.set_size(old_value) {
                 let (old_name, old) = self.nth_by_name(old_value, old_shape, k);
                 let (new_name, new) = self.nth_by_name(new_value, new_shape, k);
-                if old_name != new_name || !self.is_same(old, new, parts)? {
+                if old_name != new_name || !self.is_same(old, new, is_function, parts)? {
                     return Ok(false);
                 }
             }

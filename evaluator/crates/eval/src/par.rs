@@ -218,10 +218,10 @@ pub unsafe fn replace(p: *mut u32, start: Word, word: Word) -> Word {
 }
 
 /// Ends the work of all helpers. After this, each of them sleeps, the queue is empty, no lock is held, and no thunk belongs to
-/// a helper. The next task wakes them again. Only the main thread calls it, when it runs no thunk. This is the only way to
-/// stop the helpers.
+/// a helper. The next task wakes them again. Only the main thread calls it. It runs a thunk then if a function of the host asked
+/// something that failed. This is the only way to stop the helpers.
 pub fn wait_idle(vm: &mut Vm) {
-    debug_assert!(!vm.is_helper() && !vm.records().iter().any(|record| is_thunk(record.kind)));
+    debug_assert!(!vm.is_helper() && holds_no_lock());
     vm.par.team.wait_idle(schedule::MOST_AWAY);
     vm.take_thunks();
 }

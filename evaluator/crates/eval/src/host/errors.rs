@@ -5,10 +5,9 @@ use std::collections::HashSet;
 use native::host::asking;
 use native::host::layout::{Failure, Text, Trace, class};
 
-use super::{ASKER_FILE, Vm, number_of_place, place_of_number};
+use super::{ASKER_FILE, Vm, is_asker, number_of_place, place_of_number};
 use crate::builtins::basics::ABORTED_BY_WARNING;
 use crate::error::{Class, EvalError, Failed, Msg, Place, TOO_MANY_CALLS};
-use crate::pos::Pos;
 use crate::word::{NONE, Word};
 
 /// The errors of `native::host::desk` have the numbers below this one.
@@ -201,7 +200,7 @@ impl Vm {
         self.error.repeat(raised);
         self.error.cycle = cycle;
         let of_host = |pos| place_of_number(pos).filter(|at| at.file != ASKER_FILE);
-        if matches!(self.error.current.at, Place::Source(Pos { file: ASKER_FILE, .. }))
+        if is_asker(self.error.current.at)
             && let Some(at) = of_host(error.pos)
         {
             self.error.current.at = Place::Source(at);

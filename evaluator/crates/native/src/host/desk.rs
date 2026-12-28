@@ -345,17 +345,20 @@ fn wait_for_ever() -> ! {
 
 /// Runs code of the evaluator on the asking thread. None if the evaluator ended there.
 pub(super) fn on_this_thread<T, F: FnOnce() -> T>(work: F) -> Option<T> {
+    // The stack of the host can be full at each call. That is a fault of the evaluator only while it has a way out.
     extern "C" fn run<T, F: FnOnce() -> T>(state: *mut c_void) {
-        run_work::<T, F>(state)
+        let was_own = fault::set_own(true);
+        run_work::<T, F>(state);
+        fault::set_own(was_own);
     }
     let mut state: (Option<F>, Option<T>) = (Some(work), None);
-    let was_own = fault::set_own(true);
+    let was_own = fault::is_own();
     let before = WAY_OUT.get();
     // SAFETY: `run` takes this state.
     let is_good = unsafe { way_out::call(run::<T, F>, (&raw mut state).cast(), WAY_OUT.with(Cell::as_ptr)) };
     WAY_OUT.set(before);
-    fault::set_own(was_own);
     if !is_good {
+        fault::set_own(was_own);
         std::mem::forget(state);
         return None;
     }
@@ -426,14 +429,14 @@ pub(super) fn any_with<T>(path: &[u8], call: impl FnOnce(&Host, Text) -> T) -> T
 
 /// For the functions of the host that only the asking thread can call: in `there`, or in one of `Functions` that says so.
 pub(super) fn asking<T>(call: impl FnOnce(&Host) -> T) -> T {
-    let place = WAY_OUT.replace(null_mut());
     let was_own = fault::set_own(false);
+    let place = WAY_OUT.replace(null_mut());
     let asker = ASKER.load(Relaxed);
     ASKER.store(0, Relaxed);
     let result = call(the_host());
     ASKER.store(asker, Relaxed);
-    fault::set_own(was_own);
     WAY_OUT.set(place);
+    fault::set_own(was_own);
     result
 }
 

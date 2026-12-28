@@ -206,6 +206,10 @@ pub(crate) fn set_own(is_own: bool) -> bool {
     IS_OWN.replace(is_own)
 }
 
+pub(crate) fn is_own() -> bool {
+    IS_OWN.get()
+}
+
 /// Makes these pages a guard: an access ends the process with `text`. There is room for 8.
 /// Call it before other threads start.
 ///
@@ -275,10 +279,10 @@ fn end_by_signal(number: i32) {
 extern "C" fn on_fault(number: i32, info: *const siginfo_t, context: *mut c_void) {
     let has_host = HAS_HOST.load(SeqCst);
     // SAFETY: the system gives it to a handler with `SA_SIGINFO`.
-    if has_host && number == WAKER && unsafe { (*info).si_code } == SI_TKILL && host::is_waker(IS_OWN.get()) {
+    if has_host && number == WAKER && unsafe { (*info).si_code } == SI_TKILL && host::is_waker(is_own()) {
         return;
     }
-    if has_host && (!IS_OWN.get() || is_from_outside(info)) {
+    if has_host && (!is_own() || is_from_outside(info)) {
         return pass_on(number, info, context);
     }
     if is_from_outside(info) {

@@ -20,7 +20,7 @@
 //! The readers below record what they saw in the read set of the tracing
 //! cache.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read};
@@ -39,7 +39,7 @@ use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
 use crate::lint::{LintId, purity};
 use crate::source::scm;
 use crate::store::hash::{HashAlgo, Hasher};
-use crate::store::locate::references_in;
+use crate::store::locate::ReferenceQuery;
 use crate::store::nar::{FileType, PathFilter, dump_path, dump_string, nar_hash_filtered};
 use crate::store::path::{StorePath, split_store_path};
 use crate::store::source::{SourceOrigin, Src, SrcPath};
@@ -126,7 +126,9 @@ fn allow_closures(ev: &Evaluator, path: &[u8]) -> bool {
         // a copied output's references are the builder's, kept with the copy
         let refs = match ev.known.pulled(&p) {
             Some(pulled) => pulled.references.clone(),
-            None => references_in(&p, ev.session()),
+            None => ReferenceQuery::new(ev.session())
+                .with(&p, BTreeSet::clone)
+                .unwrap_or_default(),
         };
         for r in refs {
             ev.known.add_on_disk(r.clone());

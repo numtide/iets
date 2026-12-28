@@ -231,7 +231,9 @@ impl Vm {
         let import = match self.start_import(&file) {
             Some(import) => import,
             None => {
-                let import = self.import_file(&file, plain);
+                let import = self
+                    .failed_before(&file)
+                    .and_then(|()| self.import_file(&file, plain).inspect_err(|_| self.note_failed_file(&file)));
                 let _lock = self.files.lock();
                 self.files.importing.retain(|other| *other != file);
                 self.files.ended_imports.fetch_add(1, Ordering::Relaxed);
@@ -346,6 +348,7 @@ impl Vm {
     /// Files can have changed. The next import reads them again.
     pub(crate) fn forget_files(&mut self) {
         self.forget_files_of_host();
+        self.host.failed_files.clear();
         let _lock = self.files.lock();
         let files = &mut *self.files;
         for (path, import) in files.imported.drain() {

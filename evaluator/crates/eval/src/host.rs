@@ -79,6 +79,8 @@ pub struct HostState {
     docs: HashMap<FileId, HashMap<u32, (u32, u32)>>,
     /// The errors that the host has, and the last number of one. No number comes again.
     errors: HashMap<u64, errors::Kept>,
+    /// The files that have no code because of an error, with its number in `Errors` and the question.
+    pub(crate) failed_files: HashMap<Vec<u8>, (u32, u32)>,
     last_error: u64,
     /// The functions of the host with their numbers.
     functions: Vec<(Word, u64)>,
@@ -142,6 +144,7 @@ impl HostState {
             json: json::JsonState::default(),
             docs: HashMap::new(),
             errors: HashMap::new(),
+            failed_files: HashMap::new(),
             last_error: 0,
             functions: Vec::new(),
             lost: Vec::new(),
@@ -172,9 +175,10 @@ impl HostState {
         self.own.words().chain(kept).chain(self.builtins.values_mut()).chain(self.calls.words())
     }
 
-    /// The errors that the host can give back, by their numbers in `Errors`.
+    /// The errors that a later question can give again, by their numbers in `Errors`.
     pub(crate) fn raised(&self) -> impl Iterator<Item = u32> {
-        self.errors.values().map(errors::Kept::number_in_errors)
+        let of_files = self.failed_files.values().map(|&(raised, _)| raised);
+        self.errors.values().map(errors::Kept::number_in_errors).chain(of_files)
     }
 
     /// The cells of values of the host are here only so that each has one. A cell that is done becomes its value then, unless

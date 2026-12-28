@@ -217,6 +217,26 @@ impl Vm {
         Failed
     }
 
+    /// Nix keeps the error of a file until `:r`, also if the file changes.
+    pub(crate) fn note_failed_file(&mut self, file: &[u8]) {
+        let is_last_pass = !self.is_helper() && !self.has_second_pass();
+        if native::host::is_there() && is_last_pass && !self.error.current.class.is_passing() {
+            let raised = self.error.keep();
+            self.host.failed_files.insert(file.to_vec(), (raised, self.host.questions));
+        }
+    }
+
+    /// Fails with the error that this file had in an earlier question.
+    pub(crate) fn failed_before(&mut self, file: &[u8]) -> Result<(), Failed> {
+        match self.host.failed_files.get(file) {
+            Some(&(raised, question)) if question != self.host.questions => {
+                self.error.repeat(raised);
+                Err(Failed)
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// As `fail_host`, for the number of an error from a function that any thread can call.
     pub(crate) fn fail_host_file(&mut self, number: u64) -> Failed {
         if self.need_main().is_err() {

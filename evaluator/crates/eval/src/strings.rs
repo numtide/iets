@@ -126,35 +126,36 @@ pub enum Piece {
     Value(u32),
 }
 
-/// `ParserState::stripIndentation`: calls `value` for each value and `string` for each text that is not empty.
+/// `ParserState::stripIndentation`: adds the text of each piece to `out`, and then calls `part`, which can take it.
 ///
-/// Two texts in a row stay two calls.
-pub fn strip_indentation(text: &[u8], pieces: &[Piece], mut part: impl FnMut(Part)) {
+/// Two texts in a row stay two calls. There is no call for a text that is empty.
+#[inline(always)]
+pub fn strip_indentation(text: &[u8], pieces: &[Piece], out: &mut Vec<u8>, mut part: impl FnMut(Part, &mut Vec<u8>)) {
     let mut line = Line { is_start: true, dropped: 0, indentation: common_indentation(text, pieces) };
-    let mut bytes = Vec::new();
     for (i, piece) in pieces.iter().enumerate() {
-        bytes.clear();
+        let start = out.len();
         match *piece {
             Piece::Value(value) => {
                 (line.is_start, line.dropped) = (false, 0);
-                part(Part::Value(value));
+                part(Part::Value(value), out);
                 continue;
             }
-            Piece::Plain(start, end) => line.trim(text, start as usize, end as usize, &mut bytes),
-            Piece::Escaped(escaped) => line.trim(escaped, 0, escaped.len(), &mut bytes),
-            Piece::Byte(c) => line.trim(&[c], 0, 1, &mut bytes),
+            Piece::Plain(from, to) => line.trim(text, from as usize, to as usize, out),
+            Piece::Escaped(escaped) => line.trim(escaped, 0, escaped.len(), out),
+            Piece::Byte(c) => line.trim(&[c], 0, 1, out),
         }
         if i + 1 == pieces.len() {
-            drop_last_spaces(&mut bytes);
+            drop_last_spaces(out, start);
         }
-        if !bytes.is_empty() {
-            part(Part::Text(&bytes));
+        if out.len() > start {
+            part(Part::Text(start), out);
         }
     }
 }
 
-pub enum Part<'b> {
-    Text(&'b [u8]),
+pub enum Part {
+    /// The text from this place of the buffer on.
+    Text(usize),
     Value(u32),
 }
 
@@ -226,12 +227,12 @@ impl Line {
     }
 }
 
-/// Removes the spaces after the last newline, if nothing else is there.
-fn drop_last_spaces(bytes: &mut Vec<u8>) {
-    if let Some(newline) = bytes.iter().rposition(|&c| c == b'\n')
-        && bytes[newline + 1..].iter().all(|&c| c == b' ')
-    {
-        bytes.truncate(newline + 1);
+/// Removes the spaces after the last newline, if nothing else is there. The text begins at `start`.
+fn drop_last_spaces(bytes: &mut Vec<u8>, start: usize) {
+    let spaces = bytes[start..].iter().rev().take_while(|&&c| c == b' ').count();
+    let end = bytes.len() - spaces;
+    if end > start && bytes[end - 1] == b'\n' {
+        bytes.truncate(end);
     }
 }
 
@@ -281,7 +282,7 @@ mod tests {
                 kept.push(c);
             }
             if i + 1 == pieces.len() {
-                drop_last_spaces(&mut kept);
+                drop_last_spaces(&mut kept, 0);
             }
             if !kept.is_empty() {
                 out.push((kept, 0));
@@ -312,10 +313,12 @@ mod tests {
                 }
             }
             let mut found = Vec::new();
-            strip_indentation(&text, &pieces, |part| match part {
-                Part::Text(text) => found.push((text.to_vec(), 0)),
+            let mut out = b"before".to_vec();
+            strip_indentation(&text, &pieces, &mut out, |part, out| match part {
+                Part::Text(start) => found.push((out.split_off(start), 0)),
                 Part::Value(value) => found.push((Vec::new(), value)),
             });
+            assert_eq!(out, b"before");
             assert_eq!(found, stripped_slowly(&text, &pieces), "{} {pieces:?}", text.escape_ascii());
         }
     }

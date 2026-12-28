@@ -1056,19 +1056,17 @@ impl<'t> Exact<'t> {
 
     fn indented(&mut self, pieces: Value) -> NodeId {
         let Value::Pieces(pieces) = pieces else { unreachable!() };
-        let (mut parts, mut last_text, mut count) = (Vec::new(), None, 0);
-        strip_indentation(self.tokens.lexer.text, &pieces, |part| {
+        let (mut parts, mut text, mut count) = (Vec::new(), Vec::new(), 0);
+        strip_indentation(self.tokens.lexer.text, &pieces, &mut text, |part, _| {
             count += 1;
-            match part {
-                Part::Text(text) => last_text = Some(text.to_vec()),
-                Part::Value(node) => parts.push(node),
+            if let Part::Value(node) = part {
+                parts.push(node);
             }
         });
-        match (count, last_text) {
-            (0, _) => self.add(Node::Text(Vec::new())),
-            (1, Some(text)) => self.add(Node::Text(text)),
+        match (count, &parts[..]) {
+            (0 | 1, []) => self.add(Node::Text(text)),
             // The string has the value itself, so `''${"a"}''` is as good as `"a"`.
-            (1, None) if matches!(self.nodes[parts[0] as usize], Node::Text(_)) => parts[0],
+            (1, &[value]) if matches!(self.nodes[value as usize], Node::Text(_)) => value,
             _ => self.add(Node::Parts(parts)),
         }
     }

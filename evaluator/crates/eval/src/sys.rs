@@ -534,6 +534,17 @@ impl Part {
     }
 }
 
+impl Region {
+    /// Gives the pages of all values back. Nobody may use one after this, but the constants of the code stay.
+    pub fn forget_values(&self) {
+        let parts = [(BASE + OBJECT_START, self.areas.objects), (BASE + THUNK_START, self.areas.thunks)];
+        for (at, bytes) in parts {
+            // SAFETY: they are areas of the region, and the caller has no use for them.
+            let _ = unsafe { memory::discard(at, bytes) };
+        }
+    }
+}
+
 impl Drop for Region {
     fn drop(&mut self) {
         // Guards stay as they are: only the pages between them are given back.

@@ -13,11 +13,15 @@
 //! What an image can say:
 //!
 //! - It has a file by its path *and* its text. The evaluator reads the text first, after the rules for access.
-//! - Its place has a hash of all that decides about code: the source of the evaluator, the settings, the builtins.
+//! - Its place has a hash of all that decides about code: the source of the evaluator, the settings, the builtins. The image has
+//!   this hash, too, so it is good only at its place.
+//! - It has no file that only its owner can read. After 14 days the next run writes a new image that has only what this run used,
+//!   so nothing of a file that is gone stays for ever.
 //! - Each tape has a hash, for damage. A hash does not help against somebody who writes an image, so `load.rs` checks each number,
 //!   and `verify.rs` checks the code. A wrong image can then give wrong values, but no wrong address.
 //!
-//! Each failure means that the file is compiled.
+//! Each failure means that the file is compiled. An image that somebody made with care can still end the evaluator. A host then
+//! has to delete it.
 
 mod load;
 mod save;
@@ -39,9 +43,11 @@ use crate::vm::{Options, Vm};
 use crate::word::*;
 
 /// The first words of an image. The last one has the version of the form.
-const START: [u32; 2] = [0x6378_696E, 1];
+const START: [u32; 2] = [0x6378_696E, 2];
 /// See `Head`.
-const HEAD_WORDS: usize = 20;
+const HEAD_WORDS: usize = 28;
+/// An image that began so many days ago gets a new start.
+const MOST_DAYS: u32 = 14;
 /// The words of an `Entry`.
 const ENTRY_WORDS: usize = 10;
 /// No image is larger. `save.rs` leaves old files out then.
@@ -68,6 +74,10 @@ struct Entry {
 
 struct Image {
     place: Key,
+    /// When it began: days since 1970.
+    day: u32,
+    /// The words of its names.
+    name_words: usize,
     keys: Keys,
     /// The number of the first symbol of the image, and of the first one that is not in it.
     symbols: (Sym, Sym),
@@ -168,6 +178,8 @@ fn recall<T: Plain>(place: &Key, at: usize, to: &mut [T]) -> bool {
 /// The first words of an image. Then come the names, as `Syms` wants them, and the entries.
 #[derive(Clone, Copy)]
 struct Head {
+    place: Key,
+    day: u32,
     keys: Keys,
     /// The number of the first symbol of the image.
     first: Sym,
@@ -181,20 +193,24 @@ impl Head {
         let mut words = [0; HEAD_WORDS];
         words[..2].copy_from_slice(&START);
         let NameSizes { count, bytes } = self.names;
-        words[2..6].copy_from_slice(&[self.first, count, bytes, self.entries]);
+        words[2..7].copy_from_slice(&[self.first, count, bytes, self.entries, self.day]);
         for (to, key) in words[8..16].as_chunks_mut().0.iter_mut().zip(self.keys.0) {
             *to = [key as u32, (key >> 32) as u32];
         }
-        words[16..].copy_from_slice(&halves(self.hash));
+        words[16..20].copy_from_slice(&halves(self.hash));
+        for (to, bytes) in words[20..].iter_mut().zip(self.place.as_chunks().0) {
+            *to = u32::from_le_bytes(*bytes);
+        }
         words
     }
 
     /// `None` if a size is wrong. The caller compares `words`.
     fn of(words: &[u32; HEAD_WORDS]) -> Option<Head> {
-        let &[_, _, first, count, bytes, entries, _, _] = words.first_chunk()?;
+        let &[_, _, first, count, bytes, entries, day, _] = words.first_chunk()?;
         let keys = Keys([8, 10, 12, 14].map(|i| words[i] as u64 | (words[i + 1] as u64) << 32));
         let names = NameSizes { count, bytes };
-        let head = Head { keys, first, names, entries, hash: whole(&words[16..]) };
+        let place = *bytes_of(&words[20..]).first_chunk()?;
+        let head = Head { place, day, keys, first, names, entries, hash: whole(&words[16..20]) };
         let is_small = [first, count, bytes, entries].iter().all(|&size| size as usize <= MOST_BYTES / 4);
         is_small.then_some(head)
     }
@@ -228,7 +244,17 @@ fn entries_in(words: &[u32]) -> Option<Vec<Entry>> {
     entries.is_sorted_by(|a, b| a.file < b.file).then_some(entries)
 }
 
+/// Days since 1970.
+fn today() -> u32 {
+    std::time::UNIX_EPOCH.elapsed().map_or(0, |time| (time.as_secs() / (24 * 60 * 60)) as u32)
+}
+
 impl Image {
+    /// Also if the clock went back.
+    fn is_old(&self) -> bool {
+        today().wrapping_sub(self.day) >= MOST_DAYS
+    }
+
     fn find(&self, file: Hash) -> Option<&Entry> {
         self.entries.binary_search_by_key(&file, |entry| entry.file).ok().map(|at| &self.entries[at])
     }
@@ -270,7 +296,7 @@ pub fn seal(image: &mut [u32]) -> bool {
     let texts = &bytes_of(&image[text..entries])[..head.names.bytes as usize];
     let parts = [bytes_of(&image[ends..table]), bytes_of(&image[table..text]), texts, bytes_of(&image[entries..end])];
     head.hash = head.hash_with(parts);
-    image[HEAD_WORDS - 4..HEAD_WORDS].copy_from_slice(&halves(head.hash));
+    image[16..20].copy_from_slice(&halves(head.hash));
     true
 }
 
@@ -291,7 +317,14 @@ impl Vm {
         }
         let place = self.place_of_image();
         let first = self.syms.len() as Sym;
-        let mut image = Image { place, keys: Keys::new(), symbols: (first, first), entries: Vec::new() };
+        let mut image = Image {
+            place,
+            day: today(),
+            name_words: 0,
+            keys: Keys::new(),
+            symbols: (first, first),
+            entries: Vec::new(),
+        };
         self.read_image(&mut image);
         self.images.image = Some(Arc::new(image));
     }
@@ -303,7 +336,8 @@ impl Vm {
         if !recall(&place, 0, &mut words) {
             return None;
         }
-        let head = Head::of(&words).filter(|head| head.words() == words && head.first == image.symbols.0)?;
+        let is_mine = |head: &Head| head.words() == words && head.place == place && head.first == image.symbols.0;
+        let head = Head::of(&words).filter(is_mine)?;
         let mut entries = vec![0; head.entries as usize * ENTRY_WORDS];
         let [ends_at, table_at, text_at, entries_at, _] = head.parts();
         if !recall(&place, entries_at, &mut entries) {
@@ -318,6 +352,8 @@ impl Vm {
         let is_good = self.syms.add_stored(head.names, read);
         image.entries = is_good.then(|| entries_in(&entries))??;
         image.keys = head.keys;
+        image.day = head.day;
+        image.name_words = entries_at;
         image.symbols.1 = self.syms.len() as Sym;
         Some(())
     }

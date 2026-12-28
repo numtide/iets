@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""images.py PACKAGE [PART..]    the cache of compiled code of PACKAGE, a Nix with the evaluator
+
+private  the text of a file that only its owner can read is never in the cache, and others cannot read the cache
+wrong    an image with changed code and right hashes: it can end the evaluator one time, and the next command does not have it
+again    a command that fills an image alone does not write it again. It needs NIXPKGS
+
+SEED and COUNT (default 1 and 300) are for the changed images."""
+
+import os
+import random
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+MASK = (1 << 64) - 1
+ENTRY = 10
+TEXT = r"""
+let
+  even = n: if n == 0 then true else odd (n - 1);
+  odd = n: if n == 0 then false else even (n - 1);
+  pattern = { a, b ? a + 1, c ? { inherit b; }, ... }@all: [ a b c.b (all.d or 7) (all ? d) ];
+  numbers = { big = 123456789012; float = 1.5; path = /a/b; text = "a text without an end, and no name"; };
+  over = rec { x = 1; y = x + 1; __overrides = { x = 5; }; };
+  name = "dynamic";
+  pad = [ %s ];
+in
+with numbers;
+[
+  (even 11) (pattern { a = 1; }) (pattern { a = 1; d = 2; }) big float path text over.y (builtins.length (map (f: f 3) pad))
+  (map (x: { ${name} = x; other = (y: y + x) 4; }) [ 1 2 ]) ({ a = 1; } // { b = 2; }) (1 < 2 && 2 <= 3 || !false) (rec { a.b = 1; c = a.b; })
+  (assert builtins.length [ ] == 0; "good") (builtins.tryEval (assert false; 1)) (builtins.functionArgs pattern) (builtins.sort (a: b: a > b) [ 1 3 2 ])
+]
+""" % " ".join(f"(x: x * {i} + (y: [ x y {i} ]) == x)" for i in range(60))
+
+
+def mixed(a, b):
+    product = a * b
+    return (product & MASK) ^ (product >> 64)
+
+
+def hash_of(keys, parts):
+    """`Keys::hash` of image.rs."""
+    first, second = keys[2], keys[3]
+    for part in parts:
+        first ^= len(part)
+        count = len(part) // 32 + 1
+        words = struct.unpack(f"<{4 * count}Q", part + bytes(32 * count - len(part)))
+        for i in range(0, len(words), 4):
+            a = mixed(words[i] ^ keys[0], words[i + 1] ^ first)
+            b = mixed(words[i + 2] ^ keys[1], words[i + 3] ^ second)
+            first, second = (a + ((b << 32 | b >> 32) & MASK)) & MASK, b ^ a
+    return struct.pack("<2Q", mixed(first ^ keys[0], second ^ keys[2]), mixed(second ^ keys[1], first ^ keys[3]))
+
+
+class Image:
+    def __init__(self, data):
+        self.words = list(struct.unpack(f"<{len(data) // 4}I", data))
+        first, count, self.text_bytes, self.count = self.words[2:6]
+        self.head = {1: 20, 2: 28}[self.words[1]]
+        self.table = self.head + count
+        for slots in (1 << i for i in range(4, 26)):
+            self.text = self.table + 2 * slots
+            self.entries = self.text + (self.text_bytes + 3) // 4
+            self.tapes = self.entries + self.count * ENTRY
+            if self.tapes <= len(self.words) and min(self.words[self.entries + 8 : self.tapes : ENTRY]) == self.tapes:
+                return
+        raise ValueError("not the form of image.rs")
+
+    def bytes_of(self, start, end):
+        return struct.pack(f"<{end - start}I", *self.words[start:end])
+
+    def sealed(self):
+        keys = struct.unpack("<4Q", self.bytes_of(8, 16))
+        for entry in range(self.entries, self.tapes, ENTRY):
+            at, size = self.words[entry + 8 : entry + 10]
+            self.words[entry + 4 : entry + 8] = struct.unpack("<4I", hash_of(keys, [self.bytes_of(at, at + size)]))
+        self.words[16:20] = [0] * 4
+        parts = [(0, self.head), (self.head, self.table), (self.table, self.text), (self.text, self.entries), (self.entries, self.tapes)]
+        parts = [self.bytes_of(*part) for part in parts]
+        parts[3] = parts[3][: self.text_bytes]
+        self.words[16:20] = struct.unpack("<4I", hash_of(keys, parts))
+        return self.bytes_of(0, len(self.words))
+
+
+class Place:
+    """A cache folder. All of them have the same `$HOME`, which is a part of the name of an image."""
+
+    def __init__(self, package, folder, name):
+        self.package, self.folder, self.path = package, folder, f"{folder}/{name}"
+        self.cache = f"{self.path}/nix/eval-core"
+        os.makedirs(self.cache)
+        os.chmod(self.cache, 0o700)
+
+    def run(self, *command):
+        log = f"{self.path}/log"
+        if os.path.exists(log):
+            os.remove(log)
+        env = {"PATH": "/none", "HOME": self.folder, "XDG_CACHE_HOME": self.path, "NIX_REMOTE": "dummy://", "NIX_PATH": "", "_NIX_EVAL_CORE_LOG": log}
+        result = subprocess.run([f"{self.package}/{command[0]}", *command[1:]], capture_output=True, env=env, cwd=self.folder, timeout=300)
+        with open(log) as file:
+            return result, file.read()
+
+    def value(self, file, *options):
+        return self.run("nix-instantiate", "--eval", "--strict", *options, "-E", f"import ./{file}")
+
+    def image(self):
+        """The image, when its writer is ready."""
+        for _ in range(200):
+            files = os.listdir(self.cache)
+            if len(files) == 1 and files[0].startswith("code-"):
+                return f"{self.cache}/{files[0]}"
+            time.sleep(0.05)
+        raise TimeoutError("no image")
+
+
+def write(path, text, mode=0o644):
+    with open(path, "w") as file:
+        file.write(text)
+    os.chmod(path, mode)
+
+
+def private(package, folder):
+    write(f"{folder}/code.nix", TEXT)
+    write(f"{folder}/secret.nix", TEXT.replace("a text without an end", "the secret of a private file"), 0o600)
+    place = Place(package, folder, "private")
+    place.value("secret.nix")
+    place.value("code.nix")
+    image = place.image()
+    with open(image, "rb") as file:
+        text = file.read()
+    yield "the text of a public file is in the cache", b"a text without an end" in text
+    yield "that of a private file is not", b"the secret" not in text
+    os.chmod(image, 0o644)
+    os.chmod(os.path.dirname(image), 0o755)
+    _, log = place.value("code.nix")
+    modes = [os.stat(path).st_mode & 0o777 for path in (image, os.path.dirname(image))]
+    yield "the cache of a copied folder works, and is only for its owner", "loaded 1" in log and modes == [0o600, 0o700]
+
+
+def wrong(package, folder):
+    write(f"{folder}/code.nix", TEXT)
+    good = Place(package, folder, "good")
+    value = good.value("code.nix")[0].stdout
+    name = os.path.basename(good.image())
+    with open(good.image(), "rb") as file:
+        data = file.read()
+    yield "the hashes of this script are right", Image(data).sealed() == data
+    _, log = good.value("code.nix")
+    yield "a second command uses the image", "loaded 1" in log
+    choice = random.Random(int(os.environ.get("SEED", "1")))
+    used, ends, stays, others = 0, 0, 0, 0
+    for i in range(int(os.environ.get("COUNT", "300"))):
+        image = Image(data)
+        at = choice.randrange(image.tapes, len(image.words))
+        image.words[at] = (image.words[at] + choice.choice([-2, -1, 1, 2, 256, -256])) & 0xFFFFFFFF
+        place = Place(package, folder, f"wrong{i}")
+        with open(f"{place.cache}/{name}", "wb") as file:
+            file.write(image.sealed())
+        _, log = place.value("code.nix")
+        used += "loaded 1" in log
+        if "again without the core" in log:
+            ends += 1
+            stays += os.path.exists(f"{place.cache}/{name}")
+            result, log = place.value("code.nix")
+            others += result.stdout != value or "again" in log
+        shutil.rmtree(place.path)
+    yield f"{used} changed images were used and {ends} ended the evaluator, {stays} of them stayed, and {others} next commands were wrong", ends > 0 and stays + others == 0
+    # The same bytes at the place of an evaluator with other settings.
+    options = ("--extra-experimental-features", "pipe-operators")
+    place = Place(package, folder, "other")
+    place.value("code.nix", *options)
+    other = place.image()
+    with open(other, "wb") as file:
+        file.write(data)
+    result, log = place.value("code.nix", *options)
+    yield "an image is good only at its own place", other != good.image() and result.stdout == value and "loaded 0" in log
+
+
+def again(package, folder):
+    place = Place(package, folder, "again")
+    command = ("nix-env", "-f", os.environ["NIXPKGS"], "-qaP")
+    _, log = place.run(*command)
+    before = os.stat(place.image())
+    _, log = place.run(*command)
+    time.sleep(3)
+    loaded = int(re.search(r"loaded (\d+)", log)[1])
+    yield f"the second command used {loaded} files of the image and did not write it again", loaded > 1000 and os.stat(place.image()).st_ino == before.st_ino
+
+
+def main(arguments):
+    package = f"{os.path.realpath(arguments[0])}/bin"
+    folder = tempfile.mkdtemp(prefix="images-")
+    bad = 0
+    for part in arguments[1:] or ["private", "wrong", "again"]:
+        for name, is_good in {"private": private, "wrong": wrong, "again": again}[part](package, folder):
+            bad += not is_good
+            print("good" if is_good else "BAD", f"{part}: {name}", flush=True)
+    shutil.rmtree(folder)
+    return bad != 0
+
+
+sys.exit(main(sys.argv[1:]))

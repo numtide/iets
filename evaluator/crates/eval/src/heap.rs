@@ -499,6 +499,11 @@ impl Heap {
         }
     }
 
+    /// The heap has no values after this. The code and its constants stay.
+    pub fn forget_values(&self) {
+        self.region.as_ref().expect("the heap of the main thread").forget_values();
+    }
+
     /// The stacks of the main thread.
     pub fn stacks(&self) -> sys::Stacks {
         self.region.as_ref().expect("the heap of the main thread").stacks()

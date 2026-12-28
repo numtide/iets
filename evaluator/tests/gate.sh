@@ -26,7 +26,7 @@ library=${LIBRARY:-$CARGO_TARGET_DIR/release/libnixcore.a}
 mkdir -p "$GATE"
 
 parts=(build units quick library one-processor old-processor order one-thread four-threads eight-threads small-tasks collections slow nixpkgs hosts
-  repeat-server repeat-nixpkgs instructions limits scopes growth items heap checks threads tables packages edits systems ahead front fuzz fuzz-state
+  repeat-server repeat-nixpkgs instructions limits scopes growth items heap checks threads tables packages edits systems ahead front fuzz fuzz-state images
   files races miri faults access package)
 # These run only if you name them.
 others=(scaling)
@@ -236,6 +236,16 @@ part_front() {
   "$tests/front/front.sh" "$CARGO_TARGET_DIR/release/frontprobe" check "$SEED"
 }
 part_fuzz() { "$tests/fuzz/run.sh" hunt "$SEED" 20000; }
+# Changed images of compiled code, with right hashes: no access to a wrong address
+part_images() {
+  local code=0 bin folder=$GATE/images
+  in_shell cargo build -q -j "$THREADS" -p fuzz --bin images && in_shell cargo build -q -j "$THREADS" -p fuzz --bin images --release || return 1
+  for bin in debug release; do
+    rm -rf "$folder"
+    "$CARGO_TARGET_DIR/$bin/images" "$folder" "$SEED" 10000 "$tests/fuzz/files/image.nix" || code=1
+  done
+  return $code
+}
 part_fuzz-state() { STATE=1 "$tests/fuzz/run.sh" hunt "$SEED" 20000; }
 # Damaged JSON, TOML, source and lock files, with the assertions of a debug build
 part_files() {
@@ -261,6 +271,8 @@ part_package() {
   python "$tests/package/together.py" "$PACKAGE" || code=1
   python "$tests/package/mixed.py" "$SEED" 1000 "$PACKAGE" || code=1
   python "$tests/package/orders.py" "$PACKAGE" || code=1
+  python "$tests/package/images.py" "$PACKAGE" || code=1
+  python "$tests/package/settings.py" "$SEED" 1000 "$PACKAGE" || code=1
   if [ -n "${CHECKED_PACKAGE:-}" ]; then
     python "$tests/package/mixed.py" "$SEED" 300 "$CHECKED_PACKAGE" || code=1
     python "$tests/package/orders.py" "$CHECKED_PACKAGE" answers printed results || code=1

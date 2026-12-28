@@ -1,5 +1,9 @@
 //! Makes the tapes of `load.rs`, and an image of them.
 
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+
 use native::cache;
 
 use super::load::{GLOBAL, WIDE_OBJECT, WITH, body, unit};
@@ -7,6 +11,7 @@ use super::*;
 use crate::code::desc::{self, Desc};
 use crate::code::{self, *};
 use crate::dynamic_function::NAMED_LATER;
+use crate::files::File;
 use crate::r#gen::slot_of_name;
 use crate::heap::is_constant;
 use crate::maps::HashMap;
@@ -18,6 +23,8 @@ use crate::sys::TABLE_COUNT;
 const LEAST_WORDS: usize = 1 << 10;
 /// Neither does one whose new code is less than this part of the image.
 const LEAST_PART: usize = 64;
+/// The words of all tapes of an image. The rest has room for the names.
+const MOST_TAPE_WORDS: usize = MOST_BYTES / 16 * 3;
 
 /// Code that cannot go into an image.
 struct Bound;
@@ -437,7 +444,8 @@ impl Vm {
         let is_new = |unit: &Unit| !unit.is_loaded && is_kept.get(&unit.of.file) == Some(&true);
         let new: usize = units.filter(is_new).map(|unit| ((unit.pc_end - unit.pc) / 4) as usize).sum();
         let size: usize = image.entries.iter().map(|entry| entry.size as usize).sum();
-        if !is_worth(new, size) {
+        let is_over_age = image.is_old() && !is_kept.is_empty();
+        if !is_over_age && !is_worth(new, size) {
             return;
         }
         let vm = &*self;
@@ -448,34 +456,57 @@ impl Vm {
     fn files_for_image(&self) -> Vec<Kept> {
         let mut seen = HashMap::default();
         let files = self.files.kept_code().iter().filter(|kept| !self.has_finding(kept.file)).copied();
-        files.filter(|kept| seen.insert(kept.hash, ()).is_none()).collect()
+        files.filter(|kept| seen.insert(kept.hash, ()).is_none() && self.is_public(kept.file)).collect()
+    }
+
+    /// Whether other users can read a file. Its texts would stay in the image after its end.
+    fn is_public(&self, file: FileId) -> bool {
+        let File { path, shown, .. } = self.files.file(file);
+        let is_internal = path != shown;
+        is_internal
+            || crate::spath::split(&self.options.store_dir, path).is_some()
+            || std::fs::metadata(OsStr::from_bytes(path)).is_ok_and(|about| about.permissions().mode() & 0o004 != 0)
     }
 
     fn write_image(&self, image: &Image, put: &mut dyn FnMut(&[u8])) -> bool {
+        if native::host::is_there() {
+            self.heap.forget_values();
+        }
         let files = self.files_for_image();
+        if image.is_old() {
+            return self.write_only(image, &files, put);
+        }
         let is_changed = |kept: &Kept| {
             let units = units_of(&self.code, kept.body);
             units.iter().any(|&unit| !self.code.units.get(unit).is_loaded)
         };
         let changed: Vec<Kept> = files.iter().filter(|kept| is_changed(kept)).copied().collect();
-        let mut tapes = self.tapes_of(&changed);
+        let sizes = |entries: &mut dyn Iterator<Item = &Entry>| entries.map(|entry| entry.size as usize).sum::<usize>();
+        // This run used what fills the image, so another part of its files would be no better.
+        if sizes(&mut files.iter().filter_map(|kept| image.find(kept.hash))) >= MOST_TAPE_WORDS / 8 * 7 {
+            return false;
+        }
+        let tapes = self.tapes_of(&changed);
         let is_replaced: HashMap<Hash, ()> = tapes.iter().map(|tape| (tape.file, ())).collect();
         let old: Vec<&Entry> = image.entries.iter().filter(|entry| !is_replaced.contains_key(&entry.file)).collect();
-        let size = old.iter().map(|entry| entry.size as usize).sum::<usize>()
-            + tapes.iter().map(|tape| tape.words.len()).sum::<usize>();
-        // Room for the head.
-        if 4 * size <= MOST_BYTES / 4 * 3 {
+        let size = sizes(&mut old.iter().copied()) + tapes.iter().map(|tape| tape.words.len()).sum::<usize>();
+        if image.name_words + size <= MOST_TAPE_WORDS {
             return self.write_tapes(image, image.symbols, &old, tapes, put);
         }
-        // Only what this run has used stays, and only the symbols of it.
-        tapes = self.tapes_of(&files);
-        let mut left = MOST_BYTES / 16 * 3;
+        self.write_only(image, &files, put)
+    }
+
+    /// An image that has only what this run has used, and only the symbols of it.
+    fn write_only(&self, image: &Image, files: &[Kept], put: &mut dyn FnMut(&[u8])) -> bool {
+        let mut tapes = self.tapes_of(files);
+        let mut left = MOST_TAPE_WORDS;
         tapes.retain(|tape| {
             let fits = tape.words.len() <= left;
             left -= if fits { tape.words.len() } else { 0 };
             fits
         });
-        self.write_tapes(image, (image.symbols.0, image.symbols.0), &[], tapes, put)
+        let image = Image { place: image.place, day: today(), name_words: 0, entries: Vec::new(), ..*image };
+        self.write_tapes(&image, (image.symbols.0, image.symbols.0), &[], tapes, put)
     }
 
     fn tapes_of(&self, files: &[Kept]) -> Vec<Tape> {
@@ -529,6 +560,8 @@ impl Vm {
             })
             .collect();
         let mut head = Head {
+            place: image.place,
+            day: image.day,
             keys: image.keys,
             first,
             names: NameSizes { count: ends.len() as u32, bytes: end },

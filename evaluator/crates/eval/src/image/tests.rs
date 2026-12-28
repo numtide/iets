@@ -143,6 +143,46 @@ fn a_file_with_a_warning_is_not_in_the_image() {
     }
 }
 
+#[test]
+fn a_private_file_is_not_in_the_image() {
+    use std::os::unix::fs::PermissionsExt;
+    let files = Files::new("private");
+    files.write("a.nix", "{ result = \"the secret of a private file\"; }");
+    let allow = |mode| std::fs::set_permissions(files.folder.join("a.nix"), PermissionsExt::from_mode(mode)).unwrap();
+    allow(0o600);
+    run(&files, &["a.nix"]);
+    assert_eq!(run(&files, &["a.nix"]).1, (0, 0));
+    assert!(!String::from_utf8_lossy(bytes_of(&files.image())).contains("the secret"));
+    allow(0o644);
+    run(&files, &["a.nix"]);
+    assert_eq!(run(&files, &["a.nix"]).1, (1, 0));
+}
+
+#[test]
+fn an_old_image_gets_a_new_start() {
+    let files = Files::new("old");
+    files.write("a.nix", "{ result = \"a long text of a file that is gone\"; }");
+    files.write("b.nix", "{ result = 1; }");
+    run(&files, &["a.nix", "b.nix"]);
+    std::fs::remove_file(files.folder.join("a.nix")).unwrap();
+    let has_text = || String::from_utf8_lossy(bytes_of(&files.image())).contains("a file that is gone");
+    for (day, stays) in [(today() - MOST_DAYS + 1, true), (today() + 1, false), (today() - MOST_DAYS, false)] {
+        let file = std::fs::read_dir(files.images()).unwrap().next().unwrap().unwrap().path();
+        let kept = std::fs::read(&file).unwrap();
+        let mut image = files.image();
+        image[6] = day;
+        assert!(seal(&mut image));
+        std::fs::write(&file, bytes_of(&image)).unwrap();
+        assert_eq!(run(&files, &["b.nix"]).1, (1, 0));
+        assert_eq!(has_text(), stays, "{day}");
+        if !stays {
+            assert_eq!(files.image()[6], today());
+        }
+        assert_eq!(run(&files, &["b.nix"]).1, (1, 0));
+        std::fs::write(&file, kept).unwrap();
+    }
+}
+
 fn value_with(files: &Files, image: &[u32]) -> (String, (u32, u32)) {
     let place = || Some(Place::Bytes(bytes_of(image).to_vec()));
     let (_lock, mut vm) = files.vm(place());
@@ -168,11 +208,13 @@ fn damage_costs_only_time() {
         let (text, (loaded, _)) = value_with(&files, &image[..at]);
         assert_eq!((&text, loaded), (&texts[0], 0), "{at} words");
     }
-    // A later version of the form.
-    let mut other = image.clone();
-    other[1] += 1;
-    assert!(seal(&mut other));
-    assert_eq!(value_with(&files, &other), (texts[0].clone(), (0, 0)));
+    // A later version of the form, and an image of another evaluator.
+    for at in [1, HEAD_WORDS - 1] {
+        let mut other = image.clone();
+        other[at] += 1;
+        assert!(seal(&mut other));
+        assert_eq!(value_with(&files, &other), (texts[0].clone(), (0, 0)));
+    }
 }
 
 /// This number decides whether a value of a helper could have too many calls. If it is too high, the program starts again.

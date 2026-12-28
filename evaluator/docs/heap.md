@@ -37,6 +37,9 @@ a constant. From low to high:
   `Region::look_at_huge_pages` compares the time that the system needed with the new bytes. If the sum is 200 ms above 1.5 ms for each
   MiB, the rest of the evaluation has small pages. Without free areas, all of Nixpkgs needed 9 to 17 s of system time, and now 2.3 s, as
   with small pages. 16 systems needed up to 5.3 s, and now need at most 0.7 s. With free areas, they need 0.14 s, and small pages 0.4 s.
+  The gain is only the time for huge pages that fail. A host and a computer with enough free areas get nothing from this rule, and
+  small pages from the start can still be faster: all of Nixpkgs with 8 threads needs 4 to 6 s of system time then, and up to 10 s with
+  the rule.
 - One evaluator for each process: the addresses exist once.
 
 ## Sets

@@ -848,7 +848,8 @@ impl Vm {
         }
         let _lock = self.files.lock();
         if !self.files.added.objects.contains_key(&path) {
-            let text = self.files.keep_text(text);
+            // `keep_object` does not keep it then.
+            let text = if self.options.read_only { &[] } else { self.files.keep_text(text) };
             self.keep_object(&path, Object::Text { text, references });
         }
         Ok(item)

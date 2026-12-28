@@ -16,8 +16,8 @@ Only rustc and the crate `libc`. The processor needs AVX2, BMI2 and FMA (x86-64-
 
 `nix develop` has the rustc of the product. Another one gives other numbers in `tests/gate.sh instructions`.
 
-A release has overflow checks, because a wrong number must not become a wrong address. The profile `quick` builds in 15 s and not in
-54 s after a change, and its program needs 5 to 9 % more instructions.
+A release has overflow checks, because a wrong number must not become a wrong address. The profile `quick` needs 10 s of processor time
+after a change, and its program needs about 23 % more instructions.
 
 ## Test
 

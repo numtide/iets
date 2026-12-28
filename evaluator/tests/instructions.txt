@@ -1,9 +1,9 @@
 # Instructions with one thread, for `gate.sh instructions`: the least of 5 runs, with a cache of checked files. rustc 1.99.1.
 # A change that costs more on purpose, and a new rustc, need RECORD=yes and a line in the message of the commit.
-nixpkgs-hello 301324980
-nixos-server 3870457855
-nixos-plasma 5965106681
-synthetic/attrs 8704020
-synthetic/calls 21630015
-synthetic/derivations 8242812
-synthetic/strings 26495302
+nixpkgs-hello 291501825
+nixos-server 3830195072
+nixos-plasma 5919043626
+synthetic/attrs 7160362
+synthetic/calls 20589624
+synthetic/derivations 7260771
+synthetic/strings 25555571

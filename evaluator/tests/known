@@ -2,21 +2,13 @@
 # A case that is not here has to be `ok`. `quick.sh` also names each line that is not needed any more.
 unknown iets/eval-fail-regex-backtracking
 place semantics/rec-eq-deep-over
-place semantics/trace-caught-then-thrown
 place ways/plain/depth-of-a-chain
-place ways/plain/error-of-caught-value
 place ways/threads/depth-of-a-chain
-place ways/threads/error-of-caught-value
 place ways/race/depth-of-a-chain
-place ways/race/error-of-caught-value
 place ways/copies/depth-of-a-chain
-place ways/copies/error-of-caught-value
 place ways/borders/depth-of-a-chain
-place ways/borders/error-of-caught-value
 place ways/back/depth-of-a-chain
-place ways/back/error-of-caught-value
 place ways/pauses/depth-of-a-chain
-place ways/pauses/error-of-caught-value
 exit edits/links-of-a-chain/edit
 exit edits/links-of-a-chain/edit-again
 place random/items

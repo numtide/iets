@@ -7,16 +7,13 @@ use crate::error::{Class, Failed, Msg, Place, Step};
 use crate::files::File;
 use crate::internal::inner_path;
 use crate::lex::Lexer;
-use crate::parse::{NodeKind, Tree, parse_at_to_show};
+use crate::parse::{NodeKind, Rule, Tree, parse_part};
 use crate::pos::Pos;
-use crate::skip::{skip_group, skip_value};
+use crate::skip::skip_group;
 use crate::sym;
 use crate::tree_text::TreeText;
 use crate::vm::Vm;
 use crate::word::*;
-
-/// A part of a source, from the first byte to the one after the last.
-pub(crate) type Span = (u32, u32);
 
 impl Vm {
     /// `frame` is the frame of the assertion. It lies in the heap.
@@ -27,12 +24,11 @@ impl Vm {
         let file = self.files.file(assert.file);
         let place = Place::Source(Pos { file: assert.file, byte: assert.at });
         let start = assert.at + "assert".len() as u32;
-        let condition = (start, skip_value(file.text, start).expect("the end of a condition"));
-        let tree = self.tree_of(file, condition).expect("a condition");
+        let (tree, _) = self.part_to_show(file, start, Rule::Value).expect("a condition");
         let text = self.tree_text(file, &tree);
         let root = tree.node(tree.root);
         if root.kind == NodeKind::Equal {
-            let (left, right) = self.sides(assert, condition, root.at);
+            let (left, right) = self.sides(assert, start, root.at);
             let operator = Place::Source(Pos { file: assert.file, byte: root.at });
             if self.compare_again(frame, left, right, operator).is_err() {
                 if self.error.current.class == Class::Assert {
@@ -46,9 +42,9 @@ impl Vm {
         self.error.set_place(place);
     }
 
-    /// The text of the expression as Nix writes it.
-    pub(crate) fn expression_text(&mut self, file: File, span: Span) -> Option<Vec<u8>> {
-        self.tree_of(file, span).map(|tree| self.tree_text(file, &tree))
+    /// The text of the part that starts at `start`, as Nix writes it.
+    pub(crate) fn part_text(&mut self, file: File, start: u32, rule: Rule) -> Option<Vec<u8>> {
+        self.part_to_show(file, start, rule).map(|(tree, _)| self.tree_text(file, &tree))
     }
 
     fn tree_text(&mut self, file: File, tree: &Tree) -> Vec<u8> {
@@ -57,33 +53,37 @@ impl Vm {
         text.out
     }
 
-    fn tree_of(&mut self, file: File, part: Span) -> Option<Tree> {
+    /// The place is that of the next token.
+    fn part_to_show(&mut self, file: File, start: u32, rule: Rule) -> Option<(Tree, u32)> {
         let mut tree = Tree::new();
-        // `sides` has no end for a part that a helper did not read.
-        for_others(|| file.with_text(|text| parse_at_to_show(text, part, &mut self.syms, file.dir, &mut tree)))
-            .ok()
-            .map(|()| tree)
+        // The caller needs all of it, also in a helper that has to end.
+        let next = for_others(|| parse_part(file.text, (start, rule), &mut self.syms, file.dir, true, &mut tree));
+        next.ok().map(|next| (tree, next))
     }
 
     /// Both sides of an `==` at `operator`. The tree has no parentheses, so this function looks for those around the whole.
-    ///
-    /// The parser would read on after the left side. So this side has a file of its own that ends there.
-    fn sides(&mut self, assert: Assert, (mut start, mut end): Span, operator: u32) -> (Late, Late) {
+    fn sides(&mut self, assert: Assert, mut start: u32, operator: u32) -> (Late, Late) {
         let file = self.files.file(assert.file);
-        let left = File { end: operator, ..file };
-        while self.tree_of(left, (start, operator)).is_none() {
+        let mut next_after = |start, rule| self.part_to_show(file, start, rule).expect("a part of a condition").1;
+        loop {
             let mut lexer = Lexer::new(file.text, start as usize);
             lexer.skip_space();
             let open = lexer.next as u32;
-            end = skip_group(file.text, open).expect("a closing parenthesis") - 1;
+            // `skip_group` does not know the end if too many strings are inside of each other.
+            if lexer.byte(lexer.next) != b'('
+                || skip_group(file.text, open).unwrap_or_else(|| next_after(open, Rule::Group)) <= operator
+            {
+                break;
+            }
             start = open + 1;
         }
+        let right = operator + "==".len() as u32;
+        let end = next_after(right, Rule::Side);
         let Assert { file: number, scope, level, .. } = assert;
         let left = {
             let _lock = self.files.lock();
-            self.files.add_start(file, operator)
+            self.files.add_left_side(file, operator)
         };
-        let right = operator + "==".len() as u32;
         (
             Late { file: left, start, end: operator, scope, level, body: NONE, name: NONE },
             Late { file: number, start: right, end, scope, level, body: NONE, name: NONE },
@@ -278,6 +278,24 @@ mod tests {
         }
     }
 
+    /// `skip.rs` does not look into a string that is so deep.
+    #[test]
+    fn strings_inside_of_strings() {
+        for count in [16, 17, 40] {
+            let deep = format!("{}{}", "\"${".repeat(count) + "\"a\"", "}\"".repeat(count));
+            for condition in
+                [format!("{deep} == \"b\""), format!("(({deep}) == \"b\")"), format!("(({deep} == (\"b\")))")]
+            {
+                let expected = "error: string '\"a\"' is not equal to string '\"b\"'";
+                assert_eq!(eval(&format!("assert {condition}; 1")), expected, "{condition}");
+            }
+            assert_eq!(
+                eval(&format!("assert \"b\" == ({deep}); 1")),
+                "error: string '\"b\"' is not equal to string '\"a\"'"
+            );
+        }
+    }
+
     #[test]
     fn the_difference_of_both_sides() {
         for (expression, expected) in [
@@ -304,6 +322,17 @@ mod tests {
                 "distinct functions and immediate comparisons of identical functions compare as unequal",
             ),
             ("assert (((1)) == (2)); 1", "an integer with value '1' is not equal to an integer with value '2'"),
+            (
+                "assert ( (1) + 1 /* ) */ == 3 ); 1",
+                "an integer with value '2' is not equal to an integer with value '3'",
+            ),
+            ("assert ((x: x) (1) == (2)); 1", "an integer with value '1' is not equal to an integer with value '2'"),
+            ("assert (!(true) == true); 1", "boolean 'false' is not equal to boolean 'true'"),
+            ("assert ({ a = 1; } ? b == true); 1", "boolean 'false' is not equal to boolean 'true'"),
+            (
+                "assert { }.\"${\"b\"}\" or 1 == 2; 1",
+                "an integer with value '1' is not equal to an integer with value '2'",
+            ),
             (
                 "let f = x: assert ( ( x.a == [ 3 ] ) ); x; in f { a = [ 4 ]; }",
                 "an integer with value '4' is not equal to an integer with value '3'",

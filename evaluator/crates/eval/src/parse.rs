@@ -437,7 +437,7 @@ struct Parser<'t> {
 ///
 /// It accepts pipe operators and home paths, also if a setting forbids them: that is for `check.rs`.
 pub fn parse(t: Padded, y: &mut Syms, dir: &[u8], late: bool, out: &mut Tree) -> std::result::Result<(), SyntaxError> {
-    run(Lexer::new(t, 0), y, dir, late, false, out, |token| token.kind == Tok::Eof)
+    run(Lexer::new(t, 0), y, dir, late, false, out, |parser| parser.expr_before(|token| token.kind == Tok::Eof))
 }
 
 /// Whether the text has the grammar of Nix only if somebody knows the folder for its relative paths.
@@ -452,7 +452,7 @@ pub fn has_relative_path(t: &[u8]) -> bool {
 
 /// Reads a whole file for `show`.
 pub fn parse_to_show(t: Padded, y: &mut Syms, dir: &[u8], out: &mut Tree) -> std::result::Result<(), SyntaxError> {
-    run(Lexer::new(t, 0), y, dir, false, true, out, |token| token.kind == Tok::Eof)
+    run(Lexer::new(t, 0), y, dir, false, true, out, |parser| parser.expr_before(|token| token.kind == Tok::Eof))
 }
 
 /// Reads the value from `start` to `end`, which an earlier parse did not read. Values inside of it can be late again.
@@ -464,7 +464,40 @@ pub fn parse_at(
     dir: &[u8],
     out: &mut Tree,
 ) -> std::result::Result<(), SyntaxError> {
-    run(Lexer::new(t, start as usize), y, dir, true, false, out, |token| token.at == end)
+    run(Lexer::new(t, start as usize), y, dir, true, false, out, |parser| parser.expr_before(|token| token.at == end))
+}
+
+/// What `parse_part` reads.
+#[derive(Clone, Copy)]
+pub enum Rule {
+    Value,
+    /// A side of an `==`
+    Side,
+    /// Something in parentheses or quotes
+    Group,
+}
+
+/// Reads a part whose end nobody knows, and gives the place of the token after it. See `parse_at` and `parse_at_to_show`.
+pub fn parse_part(
+    t: Padded,
+    (start, rule): (u32, Rule),
+    y: &mut Syms,
+    dir: &[u8],
+    keep_parts: bool,
+    out: &mut Tree,
+) -> std::result::Result<u32, SyntaxError> {
+    let mut next = 0;
+    run(Lexer::new(t, start as usize), y, dir, true, keep_parts, out, |parser| {
+        let root = match rule {
+            Rule::Value => parser.expr(),
+            // An `==` cannot stand beside another one, so both of its sides have the same lowest level.
+            Rule::Side => parser.operators(OPERATORS[Tok::Eq as usize].right),
+            Rule::Group => parser.simple(),
+        };
+        next = parser.token.at;
+        root
+    })
+    .map(|()| next)
 }
 
 /// As `parse_at`, but the parts of a string stay apart, as in the messages of Nix.
@@ -475,7 +508,7 @@ pub fn parse_at_to_show(
     dir: &[u8],
     out: &mut Tree,
 ) -> std::result::Result<(), SyntaxError> {
-    run(Lexer::new(t, start as usize), y, dir, true, true, out, |token| token.at == end)
+    run(Lexer::new(t, start as usize), y, dir, true, true, out, |parser| parser.expr_before(|token| token.at == end))
 }
 
 fn run(
@@ -485,18 +518,16 @@ fn run(
     late: bool,
     keep_parts: bool,
     tree: &mut Tree,
-    is_end: impl Fn(&Token) -> bool,
+    read: impl FnOnce(&mut Parser) -> Result<NodeId>,
 ) -> std::result::Result<(), SyntaxError> {
     tree.clear();
     let mut parser = Parser { lexer: lexer.asks(), token: Token::NONE, syms, dir, late, keep_parts, tree };
     parser.advance();
-    let root = parser.expr();
+    let root = read(&mut parser);
     if parser.lexer.is_cut() {
         return Err(SyntaxError::nothing());
     }
-    if let Ok(root) = root
-        && is_end(&parser.token)
-    {
+    if let Ok(root) = root {
         parser.tree.root = root;
         return Ok(());
     }
@@ -588,6 +619,11 @@ impl<'t> Parser<'t> {
         self.tree.extra.extend_from_slice(&self.tree.pending[mark..]);
         self.tree.pending.truncate(mark);
         at
+    }
+
+    fn expr_before(&mut self, is_end: impl Fn(&Token) -> bool) -> Result<NodeId> {
+        let root = self.expr()?;
+        if is_end(&self.token) { Ok(root) } else { Err(Bad) }
     }
 
     fn expr(&mut self) -> Result<NodeId> {
@@ -952,6 +988,7 @@ impl<'t> Parser<'t> {
         })
     }
 
+    #[inline(always)]
     fn simple(&mut self) -> Result<NodeId> {
         let Token { kind, at, end, sym } = self.token;
         match kind {

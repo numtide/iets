@@ -16,7 +16,7 @@ use crate::internal::{self, plain_path};
 use crate::maps::HashMap;
 use crate::nar::Known;
 use crate::ops::Coerce;
-use crate::padded::{Padded, PaddedCopy};
+use crate::padded::Padded;
 use crate::par;
 use crate::parse::{SyntaxError, canonical_path};
 use crate::pos::Pos;
@@ -37,22 +37,12 @@ pub struct File {
     /// The folder for relative paths in the text.
     pub dir: &'static [u8],
     pub text: Padded<'static>,
-    /// Where the text ends for the parser. For the left side of an assertion, this is not the end of `text`.
-    pub end: u32,
+    /// The left side of an `==` in an assertion is a file of its own. Then this is the place of the operator, else `NONE`.
+    pub left_of: u32,
     /// For a file in the store: a hash of its text, or 0 if nobody needs it.
     pub stored: u64,
     /// See `FileMap::let_go`.
     pub(crate) map: Option<FileMap>,
-}
-
-impl File {
-    /// Gives the text to a parser. It gets a copy if it may not read all of it.
-    pub(crate) fn with_text<T>(&self, parse: impl FnOnce(Padded) -> T) -> T {
-        if self.end as usize == self.text.len() {
-            return parse(self.text);
-        }
-        parse(PaddedCopy::new(&self.text[..self.end as usize]).text())
-    }
 }
 
 /// The limit of Nix for a chain of links.
@@ -171,12 +161,12 @@ impl Files {
             }
         };
         let dir = if path.starts_with(dir) { &path[..dir.len()] } else { self.texts.keep_path(dir) };
-        self.files.push(File { path, shown, dir, text, end: text.len() as u32, stored, map })
+        self.files.push(File { path, shown, dir, text, left_of: NONE, stored, map })
     }
 
-    /// The first part of another file as a file. Its positions are positions of that file.
-    pub(crate) fn add_start(&mut self, of: File, end: u32) -> FileId {
-        self.files.push(File { end, ..of })
+    /// The left side of the `==` at `operator` as a file. Its positions are positions of the whole file.
+    pub(crate) fn add_left_side(&mut self, of: File, operator: u32) -> FileId {
+        self.files.push(File { left_of: operator, ..of })
     }
 }
 

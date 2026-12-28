@@ -391,7 +391,10 @@ impl Vm {
         let file = self.files.file(of.file);
         if of.late != NONE {
             let Late { start, end, .. } = self.code.lates.get(of.late);
-            return file.with_text(|text| parse_at(text, start, end, &mut self.syms, file.dir, tree));
+            if end == file.left_of {
+                return parse_part(file.text, (start, Rule::Side), &mut self.syms, file.dir, false, tree).map(|_| ());
+            }
+            return parse_at(file.text, start, end, &mut self.syms, file.dir, tree);
         }
         let parsed = parse(file.text, &mut self.syms, file.dir, of.leaves_out, tree);
         if let Some(map) = file.map {

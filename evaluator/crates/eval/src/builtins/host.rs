@@ -57,6 +57,7 @@ fn run<const COUNT: usize>(vm: &mut Vm, a: Args) -> Answer {
     let name = String::from_utf8_lossy(vm.syms.text(word_sym(vm.arg(a, 0)))).into_owned();
     let arguments: [Word; COUNT] = std::array::from_fn(|i| vm.arg(a, i as u32 + 1));
     let answer = match &name[..] {
+        "findFile" => vm.file_of_host(arguments[0], arguments[1]),
         "getEnv" => vm.variable_of_host(arguments[0]),
         _ => vm.host_builtin(&name, &arguments),
     };

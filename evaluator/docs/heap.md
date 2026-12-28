@@ -34,8 +34,8 @@ a constant. From low to high:
 - With a host, no page is huge. A program for users must not depend on free areas of 2 MiB: without them, each huge page costs a
   long search. With them, huge pages save about 5 %.
 - Alone, the areas ask for huge pages from 4 MiB to 2 GiB. At each look at the heap (`collect/goal.rs`, at most 32 MiB of new objects),
-  `Region::look_at_huge_pages` compares the time that the system needed with the new bytes. If it is much longer than for small pages,
-  the rest of the evaluation has small pages. All of Nixpkgs needed 9 to 17 s of system time without free areas, and now needs 2.3 s, as
+  `Region::look_at_huge_pages` compares the time that the system needed with the new bytes. If the sum is 200 ms above 1.5 ms for each
+  MiB, the rest of the evaluation has small pages. Without free areas, all of Nixpkgs needed 9 to 17 s of system time, and now 2.3 s, as
   with small pages. 16 systems needed up to 5.3 s, and now need at most 0.7 s. With free areas, they need 0.14 s, and small pages 0.4 s.
 - One evaluator for each process: the addresses exist once.
 

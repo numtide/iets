@@ -238,26 +238,27 @@ pub struct Region {
     huge_pages: Option<Growth>,
 }
 
-/// The size of the heap and `system_time` at one moment.
+/// The size of the heap and `system_time` at the last look.
+#[derive(Default)]
 struct Growth {
     bytes: usize,
     time: Duration,
+    /// The time above `MOST_TIME`. Fast looks take it away again.
+    over: Duration,
 }
 
 /// The system needs about 0.2 ms for 1 MiB of huge pages and 0.6 ms for small ones. Without free areas of 2 MiB, it searches for one at
 /// each fault, and can need 12 ms.
 const MOST_TIME: Duration = Duration::from_micros(1500);
-/// Less than this can have the time of something else, such as a collection.
-const LEAST_GROWTH: usize = 8 << 20;
+/// The time is for the whole process: several threads that read files at the start, and collections, can be 80 ms over.
+const MOST_OVER: Duration = Duration::from_millis(200);
 
 impl Growth {
-    fn new(bytes: usize) -> Growth {
-        Growth { bytes, time: if cfg!(miri) { Duration::ZERO } else { native::program::system_time() } }
-    }
-
-    fn is_slow_after(&self, last: &Growth) -> bool {
-        let bytes = self.bytes.saturating_sub(last.bytes);
-        bytes >= LEAST_GROWTH && self.time.saturating_sub(last.time) > MOST_TIME * (bytes >> 20) as u32
+    fn is_slow(&mut self, bytes: usize, time: Duration) -> bool {
+        let expected = MOST_TIME * (bytes.saturating_sub(self.bytes) >> 10) as u32 / 1024;
+        let over = (self.over + time.saturating_sub(self.time)).saturating_sub(expected);
+        *self = Growth { bytes, time, over };
+        over > MOST_OVER
     }
 }
 
@@ -283,7 +284,8 @@ impl Region {
         OLD_OBJECTS.store(0, Ordering::Relaxed);
         OLD_THUNKS.store(0, Ordering::Relaxed);
         set_heap_goal(usize::MAX, 1);
-        let huge_pages = (huge_from() != memory::SMALL_PAGES).then(|| Growth::new(0));
+        let huge_pages =
+            (huge_from() != memory::SMALL_PAGES).then(|| Growth { time: system_time(), ..Growth::default() });
         areas.map(|areas| Region { areas, huge_pages }).map_err(Error::from_raw_os_error)
     }
 
@@ -299,10 +301,7 @@ impl Region {
 
     /// The heap has so many bytes now. If the last ones took the system too long, all new pages are small from now on.
     pub fn look_at_huge_pages(&mut self, bytes: usize) {
-        let Some(last) = &mut self.huge_pages else { return };
-        let now = Growth::new(bytes);
-        if !now.is_slow_after(last) {
-            *last = now;
+        if !self.huge_pages.as_mut().is_some_and(|last| last.is_slow(bytes, system_time())) {
             return;
         }
         self.huge_pages = None;
@@ -315,6 +314,10 @@ impl Region {
             native::vm::use_small_pages(pointer(start), bytes);
         }
     }
+}
+
+fn system_time() -> Duration {
+    if cfg!(miri) { Duration::ZERO } else { native::program::system_time() }
 }
 
 /// The stacks of one thread: addresses and bytes. After each one comes a guard, which counts here.
@@ -1323,15 +1326,22 @@ mod tests {
 
     #[test]
     fn huge_pages_end_when_the_system_needs_long_for_them() {
-        let at = |megabytes: usize, milliseconds| Growth {
-            bytes: megabytes << 20,
-            time: Duration::from_millis(milliseconds),
+        // Whether the last of these looks is slow, each with the new MiB and the milliseconds since the one before.
+        let ends_slow = |looks: &[(isize, u64)]| {
+            let (mut last, mut bytes, mut time) = (Growth::default(), 0usize, Duration::ZERO);
+            let slow = looks.iter().map(|&(more, milliseconds)| {
+                bytes = bytes.saturating_add_signed(more << 20);
+                time += Duration::from_millis(milliseconds);
+                last.is_slow(bytes, time)
+            });
+            slow.last() == Some(true)
         };
-        assert!(!at(132, 1100).is_slow_after(&at(100, 1060)));
-        assert!(at(132, 1100).is_slow_after(&at(100, 1040)));
-        // The heap is not much larger, or it is smaller after a collection.
-        assert!(!at(104, 9000).is_slow_after(&at(100, 1000)));
-        assert!(!at(50, 9000).is_slow_after(&at(100, 1000)));
+        assert!(ends_slow(&[(32, 384)]));
+        assert!(ends_slow(&[(4, 48); 5]));
+        // Files at the start, collections, and small pages
+        assert!(!ends_slow(&[(24, 120), (32, 7), (24, 120)]));
+        assert!(!ends_slow(&[(100, 60), (-90, 9), (90, 60), (-90, 9), (90, 60)]));
+        assert!(!ends_slow(&[(32, 20); 1000]));
     }
 
     #[test]

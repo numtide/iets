@@ -772,6 +772,14 @@ mod tests {
         vm.code.verify_unit(number, root, &vm.heap, &vm.shapes).expect_err(text).1
     }
 
+    #[test]
+    fn finds_the_assert_of_another_function() {
+        let error = changed("x: [ (assert x; 1) (y: assert y; x) ]", op::FAIL, |words| {
+            words[0] = operation(op::FAIL, (words[0] >> 8) ^ 1);
+        });
+        assert!(error.contains("an assert with another level"), "{error}");
+    }
+
     fn find(code: &Code, body: u32, wanted: u32) -> Option<u32> {
         let mut pc = code.body(body).pc;
         while code.word(pc) & 0xFF != wanted {

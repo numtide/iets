@@ -200,6 +200,8 @@ mod tests {
         assert_eq!(numbers.count(), 1);
         let place = numbers.place();
         numbers.number(VALUE);
+        numbers.forget_after(place, CELL);
+        assert_eq!(numbers.count(), 2);
         numbers.forget_after(place, VALUE);
         assert_eq!(numbers.count(), 1);
     }

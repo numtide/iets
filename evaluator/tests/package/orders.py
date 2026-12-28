@@ -4,6 +4,8 @@
 answers  a second pass gets the answers of Nix from the first one. A wrong one gives another error, or a value in place of an error
 printed  a value without --strict: which parts have a value
 results  more output after a new start of the program, for commands with several results
+repeated empty sets in a printed value: the second one of the same set is «repeated», and another one is not
+reload   `nix repl`: a file with an error keeps this error until `:r`
 busy     many questions while other programs use the processors: at most 1.3 times the time of Nix. It needs NIXPKGS
 limits   work that must not grow with the square of the number of values, against the time of Nix
 
@@ -44,8 +46,10 @@ FILES = {
     "recursion.nix": """n: let %s v = n.self (n.same 1 2); in { q = builtins.seq many (n.same v v); r = builtins.seq many (n.same v 1);
       s = builtins.seq many (n.hold (n.same v 1)).get; t = builtins.seq many (n.pass v); }""",
     # Two calls whose arguments have the same text and another context.
-    "context.nix": """f: let %s plain = "/nix/store/00000000000000000000000000000000-x"; tagged = builtins.appendContext plain { ${plain} = { path = true; }; };
-      in rec { p = f (id plain); q = builtins.seq many (builtins.seq p.get (let r = f (id tagged); in if builtins.hasContext r.get then throw "right" else 5)); }""",
+    "context.nix": """f: let %s text = "/nix/store/00000000000000000000000000000000-x"; other = "/nix/store/00000000000000000000000000000000-y";
+      one = builtins.appendContext text { ${text} = { path = true; }; }; two = builtins.appendContext text { ${other} = { path = true; }; };
+      in rec { p = builtins.seq one (f one); q = builtins.seq many (builtins.seq p.get (builtins.seq two (let r = f two; in
+      if builtins.getContext r.get ? ${other} then throw "right" else 5))); }""",
     "same-list.nix": """f: let %s in rec { p = f [ (id 1) 2 { a = id 3; } ]; q = builtins.seq many (builtins.seq p.get (let r = f [ (id 1) 2 { a = id 4; } ]; in
       if (builtins.elemAt r.get 2).a == 4 then throw "right" else 5)); }""",
     # In the second pass, the comparison of arguments calls functions of Nix, and the log of the calls gets shorter.
@@ -63,6 +67,16 @@ FILES = {
     "results.nix": """let x = import ./loud.nix; new = name: derivation { inherit name; system = "x"; builder = "/b"; }; is = (builtins.tryEval x.q).success; in {
       a = "first"; b = is; d = new "d${toString x.other}"; e = new (if is then "n" else "e"); long = builtins.genList (i: "a long text ${toString i}") 3000; }""",
     "place.nix": "n: { r = n.json [ 1 (throw \"x\") ]; s = n.json { a.b = [ 1 (throw \"x\") ]; }; }",
+    "caught.nix": """let self = { a = throw "x"; }; f = x: throw x; b = f "y"; e = (import ./throws.nix); in {
+      a = [ (builtins.tryEval self.a).success self.a ]; b = [ (builtins.tryEval b).success b ]; e = [ (builtins.tryEval e).success e ]; }""",
+    "throws.nix": 'throw "in a file"',
+    "empty.nix": """{ a = { }; b = { ${null} = 1; }; c = builtins.intersectAttrs { x = 1; } { y = 1; }; d = builtins.mapAttrs (n: v: v) { }; e = removeAttrs { a = 1; } [ "a" ];
+      f = x: removeAttrs x [ "a" ]; id = x: x; two = x: [ x x ]; wrong = x: x + 1; }""",
+    "broken.nix": "{ v = 3; ",
+    "holder.nix": "{ x = import ./broken.nix; }",
+    "nested.nix": """n: let f = n: if n == 0 then 1 else [ (f (n - 1)) ]; v = builtins.listToAttrs (builtins.genList (i: { name = "a${toString i}"; value = i; }) 5) // { z = f n; }; in
+      builtins.deepSeq v v""",
+    "parts.nix": """{ n, f, g }: builtins.foldl' (a: i: a + builtins.length (g (f i))) 0 (builtins.genList (i: i) n)""",
     "held.nix": "n: builtins.genList (i: { x = i; }) n",
 }
 HOLD, WHEN = "(x: { get = x; })", "(x: if x.k then builtins.seq x.a 1 else 2)"
@@ -79,6 +93,8 @@ def answers():
     yield from ([*STRICT, "--show-trace", "-E", f"(import ./place.nix {OF_NIX}).{part}"] for part in "rs")
     yield [*NEW, f"(import ./value-for-error.nix {HOLD}).q"]
     yield from ([*STRICT, "--show-trace", "-E", f"(import ./{name}.nix {HOLD}).q"] for name in ("other-error", "context"))
+    # The lines of a caught error come when the same thunk fails again.
+    yield from ([*STRICT, "--show-trace", "-E", f"(import ./caught.nix).{part}"] for part in "abe")
 
 
 def printed():
@@ -91,12 +107,22 @@ def printed():
         yield [*LAZY, "--xml", nixpkgs, "-A", "hello"]
 
 
+def repeated():
+    forms = [f"[ e.{a} e.{b} e.{a} {{ }} ]" for a in "abcde" for b in "abe"] + ["e", "[ (e.f { a = 1; }) (e.f { a = 1; }) ]", "[ e.b (import ./empty.nix).b ]"]
+    for empty in ("{ }", "{ ${null} = 1; }", 'removeAttrs { a = 1; } [ "a" ]'):
+        forms += [f"let x = {empty}; in [ (e.id x) x {{ }} (e.two x) e.a ]", f"e.wrong [ {{ }} ({empty}) ]", f"e.wrong (let x = {empty}; in [ x x ])"]
+    yield from ([*NEW, f"let e = import ./empty.nix; in {form}"] for form in forms)
+
+
 def results():
     for form in ([], ["--xml"], ["--json"]):
         yield [*STRICT, *form, "results.nix", "-A", "a", "-A", "b"]
         yield [*STRICT, *form, "results.nix", "-A", "long", "-A", "b", "-A", "long"]
     yield [*STRICT, "--xml", "-E", "let x = import ./loud.nix; in [ 1 2 (builtins.tryEval x.q).success 3 ]"]
     yield ["nix-instantiate", "--store", "STORE", "results.nix", "-A", "d", "-A", "e"]
+    # The text of a small value has the limit for nested values.
+    deep = 'let v = import ./nested.nix 20; g = n: if n == 0 then builtins.stringLength (builtins.toJSON v) else 0 + g (n - 1); in builtins.seq v (g 30)'
+    yield from ([*STRICT, "--option", "max-call-depth", most, "-E", deep] for most in ("45", "54", "60", "200"))
     yield ["nix-instantiate", "--readonly-mode", "results.nix", "-A", "d", "-A", "e"]
 
 
@@ -105,6 +131,16 @@ LIMITS = [
     ("many-calls", lambda n: f"(import ./many-calls.nix {{ n = {n}; f = x: x + 1; g = x: builtins.seq x.a x.a; }}).q", 56000, 5),
     ("held values", lambda n: f"let l = import ./held.nix {n}; in builtins.seq (builtins.foldl' (a: x: a + x.x) 0 l) (builtins.length l)", 2000000, 30),
 ]
+
+
+def count_of_kept(package, folder):
+    """The numbers that Nix still has after CALLS answers with parts that nothing uses, and CALLS."""
+    calls, log = 300000, f"{folder}/log-kept"
+    part = "let y = { a = i; b = i + 1; c = i + 2; d = [ i ]; }; in builtins.seq y [ y ]"
+    text = f"import ./parts.nix {{ n = {calls}; f = i: {part}; g = x: x; }}"
+    subprocess.run([f"{package}/nix-instantiate", "--eval", "-E", text], cwd=folder, env=environment(folder, "2", log), check=True, stdout=subprocess.DEVNULL, timeout=300)
+    with open(log) as file:
+        return int(re.search(r" numbers (\d+)", file.read())[1]), calls
 
 
 def environment(folder, threads, log):
@@ -141,6 +177,38 @@ def is_other_output_found(package, folder):
         os.close(file)
         statuses.append(result.returncode == code and (b"not the same as before" in result.stderr) == bool(code) and bool(result.stdout) != bool(code))
     return all(statuses)
+
+
+def has_error_until_reload(program, folder):
+    """What a session says while a file with an error becomes right. Nix does not keep the error of a file that is not there."""
+    changes = ("{ v = 3; ", None), ("{ v = 7; w = 1; }", "7")
+    def change(texts):
+        for name, text in zip(("broken.nix", "absent.nix"), texts):
+            if text is None:
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(f"{folder}/{name}")
+            else:
+                with open(f"{folder}/{name}", "w") as file:
+                    file.write(text)
+    change(changes[0])
+    log = f"{folder}/log-reload"
+    repl = subprocess.Popen([f"{program}/nix", "repl", "--impure"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=folder, env=environment(folder, "2", log))
+    shown = []
+    for number, step in enumerate((":l ./holder.nix", "x.v", "(import ./absent.nix)", None, "(import ./broken.nix).v", "x.v", "(import ./absent.nix)", ":r", "(import ./broken.nix).v", "x.v")):
+        if step is None:
+            change(changes[1])
+            continue
+        repl.stdin.write(f'{step}\n"end" + "{number}"\n'.encode())
+        repl.stdin.flush()
+        for line in repl.stdout:
+            if f"end{number}".encode() in line:
+                break
+            line = re.sub(rb"\x1b\[[0-9;]*m", b"", line).strip()
+            shown += [line] if line.startswith((b"error: ", b"warning")) or line == b"7" else []
+    repl.stdin.close()
+    repl.wait(timeout=60)
+    change(changes[0])
+    return shown
 
 
 @contextlib.contextmanager
@@ -181,13 +249,13 @@ def seconds(program, text, folder):
 
 def main(arguments):
     package = f"{os.path.realpath(arguments[0])}/bin"
-    parts = arguments[1:] or ["answers", "printed", "results", "busy", "limits"]
+    parts = arguments[1:] or ["answers", "printed", "repeated", "results", "reload", "busy", "limits"]
     folder = tempfile.mkdtemp(prefix="orders-")
     for name, text in FILES.items():
         with open(f"{folder}/{name}", "w") as file:
             file.write(text.replace("%s", WORK))
     counts, bad = collections.Counter(), 0
-    makers = {"answers": answers, "printed": printed, "results": results}
+    makers = {"answers": answers, "printed": printed, "repeated": repeated, "results": results}
     commands = [command for part in parts if part in makers for command in makers[part]()]
     if "limits" in parts:
         for name, text, count, most in LIMITS:
@@ -195,8 +263,16 @@ def main(arguments):
             is_good = own < most * nix
             bad += not is_good
             print(f"{'good' if is_good else 'BAD'} {name}: {count} need {own:.2f} s of the processor, and {nix:.2f} s with Nix. The limit is {most} times")
+        kept, calls = count_of_kept(package, folder)
+        bad += kept > calls
+        print(f"{'good' if kept <= calls else 'BAD'} parts that nothing uses: Nix keeps {kept} numbers after {calls} calls")
     if "busy" in parts:
         bad += not is_fast_enough(package, folder)
+    if "reload" in parts:
+        want, got = (has_error_until_reload(program, folder) for program in (NIX, package))
+        if got != want or sum(b"syntax error" in line for line in want) != 3 or len(want) != 7:
+            bad += 1
+            print(f"BAD: a file with an error in `nix repl`\n  Nix: {want}\n  now: {got}")
     if "results" in parts and not is_other_output_found(package, folder):
         bad += 1
         print("BAD: after a new start, another output is not an error")

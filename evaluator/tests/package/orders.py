@@ -7,6 +7,7 @@ results  more output after a new start of the program, for commands with several
 repeated empty sets in a printed value: the second one of the same set is «repeated», and another one is not
 reload   `nix repl`: a file with an error keeps this error until `:r`
 stack    the stack of Nix is full at each place of the change between the two evaluators
+stop     Ctrl-C while Nix works between two questions: the program ends
 busy     many questions while other programs use the processors: at most 1.3 times the time of Nix. It needs NIXPKGS
 limits   work that must not grow with the square of the number of values, against the time of Nix
 
@@ -23,6 +24,7 @@ import os
 import re
 import resource
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -243,6 +245,26 @@ def count_of_wrong_ends(package, folder):
         return list(pool.map(is_good, range(1, 4097, 16))).count(False)
 
 
+def count_without_end(package, folder):
+    """Nix alone does not stop in a long evaluation, so this has no comparison. The work of Nix here is between the questions."""
+    text = "let c = import ./both.nix (f: n: f n); in builtins.foldl' (a: i: a + c 1 + builtins.length (builtins.sort builtins.lessThan (builtins.genList (x: -x) 200))) 0 (builtins.genList (i: i) 100000000)"
+
+    def has_end(i):
+        log = f"{folder}/log-stop-{i}"
+        with subprocess.Popen([f"{package}/nix-instantiate", "--eval", "-E", text], stderr=subprocess.PIPE, env=environment(folder, "2", log), cwd=folder) as program:
+            time.sleep(.3 + i * .013)
+            program.send_signal(signal.SIGINT)
+            try:
+                _, message = program.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                program.kill()
+                return False
+        return program.returncode == 1 and b"interrupted by the user" in message
+
+    with concurrent.futures.ThreadPoolExecutor(JOBS) as pool:
+        return list(pool.map(has_end, range(20))).count(False)
+
+
 @contextlib.contextmanager
 def busy_processors(count):
     """Two other programs want each of these processors, and the work inside may use only them."""
@@ -281,7 +303,7 @@ def seconds(program, text, folder):
 
 def main(arguments):
     package = f"{os.path.realpath(arguments[0])}/bin"
-    parts = arguments[1:] or ["answers", "printed", "repeated", "results", "reload", "stack", "busy", "limits"]
+    parts = arguments[1:] or ["answers", "printed", "repeated", "results", "reload", "stack", "stop", "busy", "limits"]
     folder = tempfile.mkdtemp(prefix="orders-")
     for name, text in FILES.items():
         with open(f"{folder}/{name}", "w") as file:
@@ -302,6 +324,10 @@ def main(arguments):
         wrong = count_of_wrong_ends(package, folder)
         bad += wrong > 0
         print(f"{'BAD' if wrong else 'good'} a full stack at 256 places: {wrong} programs did not end with the error of Nix")
+    if "stop" in parts:
+        wrong = count_without_end(package, folder)
+        bad += wrong > 0
+        print(f"{'BAD' if wrong else 'good'} Ctrl-C between two questions: {wrong} of 20 programs did not end")
     if "busy" in parts:
         bad += not is_fast_enough(package, folder)
     if "reload" in parts:

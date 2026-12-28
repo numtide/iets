@@ -257,8 +257,9 @@ impl Starts {
     }
 }
 
-/// How many texts the heap can find again.
-const RECENT_TEXTS: usize = 1 << 14;
+/// How many texts the heap can find again, as a power of two.
+const RECENT_BITS: u32 = 16;
+const RECENT_TEXTS: usize = 1 << RECENT_BITS;
 
 pub(crate) fn no_texts() -> Vec<Word> {
     vec![0; RECENT_TEXTS]
@@ -267,9 +268,10 @@ pub(crate) fn no_texts() -> Vec<Word> {
 /// The memory for a shorter text is not worth a search.
 const LEAST_SHARED: usize = 24;
 
-/// A hash of the context, the length and some of the bytes of a text with at least 8 bytes.
+/// The place for a context and a text with at least 8 bytes, from its length and some of its bytes. A bit of a factor changes no
+/// lower bit of the product, so only the highest ones depend on all bytes.
 #[inline(always)]
-fn sample(bytes: &[u8], context: CtxId) -> u32 {
+fn sample(bytes: &[u8], context: CtxId) -> usize {
     const PLACES: usize = 4;
     let len = bytes.len();
     let mut state = (context as u64) << 32 | len as u64;
@@ -278,7 +280,7 @@ fn sample(bytes: &[u8], context: CtxId) -> u32 {
         let word = unsafe { (bytes.as_ptr().add((len - 8) * i / PLACES) as *const u64).read_unaligned() };
         state = (state.rotate_left(23) ^ word).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     }
-    (state >> 32) as u32
+    (state >> (u64::BITS - RECENT_BITS)) as usize
 }
 
 /// The parts of the heap that a thread fills. A thread that sleeps has none, so another one can go on with them.
@@ -760,6 +762,13 @@ impl Heap {
         (self.object_limit, self.outer_limit) = (self.object_end.saturating_sub(MARGIN), usize::MAX);
     }
 
+    pub(crate) fn look_at_huge_pages(&mut self) {
+        let bytes = self.bytes();
+        if let Some(region) = &mut self.region {
+            region.look_at_huge_pages(bytes);
+        }
+    }
+
     /// The next look comes after so many bytes of new objects. Native code between two evaluations looks at once, if it is
     /// `outside_now`. With several threads, it comes when any thread takes a new part.
     pub(crate) fn look_after(&mut self, bytes: usize, outside_now: bool) {
@@ -1211,7 +1220,7 @@ impl Heap {
 
     #[inline(never)]
     fn shared_string(&mut self, bytes: &[u8], context: CtxId) -> Word {
-        let place = sample(bytes, context) as usize % RECENT_TEXTS;
+        let place = sample(bytes, context);
         if let Some(known) = self.known_text(place, bytes, context) {
             return known;
         }
@@ -1242,7 +1251,7 @@ impl Heap {
             return text;
         }
         let context = unsafe { *at(text).add(1) };
-        let place = sample(bytes, context) as usize % RECENT_TEXTS;
+        let place = sample(bytes, context);
         if let Some(known) = self.known_text(place, bytes, context) {
             unsafe { clear_words(at(text), self.ends.objects) };
             self.ends.objects = at(text);

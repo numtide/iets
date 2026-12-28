@@ -195,7 +195,8 @@ pub(crate) fn position_of(tree: &Tree, text: &[u8], n: u32) -> Byte {
         NodeKind::Not | NodeKind::Has => position_of(tree, text, node.a),
         NodeKind::Late => {
             let mut late = Tree::new();
-            let read = for_others(|| parse_at(text, node.a, node.b, &mut Syms::new(), b"", &mut late));
+            // Without a folder, a relative path is an error. Only its position counts here.
+            let read = for_others(|| parse_at(text, node.a, node.b, &mut Syms::new(), b"/", &mut late));
             read.map_or(NONE, |()| position_of(&late, text, late.root))
         }
         NodeKind::List if node.b == 0 => NONE,

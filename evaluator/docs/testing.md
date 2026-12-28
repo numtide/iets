@@ -226,7 +226,9 @@ The random programs and the review found wrong values that no test had noticed. 
   programs with `max-call-depth = 7`, and none of 20,000 with 30. The last call of a builtin that calls nothing is not counted.
   With several threads, this can also occur just below the limit.
 - **«repeated».** A list or set that contains itself can be shown one level deeper or less deep, in a trace, an error or a
-  deep force. 5 of 200,000 programs.
+  deep force. 5 of 200,000 programs. One such case is a list that the argument of a builtin makes:
+  `builtins.throw (let v = [ v 1 ]; in v)` says `[ [ «repeated» 1 ] 1 ]` in Nix, where the argument is a copy of `v`, and
+  `[ «repeated» 1 ]` here. An operator, a function and `builtins.throw v` give the same text as Nix.
 - **Late check.** Without `--check all`, a `trace` can print a line before the syntax error of an imported file
   (`docs/decisions.md`, 1). A program that never ends does not report such an error.
 - A command that succeeds can write its traces and warnings in another order than Nix, without `--check all`.

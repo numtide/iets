@@ -10,6 +10,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use native::files::{AFTER, Facts, FileReader};
 use native::host;
@@ -52,6 +53,21 @@ const TABLE_AREAS: [(usize, usize); TABLE_COUNT] = [
 ];
 const _: () = assert!(TABLE_AREAS[4].0 + TABLE_AREAS[4].1 <= BASE);
 const _: () = assert!(CODE_START < 1 << 31);
+
+/// The tables of the run loop start at different places of a page. At the same place, their first entries, which a program uses
+/// most, would be in the same few sets of the first cache.
+const STAGGER: usize = 512;
+
+const fn table_start(table: usize) -> usize {
+    TABLE_AREAS[table].0 + stagger(table)
+}
+
+const fn stagger(table: usize) -> usize {
+    if table < WORDS { (table + 1) * STAGGER } else { 0 }
+}
+
+/// The start of a control stack in its area, for the same reason.
+const CONTROL_START: usize = (WORDS + 1) * STAGGER;
 
 /// Whether a table lies between the stacks and the objects. It is as large as it wants then, even in a limited address space.
 const fn has_whole_area(table: usize) -> bool {
@@ -217,6 +233,31 @@ static HEAP_THREADS: AtomicUsize = AtomicUsize::new(1);
 /// The memory of one heap. The address is fixed, so a process has one at a time.
 pub struct Region {
     areas: Areas,
+    /// `None` if all new pages are small.
+    huge_pages: Option<Growth>,
+}
+
+/// The size of the heap and `system_time` at one moment.
+struct Growth {
+    bytes: usize,
+    time: Duration,
+}
+
+/// The system needs about 0.2 ms for 1 MiB of huge pages and 0.6 ms for small ones. Without free areas of 2 MiB, it searches for one at
+/// each fault, and can need 12 ms.
+const MOST_TIME: Duration = Duration::from_micros(1500);
+/// Less than this can have the time of something else, such as a collection.
+const LEAST_GROWTH: usize = 8 << 20;
+
+impl Growth {
+    fn new(bytes: usize) -> Growth {
+        Growth { bytes, time: if cfg!(miri) { Duration::ZERO } else { native::program::system_time() } }
+    }
+
+    fn is_slow_after(&self, last: &Growth) -> bool {
+        let bytes = self.bytes.saturating_sub(last.bytes);
+        bytes >= LEAST_GROWTH && self.time.saturating_sub(last.time) > MOST_TIME * (bytes >> 20) as u32
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -241,17 +282,37 @@ impl Region {
         OLD_OBJECTS.store(0, Ordering::Relaxed);
         OLD_THUNKS.store(0, Ordering::Relaxed);
         set_heap_goal(usize::MAX, 1);
-        areas.map(|areas| Region { areas }).map_err(Error::from_raw_os_error)
+        let huge_pages = (huge_from() != memory::SMALL_PAGES).then(|| Growth::new(0));
+        areas.map(|areas| Region { areas, huge_pages }).map_err(Error::from_raw_os_error)
     }
 
     /// The stacks of the main thread.
     pub fn stacks(&self) -> Stacks {
-        Stacks { operands: BASE, operand_bytes: STACK_BYTES, control: self.areas.control, control_bytes: CONTROL_BYTES }
+        Stacks::new(BASE, STACK_BYTES, self.areas.control, CONTROL_BYTES)
     }
 
     /// The bytes for objects and for thunks.
     pub fn rooms(&self) -> (usize, usize) {
         (self.areas.objects, self.areas.thunks)
+    }
+
+    /// The heap has so many bytes now. If the last ones took the system too long, all new pages are small from now on.
+    pub fn look_at_huge_pages(&mut self, bytes: usize) {
+        let Some(last) = &mut self.huge_pages else { return };
+        let now = Growth::new(bytes);
+        if !now.is_slow_after(last) {
+            *last = now;
+            return;
+        }
+        self.huge_pages = None;
+        let areas = [
+            (CODE_START, CODE_BYTES + CONSTANT_BYTES),
+            (BASE + OBJECT_START, self.areas.objects),
+            (BASE + THUNK_START, self.areas.thunks),
+        ];
+        for (start, bytes) in areas {
+            native::vm::use_small_pages(pointer(start), bytes);
+        }
     }
 }
 
@@ -268,6 +329,10 @@ pub struct Stacks {
 static CONTROLS: [OnceLock<usize>; MAX_THREADS] = [const { OnceLock::new() }; MAX_THREADS];
 
 impl Stacks {
+    fn new(operands: usize, operand_bytes: usize, control: usize, bytes: usize) -> Stacks {
+        Stacks { operands, operand_bytes, control: control + CONTROL_START, control_bytes: bytes - CONTROL_START }
+    }
+
     /// Those of helper `number`, which counts from 1. They stay for the next helper with this number.
     pub fn of_helper(number: u32) -> Result<Stacks> {
         let operands = BASE + STACK_BYTES + (number as usize - 1) * HELPER_STACK_BYTES;
@@ -280,7 +345,7 @@ impl Stacks {
             let _ = known.set(control);
         }
         let control = *known.get().expect("a stack");
-        Ok(Stacks { operands, operand_bytes: HELPER_STACK_BYTES, control, control_bytes: HELPER_STACK_BYTES })
+        Ok(Stacks::new(operands, HELPER_STACK_BYTES, control, HELPER_STACK_BYTES))
     }
 }
 
@@ -825,7 +890,8 @@ pub struct FixedTable<T, const NUMBER: usize> {
 impl<T: Copy, const NUMBER: usize> FixedTable<T, NUMBER> {
     pub fn new(what: &'static str) -> FixedTable<T, NUMBER> {
         let bytes = TABLE_AREAS[NUMBER].1;
-        let room = (if has_whole_area(NUMBER) { bytes } else { room_for(bytes) } / size_of::<T>()) as u32;
+        let bytes = if has_whole_area(NUMBER) { bytes } else { room_for(bytes) };
+        let room = ((bytes - stagger(NUMBER)) / size_of::<T>()) as u32;
         FixedTable { cursor: Cursor { next: 0, end: room, room, is_over: false, what }, entry: PhantomData }
     }
 
@@ -842,13 +908,13 @@ impl<T: Copy, const NUMBER: usize> FixedTable<T, NUMBER> {
 
     #[inline(always)]
     pub fn start(&self) -> *const T {
-        pointer(TABLE_AREAS[NUMBER].0) as *const T
+        pointer(table_start(NUMBER)) as *const T
     }
 
     /// The address of an entry. It is a sum of numbers: from a pointer with a fixed address, LLVM makes one more constant.
     #[inline(always)]
     pub fn entry_at(&self, at: usize) -> *mut T {
-        pointer(TABLE_AREAS[NUMBER].0.wrapping_add(at.wrapping_mul(size_of::<T>()))) as *mut T
+        pointer(table_start(NUMBER).wrapping_add(at.wrapping_mul(size_of::<T>()))) as *mut T
     }
 
     #[inline(always)]
@@ -1229,6 +1295,19 @@ pub fn now() -> i64 {
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn huge_pages_end_when_the_system_needs_long_for_them() {
+        let at = |megabytes: usize, milliseconds| Growth {
+            bytes: megabytes << 20,
+            time: Duration::from_millis(milliseconds),
+        };
+        assert!(!at(132, 1100).is_slow_after(&at(100, 1060)));
+        assert!(at(132, 1100).is_slow_after(&at(100, 1040)));
+        // The heap is not much larger, or it is smaller after a collection.
+        assert!(!at(104, 9000).is_slow_after(&at(100, 1000)));
+        assert!(!at(50, 9000).is_slow_after(&at(100, 1000)));
+    }
 
     #[test]
     fn a_thread_cleans_the_part_that_it_takes() {

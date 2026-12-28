@@ -230,7 +230,12 @@ impl Vm {
         let plain = self.read_plain(path)?;
         let file = if plain.is_some() { path.to_vec() } else { self.resolve_import(path)? };
         let import = match self.start_import(&file) {
-            Some(import) => import,
+            Some(import) => {
+                if let Some(source) = &plain {
+                    self.own_texts().take_back(source);
+                }
+                import
+            }
             None => {
                 let import = self
                     .failed_before(&file)

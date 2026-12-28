@@ -77,6 +77,20 @@ fault("owner-free", "unit nixeval --lib an_old_view_keeps_a_new_owner",
 fault("view-edge", "ways growing-with-garbage",
       ("eval/src/heap/views.rs", "if before != 0 && start as usize != first || after != 0 && end as usize != first + view.len {",
        "if before != 0 && start as usize != first {"))
+# The next three are faults that another program had. They gave wrong values and no error.
+fault("empty-plan", "quick semantics",
+      ("eval/src/shape.rs", "        self.all.plan_of.get(pair(a, b))\n",
+       "        self.all.plan_of.get(pair(a, b)).or((a | b == 0).then_some(0))\n"))
+fault("layers-plan", "quick semantics",
+      ("eval/src/set.rs", "const NO_SHAPE: u32 = 0xFFFF_FFFE;",
+       "const NO_SHAPE: u32 = 0xFFFF_FFFF;"),
+      ("eval/src/table.rs", "Entry { high: u32::MAX, low: 0, value: 0 }",
+       "Entry { high: u32::MAX, low: u32::MAX, value: 0 }"))
+fault("concat-in-stack", "quick semantics",
+      ("eval/src/ops.rs", "                self.heap.join_lists(&[left, right])\n",
+       "                let place = unsafe { &mut *(self.machine.sp.add(16) as *mut [Word; 2]) };\n"
+       "                *place = [left, right];\n"
+       "                self.heap.join_lists(place)\n"))
 fault("view-race", "ways two-ends-at-once",
       ("eval/src/heap/views.rs", "} else if !par::change_both(buffer.add(USED), both(start, end), used) {\n                return Growth::Copy(1);\n            }",
        "} else {\n                (buffer.add(USED) as *mut u64).write(used);\n            }"))

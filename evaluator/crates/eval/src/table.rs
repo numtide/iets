@@ -179,6 +179,7 @@ impl NumberMap {
     /// The entry of a key, or the free place for it.
     #[inline(always)]
     fn find(entries: View<Entry>, key: u64) -> Result<*mut Entry, *mut Entry> {
+        debug_assert!((key >> 32) as u32 != u32::MAX);
         let mut at = spread(key) as usize;
         loop {
             let entry = entries.place(at);
@@ -243,7 +244,6 @@ impl NumberMap {
 
 /// Adds a key that is not in the table.
 fn put(entries: View<Entry>, key: u64, value: u32) {
-    debug_assert!((key >> 32) as u32 != u32::MAX);
     if let Err(entry) = NumberMap::find(entries, key) {
         // SAFETY: a free place. A reader that sees `high` finds the rest.
         unsafe {

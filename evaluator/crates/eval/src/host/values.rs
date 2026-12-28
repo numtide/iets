@@ -211,6 +211,9 @@ impl Vm {
     }
 
     fn set_of_host(&mut self, value: &Value) -> Word {
+        if value.count == 0 && !value.attrs.is_null() {
+            return self.new_empty_set();
+        }
         let (mut entries, mut places) = (Vec::new(), Vec::new());
         let attrs = value.attrs();
         let values = self.words_of(&attrs.iter().map(|attr| attr.value).collect::<Vec<Ref>>());

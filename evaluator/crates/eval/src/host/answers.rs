@@ -135,6 +135,9 @@ impl Vm {
         }
         self.host.answers.attrs = attrs;
         (out.kind, out.count, out.attrs) = (kind::SET, count as usize, self.host.answers.attrs.as_ptr());
+        if set == EMPTY_SET {
+            out.attrs = std::ptr::null();
+        }
         out.pos = number_of_place(self.set_place(origin, shape));
     }
 

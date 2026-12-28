@@ -138,7 +138,8 @@ typedef struct ec_value {
   size_t count;          /* of contexts, items or attrs */
   const ec_text *contexts; /* as `NixStringContextElem::to_string`, without the store folder: "P", "=D.drv", "!out!D.drv" */
   const ec_ref *items;
-  const ec_attr *attrs;
+  const ec_attr *attrs;  /* If `count` is 0: NULL for the one set that all `{ }` are, and not NULL for another empty set. `nix eval` shows
+                          * the second one of the same set as «repeated» */
   const ec_function *function;
 } ec_value;
 

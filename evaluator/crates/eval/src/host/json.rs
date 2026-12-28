@@ -43,6 +43,11 @@ impl Vm {
         self.host.nested != 0
     }
 
+    /// The host has said what it needs, so the outermost results are not in this question.
+    pub(crate) fn has_soon(&self) -> bool {
+        self.host.soon.is_open()
+    }
+
     fn answer_json(&mut self, question: &Question, text: Vec<u8>, contexts: &Union, wrong: Vec<u8>) {
         let context = self.ctxs.union(contexts);
         let contexts = self.context_texts(context);

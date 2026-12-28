@@ -31,7 +31,7 @@ extern "C" {
 
 /* It changes with each change of this file. Each side compares `version` and `size` of the tables of the other side for
  * equality. If one is different, there is no core. */
-#define EC_VERSION 8
+#define EC_VERSION 9
 
 typedef struct ec_text {
   const char *data;
@@ -456,6 +456,19 @@ typedef struct ec_event {
 
 typedef void (*ec_put_events)(void *to, const ec_event *events, size_t count);
 
+/* What the host will ask for. */
+typedef struct ec_soon {
+  uint64_t value;
+  size_t name_count;
+  const ec_text *names;  /* the attributes that lead from `value` to what the host needs */
+} ec_soon;
+
+enum ec_need {
+  EC_NEED_VALUE = 1,     /* the outermost level */
+  EC_NEED_DERIVATION,    /* and the path of the derivation, if it is one */
+  EC_NEED_JSON,          /* all of it, as in `json` */
+};
+
 typedef struct ec_core ec_core;
 struct ec_core {
   uint32_t version;      /* EC_VERSION */
@@ -513,6 +526,10 @@ struct ec_core {
   /* All of a value, one level after the other. how: enum ec_walk. `put` gets at most 4,096 events. It can call `name` and
    * nothing else, and the pointers stay until it returns. */
   ec_failure (*walk)(void *self, uint64_t value, uint32_t how, ec_pos pos, uint32_t depth, void *to, ec_put_events put);
+  /* Nix will ask for all of these after the return, one after the other, if none of them fails. So the other threads of the core
+   * begin with them. It changes no answer, and nobody can see what they do before the question for it. `need`: enum ec_need.
+   * `depth` is that of the questions. The next call ends this one, and so does a failure. */
+  void (*soon)(void *self, const ec_soon *values, size_t count, uint32_t need, uint32_t depth);
 };
 
 /* Starts the core, or returns NULL and writes a reason: another version, an old processor, no room in the address space

@@ -85,6 +85,7 @@ The results of the outermost set or list can be whole systems, and each one make
 - What a helper makes for a later result has its own count (`Task::is_far`). The limit for work ahead does not count it.
 - A helper that needs an answer of the host gives the result back. Then no helper tries one for some time, or until the main thread comes to the
   next one.
+- With a host, `soon` starts it. See `docs/nix.md`.
 
 ## Depth
 

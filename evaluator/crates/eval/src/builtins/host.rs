@@ -23,6 +23,7 @@ builtins! {
     "aheadIsEqual" 2 Cell is_equal_ahead;
     "aheadIsLikeItself" 1 Cell is_like_itself_ahead;
     "aheadIsDeep" 1 Cell is_deep_ahead;
+    "aheadPart" 2 Cell part_ahead;
 }
 
 const NAMED: &str = "hostBuiltin";
@@ -85,6 +86,20 @@ fn is_like_itself_ahead(vm: &mut Vm, a: Args) -> Answer {
 fn is_deep_ahead(vm: &mut Vm, a: Args) -> Answer {
     vm.deep(vm.arg(a, 0))?;
     Ok(TRUE)
+}
+
+/// For `soon` of the host: goes through these attributes. Nobody but the helpers has the result, so what is not there is null.
+fn part_ahead(vm: &mut Vm, a: Args) -> Answer {
+    let mut value = vm.forced(vm.arg(a, 1))?;
+    for i in 0..vm.length(vm.arg(a, 0)) {
+        let name = word_sym(vm.heap.item(vm.arg(a, 0), i));
+        if !vm.is_set(value) {
+            return Ok(NULL);
+        }
+        let Some(cell) = vm.get(value, name) else { return Ok(NULL) };
+        value = vm.forced(cell)?;
+    }
+    Ok(value)
 }
 
 /// Whether this value is a builtin of the host that waits for its name.

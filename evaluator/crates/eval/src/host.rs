@@ -9,6 +9,7 @@ mod calls;
 mod errors;
 mod json;
 mod numbers;
+mod soon;
 mod values;
 
 use std::collections::{HashMap, HashSet};
@@ -75,6 +76,7 @@ pub struct HostState {
     calls: calls::Log,
     answers: answers::Answers,
     json: json::JsonState,
+    soon: soon::Soon,
     /// The comments of the functions in each file, from `doc_comments`.
     docs: HashMap<FileId, HashMap<u32, (u32, u32)>>,
     /// The errors that the host has, and the last number of one. No number comes again.
@@ -142,6 +144,7 @@ impl HostState {
             calls: calls::Log::default(),
             answers: answers::Answers::default(),
             json: json::JsonState::default(),
+            soon: soon::Soon::default(),
             docs: HashMap::new(),
             errors: HashMap::new(),
             failed_files: HashMap::new(),
@@ -172,7 +175,7 @@ impl HostState {
     pub(crate) fn words(&mut self) -> impl Iterator<Item = &mut Word> {
         let known = &mut *self.known;
         let kept = known.files.values_mut().chain(known.variables.values_mut()).chain(known.nix_path.as_mut());
-        self.own.words().chain(kept).chain(self.builtins.values_mut()).chain(self.calls.words())
+        self.own.words().chain(kept).chain(self.builtins.values_mut()).chain(self.calls.words()).chain(self.soon.words())
     }
 
     /// The errors that a later question can give again, by their numbers in `Errors`.
@@ -341,6 +344,7 @@ fn counts() -> Vec<(&'static str, u64)> {
         ("attributes", vm.host.answers.attributes),
         ("json", vm.host.json.count),
         ("json-refused", vm.host.json.refused),
+        ("soon", vm.host.soon.count),
         ("threads", vm.options.threads.most as u64),
         ("passes", vm.host.passes),
     ]
@@ -370,6 +374,12 @@ impl Vm {
                 }
                 return 0;
             }
+            what::SOON => {
+                self.begin_soon(question);
+                return 0;
+            }
+            what::FORCE | what::ATTRIBUTE => _ = self.pass_soon(question),
+            what::JSON if !self.pass_soon(question) => self.end_soon(),
             _ => {}
         }
         // Between two questions, nothing but the tables has words.
@@ -385,6 +395,9 @@ impl Vm {
         self.host.passes += 1;
         let result = self.answer(question);
         let has_failed = result.is_err();
+        if has_failed {
+            self.end_soon();
+        }
         // The text of an error can evaluate names again, so helpers can start then.
         let mut number = if has_failed && self.has_second_pass() { 0 } else { self.finished(question, result) };
         if has_failed && self.has_second_pass() {
@@ -408,6 +421,9 @@ impl Vm {
             if self.take_back(question) {
                 self.collect_soon();
             }
+            return 0;
+        }
+        if question.what == what::SOON {
             return 0;
         }
         let arguments = self.host.arguments.len();

@@ -209,7 +209,7 @@ impl Vm {
         // Below another question, native code has words that nobody else knows.
         let is_outer = !self.is_nested_question();
         let caller = if is_outer { Caller::Program } else { Caller::Any };
-        let mut writer = Writer { is_outer: is_outer, ..Writer::new(caller, out, c) };
+        let mut writer = Writer { is_outer: is_outer && !self.has_soon(), ..Writer::new(caller, out, c) };
         let written = self.write_json(v, copy, at, &mut writer);
         self.end_results(&mut writer.results);
         written?;

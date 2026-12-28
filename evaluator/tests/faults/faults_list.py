@@ -91,6 +91,12 @@ fault("concat-in-stack", "quick semantics",
        "                let place = unsafe { &mut *(self.machine.sp.add(16) as *mut [Word; 2]) };\n"
        "                *place = [left, right];\n"
        "                self.heap.join_lists(place)\n"))
+fault("union-without-last", "quick semantics",
+      ("eval/src/shape.rs", "self.all.union_of.get(shapes).copied()",
+       "self.all.union_of.iter().find(|(known, _)| known.len() == shapes.len() && known[1..] == shapes[1..]).map(|(_, &shape)| shape)"))
+fault("map-to-the-end", "unit native",
+      ("native/src/files.rs", "Ok((all, &all[..mapped]))",
+       "Ok((all, all))"))
 fault("view-race", "ways two-ends-at-once",
       ("eval/src/heap/views.rs", "} else if !par::change_both(buffer.add(USED), both(start, end), used) {\n                return Growth::Copy(1);\n            }",
        "} else {\n                (buffer.add(USED) as *mut u64).write(used);\n            }"))

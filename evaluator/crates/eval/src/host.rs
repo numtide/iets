@@ -255,20 +255,30 @@ fn main_vm() -> &'static mut Vm {
 
 static FUNCTIONS: Functions = Functions { serve: answer, quick, look, name, error, source, counts, names };
 
-/// Answers all questions of the host, on this thread.
+/// Answers all questions of the host. After `last_answer`, another thread has this stack. So what follows is a call: the compiler
+/// can keep the address of data of a thread inside of one function.
 pub fn serve(options: Options, home: Vec<u8>) {
+    let vm = answer_all(options, home);
+    host::last_answer(vm.as_ref().err().map_or("", String::as_str));
+    give_back(vm);
+}
+
+#[inline(never)]
+fn answer_all(options: Options, home: Vec<u8>) -> Result<Box<Vm>, String> {
     host::start(&options.store_dir, home);
-    let mut vm = match Vm::new(options) {
-        Ok(vm) => Box::new(vm),
-        Err(error) => return host::last_answer(&error.to_string()),
-    };
+    let mut vm = Box::new(Vm::new(options).map_err(|error| error.to_string())?);
     vm.watch_limit();
     MAIN.store(&mut *vm, Ordering::Release);
     host::serve(&FUNCTIONS);
     vm.keep_image();
     MAIN.store(std::ptr::null_mut(), Ordering::Release);
     vm.par.team.end();
-    host::last_answer("");
+    Ok(vm)
+}
+
+#[inline(never)]
+fn give_back(vm: Result<Box<Vm>, String>) {
+    let Ok(vm) = vm else { return };
     // Most programs end now, and then the system takes all memory at once. The next session does not wait: see `host::open`.
     std::thread::park_timeout(std::time::Duration::from_millis(50));
     drop(vm);

@@ -27,6 +27,7 @@ const KILLED: u64 = 9;
 const ENDS_ELSEWHERE: u64 = 10;
 const RECURSION: u64 = 11;
 const ENDS_WITH_LOCK: u64 = 12;
+const ENDS_IN_HOST: u64 = 13;
 
 static LIMIT: AtomicUsize = AtomicUsize::new(usize::MAX);
 static ASKED_INSIDE: AtomicU32 = AtomicU32::new(0);
@@ -77,6 +78,15 @@ fn serve(question: &Question, is_nested: bool) -> u64 {
             });
             IS_LOCKED.wait();
             let _lock = LOCK.lock();
+            unreachable!()
+        }
+        // The same, but this one is in a slow function of the host.
+        ENDS_IN_HOST => {
+            std::thread::spawn(|| {
+                native::fault::use_signal_stack();
+                fault_now();
+            });
+            let _ = host::kind(b"/slow");
             unreachable!()
         }
         RECURSION => question.answer(number(endless(question.id) as i64)),
@@ -169,9 +179,18 @@ extern "C" fn no_name(_: *mut c_void, _: u32) -> Text {
     Text::default()
 }
 extern "C" fn no_error(_: *mut c_void, _: u64, _: *mut Failure) {}
-extern "C" fn no_file(_: *mut c_void, _: Text, out: *mut u32) -> u64 {
-    // SAFETY: the evaluator has room for the answer.
+static LOCK_OF_HOST: Mutex<()> = Mutex::new(());
+
+extern "C" fn no_file(_: *mut c_void, path: Text, out: *mut u32) -> u64 {
+    // SAFETY: the evaluator has room for the answer, and has the path.
     unsafe { *out = 0 };
+    if unsafe { path.bytes() } == b"/slow" {
+        let _lock = LOCK_OF_HOST.lock();
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
     0
 }
 extern "C" fn no_text(_: *mut c_void, _: Text, _: *mut c_void, _: Put) -> u64 {
@@ -333,16 +352,18 @@ fn a_fault_leaves_one_line() {
 #[test]
 fn a_fault_in_another_thread_or_a_full_stack_ends_only_the_evaluator() {
     let fault = "error: invalid memory access";
-    let parts = [(ENDS_ELSEWHERE, fault), (ENDS_WITH_LOCK, fault), (RECURSION, "error: stack overflow")];
+    let parts =
+        [(ENDS_ELSEWHERE, fault), (ENDS_WITH_LOCK, fault), (ENDS_IN_HOST, fault), (RECURSION, "error: stack overflow")];
     if let Some(part) = std::env::var_os("PART") {
         let (id, text) = parts[part.to_str().unwrap().parse::<usize>().unwrap()];
         let core = host::open(a_host(a_place()), &options(), start).unwrap();
         assert_eq!((force(core, PLAIN), force(core, id)), (Ok(42), Err(1)));
         assert!(failure(core, 1).1.starts_with(text), "{}", failure(core, 1).1);
+        assert!(LOCK_OF_HOST.try_lock().is_ok(), "a function of the host did not end");
         (core.end)(null_mut());
         std::process::exit(0);
     }
-    for part in ["0", "1", "2"] {
+    for part in ["0", "1", "2", "3"] {
         let name = "a_fault_in_another_thread_or_a_full_stack_ends_only_the_evaluator";
         let mut child = Command::new(std::env::current_exe().unwrap());
         let output = child.args(["--exact", name, "--nocapture"]).env("PART", part).output().unwrap();

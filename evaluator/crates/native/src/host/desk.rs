@@ -306,9 +306,10 @@ fn wake_asker() {
     }
 }
 
-/// For the handler of `WAKER`: whether it is from `wake_asker`. If the evaluator works on this thread, this is its end.
+/// For the handler of `WAKER`: whether it is from `wake_asker`. If the evaluator works on this thread, this is its end. A function of
+/// the host can have a lock, so it ends first. See `any`.
 pub(crate) fn is_waker(is_own: bool) -> bool {
-    if !is_whole() && is_own && !WAY_OUT.get().is_null() {
+    if !is_whole() && is_own && !IS_INSIDE.get() && !WAY_OUT.get().is_null() {
         fault::unblock();
         leave();
     }
@@ -396,23 +397,24 @@ pub(super) fn refuse(class: u32, why: &str) {
     DEAD.store(class, SeqCst);
 }
 
-/// For the functions of the host that any thread can call. None of them starts after the end of the evaluator.
+/// For the functions of the host that any thread can call. None of them starts after the end of the evaluator, and nothing uses
+/// what they gave.
 pub(super) fn any<T>(call: impl FnOnce(&Host) -> T) -> T {
-    INSIDE.fetch_add(1, SeqCst);
-    if IS_BROKEN.load(SeqCst) {
-        INSIDE.fetch_sub(1, SeqCst);
-        wait_for_ever()
-    }
+    // `is_waker` can come between two lines.
     IS_INSIDE.set(true);
-    let seat = leave_seat();
-    let result = call(the_host());
-    let is_back = is_back(seat);
-    IS_INSIDE.set(false);
+    INSIDE.fetch_add(1, SeqCst);
+    let result = is_whole().then(|| {
+        let seat = leave_seat();
+        let result = call(the_host());
+        (result, is_back(seat))
+    });
     INSIDE.fetch_sub(1, SeqCst);
-    if !is_back {
-        wait_for_ever();
+    IS_INSIDE.set(false);
+    match result {
+        Some((result, true)) if is_whole() => result,
+        _ if WAY_OUT.get().is_null() => wait_for_ever(),
+        _ => leave(),
     }
-    result
 }
 
 /// `any` for a function with a path. A collection can move the path if the main thread takes the seat.

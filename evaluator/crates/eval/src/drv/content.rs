@@ -45,7 +45,9 @@ impl Vm {
         let mut key = Key(self.drvs.seed, 0);
         let structured = self.quick_flag(attrs, sym::STRUCTURED_ATTRS)?;
         let ignore_nulls = self.quick_flag(attrs, sym::IGNORE_NULLS)?;
-        self.offer_attributes(attrs, structured);
+        if !self.drafts.only_looks {
+            self.offer_attributes(attrs, structured);
+        }
         key.add_number(structured as u64, ignore_nulls as u64);
         let shape = self.shape_of(attrs);
         for k in 0..self.set_size(attrs) {
@@ -94,6 +96,9 @@ impl Vm {
 
     #[inline(never)]
     fn quick_force(&mut self, cell: Word) -> Option<Word> {
+        if self.drafts.only_looks {
+            return self.heap.done(cell);
+        }
         let value = self.force(cell);
         if value == ERR {
             self.error.ask_again();
@@ -202,7 +207,10 @@ impl Vm {
             self.add_list(value, json, key)?;
         } else if let Some(path) = self.heap.as_path(value) {
             let path = path.to_vec();
-            let (copy, context) = self.copy_to_store(&path).ok()?;
+            let (copy, context) = match self.drafts.only_looks {
+                true => self.known_copy(&path)?,
+                false => self.copy_to_store(&path).ok()?,
+            };
             key.add_number(mark::PATH, (context as u64) << 32 | copy as u64);
         } else if let Some(f) = self.heap.as_float(value) {
             key.add_number(mark::FLOAT, f.to_bits());

@@ -246,6 +246,7 @@ in [ (d (busy 1) (p 1)) (if NEVER then 1 else p 2) ] == [ (d (busy 1) (p 2)) (if
     "derivation-args": "(drv { args = items; }).drvPath",
     "derivation-structured": "(drv { __structuredAttrs = true; a = item 0; b = items; }).drvPath",
     "derivation-inputs": "(drv { a = drv { a = item 0; }; b = drv { b = p 1; }; c = map (i: drv { c = p i; }) (genList (i: i + 1) 20); }).drvPath",
+    "derivation-name": "[ (builtins.tryEval (drv { a = drv { a = item 0; }; b = drv { b = p 1; }; }).drvPath) (drv { z = 1; }).drvPath (drv { z = 2; }).drvPath ]",
     "derivation-attribute": "(drv { a = busy 1; } // { b = p 1; c = if NEVER then 1 else p 2; }).c",
     "imports": 'map (i: import (./. + "/${CASE}/${toString i}.nix")) (genList (i: i) 4)',
     "import-of-items": 'import (./. + "/${CASE}/items.nix")',

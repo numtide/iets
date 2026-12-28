@@ -54,6 +54,8 @@ pub(crate) struct Drafts {
     /// How many warnings this thread gave about options.
     pub(crate) warnings: u64,
     pub(crate) held: Vec<Held>,
+    /// `content_key` reads values that another thread perhaps made for nothing. This is no use of them, see `use_object`.
+    only_looks: bool,
 }
 
 /// A warning about an attribute. It waits, because the host gives it again if it makes the derivation. See `say_held`.
@@ -596,10 +598,13 @@ impl Vm {
             let Some(first) = self.drvs.first.get_mut(&name) else { return false };
             std::mem::replace(first, (NONE, NONE))
         };
-        if attrs != NONE
-            && let Some(key) = self.content_key(attrs)
-        {
-            self.note_made(key, made);
+        if attrs != NONE {
+            self.drafts.only_looks = true;
+            let key = self.content_key(attrs);
+            self.drafts.only_looks = false;
+            if let Some(key) = key {
+                self.note_made(key, made);
+            }
         }
         true
     }

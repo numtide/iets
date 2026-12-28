@@ -659,13 +659,14 @@ impl Vm {
         Ok(exists)
     }
 
+    pub(crate) fn known_copy(&self, path: &[u8]) -> Option<(Sym, CtxId)> {
+        let _lock = self.files.lock();
+        self.files.copied.get(path).copied()
+    }
+
     /// The store path of a copy, and its context.
     pub fn copy_to_store(&mut self, path: &[u8]) -> Result<(Sym, CtxId), Failed> {
-        let known = {
-            let _lock = self.files.lock();
-            self.files.copied.get(path).copied()
-        };
-        if let Some(copied) = known {
+        if let Some(copied) = self.known_copy(path) {
             self.use_object(copied.0);
             return Ok(copied);
         }

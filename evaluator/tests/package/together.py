@@ -38,7 +38,8 @@ FILES = {
     "results.nix": """let work = i: builtins.foldl' (a: b: a + b.x) i (builtins.genList (x: { inherit x; y = [ x i ]; }) 3000); in
       builtins.listToAttrs (builtins.genList (i: { name = "r${toString i}"; value = { a = work i; b.c = [ (work (i + 1)) "t${toString (work 1)}" ]; d = "${./here.txt}"; }; }) 40)""",
     "late.nix": """let set = k: builtins.listToAttrs (builtins.genList (i: { name = "a${toString i}"; value = { v = i * k; self = set (k + 1); }; }) 40); in
-      { one = set 1; two = set 2; f = s: s // { more = s.a3.v; }; drv = derivation { name = "d"; builder = "b"; system = "s"; x = (set 3).a7.v; }; }""",
+      { one = set 1; two = set 2; f = s: s // { more = s.a3.v; }; drv = derivation { name = "d"; builder = "b"; system = "s"; x = (set 3).a7.v; };
+        made = derivation { name = "m"; builder = "b"; system = "s"; file = ./here.txt; text = builtins.toFile "t" "text"; }; }""",
     "here.txt": "text",
 }
 
@@ -84,6 +85,8 @@ PROGRAMS = {
     "updates of sets": OLD + [LATE + "each (i: let s = l.one // { a5 = i; } // builtins.removeAttrs l.two [ \"a7\" ]; in [ s.a5.v s.a7.v (builtins.length (builtins.attrNames s)) (builtins.attrNames (builtins.intersectAttrs { a1 = 1; a2 = 2; } s)) ])"],
     "attributes and texts": NEW + [LATE + "each (i: { d = l.drv.drvPath; t = builtins.toJSON { inherit (l.one) a1; x = l.two.a4.v; }; o = \"${l.drv}\"; })"],
 }
+# Nix makes the outer derivation, and the store has none of its inputs.
+PROGRAMS["inputs without a store"] = OLD[:-1] + ["--readonly-mode", "-E", LATE + 'each (i: (derivation { name = "outer"; builder = "b"; system = "s"; inputs = [ l.drv l.made ]; inherit i; }).drvPath)']
 # With one thread, a collection and a look for dead numbers at each question, Nix has at most so many at the end.
 MOST_NUMBERS = {"new long lists": 2000}
 # The names a1 have endless values.

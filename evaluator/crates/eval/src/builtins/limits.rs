@@ -18,7 +18,7 @@ const ONE_PASS: &str = "attrNames attrValues intersectAttrs mapAttrs removeAttrs
 /// A loop with a question for each item, or with a `Pace`.
 const LOOP: &str = "all any catAttrs concatLists concatMap concatStringsSep deepSeq derivationStrict elem filter foldl' fromJSON \
     fromTOML genericClosure groupBy hashString lessThan listToAttrs match partition replaceStrings sort split toJSON toXML \
-    zipAttrsWith findFile aheadIsEqual aheadIsLikeItself aheadIsDeep";
+    zipAttrsWith findFile aheadIsEqual aheadIsLikeItself aheadIsDeep aheadParts";
 
 /// `ask_to_read`: only ordinary files, up to a limit, and the read and the hash have a `Pace`. The main thread does the rest.
 const FILE: &str = "hashFile import scopedImport path filterSource readFile readDir toFile";

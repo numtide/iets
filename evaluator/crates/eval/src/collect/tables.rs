@@ -89,8 +89,9 @@ impl Vm {
             Some(word)
         });
         let mut words = words.into_inner();
-        let Vm { collector, drvs, files, ops, host, .. } = self;
-        words.extend(files.cells().chain(collector.handles.words()).chain(host.words()).map(|word| *word));
+        let Vm { collector, drvs, files, ops, host, par, .. } = self;
+        let kept = collector.handles.words().chain(host.words()).chain(par.team.kept_words());
+        words.extend(files.cells().chain(kept).map(|word| *word));
         words.extend(drvs.all_words());
         words.extend(ops.words_before_fence());
         words

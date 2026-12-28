@@ -263,20 +263,31 @@ impl Vm {
     }
 
     fn offer(&mut self, task: Task) {
+        if self.is_worth(&task) {
+            let calls = self.active_calls();
+            self.par.team.push(Task { calls, ..task });
+            self.start_for_task();
+        }
+    }
+
+    /// As `offer`, for what the caller needs before all that waits already.
+    pub(crate) fn offer_first(&mut self, task: Task) {
+        if self.is_worth(&task) {
+            self.par.team.push_first(task);
+            self.start_for_task();
+        }
+    }
+
+    fn is_worth(&mut self, task: &Task) -> bool {
         if self.par.team.is_too_deep() {
-            return;
+            return false;
         }
         let start = self.par.team.settings.start;
         if self.par.offered < start && !self.is_helper() {
             // A small evaluation ends before a helper can start.
             self.par.offered += task.end - task.next;
-            if self.par.offered < start {
-                return;
-            }
         }
-        let calls = self.active_calls();
-        self.par.team.push(Task { calls, ..task });
-        self.start_for_task();
+        self.par.offered >= start || self.is_helper()
     }
 
     /// Lets another thread do something that needs no `Vm`. Perhaps nobody does it.
@@ -483,6 +494,16 @@ impl Vm {
     fn is_running(&self, cell: Word) -> bool {
         // SAFETY: the address of a thunk.
         is_thunk(cell) && unsafe { par::read(at(cell)) } & 3 == state::BUSY
+    }
+
+    /// `forced` for a part of a cell that the main thread needs by itself.
+    pub(crate) fn forced_ahead(&mut self, cell: Word) -> Result<Word, Failed> {
+        let value = self.forced(cell);
+        match value {
+            Ok(_) => self.note_ahead(cell),
+            Err(Failed) => self.note_lost(),
+        }
+        value
     }
 
     fn help_with(&mut self, cell: Word, how: How, level: u32) -> Result<(), Failed> {

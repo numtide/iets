@@ -47,6 +47,9 @@ impl Settings {
     }
 }
 
+/// Of more tasks than this, most are done or given up before a helper comes to them. And each end of a `tryEval` looks at all.
+const MOST_TASKS: u32 = 1 << 10;
+
 /// The main thread waits so long for a helper that is in a function of the host.
 pub(super) const MOST_AWAY: Duration = Duration::from_millis(20);
 /// The same at the end: after that, the host frees what these functions use.
@@ -89,6 +92,8 @@ pub struct Task {
     pub stops: u32,
     /// The main thread sleeps until nobody has a part of this task: see `Team::ask`.
     pub is_asked: bool,
+    /// A collection keeps the source, because nobody else has it.
+    pub is_kept: bool,
 }
 
 impl Task {
@@ -102,6 +107,7 @@ impl Task {
             giver: Giver::default(),
             stops: 0,
             is_asked: false,
+            is_kept: false,
         }
     }
 }
@@ -813,11 +819,20 @@ impl Team {
         self.queue.taken
     }
 
-    /// Gives cells to the helpers.
+    /// Gives cells to the helpers, if they do not have much to do already.
     pub fn push(&mut self, task: Task) {
+        if self.signs.queued.load(Ordering::Relaxed) >= MOST_TASKS && task.how != How::Work {
+            return;
+        }
         let giver = Giver { thread: self.me, number: self.given };
         self.given += 1;
         self.queue_task(Task { giver, ..task }, |queue, task| queue.tasks.push_back(task));
+    }
+
+    pub fn push_first(&mut self, task: Task) {
+        let giver = Giver { thread: self.me, number: self.given };
+        self.given += 1;
+        self.queue_task(Task { giver, ..task }, Queue::add_first);
     }
 
     /// Gives the rest of a task back, which was the oldest one.
@@ -896,7 +911,14 @@ impl Team {
         self.walked.clear();
         let caught = std::mem::take(&mut *self.caught);
         *self.caught = caught.into_iter().filter_map(|(thunk, place)| Some((renew(thunk)?, place))).collect();
-        self.queue.tasks.retain_mut(|task| renew(task.source).map(|source| task.source = source).is_some());
+        // Those of `kept_words` have their new words already.
+        let stays = |task: &mut Task| renew(task.source).map(|source| task.source = source).is_some();
+        self.queue.tasks.retain_mut(|task| task.is_kept || stays(task));
+    }
+
+    /// During a pause.
+    pub fn kept_words(&mut self) -> impl Iterator<Item = &mut Word> {
+        self.queue.tasks.iter_mut().filter(|task| task.is_kept).map(|task| &mut task.source)
     }
 
     pub fn was_caught(&self, thunk: Word) -> bool {

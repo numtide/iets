@@ -81,6 +81,7 @@ fn structs() -> Vec<String> {
             version = "version", size = "size", own = "self", values = "values", file = "file", source = "source",
             names = "names", forget_files = "forget_files", set_flags = "set_flags", statistics = "statistics", stop = "stop",
             end = "end", text = "text", wishes = "wishes", attribute = "attribute", json = "json", walk = "walk",
+            expect = "expect",
         }),
     ]
     .concat()
@@ -93,10 +94,12 @@ fn numbers() -> Vec<String> {
         ("EC_HOST", HOST.into()),
         ("EC_NOT_MINE", NOT_MINE),
         ("EC_LATER", LATER),
+        ("EC_CAUGHT", CAUGHT),
         ("EC_ASKER", ASKER),
         ("EC_THUNK_POS", THUNK_POS),
         ("EC_ALL_ATTRS", ALL_ATTRS),
         ("EC_PEEK", PEEK),
+        ("EC_TRY", TRY),
         ("EC_LONG_LIST", LONG_LIST as u64),
         ("EC_HOST_POS", HOST_POS),
         ("EC_NULL", kind::NULL.into()),

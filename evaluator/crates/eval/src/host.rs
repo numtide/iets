@@ -7,6 +7,7 @@
 mod answers;
 mod calls;
 mod errors;
+mod expected;
 mod json;
 mod numbers;
 mod values;
@@ -24,12 +25,14 @@ use crate::builtins::messages::quietly;
 use crate::collect::Caller;
 use crate::error::{Class, Failed, INTERRUPTED, Place, Step};
 use crate::heap::Heap;
-use crate::par::{Settings, Shared};
+use crate::par::{self, Settings, Shared};
 use crate::parse::has_relative_path;
 use crate::pos::Pos;
 use crate::team::Par;
 use crate::vm::{Options, Vm};
 use crate::word::*;
+
+pub(crate) use expected::parts_ahead;
 
 /// The file of a place that only the host knows. The byte is its number there.
 pub(crate) const HOST_FILE: FileId = FileId::MAX - 1;
@@ -104,6 +107,10 @@ pub struct HostState {
     passes: u64,
     /// How many questions had a second pass.
     second: u32,
+    /// The host ignores the errors of this question that a `tryEval` catches.
+    pub(crate) is_tried: bool,
+    /// Helpers work ahead of the questions: see `Vm::expect`.
+    is_expecting: bool,
 }
 
 /// The places of names, in the order of the names.
@@ -159,6 +166,8 @@ impl HostState {
             other: None,
             passes: 0,
             second: 0,
+            is_tried: false,
+            is_expecting: false,
         }
     }
 
@@ -370,6 +379,10 @@ impl Vm {
                 }
                 return 0;
             }
+            what::EXPECT => {
+                self.expect(question);
+                return 0;
+            }
             _ => {}
         }
         // Between two questions, nothing but the tables has words.
@@ -380,11 +393,22 @@ impl Vm {
         }
         // For Nix, a call is a level of the depth before the function runs. Here it is one after that.
         self.set_calls_before(question.depth - (question.what == what::CALL) as u32);
-        crate::ahead::forget();
+        self.look_at_expected();
         self.par.started = Instant::now();
         self.host.passes += 1;
+        self.host.is_tried = question.what == what::FORCE && question.pos == layout::TRY && par::is_on();
+        let given = self.par.team.given();
         let result = self.answer(question);
         let has_failed = result.is_err();
+        if std::mem::take(&mut self.host.is_tried)
+            && has_failed
+            && self.error.current.class.is_caught()
+            && self.may_catch()
+        {
+            self.par.team.drop_tasks(given);
+            self.host.calls.clear();
+            return layout::CAUGHT;
+        }
         // The text of an error can evaluate names again, so helpers can start then.
         let mut number = if has_failed && self.has_second_pass() { 0 } else { self.finished(question, result) };
         if has_failed && self.has_second_pass() {
@@ -404,10 +428,11 @@ impl Vm {
         if self.needs_folder(question) {
             return layout::NOT_MINE;
         }
-        if question.what == what::RELEASE {
-            if self.take_back(question) {
-                self.collect_soon();
-            }
+        match question.what {
+            what::RELEASE if self.take_back(question) => self.collect_soon(),
+            _ => {}
+        }
+        if matches!(question.what, what::RELEASE | what::EXPECT) {
             return 0;
         }
         let arguments = self.host.arguments.len();
@@ -537,7 +562,7 @@ impl Vm {
 
     fn answer(&mut self, question: &Question) -> Result<Word, Failed> {
         // Nobody here knows the place of the call that a thunk waits for.
-        let pos = if (layout::THUNK_POS..=layout::PEEK).contains(&question.pos) { 0 } else { question.pos };
+        let pos = if (layout::THUNK_POS..=layout::TRY).contains(&question.pos) { 0 } else { question.pos };
         let asker = place_of_number(if pos == 0 { layout::ASKER } else { pos });
         let asker = asker.map_or(Place::Unknown, Place::Source);
         let before = std::mem::replace(&mut self.host.asker, pos);

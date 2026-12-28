@@ -405,6 +405,13 @@ impl Vm {
             cells().push((cell, bytes));
         }
     }
+
+    /// The same for a cell that failed: the main thread makes the same garbage again.
+    pub(crate) fn note_lost(&mut self) {
+        let bytes = self.heap.start_cell();
+        let _ = MADE.try_update(Ordering::Relaxed, Ordering::Relaxed, |made| Some(made.saturating_sub(bytes)));
+        note_used(bytes);
+    }
 }
 
 /// How long the main thread waits for cells that Nix perhaps does not evaluate, at least. In a longer evaluation, it waits as long

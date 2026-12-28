@@ -15,7 +15,7 @@ writes, prints and has the settings.
 sides compare the version and the sizes. `native::host::desk` moves the work between the stacks, `host.rs` answers questions, and `host/*`
 translates values, calls and errors.
 
-Version 8 has more than both sides use. These functions are NULL on both sides:
+Version 9 has more than both sides use. These functions are NULL on both sides:
 
 | Function | What happens without it |
 |---|---|
@@ -39,6 +39,10 @@ And these numbers have no effect:
   numbers and errors of Nix back after each collection (`Vm::release_lost`).
 - A `release` with nothing in it says that the other side needs memory: a small value here can keep a large one there.
 - **Positions are part of the result**: a NixOS system uses `unsafeGetAttrPos`, and without positions its `.drv` has another path.
+- **Nix says what it is about to ask** (`expect`), where a command goes through many values one after the other: `nix-env -q`, `nix search`,
+  `nix flake show` and `check`. Name only what the command surely asks if nothing fails: the work is for nothing else.
+- **`EC_TRY` is only for code that ignores each `AssertionError` and `ThrownError`, and all of their text.** Then a failure costs no second pass. If
+  somebody evaluates the value again, the error comes with all of its text.
 - **A set can come without its attributes** (`EC_LATE_SETS`): a derivation with more than 8 of them, and each set with more than 2000. `hello` has
   52, and `nix-instantiate -A hello.drvPath` reads 2. In Nix it is an ordinary `Bindings` over a last layer, `LateLayer`, that asks for one attribute, or for all if somebody goes through
   the set. So `Bindings::get` and its iterator can throw, and no other code of Nix has to know this.

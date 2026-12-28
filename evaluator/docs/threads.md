@@ -11,11 +11,12 @@ runs, `team.rs` has claims and passes, `offer.rs` gives cells to the helpers, an
    gives the thunks that failed their recipes back. Then one thread evaluates the same cells again. All other values stay.
    The form of `run` for one thread does not look at the end of a part of the heap, so the parts are joined before it starts.
    A host can catch the error and go on. Then `Vm::go_together` starts a new team, but only 32 times: each team takes new room in the heap
-   and in the tables of the code.
+   and in the tables of the code. For an error that the host ignores (`EC_TRY`), there is no second pass: only the class counts.
 4. **Some results need the order of one thread**: which names a set got first, or a text that a helper would print. Such code calls
    `vm.need_order()?`, and the program starts again with one thread and a new heap. It costs the time of the whole evaluation.
 
-`NIXEVAL_COUNTS=FILE` shows each new start, and the suites fail if a case has one and is not in `tests/starts`.
+The log of Nix (`_NIX_EVAL_CORE_LOG`) has the line of the evaluator that asked for the new start. `NIXEVAL_COUNTS=FILE` shows each new
+start, and the suites fail if a case has one and is not in `tests/starts`.
 
 ## Rules for each line of code
 
@@ -69,6 +70,11 @@ checks it, and `builtins/limits.rs` says for each builtin what limits it.
   host. So the main thread asks for the references that helpers needed, and they try again.
 - `settle` waits without an end only if each cell that is left has a helper that works, and Nix surely needs the cell. A helper that rests, that
   waits for a turn, or whose cell waits for a guess or for an open cell of the main thread does not count.
+- The cells of `settle` come first. A helper with such a cell, or that one of them waits for, needs no share of the memory and has room beyond the
+  goal of the collector (`let_helpers_use_for_asked`). If all other helpers rest at their limit, some put their tasks back (`end_rests_for_asked`).
+  Without this, a large evaluation has no answer near the goal, and starts again with one thread.
+- A host that asks one value after the other says before which ones, and which attributes it reads (`expect` in `eval_core.h`). The helpers do
+  this before all that waits already. Before each question, the main thread looks if they still work on it.
 - A guess is something that a helper evaluates and Nix perhaps not, inside of a value that Nix needs: `vm.guess(|vm| ..)`. The main thread does
   not wait for it, and makes no guess.
 - The results of the outermost `--json` set or list can be whole systems. If a set has enough cells for the helpers, they get its results only

@@ -453,8 +453,7 @@ fn run(
     is_end: impl Fn(&Token) -> bool,
 ) -> std::result::Result<(), SyntaxError> {
     tree.clear();
-    let token = Token { kind: Tok::Eof, at: 0, end: 0, sym: 0 };
-    let mut parser = Parser { lexer: lexer.asks(), token, syms, dir, late, keep_parts, tree };
+    let mut parser = Parser { lexer: lexer.asks(), token: Token::NONE, syms, dir, late, keep_parts, tree };
     parser.advance();
     let root = parser.expr();
     if parser.lexer.is_cut() {
@@ -505,9 +504,9 @@ fn binary(token: Tok) -> Option<Binary> {
 }
 
 impl<'t> Parser<'t> {
-    #[inline(always)]
+    #[inline(never)]
     fn advance(&mut self) {
-        self.token = self.lexer.token(self.syms);
+        self.lexer.token_to(self.syms, &mut self.token);
     }
 
     #[inline(always)]

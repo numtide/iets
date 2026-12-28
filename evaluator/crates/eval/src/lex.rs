@@ -83,6 +83,10 @@ pub struct Token {
     pub sym: Sym,
 }
 
+impl Token {
+    pub(crate) const NONE: Token = Token { kind: Tok::Eof, at: 0, end: 0, sym: 0 };
+}
+
 /// The settings of Nix that change what a text means.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Dialect {
@@ -407,6 +411,14 @@ impl<'t> Lexer<'t> {
     }
 
     pub fn token(&mut self, y: &mut Syms) -> Token {
+        let mut token = Token::NONE;
+        self.token_to(y, &mut token);
+        token
+    }
+
+    /// As `token`. A result would go through memory twice, because it does not fit into a register.
+    #[inline(always)]
+    pub(crate) fn token_to(&mut self, y: &mut Syms, to: &mut Token) {
         self.skip_space();
         let at = self.next;
         let first = self.byte(at);
@@ -416,7 +428,8 @@ impl<'t> Lexer<'t> {
                 Some(found) => found,
                 None => {
                     self.next = next;
-                    return self.word_token(at, end, y);
+                    self.word_token(at, end, y, to);
+                    return;
                 }
             }
         } else if ALONE[first as usize] {
@@ -425,15 +438,15 @@ impl<'t> Lexer<'t> {
             self.scan_other(at, first)
         };
         self.next = end;
-        Token { kind, at: at as u32, end: end as u32, sym: 0 }
+        *to = Token { kind, at: at as u32, end: end as u32, sym: 0 };
     }
 
     #[inline(always)]
-    fn word_token(&self, at: usize, end: usize, y: &mut Syms) -> Token {
+    fn word_token(&self, at: usize, end: usize, y: &mut Syms, to: &mut Token) {
         let sym = y.intern_here(&self.text[at..end]);
         let keyword = sym.wrapping_sub(sym::FIRST_KEYWORD) as usize;
         let kind = if keyword < KEYWORDS.len() { KEYWORDS[keyword] } else { Tok::Id };
-        Token { kind, at: at as u32, end: end as u32, sym }
+        *to = Token { kind, at: at as u32, end: end as u32, sym };
     }
 
     /// The token that starts at a byte, and its end. A keyword is an `Id` here.

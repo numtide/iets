@@ -1,6 +1,7 @@
 //! The inside of strings, as N/lexer.l cuts it, and the indentation of `''…''`.
 
 use crate::lex::Lexer;
+use crate::padded::Text;
 use crate::scan::next_of;
 use crate::skip::indented_mark;
 
@@ -14,7 +15,7 @@ pub fn unescape(c: u8) -> u8 {
 }
 
 /// The end of the next text token of `"…"`. It is `at` if no text starts there.
-pub fn text_end(lexer: &Lexer, mut at: usize) -> usize {
+pub fn text_end<T: Text>(lexer: &Lexer<T>, mut at: usize) -> usize {
     let size = lexer.text.len();
     while at < size {
         let length = match (lexer.text[at], lexer.byte(at + 1)) {
@@ -74,7 +75,7 @@ pub enum Indented {
 
 /// The token of `''…''` that starts here, and its end.
 #[inline(always)]
-pub fn indented_token(lexer: &Lexer, start: usize) -> (Indented, usize) {
+pub fn indented_token<T: Text>(lexer: &Lexer<T>, start: usize) -> (Indented, usize) {
     let text = lexer.text;
     let mut at = start;
     loop {
@@ -108,7 +109,7 @@ pub fn indented_token(lexer: &Lexer, start: usize) -> (Indented, usize) {
 }
 
 /// The start of the first token after `''`: the rest of the first line does not count if it has only spaces.
-pub fn indented_start(lexer: &Lexer, quotes_end: usize) -> usize {
+pub fn indented_start<T: Text>(lexer: &Lexer<T>, quotes_end: usize) -> usize {
     let mut at = quotes_end;
     while lexer.byte(at) == b' ' {
         at += 1;
@@ -126,35 +127,41 @@ pub enum Piece {
     Value(u32),
 }
 
-/// `ParserState::stripIndentation`: calls `value` for each value and `string` for each text that is not empty.
+/// `ParserState::stripIndentation`: adds the text of each piece to `out`, and then calls `part`, which can take it.
 ///
-/// Two texts in a row stay two calls.
-pub fn strip_indentation(text: &[u8], pieces: &[Piece], mut part: impl FnMut(Part)) {
+/// Two texts in a row stay two calls. There is no call for a text that is empty.
+#[inline(always)]
+pub fn strip_indentation<T: Text>(
+    text: T,
+    pieces: &[Piece],
+    out: &mut Vec<u8>,
+    mut part: impl FnMut(Part, &mut Vec<u8>),
+) {
     let mut line = Line { is_start: true, dropped: 0, indentation: common_indentation(text, pieces) };
-    let mut bytes = Vec::new();
     for (i, piece) in pieces.iter().enumerate() {
-        bytes.clear();
+        let start = out.len();
         match *piece {
             Piece::Value(value) => {
                 (line.is_start, line.dropped) = (false, 0);
-                part(Part::Value(value));
+                part(Part::Value(value), out);
                 continue;
             }
-            Piece::Plain(start, end) => line.trim(text, start as usize, end as usize, &mut bytes),
-            Piece::Escaped(escaped) => line.trim(escaped, 0, escaped.len(), &mut bytes),
-            Piece::Byte(c) => line.trim(&[c], 0, 1, &mut bytes),
+            Piece::Plain(from, to) => line.trim(text, from as usize, to as usize, out),
+            Piece::Escaped(escaped) => line.trim(escaped, 0, escaped.len(), out),
+            Piece::Byte(c) => line.trim(&[c][..], 0, 1, out),
         }
         if i + 1 == pieces.len() {
-            drop_last_spaces(&mut bytes);
+            drop_last_spaces(out, start);
         }
-        if !bytes.is_empty() {
-            part(Part::Text(&bytes));
+        if out.len() > start {
+            part(Part::Text(start), out);
         }
     }
 }
 
-pub enum Part<'b> {
-    Text(&'b [u8]),
+pub enum Part {
+    /// The text from this place of the buffer on.
+    Text(usize),
     Value(u32),
 }
 
@@ -162,14 +169,14 @@ static NEWLINE: [[u8; 32]; 3] = [[b'\n'; 32]; 3];
 
 /// The end of the run of spaces, but not other white space.
 #[inline(always)]
-fn spaces_end(text: &[u8], mut at: usize, end: usize) -> usize {
+fn spaces_end<T: Text>(text: T, mut at: usize, end: usize) -> usize {
     while at < end && text[at] == b' ' {
         at += 1;
     }
     at
 }
 
-fn common_indentation(text: &[u8], pieces: &[Piece]) -> usize {
+fn common_indentation<T: Text>(text: T, pieces: &[Piece]) -> usize {
     let (mut lowest, mut current, mut is_start) = (usize::MAX, 0, true);
     for piece in pieces {
         let Piece::Plain(start, end) = *piece else {
@@ -207,7 +214,7 @@ struct Line {
 }
 
 impl Line {
-    fn trim(&mut self, text: &[u8], mut at: usize, end: usize, out: &mut Vec<u8>) {
+    fn trim<T: Text>(&mut self, text: T, mut at: usize, end: usize, out: &mut Vec<u8>) {
         while at < end {
             let mut from = at;
             if self.is_start {
@@ -226,12 +233,12 @@ impl Line {
     }
 }
 
-/// Removes the spaces after the last newline, if nothing else is there.
-fn drop_last_spaces(bytes: &mut Vec<u8>) {
-    if let Some(newline) = bytes.iter().rposition(|&c| c == b'\n')
-        && bytes[newline + 1..].iter().all(|&c| c == b' ')
-    {
-        bytes.truncate(newline + 1);
+/// Removes the spaces after the last newline, if nothing else is there. The text begins at `start`.
+fn drop_last_spaces(bytes: &mut Vec<u8>, start: usize) {
+    let spaces = bytes[start..].iter().rev().take_while(|&&c| c == b' ').count();
+    let end = bytes.len() - spaces;
+    if end > start && bytes[end - 1] == b'\n' {
+        bytes.truncate(end);
     }
 }
 
@@ -281,7 +288,7 @@ mod tests {
                 kept.push(c);
             }
             if i + 1 == pieces.len() {
-                drop_last_spaces(&mut kept);
+                drop_last_spaces(&mut kept, 0);
             }
             if !kept.is_empty() {
                 out.push((kept, 0));
@@ -312,10 +319,12 @@ mod tests {
                 }
             }
             let mut found = Vec::new();
-            strip_indentation(&text, &pieces, |part| match part {
-                Part::Text(text) => found.push((text.to_vec(), 0)),
+            let mut out = b"before".to_vec();
+            strip_indentation(&text[..], &pieces, &mut out, |part, out| match part {
+                Part::Text(start) => found.push((out.split_off(start), 0)),
                 Part::Value(value) => found.push((Vec::new(), value)),
             });
+            assert_eq!(out, b"before");
             assert_eq!(found, stripped_slowly(&text, &pieces), "{} {pieces:?}", text.escape_ascii());
         }
     }

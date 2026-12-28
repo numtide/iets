@@ -384,7 +384,7 @@ impl Vm {
     /// The hash of a file for the image. `None` if there is no place for images.
     pub(crate) fn hash_for_image(&self, f: FileId) -> Option<Hash> {
         let file = self.files.file(f);
-        self.images.image.as_ref().map(|image| image.keys.hash(&[file.path, file.text]))
+        self.images.image.as_ref().map(|image| image.keys.hash(&[file.path, &file.text]))
     }
 
     /// The code of a file from the image. `None`: it has to be compiled.

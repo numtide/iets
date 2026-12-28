@@ -54,14 +54,14 @@ fn touch_parts(reader: &mut FileReader, path: &str) -> u64 {
 }
 
 fn map(path: &str, then: fn(&'static [u8])) -> u64 {
-    let bytes = unsafe { files::map(path.as_bytes()) }.unwrap();
+    let (bytes, _) = unsafe { files::map(path.as_bytes()) }.unwrap();
     let sum = touch(bytes);
     then(bytes);
     sum
 }
 
 fn unmap(bytes: &'static [u8]) {
-    unsafe { vm::end_area(bytes.as_ptr().cast_mut(), bytes.len() + AFTER) };
+    unsafe { vm::end_area(bytes.as_ptr().cast_mut(), bytes.len()) };
 }
 
 fn cool(bytes: &'static [u8]) {

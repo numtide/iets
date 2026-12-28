@@ -33,6 +33,13 @@ a constant. From low to high:
   text (`native/src/fault.rs`), so the hot paths need no check. A result that is larger than this guard asks first.
 - With a host, no page is huge. A program for users must not depend on free areas of 2 MiB: without them, each huge page costs a
   long search. With them, huge pages save about 5 %.
+- Alone, the areas ask for huge pages from 4 MiB to 2 GiB. At each look at the heap (`collect/goal.rs`, at most 32 MiB of new objects),
+  `Region::look_at_huge_pages` compares the time that the system needed with the new bytes. If the sum is 200 ms above 1.5 ms for each
+  MiB, the rest of the evaluation has small pages. Without free areas, all of Nixpkgs needed 9 to 17 s of system time, and now 2.3 s, as
+  with small pages. 16 systems needed up to 5.3 s, and now need at most 0.7 s. With free areas, they need 0.14 s, and small pages 0.4 s.
+  The gain is only the time for huge pages that fail. A host and a computer with enough free areas get nothing from this rule, and
+  small pages from the start can still be faster: all of Nixpkgs with 8 threads needs 4 to 6 s of system time then, and up to 10 s with
+  the rule.
 - One evaluator for each process: the addresses exist once.
 
 ## Sets
@@ -65,7 +72,7 @@ is an object that is no value: the room outside of the part in use has no meanin
 | U7 | The code reads only slots that are filled | `gen.rs`, the verifier |
 | U8 | `pc` stays in one body, and jumps go forward | `gen.rs`, the verifier |
 | U9 | A table never moves. An entry does not change, but for caches and the address of late code | `code.rs` |
-| U10 | Each text and each name array has 32 readable bytes after its end. They can have any value | `shape.rs`, `files.rs` |
+| U10 | Each name array has 32 readable bytes after its end. They can have any value. Each source text has 64 zeros | `shape.rs`, `padded.rs` |
 | U11 | A slice of the heap ends at the next call that can evaluate or allocate. Copy the word or the text first | the signatures |
 | U12 | A thunk that is done or failed does not change again. A busy one has one control record | `run.rs`, `team.rs` |
 | U13 | A builtin gets its arguments as an index into the operand stack, and `sp` is above them | `run.rs` |

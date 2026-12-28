@@ -9,6 +9,7 @@ mod names;
 mod runs;
 
 use crate::lex::{Dialect, Lexer, Tok, class, comment_end, is_class, line_end, parse_float};
+use crate::padded::{Padded, Text};
 use crate::parse::MAX_FORMALS;
 use crate::skip::{indented_mark, is_in_word, skip_group, skip_value, string_mark};
 use crate::strings::unescaped;
@@ -97,7 +98,7 @@ impl Quick {
 
     /// Whether Nix accepts the text without a warning, and `skip.rs` finds the right ends in it. `false` means "not sure".
     /// `extra` has the names of `scopedImport`.
-    pub fn check(&mut self, text: &[u8], dialect: Dialect, extra: &[Vec<u8>]) -> bool {
+    pub fn check(&mut self, text: Padded, dialect: Dialect, extra: &[Vec<u8>]) -> bool {
         let mut room = Names::room_for(text.len());
         loop {
             let mut tables = self.tables.take().expect("one check at a time");
@@ -126,7 +127,7 @@ impl Quick {
 }
 
 impl Tables {
-    fn begin(&mut self, text: &[u8], room: usize, extra: &[Vec<u8>]) {
+    fn begin(&mut self, text: Padded, room: usize, extra: &[Vec<u8>]) {
         self.runs.begin(text);
         self.names.begin(room, extra);
         self.free.clear();
@@ -220,7 +221,7 @@ struct Word {
 }
 
 struct Reader<'t> {
-    text: &'t [u8],
+    text: Padded<'t>,
     dialect: Dialect,
     tables: Tables,
     /// The number of `with` around this place. Inside of one, each name can be defined.
@@ -290,7 +291,7 @@ impl Reader<'_> {
 
     #[inline(always)]
     fn byte(&self, at: usize) -> u8 {
-        if at < self.text.len() { self.text[at] } else { 0 }
+        self.text.byte(at)
     }
 
     /// The first token from this byte on.

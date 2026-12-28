@@ -3,8 +3,11 @@
 //! With `late`, it does not read long values. Such a node has the kind `Late`, and `gen.rs` makes its code at the first use.
 //! So this parser does not find all errors of a text. That is the work of `check.rs`.
 
+use std::mem::take;
+
 use crate::error::Msg;
 use crate::lex::{Lexer, Tok, Token, parse_float, parse_integer};
+use crate::padded::{Padded, PaddedCopy};
 use crate::scan::{Tables, tables, two_classes};
 use crate::skip::{is_short_value, plain_end, skip_group, skip_value};
 use crate::strings::{Indented, Part, Piece, indented_start, indented_token, strip_indentation, unescape};
@@ -145,6 +148,8 @@ pub struct SetLit {
     pub has_braces: bool,
     /// The first of its `inherit (e)`, or `NONE`.
     pub sources: u32,
+    /// The bit of each name. So a search for a new name reads no binding in most cases.
+    marks: u64,
 }
 
 /// The `e` of an `inherit (e)`.
@@ -199,6 +204,22 @@ const SMALL_SET: u32 = 16;
 /// The first size of `Tree::names`. It gets this size again when it has old names of many files.
 const NAMES: usize = 1 << 12;
 
+#[derive(Default)]
+struct TextList {
+    spans: Vec<(u32, u32)>,
+    bytes: Vec<u8>,
+}
+
+impl TextList {
+    /// Makes a text of the bytes that `write` adds. The result is its index.
+    fn add(&mut self, write: impl FnOnce(&mut Vec<u8>)) -> u32 {
+        let start = self.bytes.len() as u32;
+        write(&mut self.bytes);
+        self.spans.push((start, self.bytes.len() as u32));
+        self.spans.len() as u32 - 1
+    }
+}
+
 pub struct Tree {
     pub nodes: Vec<Node>,
     pub extra: Vec<u32>,
@@ -209,12 +230,15 @@ pub struct Tree {
     pub lambdas: Vec<Lambda>,
     pub formals: Vec<Formal>,
     pub floats: Vec<f64>,
-    text_spans: Vec<(u32, u32)>,
-    text_bytes: Vec<u8>,
+    texts: TextList,
     /// The bindings of large sets: a number of the set over the whole life of the tree, and the name.
     names: NumberMap,
     sets_before: u32,
+    // What the rules around this place have so far. Each rule removes its part.
     pending: Vec<u32>,
+    pending_formals: Vec<Formal>,
+    pieces: Vec<Piece>,
+    bytes: Vec<u8>,
 }
 
 impl Tree {
@@ -229,11 +253,13 @@ impl Tree {
             lambdas: Vec::new(),
             formals: Vec::new(),
             floats: Vec::new(),
-            text_spans: Vec::new(),
-            text_bytes: Vec::new(),
+            texts: TextList::default(),
             names: NumberMap::new(NAMES),
             sets_before: 0,
             pending: Vec::new(),
+            pending_formals: Vec::new(),
+            pieces: Vec::new(),
+            bytes: Vec::new(),
         }
     }
 
@@ -250,9 +276,12 @@ impl Tree {
         self.lambdas.clear();
         self.formals.clear();
         self.floats.clear();
-        self.text_spans.clear();
-        self.text_bytes.clear();
+        self.texts.spans.clear();
+        self.texts.bytes.clear();
         self.pending.clear();
+        self.pending_formals.clear();
+        self.pieces.clear();
+        self.bytes.clear();
     }
 
     #[inline(always)]
@@ -261,21 +290,15 @@ impl Tree {
     }
 
     pub fn text(&self, index: u32) -> &[u8] {
-        let (start, end) = self.text_spans[index as usize];
-        &self.text_bytes[start as usize..end as usize]
-    }
-
-    fn add_text(&mut self, bytes: &[u8]) -> u32 {
-        let start = self.text_bytes.len() as u32;
-        self.text_bytes.extend_from_slice(bytes);
-        self.text_spans.push((start, self.text_bytes.len() as u32));
-        self.text_spans.len() as u32 - 1
+        let (start, end) = self.texts.spans[index as usize];
+        &self.texts.bytes[start as usize..end as usize]
     }
 
     #[inline(always)]
     fn add(&mut self, kind: NodeKind, at: u32, a: u32, b: u32) -> NodeId {
+        let number = self.nodes.len() as u32;
         self.nodes.push(Node { kind, at, a, b });
-        self.nodes.len() as u32 - 1
+        number
     }
 
     /// The items of a path: symbols, or `DYNAMIC` and a node.
@@ -290,7 +313,12 @@ impl Tree {
 
     #[inline(always)]
     fn find(&self, set: u32, name: Sym) -> Option<u32> {
-        let lit = self.sets[set as usize];
+        if self.sets[set as usize].marks & mark_of(name) == 0 { None } else { self.find_far(set, name) }
+    }
+
+    #[inline(never)]
+    fn find_far(&self, set: u32, name: Sym) -> Option<u32> {
+        let lit = &self.sets[set as usize];
         if lit.count > SMALL_SET {
             return self.names.get(pair(self.sets_before + set, name));
         }
@@ -307,32 +335,34 @@ impl Tree {
 
     /// Adds a binding whose name is not in the set.
     #[inline(always)]
-    fn push_binding(&mut self, set: u32, binding: Binding) {
+    fn push_binding(&mut self, set: u32, name: u32, value: u32, at: u32, kind: BindingKind) {
         let number = self.bindings.len() as u32;
-        let uid = self.sets_before + set;
-        if self.sets[set as usize].count == SMALL_SET {
-            self.index_names(set, uid);
-        }
         let lit = &mut self.sets[set as usize];
         lit.count += 1;
-        if binding.name & DYNAMIC != 0 {
+        let count = lit.count;
+        if name & DYNAMIC != 0 {
             lit.dynamic += 1;
-        } else if lit.count > SMALL_SET {
-            self.names.insert(pair(uid, binding.name), number);
+        } else {
+            lit.marks |= mark_of(name);
         }
-        if lit.last == NONE {
+        let last = std::mem::replace(&mut lit.last, number);
+        if last == NONE {
             lit.first = number;
         } else {
-            self.bindings[lit.last as usize].next = number;
+            self.bindings[last as usize].next = number;
         }
-        lit.last = number;
-        self.bindings.push(Binding { next: NONE, ..binding });
+        self.bindings.push(Binding { name, value, at, next: NONE, kind });
+        if count > SMALL_SET {
+            self.index_names(set, if count == SMALL_SET + 1 { self.sets[set as usize].first } else { number });
+        }
     }
 
-    fn index_names(&mut self, set: u32, uid: u32) {
-        let mut next = self.sets[set as usize].first;
+    /// Adds the names from a binding on to the hash table.
+    #[inline(never)]
+    fn index_names(&mut self, set: u32, mut next: u32) {
+        let uid = self.sets_before + set;
         while next != NONE {
-            let binding = self.bindings[next as usize];
+            let binding = &self.bindings[next as usize];
             if binding.name & DYNAMIC == 0 {
                 self.names.insert(pair(uid, binding.name), next);
             }
@@ -363,6 +393,11 @@ impl Tree {
     }
 }
 
+#[inline(always)]
+fn mark_of(name: Sym) -> u64 {
+    1 << (name % 64)
+}
+
 pub struct Bindings<'t> {
     tree: &'t Tree,
     next: u32,
@@ -388,7 +423,7 @@ struct Bad;
 type Result<T> = std::result::Result<T, Bad>;
 
 struct Parser<'t> {
-    lexer: Lexer<'t>,
+    lexer: Lexer<Padded<'t>>,
     token: Token,
     syms: &'t mut Syms,
     dir: &'t [u8],
@@ -401,8 +436,8 @@ struct Parser<'t> {
 /// Reads a whole file. A relative path starts at `dir`. If this is empty, such a path is an error.
 ///
 /// It accepts pipe operators and home paths, also if a setting forbids them: that is for `check.rs`.
-pub fn parse(t: &[u8], y: &mut Syms, dir: &[u8], late: bool, out: &mut Tree) -> std::result::Result<(), SyntaxError> {
-    run(Lexer::new(t, 0), y, dir, late, false, out, |token| token.kind == Tok::Eof)
+pub fn parse(t: Padded, y: &mut Syms, dir: &[u8], late: bool, out: &mut Tree) -> std::result::Result<(), SyntaxError> {
+    run(Lexer::new(t, 0), y, dir, late, false, out, |parser| parser.expr_before(|token| token.kind == Tok::Eof))
 }
 
 /// Whether the text has the grammar of Nix only if somebody knows the folder for its relative paths.
@@ -410,104 +445,144 @@ pub fn has_relative_path(t: &[u8]) -> bool {
     if !t.contains(&b'/') {
         return false;
     }
-    let (mut syms, mut tree) = (Syms::for_text(t), Tree::new());
-    let mut fails = |dir| parse(t, &mut syms, dir, false, &mut tree).is_err();
+    let (text, mut syms, mut tree) = (PaddedCopy::new(t), Syms::for_text(t), Tree::new());
+    let mut fails = |dir| parse(text.text(), &mut syms, dir, false, &mut tree).is_err();
     fails(b"") && !fails(b"/")
 }
 
 /// Reads a whole file for `show`.
-pub fn parse_to_show(t: &[u8], y: &mut Syms, dir: &[u8], out: &mut Tree) -> std::result::Result<(), SyntaxError> {
-    run(Lexer::new(t, 0), y, dir, false, true, out, |token| token.kind == Tok::Eof)
+pub fn parse_to_show(t: Padded, y: &mut Syms, dir: &[u8], out: &mut Tree) -> std::result::Result<(), SyntaxError> {
+    run(Lexer::new(t, 0), y, dir, false, true, out, |parser| parser.expr_before(|token| token.kind == Tok::Eof))
 }
 
 /// Reads the value from `start` to `end`, which an earlier parse did not read. Values inside of it can be late again.
 pub fn parse_at(
-    t: &[u8],
+    t: Padded,
     start: u32,
     end: u32,
     y: &mut Syms,
     dir: &[u8],
     out: &mut Tree,
 ) -> std::result::Result<(), SyntaxError> {
-    run(Lexer::new(t, start as usize), y, dir, true, false, out, |token| token.at == end)
+    run(Lexer::new(t, start as usize), y, dir, true, false, out, |parser| parser.expr_before(|token| token.at == end))
+}
+
+/// What `parse_part` reads.
+#[derive(Clone, Copy)]
+pub enum Rule {
+    Value,
+    /// A side of an `==`
+    Side,
+    /// Something in parentheses or quotes
+    Group,
+}
+
+/// Reads a part whose end nobody knows, and gives the place of the token after it. See `parse_at` and `parse_at_to_show`.
+pub fn parse_part(
+    t: Padded,
+    (start, rule): (u32, Rule),
+    y: &mut Syms,
+    dir: &[u8],
+    keep_parts: bool,
+    out: &mut Tree,
+) -> std::result::Result<u32, SyntaxError> {
+    let mut next = 0;
+    run(Lexer::new(t, start as usize), y, dir, true, keep_parts, out, |parser| {
+        let root = match rule {
+            Rule::Value => parser.expr(),
+            // An `==` cannot stand beside another one, so both of its sides have the same lowest level.
+            Rule::Side => parser.operators(OPERATORS[Tok::Eq as usize].right),
+            Rule::Group => parser.simple(),
+        };
+        next = parser.token.at;
+        root
+    })
+    .map(|()| next)
 }
 
 /// As `parse_at`, but the parts of a string stay apart, as in the messages of Nix.
 pub fn parse_at_to_show(
-    t: &[u8],
+    t: Padded,
     (start, end): (u32, u32),
     y: &mut Syms,
     dir: &[u8],
     out: &mut Tree,
 ) -> std::result::Result<(), SyntaxError> {
-    run(Lexer::new(t, start as usize), y, dir, true, true, out, |token| token.at == end)
+    run(Lexer::new(t, start as usize), y, dir, true, true, out, |parser| parser.expr_before(|token| token.at == end))
 }
 
 fn run(
-    lexer: Lexer,
+    lexer: Lexer<Padded>,
     syms: &mut Syms,
     dir: &[u8],
     late: bool,
     keep_parts: bool,
     tree: &mut Tree,
-    is_end: impl Fn(&Token) -> bool,
+    read: impl FnOnce(&mut Parser) -> Result<NodeId>,
 ) -> std::result::Result<(), SyntaxError> {
     tree.clear();
-    let token = Token { kind: Tok::Eof, at: 0, end: 0, sym: 0 };
-    let mut parser = Parser { lexer: lexer.asks(), token, syms, dir, late, keep_parts, tree };
+    let mut parser = Parser { lexer: lexer.asks(), token: Token::NONE, syms, dir, late, keep_parts, tree };
     parser.advance();
-    let root = parser.expr();
+    let root = read(&mut parser);
     if parser.lexer.is_cut() {
         return Err(SyntaxError::nothing());
     }
-    if let Ok(root) = root
-        && is_end(&parser.token)
-    {
+    if let Ok(root) = root {
         parser.tree.root = root;
         return Ok(());
     }
-    Err(crate::exact::grammar_error(parser.lexer.text))
+    Err(crate::exact::grammar_error(&parser.lexer.text))
 }
 
-/// How a binary operator binds: its level, the lowest level on its right side, and whether it can stand beside itself.
-struct Binary {
+/// How an operator after a value binds: its level, the lowest level on its right side, and whether it can stand beside itself.
+#[derive(Clone, Copy)]
+struct Operator {
+    /// 0 for a token that is none.
     level: u8,
     right: u8,
     kind: NodeKind,
     chains: bool,
 }
 
+/// The lowest level of an operator.
+const LOWEST: u8 = 1;
 const NOT_LEVEL: u8 = 14;
-const HAS_LEVEL: u8 = 22;
 const NEGATE_LEVEL: u8 = 24;
 
-#[inline(always)]
-fn binary(token: Tok) -> Option<Binary> {
-    let (level, right, kind, chains) = match token {
-        Tok::Implies => (2, 2, NodeKind::Implies, true),
-        Tok::Or => (4, 5, NodeKind::Or, true),
-        Tok::And => (6, 7, NodeKind::And, true),
-        Tok::Eq => (8, 9, NodeKind::Equal, false),
-        Tok::Ne => (8, 9, NodeKind::NotEqual, false),
-        Tok::Lt => (10, 11, NodeKind::Less, false),
-        Tok::Gt => (10, 11, NodeKind::Greater, false),
-        Tok::Le => (10, 11, NodeKind::LessEqual, false),
-        Tok::Ge => (10, 11, NodeKind::GreaterEqual, false),
-        Tok::Update => (12, 12, NodeKind::Update, true),
-        Tok::Add => (16, 17, NodeKind::Add, true),
-        Tok::Sub => (16, 17, NodeKind::Sub, true),
-        Tok::Mul => (18, 19, NodeKind::Mul, true),
-        Tok::Div => (18, 19, NodeKind::Div, true),
-        Tok::Concat => (20, 20, NodeKind::Concat, true),
-        _ => return None,
-    };
-    Some(Binary { level, right, kind, chains })
-}
+static OPERATORS: [Operator; Tok::Unknown as usize + 1] = {
+    let list = [
+        (Tok::Implies, 2, 2, NodeKind::Implies, true),
+        (Tok::Or, 4, 5, NodeKind::Or, true),
+        (Tok::And, 6, 7, NodeKind::And, true),
+        (Tok::Eq, 8, 9, NodeKind::Equal, false),
+        (Tok::Ne, 8, 9, NodeKind::NotEqual, false),
+        (Tok::Lt, 10, 11, NodeKind::Less, false),
+        (Tok::Gt, 10, 11, NodeKind::Greater, false),
+        (Tok::Le, 10, 11, NodeKind::LessEqual, false),
+        (Tok::Ge, 10, 11, NodeKind::GreaterEqual, false),
+        (Tok::Update, 12, 12, NodeKind::Update, true),
+        (Tok::Add, 16, 17, NodeKind::Add, true),
+        (Tok::Sub, 16, 17, NodeKind::Sub, true),
+        (Tok::Mul, 18, 19, NodeKind::Mul, true),
+        (Tok::Div, 18, 19, NodeKind::Div, true),
+        (Tok::Concat, 20, 20, NodeKind::Concat, true),
+        // Its right side is a path.
+        (Tok::Question, 22, 0, NodeKind::Has, true),
+    ];
+    let mut table = [Operator { level: 0, right: 0, kind: NodeKind::Var, chains: true }; Tok::Unknown as usize + 1];
+    let mut i = 0;
+    while i < list.len() {
+        let (token, level, right, kind, chains) = list[i];
+        table[token as usize] = Operator { level, right, kind, chains };
+        i += 1;
+    }
+    table
+};
 
 impl<'t> Parser<'t> {
-    #[inline(always)]
+    #[inline(never)]
     fn advance(&mut self) {
-        self.token = self.lexer.token(self.syms);
+        self.lexer.token_to(self.syms, &mut self.token);
     }
 
     #[inline(always)]
@@ -546,6 +621,11 @@ impl<'t> Parser<'t> {
         at
     }
 
+    fn expr_before(&mut self, is_end: impl Fn(&Token) -> bool) -> Result<NodeId> {
+        let root = self.expr()?;
+        if is_end(&self.token) { Ok(root) } else { Err(Bad) }
+    }
+
     fn expr(&mut self) -> Result<NodeId> {
         let (at, kind) = (self.token.at, self.token.kind);
         match kind {
@@ -564,7 +644,7 @@ impl<'t> Parser<'t> {
             Tok::Assert => self.prefix(NodeKind::Assert),
             Tok::With => self.prefix(NodeKind::With),
             Tok::Let if !self.lexer.opens_old_let() => self.let_in(at),
-            _ => self.pipes(),
+            _ => self.operation(at),
         }
     }
 
@@ -593,9 +673,10 @@ impl<'t> Parser<'t> {
 
     #[inline(always)]
     fn function_or_operators(&mut self, at: u32) -> Result<NodeId> {
-        let next = self.lexer.byte(self.lexer.space_end(self.lexer.next));
+        // The lexer skips the space after a name.
+        let next = self.lexer.byte(self.lexer.next);
         if !matches!(next, b':' | b'@' | b'#' | b'/') || self.is_or() {
-            return self.pipes();
+            return self.operation(at);
         }
         let saved = (self.lexer, self.token);
         let arg = self.token.sym;
@@ -613,7 +694,7 @@ impl<'t> Parser<'t> {
             }
             _ => {
                 (self.lexer, self.token) = saved;
-                self.pipes()
+                self.operation(at)
             }
         }
     }
@@ -636,7 +717,8 @@ impl<'t> Parser<'t> {
     /// From the `{` of a set pattern. `arg` is the name before it, or `NONE`.
     fn pattern_function(&mut self, at: u32, mut arg: Sym) -> Result<NodeId> {
         self.want(Tok::BraceOpen)?;
-        let (mut formals, ellipsis) = self.formals()?;
+        let mark = self.tree.pending_formals.len();
+        let ellipsis = self.formals()?;
         self.want(Tok::BraceClose)?;
         if self.token.kind == Tok::At {
             self.advance();
@@ -647,26 +729,28 @@ impl<'t> Parser<'t> {
             self.advance();
         }
         self.want(Tok::Colon)?;
+        let formals = &mut self.tree.pending_formals[mark..];
         formals.sort_unstable_by_key(|formal| formal.name);
         let is_double = formals.windows(2).any(|two| two[0].name == two[1].name);
         if is_double || formals.iter().any(|formal| formal.name == arg) {
             return Err(Bad);
         }
-        let body = self.expr()?;
         let first = self.tree.formals.len() as u32;
-        self.tree.formals.extend_from_slice(&formals);
+        self.tree.formals.extend_from_slice(formals);
         let formals = (first, self.tree.formals.len() as u32);
+        self.tree.pending_formals.truncate(mark);
+        let body = self.expr()?;
         self.tree.lambdas.push(Lambda { arg, formals, ellipsis, body, at });
         Ok(self.node(NodeKind::Lambda, at, self.tree.lambdas.len() as u32 - 1, 0))
     }
 
-    fn formals(&mut self) -> Result<(Vec<Formal>, bool)> {
-        let mut formals = Vec::new();
+    /// Adds them to `pending_formals`. The result says whether they end with `...`.
+    fn formals(&mut self) -> Result<bool> {
         while self.token.kind != Tok::BraceClose {
             self.lexer.go_on();
             if self.token.kind == Tok::Ellipsis {
                 self.advance();
-                return Ok((formals, true));
+                return Ok(true);
             }
             if self.token.kind != Tok::Id || self.is_or() {
                 return Err(Bad);
@@ -678,18 +762,34 @@ impl<'t> Parser<'t> {
                 self.advance();
                 default = self.expr()?;
             }
-            formals.push(Formal { name, default, at });
+            self.tree.pending_formals.push(Formal { name, default, at });
             if self.token.kind != Tok::Comma {
                 break;
             }
             self.advance();
         }
-        Ok((formals, false))
+        Ok(false)
     }
 
-    /// `a |> f |> g` or `g <| f <| a`. The two kinds do not mix.
-    fn pipes(&mut self) -> Result<NodeId> {
-        let mut left = self.operators(0)?;
+    /// Operators, and all that binds more. The token is at `at`.
+    #[inline(always)]
+    fn operation(&mut self, at: u32) -> Result<NodeId> {
+        let left = if matches!(self.token.kind, Tok::Not | Tok::Sub) {
+            self.operators(LOWEST)?
+        } else {
+            let value = self.selection()?;
+            if self.token.kind == Tok::Semicolon {
+                return Ok(value);
+            }
+            let value = self.arguments(at, value)?;
+            self.operators_after(value, LOWEST)?
+        };
+        if matches!(self.token.kind, Tok::PipeFrom | Tok::PipeInto) { self.pipes(left) } else { Ok(left) }
+    }
+
+    /// `a |> f |> g` or `g <| f <| a`, after the first of them. The two kinds do not mix.
+    #[inline(never)]
+    fn pipes(&mut self, mut left: NodeId) -> Result<NodeId> {
         if self.token.kind == Tok::PipeFrom {
             let at = self.token.at;
             self.advance();
@@ -699,14 +799,14 @@ impl<'t> Parser<'t> {
         while self.token.kind == Tok::PipeInto {
             let at = self.token.at;
             self.advance();
-            let function = self.operators(0)?;
+            let function = self.operators(LOWEST)?;
             left = self.pipe_call(at, function, left);
         }
         Ok(left)
     }
 
     fn pipes_from(&mut self) -> Result<NodeId> {
-        let function = self.operators(0)?;
+        let function = self.operators(LOWEST)?;
         if self.token.kind != Tok::PipeFrom {
             return Ok(function);
         }
@@ -735,7 +835,7 @@ impl<'t> Parser<'t> {
     /// An expression of operators with at least this level.
     fn operators(&mut self, lowest: u8) -> Result<NodeId> {
         let at = self.token.at;
-        let mut left = match self.token.kind {
+        let left = match self.token.kind {
             Tok::Not => {
                 self.advance();
                 let value = self.operators(NOT_LEVEL)?;
@@ -746,23 +846,26 @@ impl<'t> Parser<'t> {
                 let value = self.operators(NEGATE_LEVEL)?;
                 self.node(NodeKind::Negate, at, value, 0)
             }
-            _ => self.application()?,
+            _ => {
+                let value = self.selection()?;
+                self.arguments(at, value)?
+            }
         };
+        self.operators_after(left, lowest)
+    }
+
+    #[inline(always)]
+    fn operators_after(&mut self, left: NodeId, lowest: u8) -> Result<NodeId> {
+        let is_end = OPERATORS[self.token.kind as usize].level < lowest;
+        if is_end { Ok(left) } else { self.some_operators(left, lowest) }
+    }
+
+    #[inline(never)]
+    fn some_operators(&mut self, mut left: NodeId, lowest: u8) -> Result<NodeId> {
         // The level of the last operator, if it cannot stand beside another one of its level.
         let mut single = 0;
         loop {
-            let at = self.token.at;
-            if self.token.kind == Tok::Question {
-                if HAS_LEVEL < lowest {
-                    return Ok(left);
-                }
-                single = 0;
-                self.advance();
-                let path = self.path()?;
-                left = self.node(NodeKind::Has, at, left, path);
-                continue;
-            }
-            let Some(operator) = binary(self.token.kind) else { return Ok(left) };
+            let (at, operator) = (self.token.at, OPERATORS[self.token.kind as usize]);
             if operator.level < lowest {
                 return Ok(left);
             }
@@ -771,7 +874,7 @@ impl<'t> Parser<'t> {
             }
             single = if operator.chains { 0 } else { operator.level };
             self.advance();
-            let right = self.operators(operator.right)?;
+            let right = if operator.kind == NodeKind::Has { self.path()? } else { self.operators(operator.right)? };
             left = self.node(operator.kind, at, left, right);
         }
     }
@@ -786,12 +889,14 @@ impl<'t> Parser<'t> {
         }
     }
 
-    fn application(&mut self) -> Result<NodeId> {
-        let at = self.token.at;
-        let function = self.selection()?;
-        if !self.starts_argument() {
-            return Ok(function);
-        }
+    /// The call of a function that starts at `at`, or only the function if no argument follows.
+    #[inline(always)]
+    fn arguments(&mut self, at: u32, function: NodeId) -> Result<NodeId> {
+        if self.starts_argument() { self.some_arguments(at, function) } else { Ok(function) }
+    }
+
+    #[inline(never)]
+    fn some_arguments(&mut self, at: u32, function: NodeId) -> Result<NodeId> {
         let mark = self.tree.pending.len();
         while self.starts_argument() {
             let argument = self.argument()?;
@@ -883,6 +988,7 @@ impl<'t> Parser<'t> {
         })
     }
 
+    #[inline(always)]
     fn simple(&mut self) -> Result<NodeId> {
         let Token { kind, at, end, sym } = self.token;
         match kind {
@@ -948,7 +1054,7 @@ impl<'t> Parser<'t> {
 
     #[inline(always)]
     fn source(&self, start: u32, end: u32) -> &'t [u8] {
-        &self.lexer.text[start as usize..end as usize]
+        &self.lexer.text.bytes()[start as usize..end as usize]
     }
 
     fn list(&mut self) -> Result<NodeId> {
@@ -1034,6 +1140,7 @@ impl<'t> Parser<'t> {
     }
 
     fn new_set(&mut self) -> u32 {
+        let number = self.tree.sets.len() as u32;
         self.tree.sets.push(SetLit {
             first: NONE,
             last: NONE,
@@ -1042,8 +1149,9 @@ impl<'t> Parser<'t> {
             recursive: false,
             has_braces: false,
             sources: NONE,
+            marks: 0,
         });
-        self.tree.sets.len() as u32 - 1
+        number
     }
 
     fn braces(&mut self) -> Result<u32> {
@@ -1080,7 +1188,7 @@ impl<'t> Parser<'t> {
             if let Some(name) = self.only_name() {
                 let value = self.binding_value()?;
                 self.want(Tok::Semicolon)?;
-                self.add_attribute(set, Binding { name, value, at, next: NONE, kind: BindingKind::Plain })?;
+                self.add_attribute(set, name, value, at, BindingKind::Plain)?;
                 continue;
             }
             let path = self.path()?;
@@ -1114,7 +1222,7 @@ impl<'t> Parser<'t> {
             } else {
                 (BindingKind::InheritedFrom, source)
             };
-            self.tree.push_binding(set, Binding { name, value, at, next: NONE, kind });
+            self.tree.push_binding(set, name, value, at, kind);
         }
         self.advance();
         Ok(())
@@ -1129,7 +1237,7 @@ impl<'t> Parser<'t> {
             set = self.inner_set(set, name, at)?;
         }
         let name = self.tree.extra[path as usize + count];
-        self.add_attribute(set, Binding { name, value, at, next: NONE, kind: BindingKind::Plain })
+        self.add_attribute(set, name, value, at, BindingKind::Plain)
     }
 
     /// The set that `name` has in `set`, or a new one.
@@ -1141,7 +1249,7 @@ impl<'t> Parser<'t> {
         }
         let inner = self.new_set();
         let value = self.node(NodeKind::Set, at, inner, 0);
-        self.tree.push_binding(set, Binding { name, value, at, next: NONE, kind: BindingKind::Plain });
+        self.tree.push_binding(set, name, value, at, BindingKind::Plain);
         Ok(inner)
     }
 
@@ -1156,30 +1264,33 @@ impl<'t> Parser<'t> {
         Ok(if node.kind == NodeKind::Set { Some(node.a) } else { None })
     }
 
-    /// `ParserState::addAttr`: two set literals for one name become one set, also if one of them is `rec`.
+    /// `ParserState::addAttr`
     #[inline(always)]
-    fn add_attribute(&mut self, set: u32, binding: Binding) -> Result<()> {
-        let name = binding.name;
-        let old = if name & DYNAMIC == 0 { self.tree.find(set, name) } else { None };
-        let Some(old) = old else {
-            self.tree.push_binding(set, binding);
-            return Ok(());
-        };
-        if binding.kind != BindingKind::Plain {
-            return Err(Bad);
+    fn add_attribute(&mut self, set: u32, name: u32, value: NodeId, at: u32, kind: BindingKind) -> Result<()> {
+        if name & DYNAMIC == 0
+            && let Some(old) = self.tree.find(set, name)
+        {
+            return if kind == BindingKind::Plain { self.merge(old, value) } else { Err(Bad) };
         }
+        self.tree.push_binding(set, name, value, at, kind);
+        Ok(())
+    }
+
+    /// Two set literals for one name become one set, also if one of them is `rec`.
+    #[inline(never)]
+    fn merge(&mut self, old: u32, value: NodeId) -> Result<()> {
         let inner = self.set_of(old)?.ok_or(Bad)?;
-        self.read_now(binding.value)?;
-        let added = self.tree.node(binding.value);
+        self.read_now(value)?;
+        let added = self.tree.node(value);
         if added.kind != NodeKind::Set {
             return Err(Bad);
         }
         self.tree.move_sources(added.a, inner);
         let mut next = self.tree.sets[added.a as usize].first;
         while next != NONE {
-            let moved = self.tree.bindings[next as usize];
-            next = moved.next;
-            self.add_attribute(inner, moved)?;
+            let Binding { name, value, at, next: after, kind } = self.tree.bindings[next as usize];
+            next = after;
+            self.add_attribute(inner, name, value, at, kind)?;
         }
         Ok(())
     }
@@ -1189,8 +1300,29 @@ impl<'t> Parser<'t> {
             let symbol = self.syms.intern(text);
             self.node(NodeKind::Text, at, symbol, 0)
         } else {
-            let index = self.tree.add_text(text);
+            let index = self.tree.texts.add(|to| to.extend_from_slice(text));
             self.node(NodeKind::LongText, at, index, 0)
+        }
+    }
+
+    /// A node for the text from `mark` on in `Tree::bytes`, which goes away there.
+    fn take_text(&mut self, at: u32, mark: usize) -> NodeId {
+        let tree = &mut *self.tree;
+        let text = &tree.bytes[mark..];
+        let (kind, a) = if text.len() <= SHORT_TEXT {
+            (NodeKind::Text, self.syms.intern(text))
+        } else {
+            (NodeKind::LongText, tree.texts.add(|to| to.extend_from_slice(text)))
+        };
+        tree.bytes.truncate(mark);
+        tree.add(kind, at, a, 0)
+    }
+
+    /// The same as a part of a string, if there is a text.
+    fn push_text(&mut self, at: u32, mark: usize) {
+        if self.tree.bytes.len() > mark {
+            let part = self.take_text(at, mark);
+            self.tree.pending.push(part);
         }
     }
 
@@ -1217,88 +1349,87 @@ impl<'t> Parser<'t> {
             self.advance();
             return Ok(node);
         }
-        let mut bytes = text[start..next].to_vec();
-        let mut parts = Vec::new();
+        let (mark, first) = (self.tree.bytes.len(), self.tree.pending.len());
+        self.tree.bytes.extend_from_slice(&text[start..next]);
         loop {
             match self.lexer.byte(next) {
                 b'"' => break,
                 b'\\' if next + 1 < text.len() => {
-                    bytes.push(unescape(text[next + 1]));
+                    self.tree.bytes.push(unescape(text[next + 1]));
                     next += 2;
                 }
                 b'$' if self.lexer.byte(next + 1) == b'{' => {
-                    if !bytes.is_empty() {
-                        parts.push(self.text_node(at, &bytes));
-                        bytes.clear();
-                    }
-                    parts.push(self.interpolated(next + 2)?);
+                    self.push_text(at, mark);
+                    let value = self.interpolated(next + 2)?;
+                    self.tree.pending.push(value);
                     next = self.lexer.next;
                 }
                 b'$' => {
                     let length = if self.lexer.byte(next + 1) == b'$' { 2 } else { 1 };
-                    bytes.extend_from_slice(&text[next..next + length]);
+                    self.tree.bytes.extend_from_slice(&text[next..next + length]);
                     next += length;
                 }
                 b'\r' => {
-                    bytes.push(b'\n');
+                    self.tree.bytes.push(b'\n');
                     next += if self.lexer.byte(next + 1) == b'\n' { 2 } else { 1 };
                 }
                 _ => return Err(Bad),
             }
             let end = plain_end(text, next);
-            bytes.extend_from_slice(&text[next..end]);
+            self.tree.bytes.extend_from_slice(&text[next..end]);
             next = end;
         }
         self.lexer.next = next + 1;
-        let node = if parts.is_empty() {
-            self.text_node(at, &bytes)
+        let node = if self.tree.pending.len() == first {
+            self.take_text(at, mark)
         } else {
-            if !bytes.is_empty() {
-                parts.push(self.text_node(at, &bytes));
-            }
-            self.interpolation(at, &parts)
+            self.push_text(at, mark);
+            self.parts(NodeKind::Interpolation, at, first)
         };
         self.advance();
         Ok(node)
     }
 
-    fn interpolation(&mut self, at: u32, parts: &[NodeId]) -> NodeId {
-        let first = self.push_extra(parts);
-        self.node(NodeKind::Interpolation, at, first, parts.len() as u32)
+    /// A node with the parts that are pending since `first`.
+    fn parts(&mut self, kind: NodeKind, at: u32, first: usize) -> NodeId {
+        let count = (self.tree.pending.len() - first) as u32;
+        let first = self.take_pending(first, false);
+        self.node(kind, at, first, count)
     }
 
     fn indented_string(&mut self) -> Result<NodeId> {
         let at = self.token.at;
         self.lexer.next = indented_start(&self.lexer, self.lexer.next);
-        let pieces = self.indented_pieces()?;
-        let (mut parts, mut bytes, mut count) = (Vec::new(), Vec::new(), 0);
-        strip_indentation(self.lexer.text, &pieces, |part| {
+        let (first_piece, first, mark) = (self.tree.pieces.len(), self.tree.pending.len(), self.tree.bytes.len());
+        self.indented_pieces()?;
+        let mut count = 0;
+        // Both go back to the tree, because the next string needs their memory.
+        let (pieces, mut bytes) = (take(&mut self.tree.pieces), take(&mut self.tree.bytes));
+        strip_indentation(self.lexer.text, &pieces[first_piece..], &mut bytes, |part, bytes| {
             count += 1;
-            match part {
-                Part::Text(text) if self.keep_parts => parts.push(self.text_node(at, text)),
-                Part::Text(text) => bytes.extend_from_slice(text),
-                Part::Value(node) => {
-                    if !bytes.is_empty() {
-                        parts.push(self.text_node(at, &bytes));
-                        bytes.clear();
-                    }
-                    parts.push(node);
-                }
+            if matches!(part, Part::Text(_)) && !self.keep_parts {
+                return;
+            }
+            std::mem::swap(bytes, &mut self.tree.bytes);
+            self.push_text(at, mark);
+            std::mem::swap(bytes, &mut self.tree.bytes);
+            if let Part::Value(node) = part {
+                self.tree.pending.push(node);
             }
         });
-        let node = if parts.is_empty() {
-            let node = self.text_node(at, &bytes);
+        (self.tree.pieces, self.tree.bytes) = (pieces, bytes);
+        self.tree.pieces.truncate(first_piece);
+        let node = if self.tree.pending.len() == first {
+            let node = self.take_text(at, mark);
             if count > 1 {
                 self.tree.nodes[node as usize].b = JOINED;
             }
             node
-        } else if count == 1 && self.is_plain_text(parts[0]) {
-            parts[0]
+        } else if count == 1 && self.is_plain_text(self.tree.pending[first]) {
+            self.tree.pending.pop().expect("one part")
         } else {
-            if !bytes.is_empty() {
-                parts.push(self.text_node(at, &bytes));
-            }
-            self.interpolation(at, &parts)
+            self.push_text(at, mark);
+            self.parts(NodeKind::Interpolation, at, first)
         };
         self.advance();
         Ok(node)
@@ -1310,54 +1441,62 @@ impl<'t> Parser<'t> {
         matches!(node.kind, NodeKind::Text | NodeKind::LongText) && node.b != JOINED
     }
 
-    fn indented_pieces(&mut self) -> Result<Vec<Piece>> {
-        let mut pieces = Vec::new();
+    fn indented_pieces(&mut self) -> Result<()> {
         loop {
             let start = self.lexer.next;
             let (token, end) = indented_token(&self.lexer, start);
             self.lexer.next = end;
-            pieces.push(match token {
+            let piece = match token {
                 Indented::Plain => Piece::Plain(start as u32, end as u32),
                 Indented::Escaped(text) => Piece::Escaped(text),
                 Indented::Byte(c) => Piece::Byte(c),
                 Indented::Open => Piece::Value(self.interpolated(end)?),
-                Indented::Close => return Ok(pieces),
+                Indented::Close => return Ok(()),
                 Indented::End => return Err(Bad),
-            });
+            };
+            self.tree.pieces.push(piece);
         }
     }
 
     fn path_literal(&mut self) -> Result<NodeId> {
         let Token { at, end, .. } = self.token;
         let text = self.source(at, end);
-        let full = match text[0] {
-            b'/' => canonical_path(text),
-            b'~' => canonical_path(&[&crate::sys::home(), &text[1..]].concat()),
+        let has_values = text.ends_with(b"/") || self.lexer.starts_interpolation(end as usize);
+        let dir = match text[0] {
+            b'/' | b'~' => &b"/"[..],
             _ if self.dir.is_empty() => return Err(Bad),
-            _ => path_from(self.dir, text),
+            _ => self.dir,
         };
-        if text.ends_with(b"/") || self.lexer.starts_interpolation(end as usize) {
-            return self.path_with_values(full);
+        let index = self.tree.texts.add(|to| {
+            if text[0] == b'~' {
+                add_path(to, dir, &[&crate::sys::home(), &text[1..]].concat());
+            } else {
+                add_path(to, dir, text);
+            }
+            // Before the first value, the slash at the end stays.
+            if has_values && text.len() > 1 && text.ends_with(b"/") {
+                to.push(b'/');
+            }
+        });
+        if has_values {
+            return self.path_with_values(index);
         }
-        let index = self.tree.add_text(&full);
         self.advance();
         Ok(self.node(NodeKind::Path, at, index, 0))
     }
 
-    /// A path with a value in it. `full` is its first token as a full path.
-    fn path_with_values(&mut self, mut full: Vec<u8>) -> Result<NodeId> {
-        let Token { at, end, .. } = self.token;
-        let first = self.source(at, end);
-        if first.len() > 1 && first.ends_with(b"/") {
-            full.push(b'/');
-        }
-        let index = self.tree.add_text(&full);
-        let mut parts = vec![self.node(NodeKind::RawPath, at, index, 0)];
+    /// A path with a value in it. `index` is the text of its first token as a full path.
+    fn path_with_values(&mut self, index: u32) -> Result<NodeId> {
+        let at = self.token.at;
+        let first = self.tree.pending.len();
+        let part = self.node(NodeKind::RawPath, at, index, 0);
+        self.tree.pending.push(part);
         let mut has_value = false;
         loop {
             let start = self.lexer.next;
             if self.lexer.starts_interpolation(start) {
-                parts.push(self.interpolated(start + 2)?);
+                let value = self.interpolated(start + 2)?;
+                self.tree.pending.push(value);
                 has_value = true;
                 continue;
             }
@@ -1366,22 +1505,22 @@ impl<'t> Parser<'t> {
                 break;
             }
             // The grammar of Nix has one text at most before the first value, so `./a//b` is an error.
-            if !has_value && parts.len() > 1 {
+            if !has_value && self.tree.pending.len() > first + 1 {
                 return Err(Bad);
             }
-            parts.push(self.text_node(start as u32, self.source(start as u32, end as u32)));
+            let part = self.text_node(start as u32, self.source(start as u32, end as u32));
+            self.tree.pending.push(part);
             self.lexer.next = end;
         }
         if !has_value || self.lexer.text[self.lexer.next - 1] == b'/' {
             return Err(Bad);
         }
         self.advance();
-        let first = self.push_extra(&parts);
-        Ok(self.node(NodeKind::InterpolatedPath, at, first, parts.len() as u32))
+        Ok(self.parts(NodeKind::InterpolatedPath, at, first))
     }
 }
 
-fn is_pattern_end(mut lexer: Lexer) -> bool {
+fn is_pattern_end(mut lexer: Lexer<Padded>) -> bool {
     matches!(lexer.skip_token(), Tok::Colon | Tok::At)
 }
 
@@ -1410,21 +1549,27 @@ fn is_canonical(path: &[u8]) -> bool {
 /// `path` as a path that starts at the folder `dir`, which is canonical.
 fn path_from(dir: &[u8], path: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(dir.len() + path.len() + 1);
+    add_path(&mut out, dir, path);
+    out
+}
+
+/// Adds the text of `path_from` to `out`.
+fn add_path(out: &mut Vec<u8>, dir: &[u8], path: &[u8]) {
+    let start = out.len();
     out.extend_from_slice(if dir == b"/" { b"" } else { dir });
     for part in path.split(|&c| c == b'/') {
         match part {
             b"" | b"." => {}
-            b".." => out.truncate(out.iter().rposition(|&c| c == b'/').unwrap_or(0)),
+            b".." => out.truncate(start + out[start..].iter().rposition(|&c| c == b'/').unwrap_or(0)),
             part => {
                 out.push(b'/');
                 out.extend_from_slice(part);
             }
         }
     }
-    if out.is_empty() {
+    if out.len() == start {
         out.push(b'/');
     }
-    out
 }
 
 #[cfg(test)]

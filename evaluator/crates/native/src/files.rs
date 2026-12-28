@@ -5,12 +5,12 @@ use std::fs::{File, Metadata};
 use std::io::{Error, Read, Result};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::ptr::null_mut;
 
-use libc::{MAP_ANONYMOUS, MAP_FAILED, MAP_FIXED, MAP_POPULATE, MAP_PRIVATE, PROT_READ};
+use libc::{MAP_ANONYMOUS, MAP_FAILED, MAP_FIXED, MAP_POPULATE, MAP_PRIVATE, PROT_READ, PROT_WRITE};
 
-use crate::vm::LEAST_PAGE;
+use crate::vm::{LEAST_PAGE, PAGE};
 
 /// What the status of a file says.
 #[derive(Clone, Copy, Default)]
@@ -40,8 +40,8 @@ pub fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
-/// After each text, `map` keeps this many readable bytes, for code that reads whole lanes.
-pub const AFTER: usize = 32;
+/// After each text, `map` has this many zeros, for code that reads whole lanes.
+pub const AFTER: usize = 64;
 
 /// Nix refuses each file that isn't regular with one text, so all of them get the error of a folder.
 fn open(path: &[u8], follow: bool) -> Result<(File, Metadata)> {
@@ -106,27 +106,31 @@ impl FileReader {
     }
 }
 
-/// Maps a large file for the rest of the process. It has to be not empty. `vm::discard` gives its memory back,
-/// and the next access reads the file again.
+/// Maps a large file for the rest of the process, with `AFTER` zeros after its bytes. The second result is the part that is
+/// mapped: `vm::discard` gives its memory back, and the next access reads the file again.
+///
+/// The rest after the last whole page is a copy, because a map shows there what somebody adds to the file.
 ///
 /// # Safety
-/// Nobody changes the file. If it becomes shorter, an access ends the process.
-pub unsafe fn map(path: &[u8]) -> Result<&'static [u8]> {
+/// Nobody changes the bytes of the file. If it becomes shorter, an access ends the process.
+pub unsafe fn map(path: &[u8]) -> Result<(&'static [u8], &'static [u8])> {
     let (file, about) = open(path, true)?;
     let size = about.len() as usize;
-    let (mut at, mut flags) = (null_mut(), MAP_PRIVATE | MAP_POPULATE);
-    if size.next_multiple_of(LEAST_PAGE) - size < AFTER {
-        // The last page has too few zeros, so another one follows it.
-        at = area(null_mut(), size + AFTER, MAP_PRIVATE | MAP_ANONYMOUS, -1)?;
-        flags |= MAP_FIXED;
-    }
-    let at = area(at, size, flags, file.as_raw_fd())?;
-    Ok(unsafe { std::slice::from_raw_parts(at, size) })
+    let mapped = size - size % PAGE;
+    let start = area(null_mut(), size + AFTER, PROT_READ, MAP_PRIVATE | MAP_POPULATE, file.as_raw_fd())?;
+    let own = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
+    let rest = area(start.wrapping_add(mapped), size - mapped + AFTER, PROT_READ | PROT_WRITE, own, -1)?;
+    // SAFETY: nobody else has the area yet.
+    let all = unsafe {
+        file.read_exact_at(std::slice::from_raw_parts_mut(rest, size - mapped), mapped as u64)?;
+        std::slice::from_raw_parts(start, size + AFTER)
+    };
+    Ok((all, &all[..mapped]))
 }
 
-fn area(at: *mut u8, bytes: usize, flags: i32, file: i32) -> Result<*mut u8> {
+fn area(at: *mut u8, bytes: usize, rights: i32, flags: i32, file: i32) -> Result<*mut u8> {
     // SAFETY: only `map` uses MAP_FIXED, for an area of its own.
-    let got = unsafe { libc::mmap(at.cast(), bytes, PROT_READ, flags, file, 0) };
+    let got = unsafe { libc::mmap(at.cast(), bytes, rights, flags, file, 0) };
     if got == MAP_FAILED { Err(Error::last_os_error()) } else { Ok(got.cast()) }
 }
 
@@ -178,11 +182,14 @@ mod tests {
     #[test]
     fn maps_with_zeros_after_the_end() {
         let path = format!("/tmp/native-map-{}", std::process::id());
-        for size in [1, 4063, 4064, 4065, 4096, 8192, 100_000] {
+        for size in [0, 1, 4031, 4032, 4033, 4096, 8192, 100_000] {
             std::fs::write(&path, vec![7; size]).unwrap();
-            let bytes = unsafe { map(path.as_bytes()).unwrap() };
+            let (all, mapped) = unsafe { map(path.as_bytes()).unwrap() };
+            let mut longer = File::options().append(true).open(&path).unwrap();
+            std::io::Write::write_all(&mut longer, &[8; 100]).unwrap();
+            unsafe { crate::vm::discard(mapped.as_ptr(), mapped.len()).unwrap() };
+            let (bytes, after) = all.split_at(size);
             assert!(bytes == vec![7; size]);
-            let after = unsafe { std::slice::from_raw_parts(bytes.as_ptr().add(size), AFTER) };
             assert_eq!(after, [0; AFTER]);
         }
         std::fs::remove_file(&path).unwrap();

@@ -23,6 +23,7 @@ pub(crate) const SMALL_LITERAL: u32 = 64;
 /// `a // b` with this many names or more makes an overlay.
 const OVERLAY_NAMES: u32 = 256;
 /// The shape word of an overlay whose names nobody needed yet.
+/// It is not `u32::MAX`: a pair with that number looks like a free place of a `NumberMap`.
 const NO_SHAPE: u32 = 0xFFFF_FFFE;
 /// A search goes through all layers. One layer more, and two neighbours become one.
 const MAX_LAYERS: usize = 32;

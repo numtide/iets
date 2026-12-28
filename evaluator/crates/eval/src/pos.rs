@@ -3,10 +3,9 @@
 use std::ops::Range;
 
 use crate::error::Msg;
-use crate::files::File;
 use crate::host::HOST_FILE;
 use crate::lex::line_end;
-use crate::skip::skip_group;
+use crate::parse::Rule;
 use crate::source::{BodySource, DYNAMIC_NAME, SELECTING, Within};
 use crate::vm::Vm;
 use crate::word::{BodyId, FileId, NONE};
@@ -135,12 +134,8 @@ impl Vm {
     fn name_expression(&mut self, file: FileId, byte: u32) -> Vec<u8> {
         let file = self.files.file(file);
         let is_string = file.text[byte as usize] == b'"';
-        let open = if is_string { byte } else { byte + 1 };
-        let end = skip_group(file.text, open).unwrap_or(file.text.len() as u32);
-        let (start, end) = if is_string { (open, end) } else { (open + 1, end - 1) };
-        // A space can follow, and then the next token is not at `end`.
-        let file = File { text: &file.text[..end as usize], ..file };
-        self.expression_text(file, (start, end)).unwrap_or_default()
+        let (start, rule) = if is_string { (byte, Rule::Group) } else { (byte + "${".len() as u32, Rule::Value) };
+        self.part_text(file, start, rule).unwrap_or_default()
     }
 
     /// The position of the function whose body runs. For `a: b: c: …`, one body takes all arguments, and Nix is in the last

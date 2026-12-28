@@ -102,7 +102,7 @@ need. LIBRARY is `target/release/libnixcore.a` (`cargo build --release -p embed`
 | `package/images.py PACKAGE [private\|wrong\|again]` | the cache of compiled code: no text of a private file, changed images with right hashes, and no write that changes nothing |
 | `package/settings.py SEED COUNT PACKAGE` | one cache for commands with many different settings |
 | `package/mixed.py SEED COUNT PACKAGE` | random programs with one half in Nix and one half in the evaluator, with a collection at each safe point |
-| `front/front.sh PROGRAM check SEED` | the parser and the checks against `nix-instantiate --parse`, and the parts of the front end with each other |
+| `front/front.sh PROGRAM check SEED` | the parser and the checks against `nix-instantiate --parse`, and the parts of the front end with each other. `ends` is for the searches at the end of a text |
 | `fuzz/run.sh hunt SEED COUNT` | random programs in one process. See `fuzz/README.md` |
 | `images FOLDER SEED COUNT FILE..`, a program of `fuzz` | changed images of compiled code with a right hash: no access to a wrong address |
 | `sanitize.sh thread` | `quick.sh` with ThreadSanitizer and 8 threads: the races by place, in 5 minutes |
@@ -229,7 +229,9 @@ The random programs and the review found wrong values that no test had noticed. 
   programs with `max-call-depth = 7`, and none of 20,000 with 30. The last call of a builtin that calls nothing is not counted.
   With several threads, this can also occur just below the limit.
 - **«repeated».** A list or set that contains itself can be shown one level deeper or less deep, in a trace, an error or a
-  deep force. 5 of 200,000 programs.
+  deep force. 5 of 200,000 programs. One such case is a list that the argument of a builtin makes:
+  `builtins.throw (let v = [ v 1 ]; in v)` says `[ [ «repeated» 1 ] 1 ]` in Nix, where the argument is a copy of `v`, and
+  `[ «repeated» 1 ]` here. An operator, a function and `builtins.throw v` give the same text as Nix.
 - **Late check.** Without `--check all`, a `trace` can print a line before the syntax error of an imported file
   (`docs/decisions.md`, 1). A program that never ends does not report such an error.
 - A command that succeeds can write its traces and warnings in another order than Nix, without `--check all`.

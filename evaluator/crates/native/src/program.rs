@@ -41,13 +41,25 @@ pub fn run(args: &[&[u8]], environment: Environment, input: Option<&[u8]>, outpu
 /// The processor time that this thread has used outside of the system. One page fault can take 300 ms in the system, if it has to make
 /// place for a large page.
 pub fn thread_time() -> Duration {
+    duration(usage(libc::RUSAGE_THREAD).ru_utime)
+}
+
+/// The processor time that the system has used for all threads of this process.
+pub fn system_time() -> Duration {
+    duration(usage(libc::RUSAGE_SELF).ru_stime)
+}
+
+fn usage(who: i32) -> libc::rusage {
     // SAFETY: numbers, and the call writes only this place.
-    let usage = unsafe {
+    unsafe {
         let mut usage: libc::rusage = std::mem::zeroed();
-        libc::getrusage(libc::RUSAGE_THREAD, &mut usage);
+        libc::getrusage(who, &mut usage);
         usage
-    };
-    Duration::new(usage.ru_utime.tv_sec as u64, usage.ru_utime.tv_usec as u32 * 1000)
+    }
+}
+
+fn duration(time: libc::timeval) -> Duration {
+    Duration::new(time.tv_sec as u64, time.tv_usec as u32 * 1000)
 }
 
 #[cfg(test)]

@@ -54,6 +54,7 @@ pub mod nar;
 mod offer;
 pub mod ops;
 pub mod origin;
+pub mod padded;
 pub mod par;
 pub mod parse;
 pub mod passed;

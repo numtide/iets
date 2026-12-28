@@ -13,6 +13,7 @@ use crate::exact::{self, Reading, Warning};
 use crate::files::File;
 use crate::git::own_folder;
 use crate::lex::Dialect;
+use crate::padded::Padded;
 use crate::parse::SyntaxError;
 use crate::passed::{Passed, hashed};
 use crate::pos::{Pos, line_col};
@@ -77,7 +78,7 @@ struct Shared {
 
 struct Text {
     file: FileId,
-    bytes: &'static [u8],
+    bytes: Padded<'static>,
     map: Option<FileMap>,
     /// The names of `scopedImport`.
     extra: Vec<Vec<u8>>,
@@ -134,7 +135,7 @@ impl Shared {
     fn read_exactly(&self, text: &Text, syms: &mut Syms) -> Reading {
         let names = self.globals.iter().chain(&text.extra);
         let base: Vec<Sym> = names.map(|name| syms.intern(name)).collect();
-        exact::read(text.bytes, self.dialect, syms, &base)
+        exact::read(&text.bytes, self.dialect, syms, &base)
     }
 }
 
@@ -273,7 +274,7 @@ impl Vm {
 
     fn check_now(&mut self, text: Text, extra: &[Sym], shared: &Shared) -> Result<(), Failed> {
         let base: Vec<Sym> = shared.global_symbols.iter().chain(extra).copied().collect();
-        let reading = exact::read(text.bytes, shared.dialect, &mut self.syms, &base);
+        let reading = exact::read(&text.bytes, shared.dialect, &mut self.syms, &base);
         if !reading.warnings.is_empty() {
             self.note_warned(text.file);
             if self.may_print() {
@@ -418,7 +419,7 @@ impl Vm {
     /// `ExprCall::warnIfCursedOr` in N/nixexpr.cc.
     fn warn_of_old_or(&self, file: FileId, start: u32, end: u32) {
         let file = self.files.file(file);
-        let text = text_of_old_or(file.shown, file.text, start, end);
+        let text = text_of_old_or(file.shown, &file.text, start, end);
         let text = text.as_bytes().trim_ascii_end();
         if native::host::is_there() {
             self.say(Message::Warning(text, None));
@@ -455,6 +456,7 @@ fn with_line_feeds(text: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::padded::PaddedCopy;
     use crate::testing::vm_with;
     use crate::vm::Options;
 
@@ -563,7 +565,7 @@ mod tests {
         let texts = ["x", "1", "[ (x: x) or ]", "[ 1 ]", "{ a = 1; a = 2; }"];
         let text = |(text, key): (&'static str, u64)| Text {
             file: 0,
-            bytes: text.as_bytes(),
+            bytes: Box::leak(Box::new(PaddedCopy::new(text.as_bytes()))).text(),
             map: None,
             extra: Vec::new(),
             key: Some(key),

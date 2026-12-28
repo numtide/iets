@@ -1,0 +1,10 @@
+! error:
+!        … in the right operand of '//'
+!          at /pwd/pos-late-item-in-list.nix:2:20:
+!             1| # --strict | As pos-late-item, for a list in a list, and for a path with a value in it
+!             2| { a = 1; } // [ [ (../missing/folder/${"a" + "b"}/file.nix { first = 1; second = 2; third = 3; fourth = 4; }) ] ]
+!              |                    ^
+!             3|
+! 
+!        error: expected a set but found a list: [ «thunk» ]
+= 1

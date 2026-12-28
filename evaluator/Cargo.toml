@@ -28,8 +28,10 @@ lto = "fat"
 overflow-checks = true
 panic = "abort"
 
-# For tests of many changes: a build after a change takes 15 s and not 54 s, and the program needs 5 to 9 % more instructions.
+# For tests of many changes: after a change of one line, a build takes 10 s of one processor and not 70 to 90 s. The program needs 23 % more
+# instructions. With `lto = false`, it needs 4 % more, and the build 25 to 43 s.
 [profile.quick]
 inherits = "release"
-codegen-units = 16
-lto = false
+codegen-units = 256
+incremental = true
+lto = "off"

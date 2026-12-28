@@ -10,6 +10,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use native::files::{AFTER, Facts, FileReader};
 use native::host;
@@ -17,6 +18,7 @@ use native::vm::PAGE;
 
 use crate::ahead::{self, Pace};
 use crate::hash::{Algo, Digest, Hasher};
+use crate::padded::Padded;
 use crate::par::MAX_THREADS;
 use crate::sym::MOST;
 use crate::word::{BASE, Sym};
@@ -52,6 +54,21 @@ const TABLE_AREAS: [(usize, usize); TABLE_COUNT] = [
 ];
 const _: () = assert!(TABLE_AREAS[4].0 + TABLE_AREAS[4].1 <= BASE);
 const _: () = assert!(CODE_START < 1 << 31);
+
+/// The tables of the run loop start at different places of a page. At the same place, their first entries, which a program uses
+/// most, would be in the same few sets of the first cache.
+const STAGGER: usize = 512;
+
+const fn table_start(table: usize) -> usize {
+    TABLE_AREAS[table].0 + stagger(table)
+}
+
+const fn stagger(table: usize) -> usize {
+    if table < WORDS { (table + 1) * STAGGER } else { 0 }
+}
+
+/// The start of a control stack in its area, for the same reason.
+const CONTROL_START: usize = (WORDS + 1) * STAGGER;
 
 /// Whether a table lies between the stacks and the objects. It is as large as it wants then, even in a limited address space.
 const fn has_whole_area(table: usize) -> bool {
@@ -217,6 +234,32 @@ static HEAP_THREADS: AtomicUsize = AtomicUsize::new(1);
 /// The memory of one heap. The address is fixed, so a process has one at a time.
 pub struct Region {
     areas: Areas,
+    /// `None` if all new pages are small.
+    huge_pages: Option<Growth>,
+}
+
+/// The size of the heap and `system_time` at the last look.
+#[derive(Default)]
+struct Growth {
+    bytes: usize,
+    time: Duration,
+    /// The time above `MOST_TIME`. Fast looks take it away again.
+    over: Duration,
+}
+
+/// The system needs about 0.2 ms for 1 MiB of huge pages and 0.6 ms for small ones. Without free areas of 2 MiB, it searches for one at
+/// each fault, and can need 12 ms.
+const MOST_TIME: Duration = Duration::from_micros(1500);
+/// The time is for the whole process: several threads that read files at the start, and collections, can be 80 ms over.
+const MOST_OVER: Duration = Duration::from_millis(200);
+
+impl Growth {
+    fn is_slow(&mut self, bytes: usize, time: Duration) -> bool {
+        let expected = MOST_TIME * (bytes.saturating_sub(self.bytes) >> 10) as u32 / 1024;
+        let over = (self.over + time.saturating_sub(self.time)).saturating_sub(expected);
+        *self = Growth { bytes, time, over };
+        over > MOST_OVER
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -241,18 +284,40 @@ impl Region {
         OLD_OBJECTS.store(0, Ordering::Relaxed);
         OLD_THUNKS.store(0, Ordering::Relaxed);
         set_heap_goal(usize::MAX, 1);
-        areas.map(|areas| Region { areas }).map_err(Error::from_raw_os_error)
+        let huge_pages =
+            (huge_from() != memory::SMALL_PAGES).then(|| Growth { time: system_time(), ..Growth::default() });
+        areas.map(|areas| Region { areas, huge_pages }).map_err(Error::from_raw_os_error)
     }
 
     /// The stacks of the main thread.
     pub fn stacks(&self) -> Stacks {
-        Stacks { operands: BASE, operand_bytes: STACK_BYTES, control: self.areas.control, control_bytes: CONTROL_BYTES }
+        Stacks::new(BASE, STACK_BYTES, self.areas.control, CONTROL_BYTES)
     }
 
     /// The bytes for objects and for thunks.
     pub fn rooms(&self) -> (usize, usize) {
         (self.areas.objects, self.areas.thunks)
     }
+
+    /// The heap has so many bytes now. If the last ones took the system too long, all new pages are small from now on.
+    pub fn look_at_huge_pages(&mut self, bytes: usize) {
+        if !self.huge_pages.as_mut().is_some_and(|last| last.is_slow(bytes, system_time())) {
+            return;
+        }
+        self.huge_pages = None;
+        let areas = [
+            (CODE_START, CODE_BYTES + CONSTANT_BYTES),
+            (BASE + OBJECT_START, self.areas.objects),
+            (BASE + THUNK_START, self.areas.thunks),
+        ];
+        for (start, bytes) in areas {
+            native::vm::use_small_pages(pointer(start), bytes);
+        }
+    }
+}
+
+fn system_time() -> Duration {
+    if cfg!(miri) { Duration::ZERO } else { native::program::system_time() }
 }
 
 /// The stacks of one thread: addresses and bytes. After each one comes a guard, which counts here.
@@ -268,6 +333,10 @@ pub struct Stacks {
 static CONTROLS: [OnceLock<usize>; MAX_THREADS] = [const { OnceLock::new() }; MAX_THREADS];
 
 impl Stacks {
+    fn new(operands: usize, operand_bytes: usize, control: usize, bytes: usize) -> Stacks {
+        Stacks { operands, operand_bytes, control: control + CONTROL_START, control_bytes: bytes - CONTROL_START }
+    }
+
     /// Those of helper `number`, which counts from 1. They stay for the next helper with this number.
     pub fn of_helper(number: u32) -> Result<Stacks> {
         let operands = BASE + STACK_BYTES + (number as usize - 1) * HELPER_STACK_BYTES;
@@ -280,7 +349,7 @@ impl Stacks {
             let _ = known.set(control);
         }
         let control = *known.get().expect("a stack");
-        Ok(Stacks { operands, operand_bytes: HELPER_STACK_BYTES, control, control_bytes: HELPER_STACK_BYTES })
+        Ok(Stacks::new(operands, HELPER_STACK_BYTES, control, HELPER_STACK_BYTES))
     }
 }
 
@@ -763,24 +832,24 @@ pub(crate) const OWNER_RUNS: u32 = 0o100;
 
 /// A source that stays for the rest of the process.
 pub struct SourceText {
-    pub text: &'static [u8],
+    pub text: Padded<'static>,
     /// The file has the time that Nix gives to each file in its store.
     pub is_stored: bool,
     pub executable: bool,
     /// `None` if the text is a copy.
     pub map: Option<FileMap>,
-    /// `Texts::read` has made the copy.
-    is_read: bool,
+    /// `Texts` has made the copy.
+    is_copy: bool,
 }
 
 impl SourceText {
-    /// A text that `Texts` keeps, or one of the program.
-    pub fn kept(text: &'static [u8]) -> SourceText {
-        SourceText { text, is_stored: false, executable: false, map: None, is_read: false }
+    /// A text that `Texts` keeps.
+    pub fn kept(text: Padded<'static>) -> SourceText {
+        SourceText { text, is_stored: false, executable: false, map: None, is_copy: true }
     }
 }
 
-/// Texts that stay for the rest of the process. Each one has `AFTER` readable bytes after its end.
+/// Texts that stay for the rest of the process.
 pub struct Texts {
     start: usize,
     next: usize,
@@ -836,7 +905,8 @@ pub struct FixedTable<T, const NUMBER: usize> {
 impl<T: Copy, const NUMBER: usize> FixedTable<T, NUMBER> {
     pub fn new(what: &'static str) -> FixedTable<T, NUMBER> {
         let bytes = TABLE_AREAS[NUMBER].1;
-        let room = (if has_whole_area(NUMBER) { bytes } else { room_for(bytes) } / size_of::<T>()) as u32;
+        let bytes = if has_whole_area(NUMBER) { bytes } else { room_for(bytes) };
+        let room = ((bytes - stagger(NUMBER)) / size_of::<T>()) as u32;
         FixedTable { cursor: Cursor { next: 0, end: room, room, is_over: false, what }, entry: PhantomData }
     }
 
@@ -853,13 +923,13 @@ impl<T: Copy, const NUMBER: usize> FixedTable<T, NUMBER> {
 
     #[inline(always)]
     pub fn start(&self) -> *const T {
-        pointer(TABLE_AREAS[NUMBER].0) as *const T
+        pointer(table_start(NUMBER)) as *const T
     }
 
     /// The address of an entry. It is a sum of numbers: from a pointer with a fixed address, LLVM makes one more constant.
     #[inline(always)]
     pub fn entry_at(&self, at: usize) -> *mut T {
-        pointer(TABLE_AREAS[NUMBER].0.wrapping_add(at.wrapping_mul(size_of::<T>()))) as *mut T
+        pointer(table_start(NUMBER).wrapping_add(at.wrapping_mul(size_of::<T>()))) as *mut T
     }
 
     #[inline(always)]
@@ -907,7 +977,7 @@ impl<T: Copy, const NUMBER: usize> FixedTable<T, NUMBER> {
     }
 }
 
-/// A large file whose text is mapped.
+/// The part of a large file that is mapped.
 #[derive(Clone, Copy)]
 pub struct FileMap(&'static [u8]);
 
@@ -963,11 +1033,19 @@ impl Texts {
         Ok(Texts { start, next: start, ready: start, end: start + bytes })
     }
 
+    /// Up to the place of the next text.
     pub fn bytes(&self) -> usize {
-        self.next - self.start
+        self.next.next_multiple_of(TEXT_ALIGN) - self.start
     }
 
+    /// Room for a text and the zeros after it.
     fn room(&mut self, bytes: usize) -> &'static mut [u8] {
+        self.next = self.next.next_multiple_of(TEXT_ALIGN);
+        self.more(bytes)
+    }
+
+    /// Room for so many bytes and `AFTER` more.
+    fn more(&mut self, bytes: usize) -> &'static mut [u8] {
         if self.end - self.next < bytes + AFTER {
             exit_full("text area");
         }
@@ -977,11 +1055,19 @@ impl Texts {
             self.ready += step;
         }
         // The region is never given back, and `advance` keeps the next caller away from these bytes.
-        unsafe { std::slice::from_raw_parts_mut(pointer(self.next), bytes) }
+        unsafe { std::slice::from_raw_parts_mut(pointer(self.next), bytes + AFTER) }
+    }
+
+    /// The text of `bytes` bytes that lies in `room`. `take_back` or a read that failed can leave other bytes there.
+    fn text(&mut self, room: &'static mut [u8], bytes: usize) -> Padded<'static> {
+        let room = &mut room[..bytes + AFTER];
+        room[bytes..].fill(0);
+        self.advance(bytes + AFTER);
+        Padded::new(room)
     }
 
     fn advance(&mut self, bytes: usize) {
-        self.next += (bytes + AFTER).next_multiple_of(TEXT_ALIGN);
+        self.next += bytes;
         self.ready = self.ready.max(self.next.next_multiple_of(PAGE));
     }
 
@@ -993,29 +1079,30 @@ impl Texts {
             let room = self.room(limit);
             let own = own_path(path);
             let (size, facts) = match &own {
-                Some(path) => native::files::read_with_facts(path, room, follow)?,
-                None => (host::read(path, room)?, Facts::default()),
+                Some(path) => native::files::read_with_facts(path, &mut room[..limit], follow)?,
+                None => (host::read(path, &mut room[..limit])?, Facts::default()),
             };
             let (is_stored, executable) = (in_store && facts.changed == STORE_TIME, facts.mode & OWNER_RUNS != 0);
             if size <= limit {
-                self.advance(size);
-                return Ok(SourceText { text: &room[..size], is_stored, executable, map: None, is_read: true });
+                let text = self.text(room, size);
+                return Ok(SourceText { text, is_stored, executable, map: None, is_copy: true });
             }
             if size > MAX_SOURCE {
                 return Err(ErrorKind::FileTooLarge.into());
             }
             if let Some(path) = own.filter(|_| is_stored) {
-                let text = unsafe { native::files::map(&path) }?;
-                return Ok(SourceText { text, is_stored, executable, map: Some(FileMap(text)), is_read: false });
+                let (all, mapped) = unsafe { native::files::map(&path) }?;
+                let (text, map) = (Padded::new(all), Some(FileMap(mapped)));
+                return Ok(SourceText { text, is_stored, executable, map, is_copy: false });
             }
             limit = size;
         }
     }
 
     /// Nobody has this text, so the next one takes its place if it was the last one.
-    pub fn take_back(&mut self, SourceText { text, map, is_read, .. }: &SourceText) {
-        let (start, bytes) = (text.as_ptr().addr(), text.len());
-        if *is_read && self.next == start + (bytes + AFTER).next_multiple_of(TEXT_ALIGN) {
+    pub fn take_back(&mut self, SourceText { text, map, is_copy, .. }: &SourceText) {
+        let start = text.as_ptr().addr();
+        if *is_copy && self.next == start + text.len() + AFTER {
             self.next = start;
         }
         if let Some(map) = map {
@@ -1023,11 +1110,18 @@ impl Texts {
         }
     }
 
-    pub fn keep(&mut self, text: &[u8]) -> &'static [u8] {
-        let room = self.room(text.len());
-        room.copy_from_slice(text);
-        self.advance(text.len());
+    /// For the path of a file. Other bytes can follow it.
+    pub fn keep_path(&mut self, path: &[u8]) -> &'static [u8] {
+        let room = &mut self.more(path.len())[..path.len()];
+        room.copy_from_slice(path);
+        self.advance(path.len());
         room
+    }
+
+    pub fn keep(&mut self, text: &[u8]) -> Padded<'static> {
+        let room = self.room(text.len());
+        room[..text.len()].copy_from_slice(text);
+        self.text(room, text.len())
     }
 }
 
@@ -1240,6 +1334,27 @@ pub fn now() -> i64 {
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+    use crate::padded::Text;
+
+    #[test]
+    fn huge_pages_end_when_the_system_needs_long_for_them() {
+        // Whether the last of these looks is slow, each with the new MiB and the milliseconds since the one before.
+        let ends_slow = |looks: &[(isize, u64)]| {
+            let (mut last, mut bytes, mut time) = (Growth::default(), 0usize, Duration::ZERO);
+            let slow = looks.iter().map(|&(more, milliseconds)| {
+                bytes = bytes.saturating_add_signed(more << 20);
+                time += Duration::from_millis(milliseconds);
+                last.is_slow(bytes, time)
+            });
+            slow.last() == Some(true)
+        };
+        assert!(ends_slow(&[(32, 384)]));
+        assert!(ends_slow(&[(4, 48); 5]));
+        // Files at the start, collections, and small pages
+        assert!(!ends_slow(&[(24, 120), (32, 7), (24, 120)]));
+        assert!(!ends_slow(&[(100, 60), (-90, 9), (90, 60), (-90, 9), (90, 60)]));
+        assert!(!ends_slow(&[(32, 20); 1000]));
+    }
 
     #[test]
     fn a_thread_cleans_the_part_that_it_takes() {
@@ -1273,9 +1388,11 @@ mod tests {
         std::fs::File::options().write(true).open(&file).unwrap().set_modified(time).unwrap();
         assert!(!texts.read(path, false, true).unwrap().is_stored);
         let read = texts.read(path, true, true).unwrap();
-        assert!(read.is_stored && read.text == expected);
+        assert!(read.is_stored && read.text.bytes() == expected);
+        let mut longer = std::fs::File::options().append(true).open(&file).unwrap();
+        std::io::Write::write_all(&mut longer, b"more").unwrap();
         read.map.expect("a map").let_go();
-        assert!(read.text == expected);
+        assert!(read.text.bytes() == expected && read.text.byte(expected.len()) == 0);
         assert!(SourceText::kept(texts.keep(b"small")).map.is_none());
         std::fs::remove_file(&file).unwrap();
     }

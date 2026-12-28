@@ -966,7 +966,7 @@ impl<T: Copy, const NUMBER: usize> FixedTable<T, NUMBER> {
     }
 }
 
-/// A large file whose text is mapped.
+/// The part of a large file that is mapped.
 #[derive(Clone, Copy)]
 pub struct FileMap(&'static [u8]);
 
@@ -1080,8 +1080,8 @@ impl Texts {
                 return Err(ErrorKind::FileTooLarge.into());
             }
             if let Some(path) = own.filter(|_| is_stored) {
-                let all = unsafe { native::files::map(&path) }?;
-                let (text, map) = (Padded::new(all), Some(FileMap(all)));
+                let (all, mapped) = unsafe { native::files::map(&path) }?;
+                let (text, map) = (Padded::new(all), Some(FileMap(mapped)));
                 return Ok(SourceText { text, is_stored, executable, map, is_copy: false });
             }
             limit = size;
@@ -1323,6 +1323,7 @@ pub fn now() -> i64 {
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+    use crate::padded::Text;
 
     #[test]
     fn huge_pages_end_when_the_system_needs_long_for_them() {
@@ -1377,8 +1378,10 @@ mod tests {
         assert!(!texts.read(path, false, true).unwrap().is_stored);
         let read = texts.read(path, true, true).unwrap();
         assert!(read.is_stored && read.text.bytes() == expected);
+        let mut longer = std::fs::File::options().append(true).open(&file).unwrap();
+        std::io::Write::write_all(&mut longer, b"more").unwrap();
         read.map.expect("a map").let_go();
-        assert!(read.text.bytes() == expected);
+        assert!(read.text.bytes() == expected && read.text.byte(expected.len()) == 0);
         assert!(SourceText::kept(texts.keep(b"small")).map.is_none());
         std::fs::remove_file(&file).unwrap();
     }

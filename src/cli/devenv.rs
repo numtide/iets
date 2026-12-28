@@ -344,35 +344,32 @@ fn print_cached_env(
     timings: bool,
     t0: Instant,
 ) -> Option<error::Result<()>> {
-    run.hit(|c| {
-        let bytes = c.part(Part::Result)?;
-        let hit = CachedResult::decode(&bytes)?;
-        let files_present = (!matches!(d.transport, Transport::Unix(_))
-            || Path::new(&hit.out_path).exists())
-            && hit.files.iter().all(|f| f.exists());
-        let valid = if files_present {
-            dev_env_hit(d, &hit.out_path)
-        } else {
-            Ok(false)
-        };
-        match valid {
-            Ok(true) => {
-                c.replay_warnings();
-                render::bytes_lossy(&hit.bytes);
-                if timings {
-                    eprintln!("total: {:.3}s", t0.elapsed().as_secs_f64());
-                }
-                Some(Ok(()))
+    let hit = run.hit_data(|c| CachedResult::decode(c.part_bytes(Part::Result)?))?;
+    let files_present = (!matches!(d.transport, Transport::Unix(_))
+        || Path::new(&hit.out_path).exists())
+        && hit.files.iter().all(|f| f.exists());
+    let valid = if files_present {
+        dev_env_hit(d, &hit.out_path)
+    } else {
+        Ok(false)
+    };
+    match valid {
+        Ok(true) => {
+            run.replay_warnings();
+            render::bytes_lossy(&hit.bytes);
+            if timings {
+                eprintln!("total: {:.3}s", t0.elapsed().as_secs_f64());
             }
-            Ok(false) => {
-                if timings {
-                    eprintln!("cache: env output '{}' is gone, rebuilding", hit.out_path);
-                }
-                None
-            }
-            Err(e) => Some(Err(e)),
+            Some(Ok(()))
         }
-    })
+        Ok(false) => {
+            if timings {
+                eprintln!("cache: env output '{}' is gone, rebuilding", hit.out_path);
+            }
+            None
+        }
+        Err(e) => Some(Err(e)),
+    }
 }
 
 /// The cache key is shared between stores. Even a local file can belong
@@ -462,18 +459,15 @@ pub fn dev_env(
     if matches!(d.transport, crate::remote::worker::Transport::Unix(_)) {
         run = run.cached(&a, "develop");
     }
-    if let Some(result) = run.hit(|c| {
-        let env = remembered_env(&c.part(Part::Result)?)?;
+    if let Some(env) = run.hit_data(|c| remembered_env(c.part_bytes(Part::Result)?)) {
         match dev_env_hit(&d, &env.out_path) {
             Ok(true) => {
-                c.replay_warnings();
-                Some(Outcome::Ok(env))
+                run.replay_warnings();
+                return Outcome::Ok(env);
             }
-            Ok(false) => None,
-            Err(e) => Some(Outcome::Failed(e.report())),
+            Ok(false) => {}
+            Err(e) => return Outcome::Failed(e.report()),
         }
-    }) {
-        return result;
     }
     cli::run_reported(run, move |ev, cache| {
         let env = dev_env_build(ev, a, &d)?;

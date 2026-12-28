@@ -23,6 +23,7 @@ use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos};
 use crate::runtime::Word;
 use crate::sys::{self, OsStringExt};
 use crate::trace::run::Cache;
+use crate::trace::store::Part;
 use crate::{argv, error, log};
 use ErrorKind as K;
 
@@ -193,7 +194,7 @@ fn run(mut s: Search, classic: Option<&[String]>) -> i32 {
     let workers = s.cache.workers;
     let s = Arc::new(s);
     let r = Run::on(ec).workers(workers).cached(&key_args(&s), "search");
-    let index = match r.hit_result().as_deref().and_then(decode) {
+    let index = match r.hit_data(|c| decode(c.part_bytes(Part::Result)?)) {
         Some(index) => index,
         None => {
             let run = Arc::clone(&s);

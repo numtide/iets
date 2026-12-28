@@ -24,9 +24,13 @@ const WILD: u64 = 6;
 const MISSING: u64 = 7;
 const NEW_OBJECTS: u64 = 8;
 const KILLED: u64 = 9;
+const ENDS_ELSEWHERE: u64 = 10;
+const RECURSION: u64 = 11;
+const ENDS_WITH_LOCK: u64 = 12;
 
 static LIMIT: AtomicUsize = AtomicUsize::new(usize::MAX);
 static ASKED_INSIDE: AtomicU32 = AtomicU32::new(0);
+static ASIDE: AtomicU32 = AtomicU32::new(0);
 static NAMES: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 static NEEDED: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
@@ -35,6 +39,7 @@ fn number(number: i64) -> Value {
 }
 
 fn serve(question: &Question, is_nested: bool) -> u64 {
+    LIMIT.store(usize::MAX, SeqCst);
     match question.id {
         PLAIN => question.answer(number(if is_nested { 10 } else { 42 })),
         OF_HOST => match host::there(|| asking::force(1, 0, question.depth)) {
@@ -47,9 +52,34 @@ fn serve(question: &Question, is_nested: bool) -> u64 {
                 std::hint::spin_loop();
             }
             assert!(host::was_stopped());
-            LIMIT.store(usize::MAX, SeqCst);
             return 6;
         }
+        // Another thread of the evaluator ends it, while this one waits.
+        ENDS_ELSEWHERE => {
+            std::thread::spawn(|| {
+                native::fault::use_signal_stack();
+                fault_now();
+            });
+            loop {
+                std::thread::sleep(Duration::from_millis(1));
+                host::while_waiting();
+            }
+        }
+        // The same, but this one waits at a lock.
+        ENDS_WITH_LOCK => {
+            static LOCK: Mutex<()> = Mutex::new(());
+            static IS_LOCKED: std::sync::Barrier = std::sync::Barrier::new(2);
+            std::thread::spawn(|| {
+                native::fault::use_signal_stack();
+                let _lock = LOCK.lock();
+                IS_LOCKED.wait();
+                fault_now();
+            });
+            IS_LOCKED.wait();
+            let _lock = LOCK.lock();
+            unreachable!()
+        }
+        RECURSION => question.answer(number(endless(question.id) as i64)),
         MISSING => {
             let kind = host::kind(b"/none").unwrap_err().kind();
             question.answer(number((kind == std::io::ErrorKind::NotFound) as i64));
@@ -67,10 +97,23 @@ fn serve(question: &Question, is_nested: bool) -> u64 {
     0
 }
 
+fn fault_now() {
+    // SAFETY: none. The handler has to end this evaluator, and not the process.
+    unsafe { std::ptr::without_provenance_mut::<u32>(0x1234).write_volatile(1) };
+}
+
+#[inline(never)]
+fn endless(depth: u64) -> u64 {
+    if depth == u64::MAX {
+        return 0;
+    }
+    let room = std::hint::black_box([depth; 100]);
+    endless(room[7] + 1) + room[3]
+}
+
 fn quick(question: &Question) -> bool {
     if question.id == WILD {
-        // SAFETY: none. The handler has to end this evaluator, and not the process.
-        unsafe { std::ptr::without_provenance_mut::<u32>(0x1234).write_volatile(1) };
+        fault_now();
     }
     if question.id == KILLED {
         let command = format!("kill -ABRT {}", std::process::id());
@@ -99,9 +142,8 @@ static FUNCTIONS: Functions = Functions {
     names: |names| NAMES.lock().unwrap().extend(names.iter().map(|name| unsafe { name.bytes() }.to_vec())),
 };
 
-fn start(_: &Options) -> Result<std::thread::JoinHandle<()>, String> {
-    Ok(std::thread::spawn(|| {
-        native::fault::use_signal_stack();
+fn start(_: &Options) -> Result<host::Work, String> {
+    Ok(Box::new(|| {
         host::start(b"/nix/store", Vec::new());
         host::watch(0, LIMIT.as_ptr());
         host::serve(&FUNCTIONS);
@@ -170,6 +212,11 @@ extern "C" fn no_source(_: *mut c_void, _: Text, _: u32, _: *mut Value) -> u64 {
     9
 }
 
+extern "C" fn aside(_: *mut c_void, run: extern "C" fn(*mut c_void), state: *mut c_void) {
+    ASIDE.fetch_add(1, SeqCst);
+    run(state);
+}
+
 fn a_host(core: *mut *const Core) -> &'static Host {
     Box::leak(Box::new(Host {
         version: EC_VERSION,
@@ -199,6 +246,7 @@ fn a_host(core: *mut *const Core) -> &'static Host {
         reads: None,
         recall: None,
         keep: None,
+        aside: Some(aside),
     }))
 }
 
@@ -283,6 +331,26 @@ fn a_fault_leaves_one_line() {
 }
 
 #[test]
+fn a_fault_in_another_thread_or_a_full_stack_ends_only_the_evaluator() {
+    let fault = "error: invalid memory access";
+    let parts = [(ENDS_ELSEWHERE, fault), (ENDS_WITH_LOCK, fault), (RECURSION, "error: stack overflow")];
+    if let Some(part) = std::env::var_os("PART") {
+        let (id, text) = parts[part.to_str().unwrap().parse::<usize>().unwrap()];
+        let core = host::open(a_host(a_place()), &options(), start).unwrap();
+        assert_eq!((force(core, PLAIN), force(core, id)), (Ok(42), Err(1)));
+        assert!(failure(core, 1).1.starts_with(text), "{}", failure(core, 1).1);
+        (core.end)(null_mut());
+        std::process::exit(0);
+    }
+    for part in ["0", "1", "2"] {
+        let name = "a_fault_in_another_thread_or_a_full_stack_ends_only_the_evaluator";
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        let output = child.args(["--exact", name, "--nocapture"]).env("PART", part).output().unwrap();
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+    }
+}
+
+#[test]
 fn asks_answers_stops_and_ends() {
     assert_eq!(what::FORCE, 1);
     let place = a_place();
@@ -296,6 +364,7 @@ fn asks_answers_stops_and_ends() {
     assert_eq!(reason.as_deref(), Some("no thread"));
 
     for _ in 0..3 {
+        ASIDE.store(0, SeqCst);
         let core = host::open(the_host, &options(), start).unwrap();
         // SAFETY: the evaluator does not run.
         unsafe { *place = core };
@@ -311,6 +380,17 @@ fn asks_answers_stops_and_ends() {
             assert_eq!((force(core, OF_HOST), force(core, WRONG)), (Ok(11), Err(5)));
         }
         assert_eq!(ASKED_INSIDE.load(SeqCst), 2000);
+        // For the start, for each question that is not quick, for the one inside of another, and for the way back after that one.
+        assert_eq!(ASIDE.load(SeqCst), 1 + 5 * 2000);
+        // The next questions can come from another thread.
+        let address = std::ptr::from_ref(core) as usize;
+        std::thread::spawn(move || {
+            // SAFETY: the core stays, and this thread is the only one that asks now.
+            let core = unsafe { &*(address as *const Core) };
+            assert_eq!((force(core, PLAIN), force(core, OF_HOST), force(core, QUICK)), (Ok(42), Ok(11), Ok(7)));
+        })
+        .join()
+        .unwrap();
         assert_eq!(force(core, MISSING), Ok(1));
         assert_eq!(failure(core, 5), (class::EVAL, "wrong".to_string()));
         assert_eq!(unsafe { (core.values.name)(null_mut(), 1).bytes() }, b"name");
@@ -330,7 +410,7 @@ fn asks_answers_stops_and_ends() {
         let mut counts: Vec<(Vec<u8>, u64)> = Vec::new();
         let put: PutNumber = add_count;
         (core.statistics)(null_mut(), (&raw mut counts).cast(), put);
-        assert_eq!(counts[2], (b"nested".to_vec(), 2000));
+        assert_eq!(counts[2], (b"nested".to_vec(), 2001));
         assert_eq!((counts.len(), &counts[4]), (5, &(b"b".to_vec(), 2)));
         // SAFETY: the test sends no such signal. This host changes a handler while the core is there.
         unsafe { libc::signal(libc::SIGILL, libc::SIG_IGN) };

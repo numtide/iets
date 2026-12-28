@@ -98,7 +98,7 @@ need. LIBRARY is `target/release/libnixcore.a` (`cargo build --release -p embed`
 | `package/values.py json\|sets COUNT SEED PACKAGE` | commands about random values, with a Nix with this evaluator: JSON texts, and sets without their attributes. It counts the calls |
 | `package/texts.py PACKAGE` | JSON texts of such a Nix: closed pipes, Ctrl-C, bytes that are not UTF-8, copies to the store, literals in a printed value, and all places of errors |
 | `package/together.py PACKAGE` | values of such a Nix and of the evaluator in each other, and sessions of `nix repl` with `:r`: with collections, 1 and 8 threads, and an empty and a full cache of code, all at the same time |
-| `package/orders.py PACKAGE [answers\|printed\|results\|limits]` | what depends on the order of the evaluation, with 1, 2 and 8 threads: answers of Nix in a second pass, which parts of a printed value have a value, more output after a new start, and work that must not grow with the square of the number of values |
+| `package/orders.py PACKAGE [answers\|printed\|results\|busy\|limits]` | what depends on the order of the evaluation, with 1, 2 and 8 threads: answers of Nix in a second pass, which parts of a printed value have a value, more output after a new start, many questions while other programs use the processors, and work that must not grow with the square of the number of values |
 | `package/mixed.py SEED COUNT PACKAGE` | random programs with one half in Nix and one half in the evaluator, with a collection at each safe point |
 | `front/front.sh PROGRAM check SEED` | the parser and the checks against `nix-instantiate --parse`, and the parts of the front end with each other |
 | `fuzz/run.sh hunt SEED COUNT` | random programs in one process. See `fuzz/README.md` |

@@ -8,14 +8,14 @@ writes, prints and has the settings.
       |  ExprParseFile::eval       each file goes through here
     bridge  eval-core.cc           values, errors, positions, the writer thread
       |  eval_core.h               C, two tables of functions
-    desk                           one thread with a stack of 1 GiB
+    desk                           the same thread, on a stack of 1 GiB
     evaluator                      no effects of its own
 
 `crates/embed/eval_core.h` has the exact rules of the border. Nix has the same file, so a change needs both sides and a new `EC_VERSION`. Both
-sides compare the version and the sizes. `native::host::desk` moves the work between the threads, `host.rs` answers questions, and `host/*`
+sides compare the version and the sizes. `native::host::desk` moves the work between the stacks, `host.rs` answers questions, and `host/*`
 translates values, calls and errors.
 
-Version 7 has more than both sides use. These functions are NULL on both sides:
+Version 8 has more than both sides use. These functions are NULL on both sides:
 
 | Function | What happens without it |
 |---|---|
@@ -61,13 +61,23 @@ And these numbers have no effect:
 
 | Thread | May do |
 |---|---|
-| asking thread, of Nix | everything. The main thread of the evaluator waits in this time |
-| desk, one | evaluates while the asking thread waits |
+| asking thread, of Nix | everything. It has two stacks: that of Nix, and a large one for the evaluator |
 | helpers | evaluate ahead; call the functions of the host that are marked "any thread" |
 | writer, of the bridge | writes objects to the store |
+| one after `end` | gives the memory back, on the stack of the evaluator |
 
 A helper never touches a `Value`, a `Symbol` or the collector of Nix. No panic, exception or `longjmp` crosses the border: a panic ends the
 session (`EC_DEAD`).
+
+**The two stacks.** A question goes from the stack of Nix to that of the evaluator, and a function of Nix goes back for its answer
+(`host/context.rs`). One thread does both, because two threads need several microseconds for each change, and far more if other programs want the
+processors: `nix-env -qaA python3Packages` then needed 2.4 times the time of Nix, and now 0.8 times (`package/orders.py busy`).
+
+- While the evaluator works, a collection of Nix can come from another thread. So Nix calls the evaluator inside of `GC_do_blocking` (`ec_host.aside`):
+  its collector then looks at the stack of Nix, as it was at the question. The stack of the evaluator never has a value of Nix.
+- If the evaluator ends in the middle, the asking thread goes to its last way out on the stack of Nix (`way_out`). A helper that ends the
+  evaluator cannot do that. The asking thread looks for this at its limit of calls and each 50 ms while it waits for a helper. If it does nothing for
+  200 ms, for example at a lock of the helper that ended, the helper sends it a signal (`desk::wake_asker`).
 
 ## What stays in Nix
 

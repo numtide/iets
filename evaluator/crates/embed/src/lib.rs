@@ -1,7 +1,5 @@
 //! The start of the evaluator for a host. `eval_core.h` is the interface, and `native::host` has the functions of `ec_core`.
 
-use std::thread::{Builder, JoinHandle};
-
 use native::host;
 use native::host::layout::{self, flag};
 use native::host::processor;
@@ -12,9 +10,6 @@ use nixeval::par::Settings;
 use nixeval::settings::unknown_feature;
 use nixeval::store::Reference;
 use nixeval::vm::{Lint, Options};
-
-/// A system with 1 GB of memory refuses the first one. The end of a smaller one is the end of the evaluator, and not of the host.
-const STACKS: [usize; 2] = [1 << 30, 1 << 28];
 
 mod memory;
 #[global_allocator]
@@ -43,7 +38,7 @@ unsafe fn open(
     why: *mut u8,
     room: usize,
 ) -> *const layout::Core {
-    match host::open(unsafe { &*host }, unsafe { &*options }, start) {
+    match host::open(unsafe { &*host }, unsafe { &*options }, prepare) {
         Ok(core) => core,
         Err(reason) => unsafe { refuse(&reason, why, room) },
     }
@@ -62,8 +57,8 @@ unsafe fn refuse(reason: &str, why: *mut u8, room: usize) -> *const layout::Core
     std::ptr::null()
 }
 
-/// Starts the thread of the evaluator.
-fn start(from: &layout::Options) -> Result<JoinHandle<()>, String> {
+/// What the evaluator does on its own stack.
+fn prepare(from: &layout::Options) -> Result<host::Work, String> {
     if let Some(feature) = unknown_feature(&from.features()) {
         return Err(format!("the experimental feature '{feature}' is not known"));
     }
@@ -75,14 +70,7 @@ fn start(from: &layout::Options) -> Result<JoinHandle<()>, String> {
     }
     let options = options(from);
     let [_, home] = from.folders();
-    let start = |stack| {
-        let (options, home) = (options.clone(), home.clone());
-        Builder::new().stack_size(stack).spawn(move || {
-            native::fault::use_signal_stack();
-            nixeval::host::serve(options, home);
-        })
-    };
-    start(STACKS[0]).or_else(|_| start(STACKS[1])).map_err(|error| error.to_string())
+    Ok(Box::new(move || nixeval::host::serve(options, home)))
 }
 
 fn options(from: &layout::Options) -> Options {

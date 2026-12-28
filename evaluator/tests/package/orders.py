@@ -4,7 +4,8 @@
 answers  a second pass gets the answers of Nix from the first one. A wrong one gives another error, or a value in place of an error
 printed  a value without --strict: which parts have a value
 results  more output after a new start of the program, for commands with several results
-limits   work that must not grow with the square of the number of values, and memory
+busy     many questions while other programs use the processors: at most 1.3 times the time of Nix. It needs NIXPKGS
+limits   work that must not grow with the square of the number of values, against the time of Nix
 
 Each command runs with 1, 2 and 8 threads. The output, the messages and the exit status have to be those of Nix. It is good only if the
 evaluator worked, and if some commands began again.
@@ -12,6 +13,8 @@ JOBS=N (default 5) is for this script, ROUNDS=N (default 2) runs each command so
 
 import collections
 import concurrent.futures
+import contextlib
+import math
 import os
 import re
 import resource
@@ -97,16 +100,16 @@ def results():
     yield ["nix-instantiate", "--readonly-mode", "results.nix", "-A", "d", "-A", "e"]
 
 
-# The instructions of the package, against the same command with so many values.
+# The time of the processor, as a number of times that of Nix. A square is far above it: 95 and 43 times or more.
 LIMITS = [
-    ("many-calls", lambda n: f"(import ./many-calls.nix {{ n = {n}; f = x: x + 1; g = x: builtins.seq x.a x.a; }}).q", 14000, 56000, 6),
-    ("held values", lambda n: f"let l = import ./held.nix {n}; in builtins.seq (builtins.foldl' (a: x: a + x.x) 0 l) (builtins.length l)", 500000, 2000000, 7),
+    ("many-calls", lambda n: f"(import ./many-calls.nix {{ n = {n}; f = x: x + 1; g = x: builtins.seq x.a x.a; }}).q", 56000, 5),
+    ("held values", lambda n: f"let l = import ./held.nix {n}; in builtins.seq (builtins.foldl' (a: x: a + x.x) 0 l) (builtins.length l)", 2000000, 30),
 ]
 
 
 def environment(folder, threads, log):
     config = "experimental-features = nix-command\nfsync-metadata = false\nbuild-users-group =\nsandbox = false"
-    env = {"PATH": "/none", "HOME": f"{folder}/home", "NIX_REMOTE": "dummy://", "NIX_CONFIG": config, "NIX_PATH": "", "TERM": "dumb"}
+    env = {"PATH": "/none", "HOME": f"{folder}/home", "NIX_REMOTE": "dummy://", "NIX_CONFIG": config, "NIX_PATH": "", "TERM": "dumb", "GC_MARKERS": "1"}
     return env | ({"_NIX_EVAL_CORE_THREADS": threads, "_NIX_EVAL_CORE_LOG": log} if threads else {})
 
 
@@ -140,16 +143,45 @@ def is_other_output_found(package, folder):
     return all(statuses)
 
 
+@contextlib.contextmanager
+def busy_processors(count):
+    """Two other programs want each of these processors, and the work inside may use only them."""
+    own = os.sched_getaffinity(0)
+    os.sched_setaffinity(0, sorted(own)[:count])
+    others = [subprocess.Popen([sys.executable, "-I", "-c", "while True: pass"]) for _ in range(2 * count)]
+    try:
+        yield
+    finally:
+        for other in others:
+            other.kill()
+            other.wait()
+        os.sched_setaffinity(0, own)
+
+
+def is_fast_enough(package, folder):
+    command = ["nix-env", "-f", os.environ["NIXPKGS"], "-qaA", "python3Packages"]
+    times = {NIX: [], package: []}
+    with busy_processors(4):
+        for program in (NIX, package) * 2:
+            start = time.monotonic()
+            result, _ = run(program, command, folder, None if program == NIX else "4")
+            times[program].append(time.monotonic() - start if result[0] == 0 else math.inf)
+    nix, own = min(times[NIX]), min(times[package])
+    is_good = own < 1.3 * nix
+    print(f"{'good' if is_good else 'BAD'} busy processors: {own:.2f} s, and {nix:.2f} s with Nix")
+    return is_good
+
+
 def seconds(program, text, folder):
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     result, _ = run(program, [*LAZY, "-E", text], folder, "8")
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
-    return after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime, result[0] != "no end"
+    return after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime if result[0] != "no end" else math.inf
 
 
 def main(arguments):
     package = f"{os.path.realpath(arguments[0])}/bin"
-    parts = arguments[1:] or ["answers", "printed", "results", "limits"]
+    parts = arguments[1:] or ["answers", "printed", "results", "busy", "limits"]
     folder = tempfile.mkdtemp(prefix="orders-")
     for name, text in FILES.items():
         with open(f"{folder}/{name}", "w") as file:
@@ -158,11 +190,13 @@ def main(arguments):
     makers = {"answers": answers, "printed": printed, "results": results}
     commands = [command for part in parts if part in makers for command in makers[part]()]
     if "limits" in parts:
-        for name, text, few, many, most in LIMITS:
-            (small, _), (large, has_end) = (seconds(package, text(count), folder) for count in (few, many))
-            is_good = has_end and large < most * max(small, 0.2)
+        for name, text, count, most in LIMITS:
+            nix, own = (min(seconds(program, text(count), folder) for _ in range(2)) for program in (NIX, package))
+            is_good = own < most * nix
             bad += not is_good
-            print(f"{'good' if is_good else 'BAD'} {name}: {few} need {small:.2f} s of the processor, and {many} {large:.2f} s. The limit is {most} times")
+            print(f"{'good' if is_good else 'BAD'} {name}: {count} need {own:.2f} s of the processor, and {nix:.2f} s with Nix. The limit is {most} times")
+    if "busy" in parts:
+        bad += not is_fast_enough(package, folder)
     if "results" in parts and not is_other_output_found(package, folder):
         bad += 1
         print("BAD: after a new start, another output is not an error")

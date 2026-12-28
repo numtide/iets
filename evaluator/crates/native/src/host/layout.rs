@@ -2,7 +2,7 @@
 
 use std::ffi::c_void;
 
-pub const EC_VERSION: u32 = 7;
+pub const EC_VERSION: u32 = 8;
 
 /// `ec_text`
 #[repr(C)]
@@ -478,6 +478,7 @@ pub struct Host {
     pub reads: Option<extern "C" fn(*mut c_void, *const Read, usize)>,
     pub recall: Option<extern "C" fn(*mut c_void, *const u8, u64, *mut c_void, usize) -> usize>,
     pub keep: Option<extern "C" fn(*mut c_void, *const u8, *mut c_void, Write)>,
+    pub aside: Option<extern "C" fn(*mut c_void, extern "C" fn(*mut c_void), *mut c_void)>,
 }
 
 /// `ec_core`

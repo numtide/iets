@@ -1,22 +1,25 @@
-//! The desk between Nix and the evaluator: one side works while the other one waits. The evaluator has a thread of its own,
-//! with a large stack, so its end is only the end of that thread. The interface is `eval_core.h`.
+//! The desk between Nix and the evaluator: one side works while the other one waits. Both are on the asking thread, but the
+//! evaluator has a large stack of its own, so its end is only the end of this stack. The interface is `eval_core.h`.
 //!
-//! Nothing here can panic on the asking thread, except inside of `on_this_thread`: a panic outside of it would wait for ever.
+//! Two threads would need some microseconds for each question, and much more if other programs use the processors.
+//!
+//! Nothing here can panic outside of `on_this_thread`: such a panic would wait for ever.
 
 use std::cell::{Cell, UnsafeCell};
 use std::ffi::c_void;
 use std::ptr::null_mut;
-use std::sync::atomic::Ordering::{Acquire, Relaxed, SeqCst};
+use std::sync::atomic::Ordering::{Relaxed, SeqCst};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize};
 use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::{Duration, Instant};
+use std::thread::Thread;
+use std::time::Duration;
 
 use super::layout::{
     Attribute, AttributeOf, Core, EC_VERSION, Failure, Functions, Host, Json, JsonFor, Options, Put, PutNumber,
     Question, Ref, Released, Text, Value, Values,
 };
 use super::layout::{class, items, state, what};
-use super::way_out;
+use super::{context, way_out};
 use crate::{fault, futex};
 
 #[derive(Clone, Copy)]
@@ -47,91 +50,40 @@ struct Job {
 /// The number of the error for all questions after the end. The evaluator counts its own errors from 2.
 const DEAD_NUMBER: u64 = 1;
 
-#[repr(align(64))]
 struct Desk {
-    /// The side that works.
-    turn: AtomicU32,
-    asleep: [AtomicBool; 2],
-    /// How many microseconds each side waits awake.
-    awake: [AtomicU32; 2],
+    /// Where the stack of each side goes on. Of the side that works, the place is an old one.
+    places: [UnsafeCell<*mut c_void>; 2],
+    #[cfg(feature = "sanitize")]
+    fibers: [UnsafeCell<*mut c_void>; 2],
     message: UnsafeCell<Message>,
 }
 
-// SAFETY: only the side that has the turn uses the message.
+// SAFETY: only the side that works uses it.
 unsafe impl Sync for Desk {}
 
 static DESK: Desk = Desk {
-    turn: AtomicU32::new(HOST as u32),
-    asleep: [const { AtomicBool::new(false) }; 2],
-    awake: [const { AtomicU32::new(LONG_WAIT) }; 2],
+    places: [const { UnsafeCell::new(null_mut()) }; 2],
+    #[cfg(feature = "sanitize")]
+    fibers: [const { UnsafeCell::new(null_mut()) }; 2],
     message: UnsafeCell::new(Message::Done),
 };
 
-/// To wake a thread takes 20 to 90 us, and Nix can ask 300,000 questions with some microseconds between them. After a wait that
-/// was longer, the side sleeps early the next time.
-const SHORT_WAIT: u32 = 20;
-const LONG_WAIT: u32 = 2000;
-static HAS_ONE_PROCESSOR: AtomicBool = AtomicBool::new(false);
-
 impl Desk {
-    fn give(&self, to: Side, message: Message) {
-        // SAFETY: this side has the turn.
-        unsafe { *self.message.get() = message };
-        self.turn.store(to as u32, SeqCst);
-        if self.asleep[to as usize].load(SeqCst) {
-            futex::wake_all(&self.turn);
-        }
-    }
-
-    /// After `wait`.
-    fn message(&self) -> Message {
-        // SAFETY: this side has the turn.
-        unsafe { *self.message.get() }
-    }
-
-    fn is_turn_of(&self, side: Side) -> bool {
-        self.turn.load(Acquire) == side as u32
-    }
-
-    fn wait(&self, side: Side) {
-        if !self.is_turn_of(side) {
-            self.wait_long(side);
-        }
-    }
-
-    fn wait_long(&self, side: Side) {
-        let start = Instant::now();
-        let (asleep, awake) = (&self.asleep[side as usize], &self.awake[side as usize]);
-        if !HAS_ONE_PROCESSOR.load(Relaxed) && self.waits_awake(side, start, awake.load(Relaxed)) {
-            return;
-        }
-        asleep.store(true, SeqCst);
-        loop {
-            let now = self.turn.load(SeqCst);
-            if now == side as u32 {
-                break;
+    /// Lets the other side work until it has a message for this one. After that, this side can be on another thread, but only
+    /// between two questions. So this is a call: nobody may keep the address of data of the thread over it.
+    #[inline(never)]
+    fn pass(&self, to: Side, message: Message) -> Message {
+        let from = if matches!(to, HOST) { CORE } else { HOST };
+        // SAFETY: this side works, and the other one waits in this function or has not started.
+        unsafe {
+            *self.message.get() = message;
+            #[cfg(feature = "sanitize")]
+            {
+                *self.fibers[from as usize].get() = context::fiber::current();
+                context::fiber::switch_to(*self.fibers[to as usize].get(), 0);
             }
-            let most = matches!(side, HOST).then_some(Duration::from_millis(50));
-            if futex::sleep(&self.turn, now, most) {
-                lower_limits();
-            }
-        }
-        asleep.store(false, SeqCst);
-        let was_short = start.elapsed().as_micros() < LONG_WAIT.into();
-        awake.store(if was_short { LONG_WAIT } else { SHORT_WAIT }, Relaxed);
-    }
-
-    fn waits_awake(&self, side: Side, start: Instant, most: u32) -> bool {
-        loop {
-            for _ in 0..100 {
-                if self.is_turn_of(side) {
-                    return true;
-                }
-                std::hint::spin_loop();
-            }
-            if start.elapsed().as_micros() >= most.into() {
-                return false;
-            }
+            context::switch(self.places[from as usize].get(), *self.places[to as usize].get());
+            *self.message.get()
         }
     }
 }
@@ -139,8 +91,13 @@ impl Desk {
 static THE_HOST: AtomicPtr<Host> = AtomicPtr::new(null_mut());
 /// From the start of `open` to the end of `close`.
 static IS_USED: AtomicBool = AtomicBool::new(false);
-/// The host has let the evaluator go, and its main thread still gives the memory back. One `open` takes this and waits for it.
+/// The host has let the evaluator go, and a thread still gives the memory back. One `open` takes this and waits for it.
 static IS_ENDING: AtomicBool = AtomicBool::new(false);
+/// The stack of the evaluator.
+static STACK: Mutex<Option<context::Stack>> = Mutex::new(None);
+/// `finish` has started this thread.
+static FINISHER: Mutex<Option<Thread>> = Mutex::new(None);
+static IS_FINISHED: AtomicU32 = AtomicU32::new(1);
 static THE_CORE: OnceLock<&'static Functions> = OnceLock::new();
 
 /// 0, or the class of all errors from now on.
@@ -184,7 +141,7 @@ static LIMITS: [AtomicPtr<AtomicUsize>; 64] = [const { AtomicPtr::new(null_mut()
 static LIMITS_LOCK: Mutex<()> = Mutex::new(());
 
 /// Each thread of the evaluator looks at its limit at each call. It changes the limit itself, and can write over this number.
-/// So the asking thread writes it again. The number is below all addresses of a stack, also after some thousands of calls.
+/// So `stop` and `while_waiting` write it again. The number is below all addresses of a stack, also after some thousands of calls.
 pub const STOPPED_LIMIT: usize = 1 << 24;
 
 fn lower_limits() {
@@ -218,6 +175,15 @@ pub fn was_stopped() -> bool {
     STOPPED.load(Relaxed)
 }
 
+/// For a thread of the evaluator that waits for another one: after 50 ms, and then again and again. The other one can have ended.
+/// The caller has no lock that the host can need.
+pub fn while_waiting() {
+    if !is_whole() {
+        leave();
+    }
+    lower_limits();
+}
+
 // ---- The end of an evaluator that cannot go on ----
 
 /// Why. Atomics, because a handler can write it at any time.
@@ -236,7 +202,7 @@ fn why() -> Text {
 }
 
 thread_local! {
-    /// Where the asking thread goes on if the evaluator ends on it.
+    /// Where the asking thread goes on if the evaluator ends on it, on either stack.
     static WAY_OUT: Cell<*mut c_void> = const { Cell::new(null_mut()) };
     /// Whether this thread is one of `INSIDE`.
     static IS_INSIDE: Cell<bool> = const { Cell::new(false) };
@@ -304,16 +270,69 @@ fn end(text: &str, report: fn(&str)) -> ! {
     if IS_INSIDE.replace(false) {
         INSIDE.fetch_sub(1, SeqCst);
     }
-    let place = WAY_OUT.get();
-    if !place.is_null() {
-        fault::unblock();
-        // SAFETY: the call runs, because it puts the old place back at its end. What the frames of the evaluator own stays for
-        // ever, and nobody uses it.
-        unsafe { way_out::leave(place) }
+    fault::unblock();
+    leave()
+}
+
+/// The thread that asks: a `pthread_t`, or 0 between the questions and in a function of the host.
+static ASKER: AtomicUsize = AtomicUsize::new(0);
+
+/// The asking thread can wait for this one, for example at a lock. So this wakes it, after a time in which it did nothing.
+fn wake_asker() {
+    let used = |clock| {
+        let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: it only writes the time.
+        unsafe { libc::clock_gettime(clock, &mut time) };
+        (time.tv_sec, time.tv_nsec)
+    };
+    let mut clock = 0;
+    let mut before = None;
+    // No question starts any more, but one can be on its way.
+    let mut pauses = 5;
+    while pauses > 0 {
+        // SAFETY: it only waits.
+        unsafe { libc::nanosleep(&libc::timespec { tv_sec: 0, tv_nsec: 200_000_000 }, null_mut()) };
+        let asker = ASKER.load(SeqCst);
+        // SAFETY: a thread does not end inside of a question.
+        if asker == 0 || unsafe { libc::pthread_getcpuclockid(asker as libc::pthread_t, &mut clock) } != 0 {
+            pauses -= 1;
+            continue;
+        }
+        let now = used(clock);
+        if before.replace(now) == Some(now) {
+            // SAFETY: see above. `fault::on_fault` knows this signal.
+            unsafe { libc::pthread_kill(asker as libc::pthread_t, fault::WAKER) };
+        }
     }
-    DESK.turn.store(HOST as u32, SeqCst);
-    futex::wake_all(&DESK.turn);
-    wait_for_ever()
+}
+
+/// For the handler of `WAKER`: whether it is from `wake_asker`. If the evaluator works on this thread, this is its end.
+pub(crate) fn is_waker(is_own: bool) -> bool {
+    if !is_whole() && is_own && !WAY_OUT.get().is_null() {
+        fault::unblock();
+        leave();
+    }
+    !is_whole()
+}
+
+/// Goes back to the host. A helper waits for ever.
+fn leave() -> ! {
+    let place = WAY_OUT.get();
+    if place.is_null() {
+        wake_asker();
+        wait_for_ever()
+    }
+    #[cfg(feature = "sanitize")]
+    // SAFETY: the evaluator has started, so the desk has both.
+    unsafe {
+        let [host, core] = [HOST, CORE].map(|side| *DESK.fibers[side as usize].get());
+        if context::fiber::current() == core {
+            context::fiber::switch_to(host, 0);
+        }
+    }
+    // SAFETY: the call runs, because it puts the old place back at its end. What the frames of the evaluator own stays for ever, and
+    // nobody uses it.
+    unsafe { way_out::leave(place) }
 }
 
 fn wait_for_ever() -> ! {
@@ -407,62 +426,140 @@ pub(super) fn any_with<T>(path: &[u8], call: impl FnOnce(&Host, Text) -> T) -> T
 pub(super) fn asking<T>(call: impl FnOnce(&Host) -> T) -> T {
     let place = WAY_OUT.replace(null_mut());
     let was_own = fault::set_own(false);
+    let asker = ASKER.load(Relaxed);
+    ASKER.store(0, Relaxed);
     let result = call(the_host());
+    ASKER.store(asker, Relaxed);
     fault::set_own(was_own);
     WAY_OUT.set(place);
     result
 }
 
-/// Runs `work` on the asking thread, while this one waits. Only the main thread of the evaluator can call it. The work can ask
-/// questions, and this thread answers them.
+/// Runs `work` on the stack of the host. Only the main thread of the evaluator can call it. The work can ask questions, and this
+/// stack answers them.
 pub fn there<T, F: FnOnce() -> T>(work: F) -> T {
     let mut state: (Option<F>, Option<T>) = (Some(work), None);
-    DESK.give(HOST, Message::Job(Job { run: run_work::<T, F>, state: (&raw mut state).cast() }));
-    loop {
-        DESK.wait(CORE);
-        let Message::Ask(question) = DESK.message() else { break };
+    let mut answer = Message::Job(Job { run: run_work::<T, F>, state: (&raw mut state).cast() });
+    while let Message::Ask(question) = DESK.pass(HOST, answer) {
         NESTED.add();
-        DESK.give(HOST, Message::Answer((the_core().serve)(&question, true)));
+        answer = Message::Answer((the_core().serve)(&question, true));
     }
-    state.1.expect("the asking thread did the work")
+    state.1.expect("the host did the work")
 }
 
-/// The main thread of the evaluator, from its start to its end.
+/// Answers the questions of the host until its end. For the stack of the evaluator.
 pub fn serve(functions: &'static Functions) {
     let functions = *THE_CORE.get_or_init(|| functions);
     let mut failure = 0;
-    loop {
-        DESK.give(HOST, Message::Answer(failure));
-        DESK.wait(CORE);
-        let Message::Ask(question) = DESK.message() else { return };
+    while let Message::Ask(question) = DESK.pass(HOST, Message::Answer(failure)) {
         failure = (functions.serve)(&question, false);
     }
 }
 
-/// After this, the thread and its helpers have no contact with the host. `why` is not empty if it did not start.
+/// After this, the evaluator and its helpers have no contact with the host, and this stack goes on in a thread of its own. `why` is
+/// not empty if the evaluator did not start.
 pub(super) fn last_answer(why: &str) {
     LIMITS.iter().for_each(|limit| limit.store(null_mut(), SeqCst));
     set_why(why);
-    DESK.give(HOST, Message::Answer(u64::from(!why.is_empty())));
+    DESK.pass(HOST, Message::Answer(u64::from(!why.is_empty())));
+}
+
+/// What the evaluator does from its start to its end.
+pub type Work = Box<dyn FnOnce()>;
+
+extern "C" fn run_on_stack(work: *mut c_void) -> ! {
+    // SAFETY: `start` gives this work.
+    let work = unsafe { Box::from_raw(work.cast::<Work>()) };
+    work();
+    DESK.pass(HOST, Message::Done);
+    unreachable!()
+}
+
+/// A system with 1 GB of memory refuses the first one.
+const STACKS: [usize; 2] = [1 << 30, 1 << 28];
+
+/// Makes the stack for `work`, which starts at the first `pass`.
+fn start(work: Work) -> Result<(), String> {
+    let stack = STACKS.into_iter().find_map(context::Stack::new).ok_or("no memory for the stack")?;
+    // SAFETY: the evaluator does not run.
+    unsafe {
+        *DESK.places[CORE as usize].get() = stack.start(run_on_stack, Box::into_raw(Box::new(work)).cast());
+        #[cfg(feature = "sanitize")]
+        {
+            *DESK.fibers[CORE as usize].get() = context::fiber::create(0);
+        }
+    }
+    *STACK.lock().unwrap_or_else(PoisonError::into_inner) = Some(stack);
+    Ok(())
+}
+
+/// Lets the evaluator give its memory back after `last_answer`. The host does not wait for this.
+fn finish() {
+    fn run() {
+        let is_good = on_this_thread(|| matches!(DESK.pass(CORE, Message::Done), Message::Done)) == Some(true);
+        let stack = STACK.lock().unwrap_or_else(PoisonError::into_inner).take();
+        // Somebody can have ended the evaluator on it, and then its frames stay.
+        if !is_good {
+            std::mem::forget(stack);
+        }
+        IS_FINISHED.store(1, SeqCst);
+        futex::wake_all(&IS_FINISHED);
+    }
+    IS_FINISHED.store(0, SeqCst);
+    let on_thread = || {
+        fault::use_signal_stack();
+        run();
+    };
+    match std::thread::Builder::new().spawn(on_thread) {
+        Ok(thread) => *FINISHER.lock().unwrap_or_else(PoisonError::into_inner) = Some(thread.thread().clone()),
+        Err(_) => run(),
+    }
+}
+
+/// Waits for the end of `finish`.
+fn wait_for_finish() {
+    if let Some(thread) = FINISHER.lock().unwrap_or_else(PoisonError::into_inner).take() {
+        thread.unpark();
+    }
+    while IS_FINISHED.load(SeqCst) == 0 {
+        futex::sleep(&IS_FINISHED, 0, None);
+    }
 }
 
 // ---- For Nix ----
 
-/// Waits for the answer, and runs the functions of the host that the evaluator needs for it.
-fn answered() -> u64 {
+/// Gives a message to the evaluator, and runs the functions of the host that it needs for the answer.
+fn answered(mut message: Message) -> u64 {
     loop {
-        DESK.wait(HOST);
-        if !is_whole() {
-            return DEAD_NUMBER;
-        }
-        match DESK.message() {
-            Message::Answer(failure) => return failure,
-            Message::Job(job) if on_this_thread(|| (job.run)(job.state)).is_some() && is_whole() => {
-                DESK.give(CORE, Message::Done);
+        match evaluator_works(message) {
+            Some(Message::Answer(failure)) if is_whole() => return failure,
+            Some(Message::Job(job))
+                if is_whole() && on_this_thread(|| (job.run)(job.state)).is_some() && is_whole() =>
+            {
+                message = Message::Done;
             }
             _ => return DEAD_NUMBER,
         }
     }
+}
+
+/// Runs the evaluator until it has a message. `None` if it ended. The collector of the host can run in another thread, and it knows
+/// only the stack of the host.
+fn evaluator_works(message: Message) -> Option<Message> {
+    type State = (Message, Option<Message>);
+    extern "C" fn run(state: *mut c_void) {
+        // SAFETY: the calls below give this state.
+        let (message, answer) = unsafe { &mut *state.cast::<State>() };
+        *answer = on_this_thread(|| DESK.pass(CORE, *message));
+    }
+    fault::lend_signal_stack();
+    let mut state: State = (message, None);
+    let to: *mut c_void = (&raw mut state).cast();
+    match the_host().aside {
+        Some(aside) => aside(the_host().own, run, to),
+        None => run(to),
+    }
+    state.1
 }
 
 fn ask(question: Question) -> u64 {
@@ -470,6 +567,15 @@ fn ask(question: Question) -> u64 {
         return DEAD_NUMBER;
     }
     ASKED.add();
+    let before = ASKER.load(Relaxed);
+    // SAFETY: it only reads.
+    ASKER.store(unsafe { libc::pthread_self() } as usize, Relaxed);
+    let failure = answer(question);
+    ASKER.store(before, Relaxed);
+    if DEAD.load(SeqCst) != 0 { DEAD_NUMBER } else { failure }
+}
+
+fn answer(question: Question) -> u64 {
     if matches!(question.what, what::FORCE | what::ATTRIBUTE | what::JSON) {
         match on_this_thread(|| (the_core().quick)(&question)) {
             None => return DEAD_NUMBER,
@@ -483,10 +589,9 @@ fn ask(question: Question) -> u64 {
         STOPPED.store(false, SeqCst);
     }
     ACTIVE.store(active.wrapping_add(1), Relaxed);
-    DESK.give(CORE, Message::Ask(question));
-    let failure = answered();
+    let failure = answered(Message::Ask(question));
     ACTIVE.store(active, Relaxed);
-    if DEAD.load(SeqCst) != 0 { DEAD_NUMBER } else { failure }
+    failure
 }
 
 extern "C" fn force(_: *mut c_void, id: u64, pos: u64, depth: u32, out: *mut Value) -> u64 {
@@ -592,10 +697,20 @@ extern "C" fn statistics(_: *mut c_void, to: *mut c_void, put: PutNumber) {
     }
 }
 
-/// A handler of a signal can call it, so it has no lock. The memory of the main thread of the evaluator stays until `end`.
+/// A handler of a signal can call it, so it has no lock. The memory of the main thread of the evaluator stays until `end`, and for a
+/// moment after it.
 extern "C" fn stop(_: *mut c_void) {
     STOPPED.store(true, SeqCst);
-    lower(&LIMITS[0]);
+    // The evaluator writes over the limit if this comes between its read and its write. It does not do so each time.
+    for _ in 0..4 {
+        if !was_stopped() {
+            return;
+        }
+        lower(&LIMITS[0]);
+        let pause = libc::timespec { tv_sec: 0, tv_nsec: 500_000 };
+        // SAFETY: it only waits.
+        unsafe { libc::nanosleep(&pause, null_mut()) };
+    }
 }
 
 /// Bits of `wish`.
@@ -618,18 +733,18 @@ extern "C" fn close_core(_: *mut c_void) {
         }
         return;
     }
-    DESK.give(CORE, Message::End);
-    answered();
+    answered(Message::End);
     if is_whole() {
         fault::uncatch();
         THE_HOST.store(null_mut(), SeqCst);
         IS_ENDING.store(true, SeqCst);
+        finish();
     }
 }
 
 fn close() {
     if is_whole() {
-        super::join();
+        wait_for_finish();
         fault::uncatch();
         THE_HOST.store(null_mut(), SeqCst);
         IS_USED.store(false, SeqCst);
@@ -656,11 +771,11 @@ static OWN: Core = Core {
     walk: None,
 };
 
-/// `start` starts the thread that calls `serve`, or says why not.
-pub(super) fn open(
+/// `prepare` gives the work that calls `serve`, or says why there is none.
+pub fn open(
     host: &'static Host,
     options: &Options,
-    start: impl FnOnce(&Options) -> Result<(), String>,
+    prepare: fn(&Options) -> Result<Work, String>,
 ) -> Result<&'static Core, String> {
     refusal(host, options).map_or(Ok(()), |reason| Err(reason.to_string()))?;
     if IS_ENDING.swap(false, SeqCst) {
@@ -674,17 +789,19 @@ pub(super) fn open(
     KNOWS_COPIES.get_or_init(|| unsafe { libc::pthread_atfork(None, None, Some(on_fork)) == 0 });
     THE_HOST.store(std::ptr::from_ref(host).cast_mut(), SeqCst);
     DEAD.store(0, SeqCst);
-    DESK.turn.store(CORE as u32, SeqCst);
     [&ASKED, &CROSSED, &NESTED].iter().for_each(|count| count.0.store(0, Relaxed));
     ACTIVE.store(0, Relaxed);
     WISHES.store(0, Relaxed);
-    DESK.awake.iter().for_each(|awake| awake.store(LONG_WAIT, Relaxed));
-    HAS_ONE_PROCESSOR.store(super::processors() == 1, Relaxed);
     fault::catch_for_host();
-    let result = start(options).and_then(|()| match answered() {
+    let result = prepare(options).and_then(start).and_then(|()| match answered(Message::Done) {
         0 => Ok(&OWN),
-        // SAFETY: nobody writes it now.
-        _ => Err(String::from_utf8_lossy(unsafe { why().bytes() }).into_owned()),
+        _ => {
+            if is_whole() {
+                finish();
+            }
+            // SAFETY: nobody writes it now.
+            Err(String::from_utf8_lossy(unsafe { why().bytes() }).into_owned())
+        }
     });
     if result.is_err() {
         close();

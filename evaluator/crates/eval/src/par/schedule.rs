@@ -985,7 +985,15 @@ impl Team {
 
     /// Waits until somebody gives this thread a turn.
     fn sleep(&mut self) -> Option<Area> {
-        self.signs.parkers[self.me as usize].sleep();
+        let parker = &self.signs.parkers[self.me as usize];
+        if self.me == 0 {
+            // Only this thread can end the others, for a host that wants the end.
+            while !parker.sleep_for(Duration::from_millis(50)) {
+                native::host::while_waiting();
+            }
+        } else {
+            parker.sleep();
+        }
         let _lock = self.turns.lock();
         self.turns.handed[self.me as usize].take()
     }
@@ -1162,6 +1170,7 @@ impl Team {
                 std::thread::yield_now();
             } else {
                 std::thread::sleep(Duration::from_micros(50));
+                native::host::while_waiting();
                 if tries % 32 == 0 && start.elapsed() > patience {
                     self.take_from_those_away(u64::MAX);
                 }

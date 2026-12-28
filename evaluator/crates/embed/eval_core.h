@@ -31,7 +31,7 @@ extern "C" {
 
 /* It changes with each change of this file. Each side compares `version` and `size` of the tables of the other side for
  * equality. If one is different, there is no core. */
-#define EC_VERSION 7
+#define EC_VERSION 8
 
 typedef struct ec_text {
   const char *data;
@@ -363,6 +363,9 @@ typedef struct ec_host {
    * inside `keep`. In a copy, only `recall` can follow, and the copy must end without the end of the core. */
   size_t (*recall)(void *self, const unsigned char *key, uint64_t offset, void *to, size_t size);
   void (*keep)(void *self, const unsigned char *key, void *from, int (*write)(void *from, void *to, ec_put put));
+  /* The asking thread. It calls `run(state)` one time and then returns. `run` goes on with another stack, which has no value of
+   * the host. So a collector of the host that runs in this time looks at the stack as it was here. NULL: `run` needs no help. */
+  void (*aside)(void *self, void (*run)(void *state), void *state);
 } ec_host;
 
 /* ---- The start ----------------------------------------------------------------------------------------------------- */

@@ -2,7 +2,7 @@
 //!
 //! In a process of another owner, such a fault ends only the evaluator. See `host`.
 
-use std::cell::{Cell, UnsafeCell};
+use std::cell::{Cell, OnceCell, UnsafeCell};
 use std::ffi::c_void;
 use std::io::Write;
 use std::mem::MaybeUninit;
@@ -109,9 +109,7 @@ pub fn use_signal_stack() {
         // It has no signals.
         return;
     }
-    let stack = libc::stack_t { ss_sp: signal_stack().cast(), ss_flags: 0, ss_size: SIGNAL_STACK };
-    // SAFETY: the stack stays until the end of the process.
-    unsafe { libc::sigaltstack(&stack, null_mut()) };
+    set_signal_stack(signal_stack());
     if HAS_HOST.load(SeqCst) {
         // The other signals are for the threads of the host.
         change_mask(libc::SIG_BLOCK, |set| {
@@ -121,23 +119,68 @@ pub fn use_signal_stack() {
     }
 }
 
-/// Not from the allocator: its first memory can lie where the heap of the evaluator has to be.
+/// For a thread of the host that runs the evaluator, which can fill its stack: the handler needs another one there. Most hosts
+/// have one for each thread already.
+pub(crate) fn lend_signal_stack() {
+    struct Lent(*mut u8);
+    impl Drop for Lent {
+        fn drop(&mut self) {
+            let none = libc::stack_t { ss_sp: null_mut(), ss_flags: libc::SS_DISABLE, ss_size: 0 };
+            // SAFETY: the thread ends, and only its handlers use the stack.
+            unsafe {
+                libc::sigaltstack(&none, null_mut());
+                vm::end_area(self.0.wrapping_sub(vm::PAGE), vm::PAGE + SIGNAL_STACK);
+            }
+        }
+    }
+    thread_local! {
+        static LENT: OnceCell<Option<Lent>> = const { OnceCell::new() };
+    }
+    LENT.with(|lent| {
+        lent.get_or_init(|| {
+            // SAFETY: a `stack_t` of zeros is valid, and the call only writes to it.
+            let now = unsafe {
+                let mut now: libc::stack_t = std::mem::zeroed();
+                libc::sigaltstack(null(), &mut now);
+                now
+            };
+            let has_none = now.ss_flags & libc::SS_DISABLE != 0;
+            has_none.then(|| {
+                let stack = new_signal_stack();
+                set_signal_stack(stack);
+                Lent(stack)
+            })
+        });
+    });
+}
+
+fn set_signal_stack(stack: *mut u8) {
+    let stack = libc::stack_t { ss_sp: stack.cast(), ss_flags: 0, ss_size: SIGNAL_STACK };
+    // SAFETY: the stack stays as long as the thread.
+    unsafe { libc::sigaltstack(&stack, null_mut()) };
+}
+
 fn signal_stack() -> *mut u8 {
     let place = STACKS.get(STACK_COUNT.fetch_add(1, Relaxed));
     let known = place.map_or(null_mut(), |place| place.load(SeqCst));
     if !known.is_null() {
         return known;
     }
+    let stack = new_signal_stack();
+    if let Some(place) = place {
+        place.store(stack, SeqCst);
+    }
+    stack
+}
+
+/// Not from the allocator: its first memory can lie where the heap of the evaluator has to be.
+fn new_signal_stack() -> *mut u8 {
     let area = vm::area(vm::PAGE + SIGNAL_STACK);
     // SAFETY: nobody uses the area yet. Without this page, a handler with a full stack writes to what lies below.
     if area.is_null() || unsafe { vm::protect(area, vm::PAGE) }.is_err() {
         end(NO_STACK_TEXT)
     }
-    let stack = area.wrapping_add(vm::PAGE);
-    if let Some(place) = place {
-        place.store(stack, SeqCst);
-    }
-    stack
+    area.wrapping_add(vm::PAGE)
 }
 
 fn change_mask(how: i32, fill: impl FnOnce(&mut libc::sigset_t)) {
@@ -174,6 +217,11 @@ pub unsafe fn guard(at: *const u8, bytes: usize, text: &'static str) -> std::io:
     assert!(GUARDS.iter().any(is_free), "too many guards");
     Ok(())
 }
+
+/// A signal that `on_fault` gets, for a thread of this process.
+pub(crate) const WAKER: i32 = SIGBUS;
+/// `pthread_kill` gives this code.
+const SI_TKILL: i32 = -6;
 
 /// Ends the evaluator. Without a host, this ends the process.
 pub fn end(text: &str) -> ! {
@@ -226,6 +274,10 @@ fn end_by_signal(number: i32) {
 /// Only what a handler of a signal can do: no allocator and no lock.
 extern "C" fn on_fault(number: i32, info: *const siginfo_t, context: *mut c_void) {
     let has_host = HAS_HOST.load(SeqCst);
+    // SAFETY: the system gives it to a handler with `SA_SIGINFO`.
+    if has_host && number == WAKER && unsafe { (*info).si_code } == SI_TKILL && host::is_waker(IS_OWN.get()) {
+        return;
+    }
     if has_host && (!IS_OWN.get() || is_from_outside(info)) {
         return pass_on(number, info, context);
     }

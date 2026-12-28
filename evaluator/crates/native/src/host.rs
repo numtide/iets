@@ -2,6 +2,7 @@
 //!
 //! The functions in `asking` run on the thread of the host that waits for the evaluator. Any thread can call the other ones.
 
+mod context;
 mod desk;
 pub mod layout;
 pub mod processor;
@@ -13,12 +14,11 @@ use std::ffi::c_void;
 use std::io::{Error, ErrorKind, Result};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
-use std::thread::JoinHandle;
 
 pub use crate::fault::{end, end_by_fault};
-pub use desk::{STOPPED_LIMIT, Seat, serve, set_wishes, there, unwatch, was_stopped, watch};
-pub(crate) use desk::{on_end, on_fault};
-use layout::{Core, Host, Object, Options, Text};
+pub use desk::{STOPPED_LIMIT, Seat, Work, open, serve, set_wishes, there, unwatch, was_stopped, watch, while_waiting};
+pub(crate) use desk::{is_waker, on_end, on_fault};
+use layout::{Host, Object, Text};
 
 static HAS_HOST: AtomicBool = AtomicBool::new(false);
 
@@ -46,30 +46,6 @@ pub fn home() -> Vec<u8> {
     PLACES.read().expect("no panic").as_ref().map(|places| places.home.clone()).unwrap_or_default()
 }
 
-static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
-
-/// `eval_core_open`: `start` starts the thread that calls `serve`, after the tests of the versions and of the processor.
-pub fn open(
-    host: &'static Host,
-    options: &Options,
-    start: fn(&Options) -> std::result::Result<JoinHandle<()>, String>,
-) -> std::result::Result<&'static Core, String> {
-    desk::open(host, options, |options| {
-        let thread = start(options)?;
-        *THREAD.lock().expect("no panic") = Some(thread);
-        Ok(())
-    })
-}
-
-fn join() {
-    let thread = THREAD.lock().map(|mut thread| thread.take());
-    if let Ok(Some(thread)) = thread {
-        thread.thread().unpark();
-        // A panic does not come here: it ends in `end`.
-        let _ = thread.join();
-    }
-}
-
 /// Who can do what this evaluator cannot do.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u32)]
@@ -85,8 +61,7 @@ pub fn refuse(other: Other, why: &str) {
     desk::refuse(other as u32, why)
 }
 
-/// Tells the host that the evaluator has ended. After this, the thread uses nothing that belongs to the evaluator. `why` is not
-/// empty if it did not start.
+/// Tells the host that the evaluator has ended. `why` is not empty if it did not start.
 pub fn last_answer(why: &str) {
     HAS_HOST.store(false, Relaxed);
     *places() = None;

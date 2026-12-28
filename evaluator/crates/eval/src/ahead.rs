@@ -386,7 +386,7 @@ impl Vm {
             if self.par.stopped || must_end() || !self.par.team.has_room() {
                 return false;
             }
-            if has_share(self.heap.cell_bytes(), more) || self.par.team.has_waiting_main() {
+            if has_share(self.heap.cell_bytes(), more) || self.par.team.serves_main() {
                 return true;
             }
             debug_assert!(par::holds_no_lock());
@@ -482,8 +482,8 @@ impl Vm {
         let mut decided = is_decided.then_some(start);
         let (mut left, mut answered, mut changed) = (cells.len() as u32, start, start);
         let thrown = loop {
-            if self.par.team.is_asking() {
-                self.start_helper();
+            if self.par.team.is_asking() && !self.start_helper() {
+                self.par.team.end_rests_for_asked();
             }
             let asked = self.par.team.watch_asked();
             let now = Instant::now();

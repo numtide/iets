@@ -84,7 +84,7 @@ impl Vm {
         if self.collector.is_off {
             self.heap.stop_looking();
             self.look_at_memory();
-            return self.par.team.set_room(usize::MAX);
+            return self.par.team.set_room(usize::MAX, usize::MAX);
         }
         self.set_goal(0);
         self.look_later();

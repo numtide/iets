@@ -49,17 +49,21 @@ impl Vm {
     pub(super) fn let_helpers_use(&mut self, bytes: usize) {
         let is_resting = self.collector.goal.rest > 0;
         let most = bytes.saturating_add(bytes / 16);
-        self.par.team.set_room(if is_resting { 0 } else { most });
+        self.par.team.set_room(if is_resting { 0 } else { most }, 0);
         crate::sys::set_heap_goal(bytes, self.par.team.width().max(1) as usize);
     }
 
-    /// The limit during `Vm::settle`, where nobody can make a pause. If the heap is near its goal already, there is also some
-    /// room.
+    /// The limit during `Vm::settle`, where nobody can make a pause. The cells that the main thread waits for get much more: with
+    /// no room, they have no answer, and then the whole program starts again with one thread.
     pub(crate) fn let_helpers_use_for_asked(&mut self) {
         let taken = Part::Objects.taken() + Part::Thunks.taken();
         let goal = self.collector.goal.bytes;
-        let most = (goal + goal / 16).max(taken + FIRST_GOAL / 4);
-        self.par.team.set_room(if self.collector.is_off { usize::MAX } else { most });
+        let most = goal + goal / 16;
+        let for_asked = most.max(taken + (taken / 2).clamp(FIRST_GOAL / 2, 2 * FIRST_GOAL));
+        match self.collector.is_off {
+            true => self.par.team.set_room(usize::MAX, usize::MAX),
+            false => self.par.team.set_room(most, for_asked),
+        }
     }
 
     /// The same limit as before `Vm::settle`.

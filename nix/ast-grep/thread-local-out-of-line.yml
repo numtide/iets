@@ -1,0 +1,52 @@
+# A fiber can park in any force and resume on another thread. LLVM computes a
+# thread-local's address once per function, so an access inlined around a force
+# would use the first thread's slot (ARCHITECTURE.md, "Changing the evaluator").
+id: thread-local-out-of-line
+message: "read a thread-local in a function of its own marked #[inline(never)], which returns an owned value and forces nothing"
+severity: error
+language: rust
+ignores:
+  - crates/e2e/**
+  - fuzz/**
+  - tests/**
+rule:
+  kind: call_expression
+  has:
+    field: function
+    kind: field_expression
+    all:
+      - has:
+          field: value
+          regex: '^(\w+::)*[A-Z][A-Z0-9_]*$'
+      - has:
+          field: field
+          regex: '^(with|try_with|with_borrow|with_borrow_mut|replace|take)$'
+  # a `static` of any other kind has a `replace` or a `take` too, so these count
+  # only in a file that declares a thread-local
+  any:
+    - has:
+        field: function
+        has:
+          field: field
+          regex: '^(with|try_with|with_borrow|with_borrow_mut)$'
+    - inside:
+        kind: source_file
+        stopBy: end
+        has:
+          kind: macro_invocation
+          regex: '^(std::)?thread_local!'
+          stopBy: end
+  not:
+    inside:
+      kind: function_item
+      stopBy:
+        kind: function_item
+      follows:
+        kind: attribute_item
+        regex: '^#\[inline\(never\)\]$'
+        stopBy:
+          not:
+            any:
+              - kind: attribute_item
+              - kind: line_comment
+              - kind: block_comment

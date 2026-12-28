@@ -197,6 +197,7 @@ pub(super) fn check(drv: &Derivation, made: Option<&[(&'static str, Range<usize>
     }
 }
 
+#[inline(never)]
 fn option(name: &'static str, text: &str) -> R {
     if RIGHT.with_borrow(|right| right.get(name).is_some_and(|texts| texts.contains(text))) {
         return Ok(());

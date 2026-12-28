@@ -23,6 +23,16 @@ thread_local! {
     static LINE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
+#[inline(never)]
+fn take_line() -> Vec<u8> {
+    LINE.with(|b| mem::take(&mut *b.borrow_mut()))
+}
+
+#[inline(never)]
+fn keep_line(line: Vec<u8>) {
+    LINE.with(|b| *b.borrow_mut() = line);
+}
+
 /// A part of the evaluator, and the unit a run turns on. A group costs what
 /// its rate class costs, so `all` takes the cold ones and a warm one is
 /// named or left out (docs/reference/events.md).
@@ -148,7 +158,7 @@ impl Events {
         let Some(Some(sink)) = self.sink.get() else {
             return None;
         };
-        let mut line = LINE.with(|b| mem::take(&mut *b.borrow_mut()));
+        let mut line = take_line();
         line.clear();
         line.extend_from_slice(b"{\"event\":");
         push_str(&mut line, event.as_bytes());
@@ -252,6 +262,6 @@ impl Drop for Rec<'_> {
         let _ = w.write_all(&self.line);
         drop(w);
         let line = mem::take(&mut self.line);
-        LINE.with(|b| *b.borrow_mut() = line);
+        keep_line(line);
     }
 }

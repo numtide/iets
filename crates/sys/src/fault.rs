@@ -78,6 +78,7 @@ thread_local! {
 /// Gives this thread a stack to run the handler on, so a fault caused by an
 /// exhausted stack can still be reported. It is separate from every fiber
 /// stack, so it stays valid across a fiber switch.
+#[inline(never)]
 pub fn alt_stack() {
     const ALT: usize = 64 << 10;
     ALT_STACK.with(|a| {

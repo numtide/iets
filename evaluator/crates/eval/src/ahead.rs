@@ -12,7 +12,7 @@
 //! 4. A helper changes nothing outside and waits for nothing outside. It reads only ordinary files and folders.
 //! 5. The main thread forces nothing out of the order of Nix. If it does not know the order, `Vm::settle` lets the helpers
 //!    evaluate the cells, and the main thread only reads what is there. If this gives no answer, the program starts again with
-//!    one thread. A helper that does not know the order calls `Vm::guess`, and then the main thread does not wait for it.
+//!    one thread. A helper that does not know the order calls `Vm::guess`. Then the main thread waits for it only a short time.
 //!
 //! `tests/ahead` checks all this with a table of programs. With `NIXEVAL_PACE`, a helper also measures the longest time
 //! between two questions of rule 3. `builtins/limits.rs` says for each builtin what limits it.
@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use crate::builtins::internal_builtin;
 use crate::error::Failed;
 use crate::heap::{Heap, at, state};
-use crate::par::{self, How, Progress, Task, Team};
+use crate::par::{self, How, LARGE, Progress, Task, Team};
 use crate::sys::{self, Part};
 use crate::vm::Vm;
 use crate::word::*;
@@ -49,10 +49,15 @@ pub(crate) const SMALL: usize = 64 << 10;
 
 /// The bytes of the parts of the heap that the helpers took, without those that the main thread has used.
 static MADE: AtomicUsize = AtomicUsize::new(0);
+/// The same for tasks with `Task::is_far`.
+static MADE_FAR: AtomicUsize = AtomicUsize::new(0);
 /// The bytes that the main thread made or used.
 static USED: AtomicUsize = AtomicUsize::new(0);
+/// What the collections have freed.
+static FREED: AtomicUsize = AtomicUsize::new(0);
 /// Cells that a helper has evaluated, and the parts that it took meanwhile. The main thread has used them when it has used the cell.
-static CELLS: Mutex<Vec<(Word, usize)>> = Mutex::new(Vec::new());
+/// The last one is `Task::is_far`.
+static CELLS: Mutex<Vec<(Word, usize, bool)>> = Mutex::new(Vec::new());
 
 /// A table with a fixed size is half full. The other half is for the main thread.
 static IS_SHORT: AtomicBool = AtomicBool::new(false);
@@ -62,7 +67,7 @@ thread_local! {
     static HELPER: Cell<Option<*mut Team>> = const { Cell::new(None) };
 }
 
-fn cells() -> MutexGuard<'static, Vec<(Word, usize)>> {
+fn cells() -> MutexGuard<'static, Vec<(Word, usize, bool)>> {
     CELLS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -72,24 +77,43 @@ pub(crate) fn start() {
     par::costs::forget();
     forget();
     USED.store(0, Ordering::Relaxed);
+    FREED.store(0, Ordering::Relaxed);
+}
+
+/// The bytes of all parts of the heap that the threads have.
+pub(crate) fn heap_bytes() -> usize {
+    Part::Objects.taken() + Part::Thunks.taken()
+}
+
+/// The same, with what the collections have freed.
+pub(crate) fn all_bytes() -> usize {
+    heap_bytes() + FREED.load(Ordering::Relaxed)
+}
+
+/// What the helpers have made with `Task::is_far`, without what the main thread has used.
+pub(crate) fn far_bytes() -> usize {
+    MADE_FAR.load(Ordering::Relaxed)
 }
 
 /// The words of the cells are wrong now, and the garbage is away.
 pub(crate) fn forget() {
     cells().clear();
     MADE.store(0, Ordering::Relaxed);
+    MADE_FAR.store(0, Ordering::Relaxed);
 }
 
 /// At the start of a pause. The main thread gives back so many bytes of its parts, because nothing is in them.
 pub(crate) fn start_pause(rest: usize) {
     count_used();
     USED.store(USED.load(Ordering::Relaxed).saturating_sub(rest), Ordering::Relaxed);
+    FREED.fetch_add(heap_bytes(), Ordering::Relaxed);
 }
 
 /// At its end. What the main thread did not use and what is still there is work ahead, also if it is garbage.
 pub(crate) fn end_pause() {
     forget();
-    let all = Part::Objects.taken() + Part::Thunks.taken();
+    let all = heap_bytes();
+    FREED.store(FREED.load(Ordering::Relaxed).saturating_sub(all), Ordering::Relaxed);
     let used = USED.load(Ordering::Relaxed).min(all);
     USED.store(used, Ordering::Relaxed);
     MADE.store(all - used, Ordering::Relaxed);
@@ -100,31 +124,48 @@ pub(crate) fn note_used(bytes: usize) {
     USED.fetch_add(bytes, Ordering::Relaxed);
 }
 
-pub(crate) fn note_made(bytes: usize) {
-    MADE.fetch_add(bytes, Ordering::Relaxed);
+pub(crate) fn note_made(bytes: usize, is_far: bool) {
+    made(is_far).fetch_add(bytes, Ordering::Relaxed);
 }
 
-/// Takes what the main thread has used away from `MADE`.
-fn count_used() {
-    let mut used = 0;
-    cells().retain(|&(cell, bytes)| {
-        // SAFETY: the address of a thunk. After a pause, the list is empty.
-        let now = unsafe { par::read(at(cell)) };
-        let is_ahead = now & 3 != state::DONE || now & state::EARLY != 0;
-        used += if is_ahead { 0 } else { bytes };
-        is_ahead
-    });
+fn made(is_far: bool) -> &'static AtomicUsize {
+    if is_far { &MADE_FAR } else { &MADE }
+}
+
+/// The main thread comes to the next result. It has used all that the helpers made, but at most so many bytes of the far tasks.
+pub(crate) fn note_next_result(most: usize) {
+    for (is_far, most) in [(false, 0), (true, most)] {
+        use_made(is_far, made(is_far).load(Ordering::Relaxed).saturating_sub(most));
+    }
+}
+
+fn use_made(is_far: bool, used: usize) {
     // A pause can come between the two.
-    let _ = MADE.try_update(Ordering::Relaxed, Ordering::Relaxed, |made| Some(made.saturating_sub(used)));
+    let _ = made(is_far).try_update(Ordering::Relaxed, Ordering::Relaxed, |made| Some(made.saturating_sub(used)));
     note_used(used);
 }
 
-/// Whether a helper can take more, if its cell has needed so many bytes.
-fn has_share(cell: usize, more: usize) -> bool {
+/// Takes what the main thread has used away from what the helpers made.
+fn count_used() {
+    let mut used = [0; 2];
+    cells().retain(|&(cell, bytes, is_far)| {
+        // SAFETY: the address of a thunk. After a pause, the list is empty.
+        let now = unsafe { par::read(at(cell)) };
+        let is_ahead = now & 3 != state::DONE || now & state::EARLY != 0;
+        used[is_far as usize] += if is_ahead { 0 } else { bytes };
+        is_ahead
+    });
+    use_made(false, used[0]);
+    use_made(true, used[1]);
+}
+
+/// Whether a helper can take more, if its cell has needed so many bytes. A result needs as much as the one before it, which a
+/// collection has freed. So for a far task, all counts that the main thread has ever used.
+fn has_share(cell: usize, more: usize, is_far: bool) -> bool {
     let is_fine = || {
-        let used = USED.load(Ordering::Relaxed);
-        cell + more <= CELL_AHEAD + used
-            && MADE.load(Ordering::Relaxed) + more <= (ALL_AHEAD + 2 * used).min(MOST_AHEAD)
+        let ahead = [&MADE, &MADE_FAR].map(|made| made.load(Ordering::Relaxed));
+        let used = if is_far { all_bytes().saturating_sub(ahead[0] + ahead[1]) } else { USED.load(Ordering::Relaxed) };
+        cell + more <= CELL_AHEAD + used && ahead[is_far as usize] + more <= (ALL_AHEAD + 2 * used).min(MOST_AHEAD)
     };
     is_fine() || {
         count_used();
@@ -377,7 +418,23 @@ impl Vm {
             self.par.team.need_no_help();
             return false;
         }
+        if self.par.has_small_result && self.heap.task_bytes() >= LARGE && !self.grow_result() {
+            return false;
+        }
         self.waits_for_share(0) && self.heap.take_parts(true)
+    }
+
+    /// The small result that this helper evaluates is a large one. False if too many have started: this one has to wait.
+    fn grow_result(&mut self) -> bool {
+        if !self.par.team.grow_result(self.heap.task_bytes()) {
+            return false;
+        }
+        (self.par.has_small_result, self.heap.is_far) = (false, true);
+        let bytes = self.heap.cell_bytes();
+        // A pause can come between the two.
+        let _ = MADE.try_update(Ordering::Relaxed, Ordering::Relaxed, |made| Some(made.saturating_sub(bytes)));
+        note_made(bytes, true);
+        true
     }
 
     /// Rests until this helper can have so many more bytes.
@@ -386,7 +443,7 @@ impl Vm {
             if self.par.stopped || must_end() || !self.par.team.has_room() {
                 return false;
             }
-            if has_share(self.heap.cell_bytes(), more) || self.par.team.has_waiting_main() {
+            if has_share(self.heap.cell_bytes(), more, self.heap.is_far) || self.par.team.has_waiting_main() {
                 return true;
             }
             debug_assert!(par::holds_no_lock());
@@ -402,7 +459,7 @@ impl Vm {
     pub(crate) fn note_ahead(&mut self, cell: Word) {
         let bytes = self.heap.start_cell();
         if bytes != 0 && is_thunk(cell) {
-            cells().push((cell, bytes));
+            cells().push((cell, bytes, self.heap.is_far));
         }
     }
 }
@@ -412,6 +469,8 @@ impl Vm {
 const LEAST_WAIT: Duration = Duration::from_millis(200);
 /// If no helper has a new answer for so long, one more helper looks at the cells that nobody has taken.
 const NEXT_TURN: Duration = Duration::from_millis(50);
+/// Then one that rests ends its own task to take a cell, if there is nobody else.
+const ONE_REST: Duration = Duration::from_millis(5);
 
 /// The cells of `Vm::settle` that are not done, by their places.
 pub(crate) struct Open {
@@ -495,11 +554,14 @@ impl Vm {
             {
                 break asked.thrown;
             }
-            if decided.is_some() {
-                continue;
+            if asked.waiting > 0 && now - changed > ONE_REST {
+                self.par.team.end_one_rest();
             }
             let is_late = now - changed > NEXT_TURN;
             let Progress { has_turns, is_sure } = self.par.team.look_at_asked(now - answered > NEXT_TURN);
+            if decided.is_some() {
+                continue;
+            }
             let is_blocked = is_late && (asked.waiting > 0 || !has_turns) && !self.par.team.lend_turn();
             // An open cell can fail when the main thread evaluates it.
             if (is_blocked || !is_sure || asked.open > 0) && now - answered > patience(answered) {
@@ -513,7 +575,7 @@ impl Vm {
         let area = self.par.team.take_turn_back();
         self.set_area(area);
         self.take_thunks();
-        self.let_helpers_use_again();
+        self.par.team.set_room_for_asked(0);
         thrown
     }
 
@@ -543,12 +605,27 @@ mod tests {
     fn helpers_have_a_small_part_of_the_memory() {
         let (_lock, _vm) = vm();
         forget();
-        assert!(has_share(CELL_AHEAD, 0) && !has_share(CELL_AHEAD, 1));
+        assert!(has_share(CELL_AHEAD, 0, false) && !has_share(CELL_AHEAD, 1, false));
         MADE.store(ALL_AHEAD, Ordering::Relaxed);
-        assert!(has_share(0, 0) && !has_share(0, 1));
+        assert!(has_share(0, 0, false) && !has_share(0, 1, false));
         USED.store(MOST_AHEAD, Ordering::Relaxed);
         MADE.store(MOST_AHEAD, Ordering::Relaxed);
-        assert!(has_share(0, 0) && !has_share(0, 1));
+        assert!(has_share(0, 0, false) && !has_share(0, 1, false));
+        forget();
+    }
+
+    #[test]
+    fn a_far_task_has_a_part_of_all_that_was_ever_used() {
+        let (_lock, _vm) = vm();
+        forget();
+        FREED.store(MOST_AHEAD, Ordering::Relaxed);
+        MADE_FAR.store(MOST_AHEAD - 1, Ordering::Relaxed);
+        assert!(!has_share(0, ALL_AHEAD + 1, false) && has_share(0, 1, true) && !has_share(0, 2, true));
+        FREED.store(0, Ordering::Relaxed);
+        MADE_FAR.store(all_bytes().max(ALL_AHEAD), Ordering::Relaxed);
+        assert!(!has_share(0, 1, true) && has_share(0, 1, false));
+        note_next_result(4);
+        assert_eq!(MADE_FAR.load(Ordering::Relaxed), 4);
         forget();
     }
 }

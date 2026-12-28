@@ -12,10 +12,10 @@ use crate::collect::Held;
 use crate::error::{Class, Failed};
 use crate::heap::{at, read_shared, state};
 use crate::par::costs::{self, cost_of};
-use crate::par::{self, Helper, How, Task, Work};
+use crate::par::{self, Helper, How, LARGE, Task, Work};
 use crate::run::{Args, NATIVE_STACK};
 use crate::sym;
-use crate::sys::{Part, room_for};
+use crate::sys::room_for;
 use crate::vm::Vm;
 use crate::word::*;
 
@@ -30,7 +30,6 @@ const CHANCE: u32 = 512;
 /// A thread looks for a task so many times before it sleeps.
 const LOOKS: u32 = 400;
 const LARGE_SET: u32 = 1000;
-const LARGE_RESULT: usize = 32 << 20;
 /// A helper looks at so many cells before it gives a task away. This takes less than 1 ms.
 const MOST_LOOKS: usize = 1 << 13;
 
@@ -45,27 +44,6 @@ pub(crate) struct Calls {
 impl Held for Calls {
     fn places(&mut self, add: &mut dyn FnMut(*mut Word)) {
         self.made.places(add);
-    }
-}
-
-/// How large the results of the outermost set or list are.
-pub(crate) struct Size {
-    /// The bytes of the heap after the last result, and how many collections there were.
-    last: (usize, u64),
-    /// The bytes of so many results.
-    made: usize,
-    ended: usize,
-}
-
-impl Size {
-    /// After a result. Whether they are small, as far as this is known.
-    fn note(&mut self, bytes: usize, collections: u64) -> bool {
-        let last = std::mem::replace(&mut self.last, (bytes, collections));
-        if last.1 == collections {
-            self.made += bytes.saturating_sub(last.0);
-            self.ended += 1;
-        }
-        self.ended > 0 && self.made / self.ended < LARGE_RESULT
     }
 }
 
@@ -92,30 +70,51 @@ impl Vm {
         }
     }
 
-    /// For the outermost set or list of the result, whose parts can be whole systems. A helper that has to stop in the middle of one
-    /// loses its work, and the garbage of several is more than the heap has room for. So the main thread does the first ones and
-    /// lets the helpers do parts of them, until `are_small_results`. `None`: the caller offers them now.
-    pub(crate) fn offer_later(&mut self, value: Word, how: How) -> Option<Size> {
-        if !par::is_on() || self.is_set(value) && self.set_size(value) >= LARGE_SET {
-            return None;
+    /// The same for the outermost set or list of the result, whose parts can be large: see `par/results.rs`.
+    pub(crate) fn offer_results(&mut self, value: Word, how: How) {
+        if !par::is_on() {
+            return;
         }
-        let task = if self.is_set(value) { self.waiting_slots(value, how) } else { self.waiting_items(value, how) }?;
-        let offered = self.par.offered.saturating_add(task.end - task.next);
-        if offered < self.par.team.settings.start {
-            return None;
+        let task = match self.is_set(value) {
+            true => {
+                let (shape, size) = (self.shape_of(value), self.set_size(value));
+                self.waiting(value, size, how, |vm, i| vm.nth_by_name(value, shape, i).1)
+            }
+            false => self.waiting_items(value, how),
+        };
+        let Some(task) = task else { return };
+        let calls = self.active_calls();
+        if !self.par.team.open_results(Task { calls, ..task }) {
+            return self.offer(task);
         }
-        self.par.offered = offered;
-        Some(Size { last: (self.bytes_of_parts(), self.collector.count), made: 0, ended: 0 })
+        self.par.offered = self.par.offered.saturating_add(task.end - task.next);
+        if self.par.offered >= self.par.team.settings.start {
+            self.start_for_task();
+        }
     }
 
-    /// After one of these results.
-    pub(crate) fn are_small_results(&mut self, size: &mut Size) -> bool {
-        size.note(self.bytes_of_parts(), self.collector.count)
+    /// The main thread comes to the result `i`.
+    pub(crate) fn pass_result(&mut self, whole: Word, i: u32) {
+        if !par::is_on() {
+            return;
+        }
+        let cell = match self.is_set(whole) {
+            true => {
+                let shape = self.shape_of(whole);
+                self.nth_by_name(whole, shape, i).1
+            }
+            false => self.heap.item(whole, i as usize),
+        };
+        let is_new = is_thunk(cell) && self.heap.done(cell).is_none() && !self.is_running(cell);
+        let is_full = self.par.team.pass_result(i, is_new);
+        self.look_between_results(is_full);
     }
 
-    /// What all threads have of the heap.
-    fn bytes_of_parts(&self) -> usize {
-        Part::Objects.taken() + Part::Thunks.taken()
+    /// The main thread has all results, or an error.
+    pub(crate) fn close_results(&mut self) {
+        if par::is_on() {
+            self.par.team.close_results();
+        }
     }
 
     /// See `Team::is_new_walk`. The other tasks do not go into a value.
@@ -275,7 +274,7 @@ impl Vm {
             }
         }
         let calls = self.active_calls();
-        self.par.team.push(Task { calls, ..task });
+        self.par.team.push(Task { calls, is_far: self.heap.is_far, ..task });
         self.start_for_task();
     }
 
@@ -375,7 +374,7 @@ impl Vm {
     /// The cells of a task for this thread. The rest goes back to the queue, without the cells at both ends that need nobody.
     /// Most cells of a task are done when a helper comes to them, and this look at them needs no lock.
     fn part_of(&mut self, mut task: Task) -> Option<Task> {
-        if task.how == How::Work || task.is_asked {
+        if task.how == How::Work || task.is_asked || task.is_far {
             return Some(task);
         }
         let mut looks = MOST_LOOKS;
@@ -397,22 +396,29 @@ impl Vm {
 
     fn cell_of(&mut self, task: &Task, i: u32) -> Word {
         match self.is_set(task.source) {
+            true if task.is_result => {
+                let shape = self.shape_of(task.source);
+                self.nth_by_name(task.source, shape, i).1
+            }
             true => self.slot_of(task.source, i, task.how),
             false => self.heap.item(task.source, i as usize),
         }
     }
 
-    fn do_task(&mut self, task: Task) {
+    fn do_task(&mut self, mut task: Task) {
         if task.how == How::Work {
             return ahead::for_others(|| self.par.team.do_work());
         }
         self.set_calls_before(task.calls);
+        self.heap.is_far = task.is_far;
+        self.par.has_small_result = false;
         self.heap.start_task();
         let given = self.par.team.given();
         if task.is_asked {
             return self.do_asked(task, given);
         }
         let mut start = Instant::now();
+        let (mut ended, mut bytes) = (0, 0);
         for i in task.next..task.end {
             if self.par.team.is_too_deep() {
                 break;
@@ -423,28 +429,50 @@ impl Vm {
                 break;
             }
             self.par.start_task();
+            self.par.has_small_result = task.is_result && !task.is_far;
             let cell = self.cell_of(&task, i);
             let code = self.heap.code_of(cell);
-            if self.is_running(cell) || self.help_with(cell, task.how, 0).is_ok() {
-                self.heap.start_task();
-                if let Some(code) = code {
-                    let now = Instant::now();
-                    costs::note_cost(code, now - start);
-                    start = now;
-                }
-                continue;
+            let is_done = self.is_running(cell) || self.help_with(cell, task.how, 0).is_ok();
+            let has_grown = task.is_result && !task.is_far && self.heap.is_far;
+            task.is_far = self.heap.is_far;
+            if is_done && let Some(code) = code {
+                let now = Instant::now();
+                costs::note_cost(code, now - start);
+                start = now;
             }
-            if self.error.current.class == Class::Recursion {
+            if !is_done && self.error.current.class == Class::Recursion {
                 self.par.team.note_too_deep();
             }
-            if self.par.team.is_pausing() {
+            if !is_done && self.par.team.is_pausing() {
+                if task.is_result && task.is_far {
+                    self.par.team.note_lost_result(&task);
+                }
                 self.heap.lose_cell();
                 self.put_rest_back(&task, i);
+                break;
+            }
+            if !is_done && task.is_result && self.par.stopped && (task.is_far || self.heap.task_bytes() >= LARGE) {
+                if task.is_far {
+                    self.par.team.rest_results();
+                }
+                self.put_rest_back(&task, i);
+                break;
+            }
+            bytes = self.heap.task_bytes();
+            self.heap.start_task();
+            ended += 1;
+            if has_grown {
+                if i + 1 < task.end {
+                    self.par.team.put_back(Task { next: i + 1, stops: 0, ..task });
+                }
                 break;
             }
         }
         if self.par.team.is_task_over() {
             self.par.team.drop_tasks(given);
+        }
+        if task.is_result {
+            self.par.team.end_result(&task, ended, bytes);
         }
     }
 
@@ -546,25 +574,6 @@ mod tests {
     use super::*;
     use crate::testing::{many, vm_with};
     use crate::vm::Options;
-
-    #[test]
-    fn only_small_results_go_to_the_helpers() {
-        const MB: usize = 1 << 20;
-        let mut size = Size { last: (100 * MB, 0), made: 0, ended: 0 };
-        assert!(size.note(110 * MB, 0));
-        assert!(!size.note(400 * MB, 0));
-        // A collection came, so nobody knows how large this one was.
-        assert!(!size.note(5 * MB, 1));
-        assert_eq!((size.made, size.ended), (300 * MB, 2));
-        assert!((0..20).map(|i| size.note((6 + i) * MB, 1)).last().unwrap());
-    }
-
-    #[test]
-    fn nothing_is_known_after_a_collection_in_the_first_result() {
-        let mut size = Size { last: (0, 0), made: 0, ended: 0 };
-        assert!(!size.note(1, 1));
-        assert!(size.note(2, 1));
-    }
 
     #[test]
     fn a_stopped_task_goes_on_with_the_same_cell() {

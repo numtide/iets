@@ -407,6 +407,22 @@ impl Vm {
         self.collector.wants_all = false;
     }
 
+    /// The main thread is between two results: see `par/results.rs`. If no helper has one, this is the time for a collection.
+    /// `is_full`: the next one has to wait for it.
+    pub(crate) fn look_between_results(&mut self, is_full: bool) {
+        if self.collector.is_off || !self.is_due(true) {
+            return;
+        }
+        if is_full && self.par.team.has_results() {
+            let area = self.take_area();
+            let area = self.par.team.wait_for_results(area);
+            self.set_area(area);
+        }
+        if !self.par.team.has_results() {
+            self.heap.look_after(0, true);
+        }
+    }
+
     /// Keeps a word for the program. See `Caller::Program`.
     pub fn hold(&mut self, word: Word) -> Handle {
         self.collector.handles.hold(word)
@@ -459,6 +475,11 @@ impl Vm {
         let tables = if used - old >= used.saturating_sub(settled) / 2 { self.new_tables() } else { 0 };
         // A collection reads the old part, too. A helper can take a new part before the fence is there.
         let is_good = is_full || wants_all || is_due && used + tables >= Goal::least_after(old);
+        let is_between = matches!(active, Active::Native { caller: None, .. }) && !self.par.team.has_results();
+        if is_good && par::is_on() && !is_test && !is_between && self.par.team.waits_for_result() {
+            self.heap.look_at_huge_pages();
+            return self.heap.look_after(MIB, false);
+        }
         if is_good || is_test_due {
             let Some(seen) = self.alone(|vm| unsafe { vm.collect(first, fence, births, active) }) else { return };
             self.collector.goal.rest_helpers(all - settled, self.heap.take_paused_bytes());
@@ -477,8 +498,8 @@ impl Vm {
         }
         if is_due {
             // The main thread goes on, and it can be a long time until a collection is possible.
-            let goal = self.collector.goal.bytes;
-            self.let_helpers_use(if all >= 2 * goal { all } else { all.clamp(goal, goal / 4 * 5) });
+            let (goal, results) = (self.collector.goal.bytes, self.par.team.room_for_results());
+            self.let_helpers_use(if all >= 2 * goal.max(results) { all } else { all.clamp(goal, (goal / 4 * 5).max(results)) });
         }
         let step = self.next_step(old);
         let is_due_outside = self.is_due(true);

@@ -113,7 +113,8 @@ After the first one, 256 MiB are enough: what leaves little also costs little. T
 - Limits of the tests: 1.3 times the peak of Nix with one thread, 1.5 times with several.
 
 **Several threads.** Only the main thread starts a collection (`collect/pause.rs`). Each helper ends its task at the next thunk and gives the
-rest back, so it has no word between two tasks. Then all mark and move together.
+rest back, so it has no word between two tasks. Then all mark and move together. If a helper has a whole system, this loses much work. So the
+collection waits for the end of it, up to a limit (`par/results.rs`).
 
 **With a host**, all numbers that Nix has are roots (`host/numbers.rs`), and so is what Nix said (`HostState::words`). Between two outermost questions,
 nothing else has words, so a collection comes there, too: it can free what the last question made. There is no way back to an older heap.

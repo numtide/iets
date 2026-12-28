@@ -71,9 +71,20 @@ checks it, and `builtins/limits.rs` says for each builtin what limits it.
   waits for a turn, or whose cell waits for a guess or for an open cell of the main thread does not count.
 - A guess is something that a helper evaluates and Nix perhaps not, inside of a value that Nix needs: `vm.guess(|vm| ..)`. The main thread does
   not wait for it, and makes no guess.
-- The results of the outermost `--json` set or list can be whole systems. If a set has enough cells for the helpers, they get its results only
-  after the first ones are known to be small (`Vm::offer_later`). Until then, they do parts of the result of the main thread.
 - All helpers together may be 64 MB and twice the memory of the main thread ahead of it, but at most 1 GB. At this limit, they rest.
+
+## Many results
+
+The results of the outermost set or list can be whole systems, and each one makes about 300 MB of garbage. `par/results.rs` has the rule for them.
+`Vm::offer_results` starts it, and the main thread says with `Vm::pass_result` which one it comes to.
+
+- A helper takes a result only if there is no other task. If the last ones were small, it takes many at once, as of an ordinary list. If not, it
+  takes one, and at most four run at the same time: with more, they end no sooner, and a collection stops them in the middle.
+- One starts only if the heap has room for all of it before the next collection. A collection waits for the end of a result, but not if the
+  heap gets larger than `ROOM_TO_END`. So many systems need less than 1 GiB, more or less, and one more adds nothing.
+- What a helper makes for a later result has its own count (`Task::is_far`). The limit for work ahead does not count it.
+- A helper that needs an answer of the host gives the result back. Then no helper tries one for some time, or until the main thread comes to the
+  next one.
 
 ## Depth
 

@@ -48,7 +48,8 @@ And these numbers have no effect:
   system in `nix eval --json` stays small. Below another question it cannot: the native code there has words.
   Nix makes the error for a text that is not UTF-8, but it does not ask for the parts of the value again: each `__toString` runs one time.
 - **A literal is no thunk for a printer.** The evaluator reads a long value at its first use, and `b = a` waits for `a`. `look` says `EC_LATE` for
-  both, and `EC_PEEK` gives the value if Nix has one there.
+  both, and `EC_PEEK` gives the value if Nix has one there. It says so for a value that only a helper has used, too: the answer to `EC_PEEK` is then a
+  new start in order, because nobody knows whether Nix has the value.
 - An error is data: class, text, position, traces. Nix throws its own exception of the same class. An error of Nix comes back by its number.
 - The evaluator never prints. `message` gets each text on the asking thread, in the order of Nix.
 - `add` gets each object for the store one time, references first. The writer thread of the bridge writes them, and Nix waits for it after
@@ -86,7 +87,8 @@ nothing without this log.** `nix-instantiate --eval FILE` evaluates FILE with Ni
 - **Numbers of values.** `host/numbers.rs` is the only place where a number of the host becomes a word. See the part about a host in `docs/heap.md`.
 - **Errors.** A caught error needs 2.6 KB on both sides, so errors count much for a collection (`HostState::bytes`). If more than 8 MiB of answers wait for the
   second pass, the older half of those from functions of Nix goes (`calls::Log`). If the second pass then calls such a function again,
-  a `trace` in it prints two times.
+  a `trace` in it prints two times. It also calls a function again if the argument of the first pass has no value, or another one: an answer can
+  contain its argument (`Vm::known_answer`).
 - **No huge pages**, and memory from the system in small pieces (`embed/src/memory.rs`).
 - **A stop.** At Ctrl-C, the desk makes the limit of the control stack low (`Machine::limit`, an atomic), so the next call notices it. A
   long native loop asks `native::host::was_stopped()`, through `Pace`.
@@ -134,7 +136,9 @@ middle. The evaluator checks what is in the file. Each failure means only that a
 
 `EC_CAREFUL`: the evaluation needs the order of one thread. `EC_DEAD`: the heap is full, the process has more memory than `max_bytes` allows, or a
 panic. The tables have no limit of their own, so each new part of the heap asks for the memory of the process (`sys::is_memory_lost`). Nix then starts itself again, with one
-thread or without the library, if nobody could see the first part. Otherwise it prints an error that names `NIX_EVAL_CORE=off`.
+thread or without the library. It hides the messages and the output that the user has seen, and ends with an error if the new output is not the
+same (`src/nix/eval-core-mode.cc`). In a repl, or after a question to the user, there is no new start: then Nix prints an error that names
+`NIX_EVAL_CORE=off`.
 
 ## Open
 

@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""orders.py PACKAGE [PART..]    results of PACKAGE, a Nix with the evaluator, that depend on the order of the evaluation, against Nix 2.36.0
+
+answers  a second pass gets the answers of Nix from the first one. A wrong one gives another error, or a value in place of an error
+printed  a value without --strict: which parts have a value
+results  more output after a new start of the program, for commands with several results
+limits   work that must not grow with the square of the number of values, and memory
+
+Each command runs with 1, 2 and 8 threads. The output, the messages and the exit status have to be those of Nix. It is good only if the
+evaluator worked, and if some commands had a second pass and some a new start.
+JOBS=N (default 5) is for this script, ROUNDS=N (default 2) runs each command so many times. NIXPKGS=FOLDER prints packages, too."""
+
+import collections
+import concurrent.futures
+import os
+import re
+import resource
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+NIX = os.path.dirname(os.environ.get("NIX_ORACLE", "/nix/store/2k0k60h2bzva1ic8smphmppq7d5fi5s3-nix-2.36.0/bin/nix-instantiate"))
+JOBS = int(os.environ.get("JOBS", "5"))
+ROUNDS = int(os.environ.get("ROUNDS", "2"))
+THREADS = ("1", "2", "8")
+
+# The helpers have work, so an error needs a second pass. `p` is ready then, and only the second call of the function runs again.
+WORK = """work = i: builtins.foldl' (a: b: a + b) i (builtins.genList (x: x) 3000); id = x: x;
+  many = builtins.stringLength (builtins.toJSON (map work (builtins.genList (i: i) 3000)));"""
+FILES = {
+    "other-error.nix": "f: let %s in rec { p = f (throw \"A\"); q = builtins.seq many (builtins.seq p (f (throw \"B\")).get); }",
+    "value-for-error.nix": "f: let %s in rec { p = f (id 1); q = builtins.seq many (builtins.seq p (let r = f (id 2); in if r.get == 2 then throw \"right\" else 5)); }",
+    "other-text.nix": "f: let %s in rec { p = f (id 1); q = builtins.seq many (builtins.seq p (let r = f (id 2); in if r.get == 2 then throw \"right\" else throw \"wrong ${toString r.get}\")); }",
+    "unneeded.nix": "g: let %s in rec { p = g { a = id 1; k = true; }; q = builtins.seq many (builtins.seq p (builtins.seq (g { a = throw \"nobody needs this\"; k = false; }) (throw \"right\"))); }",
+    # A helper stops at `g`, so it does not try the endless value.
+    "endless.nix": """g: let %s endless = i: let l = builtins.genList (x: x) 10000; f = builtins.foldl'; in f (a: b: f (a: b: f (a: b: a + b) a l) a l) i l; in rec {
+      p = g { a = id 1; k = true; }; q = builtins.seq many (builtins.seq p (builtins.seq (g { a = endless (g { a = 1; k = true; }); k = false; }) (throw "right"))); }""",
+    "recursion.nix": """n: let %s v = n.self (n.same 1 2); in { q = builtins.seq many (n.same v v); r = builtins.seq many (n.same v 1);
+      s = builtins.seq many (n.hold (n.same v 1)).get; t = builtins.seq many (n.pass v); }""",
+    # Two calls whose arguments have the same text and another context.
+    "context.nix": """f: let %s plain = "/nix/store/00000000000000000000000000000000-x"; tagged = builtins.appendContext plain { ${plain} = { path = true; }; };
+      in rec { p = f (id plain); q = builtins.seq many (builtins.seq p.get (let r = f (id tagged); in if builtins.hasContext r.get then throw "right" else 5)); }""",
+    "same-list.nix": """f: let %s in rec { p = f [ (id 1) 2 { a = id 3; } ]; q = builtins.seq many (builtins.seq p.get (let r = f [ (id 1) 2 { a = id 4; } ]; in
+      if (builtins.elemAt r.get 2).a == 4 then throw "right" else 5)); }""",
+    # In the second pass, the comparison of arguments calls functions of Nix, and the log of the calls gets shorter.
+    "long-log.nix": """{ f, g, n, m }: let %s slow = k: c: builtins.foldl' (a: i: a + f (i + k)) 0 (builtins.genList (i: i) c); ready = slow 1 n; in rec {
+      p = g { a = id 1; k = true; }; q = builtins.seq many (builtins.seq ready (builtins.seq p (builtins.seq (g { a = slow 1000000 m; k = false; }) (throw "right")))); }""",
+    "many-calls.nix": """{ f, g, n }: let %s slow = k: builtins.foldl' (a: i: a + f (i + k)) 0 (builtins.genList (i: i) n); ready = slow 1; in rec {
+      q = builtins.seq many (builtins.seq ready (builtins.seq (g { a = slow 2; }) (builtins.seq (g { a = slow 3; }) (throw "end")))); }""",
+    "names.nix": "n: let %s t = builtins.genList (i: { v = work i; }) n; f = x: x; b = f 5; a = b; in builtins.deepSeq t { inherit a; inherit (builtins.elemAt t 0) v; }",
+    "early.nix": "n: let %s t = builtins.genList (i: { v = work i; u = i + 1; }) n; in builtins.deepSeq (map (p: p.v) t) t",
+    "early-values.nix": "n: let %s t = builtins.genList (i: { v = work i; }) n; in builtins.deepSeq (map (p: p.v) t) t",
+    "unused.nix": "n: let %s t = builtins.genList work n; in builtins.deepSeq t { x = 1 + 1; y = [ (2 + 2) t ]; z = work 5; }",
+    # A message and a caught error in one deep walk need the order of one thread.
+    "loud.nix": """let %s each = f: s: builtins.mapAttrs (n: v: f v) s; in { other = 5; q = builtins.seq many (builtins.deepSeq
+      (each (x: if x == 4 then throw "x" else x) { a = 5; b = builtins.trace "loud" 5; k = 4; }) 1); }""",
+    "results.nix": """let x = import ./loud.nix; new = name: derivation { inherit name; system = "x"; builder = "/b"; }; is = (builtins.tryEval x.q).success; in {
+      a = "first"; b = is; d = new "d${toString x.other}"; e = new (if is then "n" else "e"); long = builtins.genList (i: "a long text ${toString i}") 3000; }""",
+    "place.nix": "n: { r = n.json [ 1 (throw \"x\") ]; s = n.json { a.b = [ 1 (throw \"x\") ]; }; }",
+    "held.nix": "n: builtins.genList (i: { x = i; }) n",
+}
+HOLD, WHEN = "(x: { get = x; })", "(x: if x.k then builtins.seq x.a 1 else 2)"
+OF_NIX = "{ self = s: s // { inherit s; }; same = a: b: a == b; hold = x: { get = x; }; pass = x: x; json = x: builtins.toJSON x; }"
+STRICT, LAZY = ["nix-instantiate", "--eval", "--strict"], ["nix-instantiate", "--eval"]
+NEW = ["nix", "eval", "--impure", "--expr"]
+
+
+def answers():
+    for name, function in (("other-error", HOLD), ("value-for-error", HOLD), ("other-text", HOLD), ("context", HOLD), ("same-list", HOLD), ("unneeded", WHEN), ("endless", WHEN)):
+        yield [*STRICT, "-E", f"(import ./{name}.nix {function}).q"]
+    yield from ([*STRICT, "-E", f"(import ./recursion.nix {OF_NIX}).{part}"] for part in "qrst")
+    yield [*LAZY, "-E", f"(import ./long-log.nix {{ n = 55000; m = 2000; f = x: x + 1; g = {WHEN}; }}).q"]
+    yield from ([*STRICT, "--show-trace", "-E", f"(import ./place.nix {OF_NIX}).{part}"] for part in "rs")
+    yield [*NEW, f"(import ./value-for-error.nix {HOLD}).q"]
+
+
+def printed():
+    for text in ("import ./names.nix 2000", "import ./early.nix 300", "import ./early-values.nix 300", "import ./unused.nix 300"):
+        yield from ([*LAZY, *form, "-E", text] for form in ([], ["--xml"], ["--json"]))
+        yield [*NEW, text]
+        yield [*LAZY, "-E", f"1 + {text}" if "[" in text else f"1 + (builtins.head (let r = {text}; in if builtins.isList r then r else [ r ]))"]
+    if nixpkgs := os.environ.get("NIXPKGS"):
+        yield from ([*LAZY, nixpkgs, "-A", name] for name in ("hello", "python3", "stdenv", "lib.systems.examples", "nodejs"))
+        yield [*LAZY, "--xml", nixpkgs, "-A", "hello"]
+
+
+def results():
+    for form in ([], ["--xml"], ["--json"]):
+        yield [*STRICT, *form, "results.nix", "-A", "a", "-A", "b"]
+        yield [*STRICT, *form, "results.nix", "-A", "long", "-A", "b", "-A", "long"]
+    yield [*STRICT, "--xml", "-E", "let x = import ./loud.nix; in [ 1 2 (builtins.tryEval x.q).success 3 ]"]
+    yield ["nix-instantiate", "results.nix", "-A", "d", "-A", "e"]
+    yield ["nix-instantiate", "results.nix", "-A", "d", "-A", "e", "--add-root", "root", "--indirect"]
+
+
+# The instructions of the package, against the same command with so many values.
+LIMITS = [
+    ("many-calls", lambda n: f"(import ./many-calls.nix {{ n = {n}; f = x: x + 1; g = x: builtins.seq x.a x.a; }}).q", 14000, 56000, 6),
+    ("held values", lambda n: f"let l = import ./held.nix {n}; in builtins.seq (builtins.foldl' (a: x: a + x.x) 0 l) (builtins.length l)", 500000, 2000000, 7),
+]
+
+
+def environment(folder, threads, log):
+    config = "experimental-features = nix-command\nfsync-metadata = false\nbuild-users-group =\nsandbox = false"
+    env = {"PATH": "/none", "HOME": f"{folder}/home", "NIX_REMOTE": "dummy://", "NIX_CONFIG": config, "NIX_PATH": "", "TERM": "dumb"}
+    return env | ({"_NIX_EVAL_CORE_THREADS": threads, "_NIX_EVAL_CORE_LOG": log} if threads else {})
+
+
+def run(program, command, folder, threads=None, number=0):
+    log = f"{folder}/log{number}-{threads}"
+    env = environment(folder, threads, log)
+    try:
+        result = subprocess.run([f"{program}/{command[0]}", *command[1:]], capture_output=True, cwd=folder, env=env, timeout=120, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return ("no end",), ""
+    text = ""
+    if threads and os.path.exists(log):
+        with open(log) as file:
+            text = file.read()
+        os.remove(log)
+    return (result.returncode, result.stdout, result.stderr), text
+
+
+def seconds(program, text, folder):
+    before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    result, _ = run(program, [*LAZY, "-E", text], folder, "8")
+    after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime, result[0] != "no end"
+
+
+def main(arguments):
+    package = f"{os.path.realpath(arguments[0])}/bin"
+    parts = arguments[1:] or ["answers", "printed", "results", "limits"]
+    folder = tempfile.mkdtemp(prefix="orders-")
+    for name, text in FILES.items():
+        with open(f"{folder}/{name}", "w") as file:
+            file.write(text.replace("%s", WORK))
+    counts, bad = collections.Counter(), 0
+    makers = {"answers": answers, "printed": printed, "results": results}
+    commands = [command for part in parts if part in makers for command in makers[part]()]
+    if "limits" in parts:
+        for name, text, few, many, most in LIMITS:
+            (small, _), (large, has_end) = (seconds(package, text(count), folder) for count in (few, many))
+            is_good = has_end and large < most * max(small, 0.2)
+            bad += not is_good
+            print(f"{'good' if is_good else 'BAD'} {name}: {few} need {small:.2f} s of the processor, and {many} {large:.2f} s. The limit is {most} times")
+    with concurrent.futures.ThreadPoolExecutor(JOBS) as pool:
+        wanted = [pool.submit(run, NIX, command, folder) for command in commands]
+        found = [(i, threads, pool.submit(run, package, commands[i], folder, threads, f"{i}-{k}")) for i in range(len(commands)) for threads in THREADS for k in range(ROUNDS)]
+        shown = set()
+        for i, threads, result in found:
+            (want, _), (got, log) = wanted[i].result(), result.result()
+            counts["runs"] += 1
+            counts["worked"] += bool(re.search("^on$", log, re.M))
+            counts["again in order"] += "again in order" in log
+            counts["again without"] += "again without" in log
+            passes = re.findall(r"passes (\d+)", log)
+            counts["passes"] += int(passes[-1]) if passes else 0
+            if got != want:
+                counts["different"] += 1
+                if i not in shown:
+                    shown.add(i)
+                    print(f"BAD with {threads} threads: {' '.join(commands[i])}\n  Nix: {str(want)[:300]} .. {str(want)[-200:]}\n  now: {str(got)[:300]} .. {str(got)[-200:]}")
+    shutil.rmtree(folder)
+    print(f"{len(commands)} commands, {counts['runs']} runs, {counts['different']} different. The evaluator worked in {counts['worked']}, "
+          f"it began again in order in {counts['again in order']} and without the evaluator in {counts['again without']}")
+    return bool(bad or counts["different"] or counts["worked"] < counts["runs"])
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        sys.exit(__doc__)
+    sys.exit(main(sys.argv[1:]))

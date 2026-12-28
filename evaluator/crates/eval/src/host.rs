@@ -36,7 +36,7 @@ pub(crate) const HOST_FILE: FileId = FileId::MAX - 1;
 /// The file of the place `EC_ASKER`.
 pub(crate) const ASKER_FILE: FileId = FileId::MAX - 2;
 
-/// Whether only the host knows the place, which it did not give. Its errors have this place then, but not its traces.
+/// Whether only the host knows the place, which it did not give.
 pub(crate) fn is_asker(at: Place) -> bool {
     matches!(at, Place::Source(Pos { file: ASKER_FILE, .. }))
 }
@@ -537,7 +537,8 @@ impl Vm {
     fn answer(&mut self, question: &Question) -> Result<Word, Failed> {
         // Nobody here knows the place of the call that a thunk waits for.
         let pos = if (layout::THUNK_POS..=layout::PEEK).contains(&question.pos) { 0 } else { question.pos };
-        let asker = place_of_number(if pos == 0 { layout::ASKER } else { pos });
+        let is_unknown = pos == 0 && question.what != what::JSON;
+        let asker = place_of_number(if is_unknown { layout::ASKER } else { pos });
         let asker = asker.map_or(Place::Unknown, Place::Source);
         let before = std::mem::replace(&mut self.host.asker, pos);
         let was_json = std::mem::replace(&mut self.host.json.is_asked, question.what == what::JSON);

@@ -504,7 +504,7 @@ struct ec_core {
   /* `force` of `value`, and then one attribute of it, which is not evaluated. EC_ABSENT and EC_NO_SET are no failures: Nix then
    * makes the message. */
   ec_failure (*attribute)(void *self, uint64_t value, ec_text name, ec_pos pos, uint32_t depth, ec_attribute *out);
-  /* As `printValueAsJSON` with `strict`. flags: enum ec_json_flag. `put` gets the text in parts of at most 1 MiB, and `context`
+  /* As `printValueAsJSON` with `strict`, also `pos`: 0 is no place. flags: enum ec_json_flag. `put` gets the text in parts of at most 1 MiB, and `context`
    * gets each context, as in ec_value. If a text is not UTF-8, `wrong` gets the first one of them, and `put` gets only what the
    * JSON library writes before its error. If it fails, it has called none of the three. EC_NOT_MINE: only Nix knows the text,
    * for example that of a value of a plugin. */

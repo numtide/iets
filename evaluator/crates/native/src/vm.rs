@@ -14,6 +14,12 @@ pub const PAGE: usize = if cfg!(target_arch = "aarch64") { 64 << 10 } else { LEA
 /// file.
 pub const LEAST_PAGE: usize = 4096;
 
+/// The size of a page of this kernel.
+pub fn page() -> usize {
+    // SAFETY: it only gives a number.
+    unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
+}
+
 /// `reserve` without huge pages.
 pub const SMALL_PAGES: usize = usize::MAX;
 
@@ -34,7 +40,8 @@ pub fn limit() -> Option<usize> {
 }
 
 /// Reserves zeroed bytes at exactly `at`, which has to start a page, or anywhere if it is 0. Only touched pages take memory,
-/// and a core dump does not have them. From the byte `huge_from` to `HUGE_TO`, a page is 2 MiB.
+/// and a core dump does not have them. From the byte `huge_from` to `HUGE_TO`, a page is 2 MiB. A kernel with larger pages has huge
+/// pages of 32 or 512 MiB, and then all are small.
 pub fn reserve(at: usize, bytes: usize, huge_from: usize) -> Result<*mut u8> {
     let wanted = without_provenance_mut::<u8>(at);
     let got = map_zeros(wanted, bytes, if at == 0 { 0 } else { MAP_FIXED_NOREPLACE })?;
@@ -46,7 +53,7 @@ pub fn reserve(at: usize, bytes: usize, huge_from: usize) -> Result<*mut u8> {
     }
     advise(got, bytes, libc::MADV_DONTDUMP);
     let huge_to = bytes.min(HUGE_TO);
-    if huge_from < huge_to {
+    if huge_from < huge_to && page() == LEAST_PAGE {
         advise(got.wrapping_add(huge_from), huge_to - huge_from, libc::MADV_HUGEPAGE);
     } else {
         // Some systems give huge pages to all that do not refuse them.
@@ -154,15 +161,15 @@ mod tests {
     fn reserves_once_and_gives_back() {
         let heap = reserve(AT, BYTES, 0).unwrap();
         assert_eq!(heap.addr(), AT);
-        assert_eq!(reserve(AT + (1 << 30), 4096, SMALL_PAGES).unwrap_err().raw_os_error(), Some(17));
+        assert_eq!(reserve(AT + (1 << 30), PAGE, SMALL_PAGES).unwrap_err().raw_os_error(), Some(17));
         assert!(reserve(0, 1 << 30, SMALL_PAGES).unwrap().addr() > AT + BYTES);
 
-        let page = without_provenance_mut::<u8>(AT + BYTES - 4096);
+        let page = without_provenance_mut::<u8>(AT + BYTES - PAGE);
         unsafe {
             assert_eq!(page.read(), 0);
             page.write(7);
             assert_eq!(page.read(), 7);
-            discard(page, 4096).unwrap();
+            discard(page, PAGE).unwrap();
             assert_eq!(page.read(), 0);
         }
     }

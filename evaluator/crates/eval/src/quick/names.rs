@@ -293,7 +293,8 @@ impl Names {
 
     #[inline(always)]
     pub fn define(&mut self, name: Name) {
-        self.entries[name as usize].defined += 1;
+        let entry = &mut self.entries[name as usize];
+        entry.defined = entry.defined.wrapping_add(1);
     }
 
     #[inline(always)]

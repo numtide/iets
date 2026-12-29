@@ -357,3 +357,5 @@ fault("host-limit-pulled", "host collections",
        "        self.machine.limit.set(self.machine.first_record.wrapping_add(self.depth.limit));\n"))
 fault("host-argument-early", "host numbers",
       ("eval/src/host.rs", " && !self.host.arguments.contains(number)", ""))
+fault("names-overflow", "ways more-names-than-room",
+      ("eval/src/quick/names.rs", "entry.defined.wrapping_add(1)", "entry.defined + 1"))

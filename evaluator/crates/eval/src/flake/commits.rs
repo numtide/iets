@@ -92,6 +92,7 @@ impl Vm {
                  supported and will stop working in a future release. See https://github.com/NixOS/nix/issues/12281 for \
                  details."
             ));
+            self.go_on()?;
         }
         self.need_folder(input)?;
         if has_flag(input, "exportIgnore") && has_flag(input, "submodules") {
@@ -162,6 +163,7 @@ impl Vm {
         let mut input = input.clone();
         if state.is_dirty {
             self.warn(&format!("Git tree '{shown}' is dirty"));
+            self.go_on()?;
         }
         match state.head {
             Some(head) if state.is_dirty => {

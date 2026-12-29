@@ -209,7 +209,7 @@ impl Vm {
             "Input '{shown}' is unlocked (e.g. lacks a Git revision) but is checked by NAR hash. This is not reproducible \
              and will break after garbage collection or when shared."
         ));
-        Ok(())
+        self.go_on()
     }
 
     /// The store path of an input that is known by its hash.

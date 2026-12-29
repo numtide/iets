@@ -962,7 +962,7 @@ impl Vm {
                                 }
                                 op::CHKS => {
                                     if !self.is_set(acc) {
-                                        self.fail_type("a set", acc);
+                                        self.fail_set(acc);
                                         leave_to!(Next::Fail);
                                     }
                                     pc = pc.add(1);
@@ -1086,6 +1086,7 @@ impl Vm {
                                 op::ADYN => {
                                     let a = *pc >> 8;
                                     let set = pop!();
+                                    save!();
                                     try_acc!(self.check_dynamic(set, acc));
                                     if acc == NULL {
                                         acc = if set == EMPTY_SET { self.new_empty_set() } else { set };
@@ -1124,7 +1125,7 @@ impl Vm {
                                 op::UPD => {
                                     let right = pop!();
                                     if !self.is_set(acc) {
-                                        self.fail_type("a set", acc);
+                                        self.fail_set(acc);
                                         leave_to!(Next::Fail);
                                     }
                                     acc = self.update(acc, right);
@@ -1134,7 +1135,7 @@ impl Vm {
                                 }
                                 op::UPDL | op::LUPD => {
                                     if !self.is_set(acc) {
-                                        self.fail_type("a set", acc);
+                                        self.fail_set(acc);
                                         leave_to!(Next::Fail);
                                     }
                                     let (value, frame) = self.update_literal::<MANY>(acc, *pc, fp);
@@ -1185,12 +1186,14 @@ impl Vm {
                                 op::MUL => {
                                     let left = pop!();
                                     check_operator!();
+                                    save!();
                                     try_acc!(self.multiply(left, acc));
                                     pc = pc.add(1);
                                 }
                                 op::DIV => {
                                     let left = pop!();
                                     check_operator!();
+                                    save!();
                                     try_acc!(self.divide(left, acc));
                                     pc = pc.add(1);
                                 }

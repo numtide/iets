@@ -1317,8 +1317,7 @@ impl Vm {
     #[inline(never)]
     pub(crate) fn concat_two_lists(&mut self, left: Word, right: Word) -> Word {
         if !self.heap.is_list(left) || !self.heap.is_list(right) {
-            self.fail_type("a list", if self.heap.is_list(left) { right } else { left });
-            self.trace_at("while evaluating one of the elements to concatenate", Place::Caller);
+            self.fail_list(if self.heap.is_list(left) { right } else { left });
             return ERR;
         }
         match (left, right) {

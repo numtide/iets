@@ -139,7 +139,7 @@ impl Reader<'_> {
             _ => {
                 reader.vm.drafts.warnings += 1;
                 reader.vm.warn("'exportReferencesGraph' in structured attrs is not a JSON object, ignoring");
-                Ok(())
+                reader.vm.go_on()
             }
         })?;
         for (name, kind) in [

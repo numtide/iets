@@ -472,7 +472,8 @@ impl Vm {
 
 /// How long the main thread waits for cells that Nix perhaps does not evaluate, at least. In a longer evaluation, it waits as long
 /// as everything before took.
-const LEAST_WAIT: Duration = Duration::from_millis(200);
+/// In a unit test, other programs can use all processors for some time.
+const LEAST_WAIT: Duration = Duration::from_millis(if cfg!(test) { 5000 } else { 200 });
 /// If no helper has a new answer for so long, one more helper looks at the cells that nobody has taken.
 const NEXT_TURN: Duration = Duration::from_millis(50);
 

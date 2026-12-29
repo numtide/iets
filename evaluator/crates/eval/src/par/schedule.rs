@@ -147,6 +147,8 @@ struct Turns {
     ready: VecDeque<u32>,
     /// Helpers without a task.
     idle: Vec<u32>,
+    /// The helpers from this number on exist only for `Team::ask`. All others can rest, each with a part of a large task.
+    usual: u32,
     /// The heap parts of the turns that are free.
     areas: Vec<Area>,
     /// The heap part of a thread that somebody has woken.
@@ -267,7 +269,7 @@ struct Signs {
     parkers: [Parker; MAX_THREADS],
     /// The number of tasks that a helper can take.
     queued: AtomicU32,
-    /// `Turns::free`, or 0 if no helper is idle.
+    /// `Turns::free`, or 0 if no usual helper is idle.
     room: AtomicU32,
     /// `Turns::free`, or 0 if a thread is there that can take a turn.
     open: AtomicU32,
@@ -287,8 +289,6 @@ struct Signs {
     is_asking: AtomicBool,
     /// A bit for each helper with a cell of `Team::ask`.
     asked: AtomicU64,
-    /// The same bits, as soon as the main thread knows that it needs all these cells.
-    needed: AtomicU64,
     /// See `Team::set_room`, and the same for the helpers with a cell of `Team::ask`.
     heap: AtomicUsize,
     heap_for_asked: AtomicUsize,
@@ -350,7 +350,7 @@ impl Turns {
         while self.free > 0 {
             let asked = signs.is_asking.load(Ordering::SeqCst).then(|| self.idle.pop()).flatten();
             let next = match asked.or_else(|| self.take_ready(signs)) {
-                None if signs.queued.load(Ordering::SeqCst) != 0 => self.idle.pop(),
+                None if signs.queued.load(Ordering::SeqCst) != 0 => self.take_idle(),
                 next => next,
             };
             let Some(next) = next else { break };
@@ -377,6 +377,12 @@ impl Turns {
         self.ready.remove(place)
     }
 
+    /// A helper for a usual task.
+    fn take_idle(&mut self) -> Option<u32> {
+        let place = self.idle.iter().rposition(|&thread| thread < self.usual)?;
+        Some(self.idle.swap_remove(place))
+    }
+
     fn start(&mut self, thread: u32) {
         self.free -= 1;
         let area = self.areas.pop().unwrap_or_default();
@@ -386,7 +392,8 @@ impl Turns {
     fn show(&self, signs: &Signs) {
         let (has_idle, has_ready) = (!self.idle.is_empty(), !self.ready.is_empty());
         let free = self.free.max(0) as u32;
-        signs.room.store(if has_idle { free } else { 0 }, Ordering::SeqCst);
+        let has_room = self.idle.iter().any(|&thread| thread < self.usual);
+        signs.room.store(if has_room { free } else { 0 }, Ordering::SeqCst);
         signs.open.store(if has_idle || has_ready { 0 } else { free }, Ordering::SeqCst);
         signs.is_over.store(self.free < 0, Ordering::SeqCst);
         signs.ready.store(self.ready.len() as u32, Ordering::SeqCst);
@@ -422,13 +429,6 @@ impl Turns {
                 owner_of(state)
             })
         })
-    }
-
-    /// Whether the main thread waits in `Team::ask` for this one, perhaps without an end. See `Signs::needed`.
-    fn is_needed(&self, me: u32, signs: &Signs) -> bool {
-        let needed = signs.needed.load(Ordering::SeqCst);
-        let waits_for_me = |thread: u32| self.owners(self.waits[thread as usize]).any(|owner| owner == me);
-        threads_in(needed).any(|thread| thread == me || waits_for_me(thread))
     }
 
     /// Whether the owner of a thunk makes a guess, or waits for somebody who does.
@@ -471,6 +471,7 @@ impl Team {
             waits: [0; MAX_THREADS],
             ready: VecDeque::new(),
             idle: Vec::new(),
+            usual: settings.most + settings.spare,
             areas: Vec::new(),
             handed: [const { None }; MAX_THREADS],
             helpers: Vec::new(),
@@ -494,7 +495,6 @@ impl Team {
             guesses: AtomicU64::new(0),
             is_asking: AtomicBool::new(false),
             asked: AtomicU64::new(0),
-            needed: AtomicU64::new(0),
             heap: AtomicUsize::new(usize::MAX),
             heap_for_asked: AtomicUsize::new(0),
             results: Limits::new(),
@@ -691,7 +691,6 @@ impl Team {
                 is_sure: !threads_in(asked).any(|thread| needs(thread, guesses)),
             };
             if turns.resting != 0 && (is_late && threads_in(asked).any(rests) || threads_in(asked).all(rests)) {
-                signs.needed.store(asked, Ordering::SeqCst);
                 turns.end_rests();
                 turns.use_free(signs);
             }
@@ -702,7 +701,6 @@ impl Team {
     /// Nobody needs the cells that are not done. The helpers stop soon. After it, the caller needs `Vm::take_thunks`.
     pub fn end_asked(&mut self) {
         let start = Instant::now();
-        self.signs.needed.store(0, Ordering::SeqCst);
         let is_asked = |giver: Giver, given: u32| giver.thread == 0 && giver.number + 1 == given;
         loop {
             {
@@ -757,7 +755,6 @@ impl Team {
         let _lock = self.queue.lock();
         self.queue.givers[helper as usize] = None;
         self.signs.asked.fetch_and(!(1 << helper), Ordering::SeqCst);
-        self.signs.needed.fetch_and(!(1 << helper), Ordering::SeqCst);
         let asked = &mut self.queue.asked;
         asked.running -= 1;
         asked.open += !has_value as u32;
@@ -772,16 +769,10 @@ impl Team {
     }
 
     /// From now on, this helper evaluates something that Nix perhaps does not evaluate, or not yet. So the main thread may not wait
-    /// for it without an end. `None` if it does so already. Else, the caller gives the result to `end_guess`.
-    pub fn start_guess(&mut self) -> Option<bool> {
+    /// for it without an end, in `sleep_as_main` and in `Vm::settle`. The caller gives the result to `end_guess`.
+    pub fn start_guess(&self) -> bool {
         let bit = 1 << self.me;
-        let is_new = self.signs.guesses.fetch_or(bit, Ordering::SeqCst) & bit == 0;
-        let _lock = self.turns.lock();
-        if self.turns.is_needed(self.me, &self.signs) {
-            self.end_guess(is_new);
-            return None;
-        }
-        Some(is_new)
+        self.signs.guesses.fetch_or(bit, Ordering::SeqCst) & bit == 0
     }
 
     pub fn end_guess(&mut self, is_new: bool) {
@@ -936,7 +927,7 @@ impl Team {
         let parts = (task.end - task.next).div_ceil(self.settings.batch);
         self.arrange(|turns, signs| {
             for _ in 0..parts.min(turns.free.max(0) as u32) {
-                let Some(next) = turns.idle.pop() else { break };
+                let Some(next) = turns.take_idle() else { break };
                 turns.start(next);
             }
             turns.show(signs);
@@ -1103,9 +1094,14 @@ impl Team {
             queue.show(&self.signs);
             return None;
         }
-        let are_first = !is_asked && queue.results.are_first(Bytes::now());
-        let task = if are_first { queue.results.start(Bytes::now()) } else { queue.tasks.pop_front() };
-        let Some(mut task) = task.or_else(|| queue.results.start(Bytes::now())) else {
+        let is_usual = self.me < self.settings.most + self.settings.spare;
+        let start_result = |results: &mut Results| is_usual.then(|| results.start(Bytes::now())).flatten();
+        let are_first = is_usual && !is_asked && queue.results.are_first(Bytes::now());
+        let task = match are_first {
+            true => start_result(&mut queue.results),
+            false => queue.tasks.pop_front_if(|task| is_usual || task.is_asked),
+        };
+        let Some(mut task) = task.or_else(|| start_result(&mut queue.results)) else {
             queue.show(&self.signs);
             return None;
         };
@@ -1221,8 +1217,7 @@ impl Team {
         let me = self.me;
         let patience = if me == 0 { self.patience() } else { Duration::ZERO };
         let needs_no_sleep = self.arrange(|turns, signs| {
-            let may_wait = || if me == 0 { patience > Duration::ZERO } else { !turns.is_needed(me, signs) };
-            if turns.is_cycle(me, thunk) || turns.has_guess(thunk, signs) && !may_wait() {
+            if turns.is_cycle(me, thunk) || me == 0 && patience.is_zero() && turns.has_guess(thunk, signs) {
                 return Some(Waited::Cycle);
             }
             if !ask_owner(thunk) {
@@ -1660,12 +1655,11 @@ mod tests {
         assert_eq!(team.turns.resting, 1 << 2 | 1 << 3);
         team.turns.waits[1] = second;
         team.look_at_asked(false);
-        assert_eq!((team.turns.resting, team.signs.needed.load(Ordering::SeqCst)), (0, 1 << 1));
+        assert_eq!(team.turns.resting, 0);
         assert_eq!(team.look_at_asked(true), progress(false, true));
         team.turns.ready.clear();
         (team.turns.waits[1], team.turns.free) = (0, free);
         team.signs.asked.store(0, Ordering::SeqCst);
-        team.signs.needed.store(0, Ordering::SeqCst);
     }
 
     #[test]

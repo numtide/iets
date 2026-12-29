@@ -560,12 +560,10 @@ impl Vm {
             }
             let is_late = now - changed > NEXT_TURN;
             let Progress { has_turns, is_sure } = self.par.team.look_at_asked(now - answered > NEXT_TURN);
-            if decided.is_some() {
-                continue;
-            }
             let is_blocked = is_late && (asked.waiting > 0 || !has_turns) && !self.par.team.lend_turn();
             // An open cell can fail when the main thread evaluates it.
-            if (is_blocked || !is_sure || asked.open > 0) && now - answered > patience(answered) {
+            let can_fail = is_blocked || !is_sure || asked.open > 0;
+            if decided.is_none() && can_fail && now - answered > patience(answered) {
                 break asked.thrown;
             }
             if is_late && !is_blocked {
@@ -582,7 +580,7 @@ impl Vm {
 
     /// Lets this helper evaluate something that Nix perhaps does not evaluate, or not yet.
     pub(crate) fn guess<T>(&mut self, evaluate: impl FnOnce(&mut Vm) -> Result<T, Failed>) -> Result<T, Failed> {
-        let Some(is_new) = self.par.team.start_guess() else { return Err(self.give_up()) };
+        let is_new = self.par.team.start_guess();
         let result = evaluate(self);
         self.par.team.end_guess(is_new);
         if result.is_err() {

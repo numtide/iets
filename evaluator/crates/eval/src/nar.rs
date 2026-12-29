@@ -401,7 +401,8 @@ impl Walk<'_> {
     }
 
     fn check_names(&self, entries: &[(Vec<u8>, FileKind)]) -> Result<(), NarError> {
-        let same = entries.windows(2).find(|pair| name_in_archive(&pair[0].0) == name_in_archive(&pair[1].0));
+        let same = entries.windows(2).filter(|pair| name_in_archive(&pair[0].0) == name_in_archive(&pair[1].0));
+        let same = same.min_by_key(|pair| &pair[1].0);
         same.map_or(Ok(()), |pair| {
             let path = |i: usize| String::from_utf8_lossy(&[&self.path[..], b"/", &pair[i].0].concat()).into_owned();
             Err(NarError::Msg(format!("file name collision between '{}' and '{}'", path(0), path(1))))
@@ -414,7 +415,7 @@ impl Walk<'_> {
             return Err(NarError::Msg(format!("path '{path}' exceeds maximum NAR directory depth of {MAX_DEPTH}")));
         }
         let mut entries = sys::read_dir(&self.path).map_err(self.io("opening directory"))?;
-        entries.sort_unstable_by(|a, b| name_in_archive(&a.0).cmp(name_in_archive(&b.0)));
+        entries.sort_unstable_by(|(a, _), (b, _)| name_in_archive(a).cmp(name_in_archive(b)).then_with(|| a.cmp(b)));
         if HAS_CASE_HACK {
             self.check_names(&entries)?;
         }
@@ -494,9 +495,14 @@ mod tests {
         let hash = nar_hash(&path, &mut Vec::new(), &mut see).unwrap().digest.base16();
         assert_eq!(seen, ["/A", "/B", "/a", "/a~nix~case~hack~1/X", "/b"]);
         assert_eq!(hash, "f62411ab5eade18c4998eb30b1aea246dd4655c7e03226879408fcacce67a49f");
-        std::fs::write(dir.join("b~nix~case~hack~2"), "").unwrap();
+        // Nix goes through the names as they are in the folder, and stops at the first one that comes again.
+        for name in ["x", "xy", "xy~nix~case~hack~1", "x~nix~case~hack~1"] {
+            std::fs::write(dir.join(name), "").unwrap();
+        }
         let error = nar_hash(&path, &mut Vec::new(), &mut |_: &[u8], _: FileKind| Ok(Part::In)).unwrap_err();
-        assert!(matches!(error, NarError::Msg(text) if text.starts_with("file name collision between '")));
+        let shown = dir.display();
+        let want = format!("file name collision between '{shown}/xy' and '{shown}/xy~nix~case~hack~1'");
+        assert!(matches!(error, NarError::Msg(text) if text == want));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

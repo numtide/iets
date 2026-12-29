@@ -22,4 +22,4 @@ pub mod vm;
 #[cfg(target_os = "macos")]
 use macos::futex;
 #[cfg(target_os = "macos")]
-pub use macos::{copy, near};
+pub use macos::{copy, cxx, near};

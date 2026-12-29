@@ -233,13 +233,22 @@ fn replace_strings(vm: &mut Vm, a: Args) -> Answer {
 fn compiled(vm: &mut Vm, expression: Word, why: &str) -> Result<Rc<Regex>, Failed> {
     let name = vm.need(Vm::need_symbol, expression, why)?;
     vm.ask_time(20 * vm.syms.text(name).len())?;
-    vm.regexes.get(name, vm.syms.text(name)).map_err(|error| {
-        let start = match error {
-            regex::Error::Invalid => "invalid regular expression '",
-            regex::Error::TooLarge => "memory limit exceeded by regular expression '",
-        };
-        vm.failed(Class::Eval, Msg::new(start).bytes(vm.syms.text(name)).text("'"))
-    })
+    vm.regexes.get(name, vm.syms.text(name)).map_err(|error| fail_regex(vm, name, error))
+}
+
+fn fail_regex(vm: &mut Vm, name: Sym, error: regex::Error) -> Failed {
+    let start = match error {
+        regex::Error::Invalid => "invalid regular expression '",
+        regex::Error::TooLarge => "memory limit exceeded by regular expression '",
+    };
+    vm.failed(Class::Eval, Msg::new(start).bytes(vm.syms.text(name)).text("'"))
+}
+
+/// After a run of the matcher without a match.
+fn check_matcher(vm: &mut Vm, expression: Word) -> Result<(), Failed> {
+    let Some(error) = vm.regexes.matcher.failure() else { return Ok(()) };
+    let name = vm.need(Vm::need_symbol, expression, "")?;
+    Err(fail_regex(vm, name, error))
 }
 
 /// The texts of the groups of the last match. A group without a match gives null.
@@ -258,14 +267,19 @@ fn match_(vm: &mut Vm, a: Args) -> Answer {
     let regex = compiled(vm, vm.arg(a, 0), "while evaluating the first argument passed to builtins.match")?;
     let text =
         vm.need(Vm::need_string, vm.arg(a, 1), "while evaluating the second argument passed to builtins.match")?;
-    let is_match = vm.regexes.matcher.match_all(&regex, vm.heap.text_of(&vm.syms, text));
-    Ok(if is_match { group_texts(vm, &regex, text) } else { NULL })
+    vm.ask_time(regex.time_for(vm.text_of(text).len()))?;
+    if vm.regexes.matcher.match_all(&regex, vm.heap.text_of(&vm.syms, text)) {
+        return Ok(group_texts(vm, &regex, text));
+    }
+    check_matcher(vm, vm.arg(a, 0))?;
+    Ok(NULL)
 }
 
 fn split(vm: &mut Vm, a: Args) -> Answer {
     let regex = compiled(vm, vm.arg(a, 0), "while evaluating the first argument passed to builtins.split")?;
     let text =
         vm.need(Vm::need_string, vm.arg(a, 1), "while evaluating the second argument passed to builtins.split")?;
+    vm.ask_time(regex.time_for(vm.text_of(text).len()))?;
     let (mut items, mut last, mut was_empty) = (Vec::new(), 0, false);
     let mut pace = Pace::default();
     while vm.regexes.matcher.find(&regex, vm.heap.text_of(&vm.syms, text), last, was_empty) {
@@ -277,6 +291,7 @@ fn split(vm: &mut Vm, a: Args) -> Answer {
         was_empty = start == end;
     }
     if items.is_empty() {
+        check_matcher(vm, vm.arg(a, 0))?;
         return Ok(vm.heap.list(&[vm.arg(a, 1)]));
     }
     let size = vm.text_of(text).len();

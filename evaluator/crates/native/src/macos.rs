@@ -148,6 +148,8 @@ pub unsafe fn registers(context: *const libc::ucontext_t) -> (usize, usize, bool
     (all.__ss.__sp as usize, all.__ss.__pc as usize, all.__es.__esr >> 26 == CALL)
 }
 
+pub mod cxx;
+
 /// See `futex.rs`.
 pub mod futex {
     use std::ffi::{CStr, c_void};

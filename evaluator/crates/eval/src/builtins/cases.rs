@@ -99,7 +99,8 @@ fn check(files: &[(&str, &str)], threads: u32) {
             }
             options.pure = expression.contains("#pure");
             let strict = !expression.contains("#lazy");
-            let result = (expected(&of_this_processor(file, result)), eval_as_program(options, &complete(expression), strict));
+            let result =
+                (expected(&of_this_processor(file, result)), eval_as_program(options, &complete(expression), strict));
             if !is_same(&result.1, &result.0) {
                 wrong.push(format!("{file}: {expression}\n  Nix: {}\n  own: {}", result.0, result.1));
             }

@@ -1288,3 +1288,65 @@ error:
        at «string»:1:9:
             1| let a = assert false; 1; f = x: { y ? a }: y; b = f 1 { }; in [ (builtins.tryEval b).success (builtins.tryEval b).success b ]
              |         ^
+> builtins.concatMap (x: { a = 1; }) [ 1 ]
+error:
+       … while calling the 'concatMap' builtin
+         at «string»:1:1:
+            1| builtins.concatMap (x: { a = 1; }) [ 1 ]
+             | ^
+
+       … while evaluating the return value of the function passed to builtins.concatMap
+         at «string»:1:24:
+            1| builtins.concatMap (x: { a = 1; }) [ 1 ]
+             |                        ^
+
+       error: expected a list but found a set: { a = 1; }
+> builtins.concatMap (x: 1) [ 1 ]
+error:
+       … while calling the 'concatMap' builtin
+         at «string»:1:1:
+            1| builtins.concatMap (x: 1) [ 1 ]
+             | ^
+
+       … while evaluating the return value of the function passed to builtins.concatMap
+         at «string»:1:21:
+            1| builtins.concatMap (x: 1) [ 1 ]
+             |                     ^
+
+       error: expected a list but found an integer: 1
+> builtins.concatMap (x: y: 1) [ 1 ]
+error:
+       … while calling the 'concatMap' builtin
+         at «string»:1:1:
+            1| builtins.concatMap (x: y: 1) [ 1 ]
+             | ^
+
+       … while evaluating the return value of the function passed to builtins.concatMap
+         at «string»:1:24:
+            1| builtins.concatMap (x: y: 1) [ 1 ]
+             |                        ^
+
+       error: expected a list but found a function: «lambda @ «string»:1:24»
+> builtins.concatMap (x: builtins.head) [ 1 ]
+error:
+       … while calling the 'concatMap' builtin
+         at «string»:1:1:
+            1| builtins.concatMap (x: builtins.head) [ 1 ]
+             | ^
+
+       … while evaluating the return value of the function passed to builtins.concatMap
+         at «string»:1:21:
+            1| builtins.concatMap (x: builtins.head) [ 1 ]
+             |                     ^
+
+       error: expected a list but found the built-in function 'head': «primop head»
+> builtins.concatMap (x: builtins.listToAttrs [ ]) [ 1 ]
+error:
+       … while calling the 'concatMap' builtin
+         at «string»:1:1:
+            1| builtins.concatMap (x: builtins.listToAttrs [ ]) [ 1 ]
+             | ^
+
+       … while evaluating the return value of the function passed to builtins.concatMap
+
+       error: expected a list but found a set: { }

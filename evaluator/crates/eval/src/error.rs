@@ -150,6 +150,12 @@ pub enum Place {
     Early,
 }
 
+impl Place {
+    pub(crate) fn or(self, other: Place) -> Place {
+        if self == Place::Unknown { other } else { self }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct EvalError {
     pub class: Class,

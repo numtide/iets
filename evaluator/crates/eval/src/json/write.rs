@@ -123,10 +123,6 @@ impl<'w> Writer<'w> {
     }
 }
 
-fn first_known(at: Place, other: Place) -> Place {
-    if at == Place::Unknown { other } else { at }
-}
-
 fn utf8_problem(text: &[u8], error: std::str::Utf8Error) -> String {
     let start = error.valid_up_to();
     let Some(len) = error.error_len() else {
@@ -332,7 +328,7 @@ impl Vm {
                 _ => {
                     let msg = Msg::new("cannot convert ").bytes(&self.type_text(v)).text(" to JSON");
                     let own = self.place_of_value(v);
-                    return Err(self.failed_at(msg, first_known(own, at)));
+                    return Err(self.failed_at(msg, own.or(at)));
                 }
             },
         }
@@ -360,7 +356,7 @@ impl Vm {
         };
         let msg = Msg::new("cannot convert ").shown(what).text(" to JSON");
         let own = self.place_of_call(cell);
-        Err(self.failed_at(msg, first_known(own, at)))
+        Err(self.failed_at(msg, own.or(at)))
     }
 
     fn write_json_list(&mut self, list: Word, copy: bool, at: Place, to: &mut Writer) -> Result<(), Failed> {

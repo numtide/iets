@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """expected.py SEED COUNT PACKAGE    commands that ask for many packages, one after the other, against Nix 2.36.0
 
-PACKAGE is a Nix with the evaluator. For such commands its threads work ahead (`expect` in eval_core.h), and an error that Nix ignores
+PACKAGE is a Nix with the evaluator. For such commands its threads work ahead (`soon` in eval_core.h), and an error that Nix ignores
 is not looked for again (`EC_TRY`). Each program is a random set of packages: good ones, some that fail in each way, with a trace or a warning,
 some that share a value that fails, and some that never end after an error that ends the command.
 

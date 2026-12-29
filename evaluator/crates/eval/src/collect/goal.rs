@@ -263,7 +263,8 @@ impl Vm {
         let made = made.map(|(end, settled)| end.saturating_sub(settled) as usize * 8);
         if self.options.collect_stress == 0
             && !self.par.team.has_results()
-            && let Some(needed) = self.heap.needed(self.collector.goal.bytes.max(self.par.team.room_for_results()), made)
+            && let Some(needed) =
+                self.heap.needed(self.collector.goal.bytes.max(self.par.team.room_for_results()), made)
         {
             self.alone(|vm| vm.heap.give_back(needed));
         }

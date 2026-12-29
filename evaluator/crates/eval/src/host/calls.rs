@@ -187,7 +187,8 @@ impl Vm {
 
     /// The text of a string without a context that is there already.
     fn plain_text_of(&self, argument: Word) -> Option<Vec<u8>> {
-        let text = self.heap.done(argument).filter(|&text| self.heap.is_string(text) && self.heap.context(text) == 0)?;
+        let text =
+            self.heap.done(argument).filter(|&text| self.heap.is_string(text) && self.heap.context(text) == 0)?;
         Some(self.text_of(text).to_vec())
     }
 

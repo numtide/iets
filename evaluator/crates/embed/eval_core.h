@@ -461,17 +461,21 @@ typedef struct ec_event {
 
 typedef void (*ec_put_events)(void *to, const ec_event *events, size_t count);
 
-/* What the host will ask for. */
+/* What the host will ask for. Each path leads from `value` to something that the host needs: names of attributes with a NUL
+ * between them. Without a path, that is `value` itself. Only EC_NEED_SMALL can have more than one. */
 typedef struct ec_soon {
   uint64_t value;
-  size_t name_count;
-  const ec_text *names;  /* the attributes that lead from `value` to what the host needs */
+  size_t path_count;
+  const ec_text *paths;
 } ec_soon;
 
 enum ec_need {
   EC_NEED_VALUE = 1,     /* the outermost level */
   EC_NEED_DERIVATION,    /* and the path of the derivation, if it is one */
   EC_NEED_JSON,          /* all of it, as in `json` */
+  EC_NEED_SMALL,         /* the outermost level of many small values, such as packages. A failure does not end this, because the
+                          * host ignores many of them, and no other call ends it: the parts of one of the values come first, and
+                          * then the others go on. */
 };
 
 typedef struct ec_core ec_core;
@@ -531,13 +535,9 @@ struct ec_core {
   /* All of a value, one level after the other. how: enum ec_walk. `put` gets at most 4,096 events. It can call `name` and
    * nothing else, and the pointers stay until it returns. */
   ec_failure (*walk)(void *self, uint64_t value, uint32_t how, ec_pos pos, uint32_t depth, void *to, ec_put_events put);
-  /* Nix is about to `force` these values, one after the other, and of each one that is a set also what these paths of
-   * attributes lead to. The names of a path have a NUL between them. The core can evaluate them before, with threads that have
-   * no other work. It is a hint: nobody can see what the core did ahead, and it asks nothing of the host here. */
-  void (*expect)(void *self, const ec_ref *values, size_t count, const ec_text *paths, size_t path_count);
   /* Nix will ask for all of these after the return, one after the other, if none of them fails. So the other threads of the core
    * begin with them. It changes no answer, and nobody can see what they do before the question for it. `need`: enum ec_need.
-   * `depth` is that of the questions. The next call ends this one, and so does a failure. */
+   * `depth` is that of the questions. The next call ends this one, and so does a failure, but see EC_NEED_SMALL. */
   void (*soon)(void *self, const ec_soon *values, size_t count, uint32_t need, uint32_t depth);
 };
 

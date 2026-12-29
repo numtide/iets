@@ -499,7 +499,11 @@ impl Vm {
         if is_due {
             // The main thread goes on, and it can be a long time until a collection is possible.
             let (goal, results) = (self.collector.goal.bytes, self.par.team.room_for_results());
-            self.let_helpers_use(if all >= 2 * goal.max(results) { all } else { all.clamp(goal, (goal / 4 * 5).max(results)) });
+            self.let_helpers_use(if all >= 2 * goal.max(results) {
+                all
+            } else {
+                all.clamp(goal, (goal / 4 * 5).max(results))
+            });
         }
         let step = self.next_step(old);
         let is_due_outside = self.is_due(true);

@@ -423,14 +423,14 @@ pub struct Attribute {
 #[derive(Clone, Copy)]
 pub struct Soon {
     pub value: u64,
-    pub name_count: usize,
-    pub names: *const Text,
+    pub path_count: usize,
+    pub paths: *const Text,
 }
 
 impl Soon {
-    pub fn names(&self) -> &[Text] {
+    pub fn paths(&self) -> &[Text] {
         // SAFETY: the host gives an array with so many items.
-        unsafe { items(self.names, self.name_count) }
+        unsafe { items(self.paths, self.path_count) }
     }
 }
 
@@ -439,6 +439,7 @@ pub mod need {
     pub const VALUE: u32 = 1;
     pub const DERIVATION: u32 = 2;
     pub const JSON: u32 = 3;
+    pub const SMALL: u32 = 4;
 }
 
 /// `ec_json_flag`
@@ -528,7 +529,6 @@ pub struct Core {
     pub attribute: Option<extern "C" fn(*mut c_void, u64, Text, u64, u32, *mut Attribute) -> u64>,
     pub json: Option<extern "C" fn(*mut c_void, u64, u32, u64, u32, *mut c_void, Put, Put, Put) -> u64>,
     pub walk: Option<extern "C" fn(*mut c_void, u64, u32, u64, u32, *mut c_void, PutEvents) -> u64>,
-    pub expect: Option<extern "C" fn(*mut c_void, *const Ref, usize, *const Text, usize)>,
     pub soon: Option<extern "C" fn(*mut c_void, *const Soon, usize, u32, u32)>,
 }
 
@@ -545,8 +545,7 @@ pub mod what {
     pub const RELEASE: u32 = 5;
     pub const ATTRIBUTE: u32 = 6;
     pub const JSON: u32 = 7;
-    pub const EXPECT: u32 = 8;
-    pub const SOON: u32 = 9;
+    pub const SOON: u32 = 8;
 }
 
 /// `Question.more` of `what::ATTRIBUTE`
@@ -590,13 +589,6 @@ pub struct Question {
     pub more: *const c_void,
 }
 
-/// `Question.more` of `what::EXPECT`
-pub struct Expected<'e> {
-    pub values: &'e [Ref],
-    /// The attributes that the host needs of each of them.
-    pub paths: &'e [Text],
-}
-
 /// What `release` gives back.
 pub struct Released<'n> {
     pub values: &'n [u64],
@@ -636,12 +628,6 @@ impl Question {
     pub fn released(&self) -> &Released<'_> {
         assert!(self.what == what::RELEASE);
         unsafe { &*self.more.cast::<Released>() }
-    }
-
-    pub fn expected(&self) -> &Expected<'_> {
-        assert!(self.what == what::EXPECT);
-        // SAFETY: a question of this kind has it.
-        unsafe { &*self.more.cast::<Expected>() }
     }
 
     pub fn attribute(&self) -> &AttributeOf {

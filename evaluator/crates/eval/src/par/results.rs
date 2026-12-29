@@ -150,7 +150,10 @@ impl Results {
         let bytes = match self.ended {
             0 => return 0,
             LAST.. => now.made.saturating_sub(self.ends[self.ended % LAST]) / LAST,
-            _ => now.made.saturating_sub(self.first) * 2 / (2 * self.ended + (self.running.count() + self.has_own as u32) as usize),
+            _ => {
+                now.made.saturating_sub(self.first) * 2
+                    / (2 * self.ended + (self.running.count() + self.has_own as u32) as usize)
+            }
         };
         bytes.max(1)
     }

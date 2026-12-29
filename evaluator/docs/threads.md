@@ -73,8 +73,8 @@ checks it, and `builtins/limits.rs` says for each builtin what limits it.
 - The cells of `settle` come first. A helper with such a cell, or that one of them waits for, needs no share of the memory and has room beyond the
   goal of the collector (`let_helpers_use_for_asked`). If all other helpers rest at their limit, some put their tasks back (`end_rests_for_asked`).
   Without this, a large evaluation has no answer near the goal, and starts again with one thread.
-- A host that asks one value after the other says before which ones, and which attributes it reads (`expect` in `eval_core.h`). The helpers do
-  this before all that waits already. Before each question, the main thread looks if they still work on it.
+- A host that asks for many small values, one after the other, says before which ones, and which attributes it reads (`soon` with
+  `EC_NEED_SMALL`). The helpers do this before all that waits already. Before each question, the main thread looks if they still work on it.
 - A guess is something that a helper evaluates and Nix perhaps not, inside of a value that Nix needs: `vm.guess(|vm| ..)`. The main thread does
   not wait for it, and makes no guess.
 - All helpers together may be 64 MB and twice the memory of the main thread ahead of it, but at most 1 GB. At this limit, they rest.
@@ -91,7 +91,7 @@ The results of the outermost set or list can be whole systems, and each one make
 - What a helper makes for a later result has its own count (`Task::is_far`). The limit for work ahead does not count it.
 - A helper that needs an answer of the host gives the result back. Then no helper tries one for some time, or until the main thread comes to the
   next one.
-- With a host, `soon` starts it. See `docs/nix.md`.
+- With a host, `soon` starts it, but not with `EC_NEED_SMALL`. See `docs/nix.md`.
 
 ## Depth
 

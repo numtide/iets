@@ -39,8 +39,6 @@ And these numbers have no effect:
   numbers and errors of Nix back after each collection (`Vm::release_lost`).
 - A `release` with nothing in it says that the other side needs memory: a small value here can keep a large one there.
 - **Positions are part of the result**: a NixOS system uses `unsafeGetAttrPos`, and without positions its `.drv` has another path.
-- **Nix says what it is about to ask** (`expect`), where a command goes through many values one after the other: `nix-env -q`, `nix search`,
-  `nix flake show` and `check`. Name only what the command surely asks if nothing fails: the work is for nothing else.
 - **`EC_TRY` is only for code that ignores each `AssertionError` and `ThrownError`, and all of their text.** Then a failure costs no second pass. If
   somebody evaluates the value again, the error comes with all of its text.
 - **A set can come without its attributes** (`EC_LATE_SETS`): a derivation with more than 8 of them, and each set with more than 2000. `hello` has
@@ -54,8 +52,11 @@ And these numbers have no effect:
 - **Nix says what it needs next** (`soon`). It asks for one value after the other, so the helpers would only see one system at a time. Before it goes
   through many results, it gives their numbers, what it needs of each one, and the attributes that lead there: for `nixosConfigurations`, that is
   `config.system.build.toplevel.type`. The helpers begin with them as with the results of `--json` (`docs/threads.md`). Nothing else changes: an error, a
-  message or a new object is there only after the question for its value. `EvalCore::soon` and `partsSoon` are the two functions for the code
+  message or a new object is there only after the question for its value. `EvalCore::soon`, `partsSoon` and `attrsSoon` are the functions for the code
   of Nix, and each command with many results calls one of them. The evaluator cannot see systems in a text that Nix evaluates itself.
+- **`EC_NEED_SMALL` is for many small values**, such as all packages: `nix-env -q`, `nix search`, `nix flake show`. Such a command ignores
+  many failures, goes into some of the values, and asks for several attributes of each one. So a failure or a later `soon` does not end this work.
+  All other needs are for results that can be whole systems. Name only what the command surely asks if nothing fails: the work is for nothing else.
 - **A literal is no thunk for a printer.** The evaluator reads a long value at its first use, and `b = a` waits for `a`. `look` says `EC_LATE` for
   both, and `EC_PEEK` gives the value if Nix has one there. It says so for a value that only a helper has used, too: the answer to `EC_PEEK` is then a
   new start in order, because nobody knows whether Nix has the value.

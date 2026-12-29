@@ -272,7 +272,8 @@ impl Vm {
     /// As `offer`, for what the caller needs before all that waits already.
     pub(crate) fn offer_first(&mut self, task: Task) {
         if self.is_worth(&task) {
-            self.par.team.push_first(task);
+            let calls = self.active_calls();
+            self.par.team.push_first(Task { calls, ..task });
             self.start_for_task();
         }
     }

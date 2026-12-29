@@ -7,7 +7,6 @@
 mod answers;
 mod calls;
 mod errors;
-mod expected;
 mod json;
 mod numbers;
 mod soon;
@@ -33,7 +32,7 @@ use crate::team::Par;
 use crate::vm::{Options, Vm};
 use crate::word::*;
 
-pub(crate) use expected::parts_ahead;
+pub(crate) use soon::parts_ahead;
 
 /// The file of a place that only the host knows. The byte is its number there.
 pub(crate) const HOST_FILE: FileId = FileId::MAX - 1;
@@ -111,8 +110,6 @@ pub struct HostState {
     second: u32,
     /// The host ignores the errors of this question that a `tryEval` catches.
     pub(crate) is_tried: bool,
-    /// Helpers work ahead of the questions: see `Vm::expect`.
-    is_expecting: bool,
 }
 
 /// The places of names, in the order of the names.
@@ -170,7 +167,6 @@ impl HostState {
             passes: 0,
             second: 0,
             is_tried: false,
-            is_expecting: false,
         }
     }
 
@@ -184,7 +180,12 @@ impl HostState {
     pub(crate) fn words(&mut self) -> impl Iterator<Item = &mut Word> {
         let known = &mut *self.known;
         let kept = known.files.values_mut().chain(known.variables.values_mut()).chain(known.nix_path.as_mut());
-        self.own.words().chain(kept).chain(self.builtins.values_mut()).chain(self.calls.words()).chain(self.soon.words())
+        self.own
+            .words()
+            .chain(kept)
+            .chain(self.builtins.values_mut())
+            .chain(self.calls.words())
+            .chain(self.soon.words())
     }
 
     /// The errors that a later question can give again, by their numbers in `Errors`.
@@ -383,10 +384,6 @@ impl Vm {
                 }
                 return 0;
             }
-            what::EXPECT => {
-                self.expect(question);
-                return 0;
-            }
             what::SOON => {
                 self.begin_soon(question);
                 return 0;
@@ -403,7 +400,7 @@ impl Vm {
         }
         // For Nix, a call is a level of the depth before the function runs. Here it is one after that.
         self.set_calls_before(question.depth - (question.what == what::CALL) as u32);
-        self.look_at_expected();
+        self.look_at_small();
         self.par.started = Instant::now();
         self.host.passes += 1;
         self.host.is_tried = question.what == what::FORCE && question.pos == layout::TRY && par::is_on();
@@ -445,7 +442,7 @@ impl Vm {
             what::RELEASE if self.take_back(question) => self.collect_soon(),
             _ => {}
         }
-        if matches!(question.what, what::RELEASE | what::EXPECT | what::SOON) {
+        if matches!(question.what, what::RELEASE | what::SOON) {
             return 0;
         }
         let arguments = self.host.arguments.len();

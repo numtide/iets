@@ -678,7 +678,8 @@ impl Vm {
             );
         }
         let name = store_name(path);
-        let added = self.add_tree(path, Adding { name, method: Method::Nar, filter: NONE, references: 0 });
+        let real = self.resolved(path, false)?;
+        let added = self.add_tree(&real, Adding { name, method: Method::Nar, filter: NONE, references: 0 });
         let item = added.map_err(|_| {
             // `toJSON` copies a path in the same way.
             let path_again = self.heap.path(path);

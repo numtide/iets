@@ -1,0 +1,13 @@
+AArch64 thunk-v8.0
+(* The same on a processor without SWPAL and CASAL. *)
+{ uint64_t cell=1; 0:X1=cell; 0:X5=object; 1:X1=cell; 1:X5=object; }
+ P0               | P1               ;
+ MOV W6,#7        | LDAXR W2,[X1]    ;
+ STR W6,[X5]      | CMP W2,#1        ;
+ MOV X0,#2        | B.NE L0          ;
+ LDAXR X4,[X1]    | MOV W3,#5        ;
+ STLXR W9,X0,[X1] | STLXR W9,W3,[X1] ;
+                  | L0:              ;
+                  | LDAR X7,[X1]     ;
+                  | LDR W8,[X5]      ;
+exists (0:X9=0 /\ 0:X4=1 /\ 1:X2=1 /\ 1:X9=0) \/ (0:X9=0 /\ 1:X7=2 /\ 1:X8=0)

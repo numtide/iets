@@ -107,6 +107,9 @@ need. LIBRARY is `target/release/libnixcore.a` (`cargo build --release -p embed`
 | `images FOLDER SEED COUNT FILE..`, a program of `fuzz` | changed images of compiled code with a right hash: no access to a wrong address |
 | `sanitize.sh thread` | `quick.sh` with ThreadSanitizer and 8 threads: the races by place, in 5 minutes |
 | `sanitize.sh miri` | the unit tests in the file `miri` under Miri. `sanitize.sh miri-all` tries all of them |
+| `sanitize.sh order` | small tests of the protocols between threads under Miri, with 16 different orders of the memory accesses, in 4 minutes |
+| `litmus/run.sh` | the hardest protocols as ARM instructions in `herd7`: all orders that the memory model of ARM allows, in some seconds |
+| `platform.sh` | all that a new kind of computer needs, without a path of another one. See its first lines |
 
 `random/items.py reduce SEED WAY BIN` makes the program of a difference small. AddressSanitizer uses the address of the heap for
 itself, so it needs a copy with another `BASE` in `word.rs`, and with a full address for each `pc` and `sp` of 32 bits.

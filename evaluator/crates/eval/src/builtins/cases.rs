@@ -78,10 +78,10 @@ fn needs_a_foreign_process(expression: &str) -> bool {
     expression.contains("/proc/1/") && !is_foreign()
 }
 
-/// Nix shows the sign of a number that is none, but not on macOS. For the result of a calculation, the processor makes the sign.
-fn expected_here(expression: &str, result: &str) -> String {
-    let has_no_sign = cfg!(target_os = "macos") || cfg!(target_arch = "aarch64") && expression.contains("i - i");
-    if has_no_sign { expected(result).replace("-nan", "nan") } else { expected(result) }
+/// Nix prints the sign that the processor gives to the result of `inf - inf`: none on ARM. On macOS, `nan` never has one.
+fn of_this_computer(file: &str, result: &str) -> String {
+    let has_no_sign = cfg!(target_os = "macos") || cfg!(target_arch = "aarch64") && file == "numbers";
+    if has_no_sign { result.replace("-nan", "nan") } else { result.to_string() }
 }
 
 fn check(files: &[(&str, &str)], threads: u32) {
@@ -100,7 +100,8 @@ fn check(files: &[(&str, &str)], threads: u32) {
             }
             options.pure = expression.contains("#pure");
             let strict = !expression.contains("#lazy");
-            let result = (expected_here(expression, result), eval_as_program(options, &complete(expression), strict));
+            let result =
+                (expected(&of_this_computer(file, result)), eval_as_program(options, &complete(expression), strict));
             if !is_same(&result.1, &result.0) {
                 wrong.push(format!("{file}: {expression}\n  Nix: {}\n  own: {}", result.0, result.1));
             }

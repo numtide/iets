@@ -135,9 +135,7 @@ in
         ''
     );
 }
-# catches a missing per-arch cfg
-// lib.optionalAttrs (stdenv.hostPlatform.system == "x86_64-linux") {
-  cross-riscv64 = ietsRiscv64;
+// lib.optionalAttrs stdenv.hostPlatform.isLinux {
   # evaluator/tests/gate.sh has the tests that need Nix, nixpkgs or a minute of time
   core-test = craneLib.cargoTest (
     dev
@@ -151,6 +149,10 @@ in
       cargoTestExtraArgs = "-- --skip files::tests::a_short_file_is_an_error";
     }
   );
+}
+# catches a missing per-arch cfg
+// lib.optionalAttrs (stdenv.hostPlatform.system == "x86_64-linux") {
+  cross-riscv64 = ietsRiscv64;
   # no directories, no environment and the stack of a browser: this size holds
   # as many Nix calls as a web worker of Chromium 156
   cross-wasi = runCommand "iets-wasi" { nativeBuildInputs = [ nodejs ]; } ''

@@ -1,0 +1,72 @@
+crates/eval/src/cases/fuzz.txt > builtins.readDir /proc/1/fd
+crates/eval/src/cases/fuzz.txt > builtins.readFile /proc/1/environ
+crates/eval/src/cases/numbers.txt > let i = 1.0e200 * 1.0e200; in i - i
+crates/eval/src/cases/numbers.txt > let i = 1.0e200 * 1.0e200; in toString (i - i)
+crates/eval/src/cases/random.txt > random { kind = "regex"; seed = 1000; count = 6; }
+crates/eval/src/cases/random.txt > random { kind = "regex"; seed = 2000; count = 6; }
+crates/eval/src/cases/random.txt > random { kind = "regex"; seed = 3000; count = 6; }
+crates/eval/src/cases/regex.txt > builtins.match "" ""
+crates/eval/src/cases/regex.txt > builtins.match "$*" ""
+crates/eval/src/cases/regex.txt > builtins.match "((a)|(b))*" "ab"
+crates/eval/src/cases/regex.txt > builtins.match "()" ""
+crates/eval/src/cases/regex.txt > builtins.match "(a)\\1" "aa"
+crates/eval/src/cases/regex.txt > builtins.match "(a){24998}" "a"
+crates/eval/src/cases/regex.txt > builtins.match "(|a)" "a"
+crates/eval/src/cases/regex.txt > builtins.match ")" ")"
+crates/eval/src/cases/regex.txt > builtins.match "[[:alpha:]-z]" "-"
+crates/eval/src/cases/regex.txt > builtins.match "[[=a=]]" "A"
+crates/eval/src/cases/regex.txt > builtins.match "[]-a]" "^"
+crates/eval/src/cases/regex.txt > builtins.match "[a-[.z.]]" "c"
+crates/eval/src/cases/regex.txt > builtins.match "[a-c-e]" "d"
+crates/eval/src/cases/regex.txt > builtins.match "[a-é]" "b"
+crates/eval/src/cases/regex.txt > builtins.match "\\}" "}"
+crates/eval/src/cases/regex.txt > builtins.match "^*" ""
+crates/eval/src/cases/regex.txt > builtins.match "a)" "a)"
+crates/eval/src/cases/regex.txt > builtins.match "a{1}{2}" "aa"
+crates/eval/src/cases/regex.txt > builtins.match "a{99994}" "a"
+crates/eval/src/cases/regex.txt > builtins.match "a||b" ""
+crates/eval/src/cases/regex.txt > builtins.match "|" ""
+crates/eval/src/cases/regex.txt > builtins.match (builtins.concatStringsSep "" (builtins.genList (_: "|") 33332)) "a"
+crates/eval/src/cases/regex.txt > builtins.split "" ""
+crates/eval/src/cases/regex.txt > builtins.split "" "ab"
+crates/eval/src/cases/regex.txt > builtins.split "[ab]*?" "aab"
+crates/eval/src/cases/regex.txt > builtins.split "a{99999}" "a"
+crates/eval/src/cases/toml.txt > builtins.fromTOML "a = 1e-400"
+crates/eval/src/cases/toml.txt > toString (builtins.attrValues (builtins.fromTOML "a = nan\nb = -nan\nc = +nan"))
+nixpkgs-hello
+semantics/float-inf
+semantics/path-import-tofile
+semantics/path-order
+semantics/path-readdir
+semantics/rec-depth-thunks-over
+semantics/regex-of-many-parts
+semantics/str-split
+tests/cli/results $ nix --eval --strict -E '[ (builtins.split "" "ab") (builtins.match "" "ab") ]'
+tests/cli/results $ nix --eval --strict -E '[ (builtins.split "(|a)" "aab") (builtins.match "(|a)" "aab") ]'
+tests/cli/results $ nix --eval --strict -E '[ (builtins.split "b|" "abb") (builtins.match "b|" "abb") ]'
+tests/cli/results $ nix --eval -E '"${/sys/kernel/uevent_seqnum}"'
+tests/cli/results $ nix --eval -E 'builtins.readFile /proc/self/cmdline'
+tests/cli/results $ nix --eval -E 'builtins.readFile /sys/kernel/uevent_seqnum'
+tests/cli/results $ nix --eval -E 'import /sys/kernel/uevent_seqnum'
+tests/cli/results $ nix_eval --json 'path:./flake#set."a.b"'
+tests/cli/results $ nix_eval --json 'path:./flake#set."a.b".c'
+tests/cli/results $ nix_eval --json path:./flake
+tests/cli/results $ nix_eval --json path:./flake#absent
+tests/cli/results $ nix_eval --json path:./flake#default
+tests/cli/results $ nix_eval --json path:./flake#other
+tests/cli/results $ nix_eval --raw path:./flake#default.drvPath
+tests/cli/results >        error: opening '/private/tmp/nixeval-case': Permission denied
+tests/cli/results >        error: opening directory '/private/tmp/nixeval-case': Permission denied
+tests/cli/results > error: opening '/private/tmp/nixeval-case': Permission denied
+tests/cli/results > error: opening directory '/private/tmp/nixeval-case': Permission denied
+tests/review/results $ for e in 'builtins.readFile /.' 'builtins.readFile "/"' 'builtins.readFile /tmp' 'builtins.hashFile "sha256" /.' 'builtins.path { path = /.; recursive = false; name = "a"; }'; do nix --eval -E "$e"; done
+tests/review/results $ nix --eval --strict -E "[ (builtins.tryEval (builtins.addErrorContext \"\${toString (import $files/late-error.nix).a} \${toString (import $files/other-late-error.nix).a}\" (throw \"x\"))).success (import $files/other-late-error.nix).a ]"
+tests/review/results $ nix --eval --strict -E "let e = import $files/late-error.nix; in [ (builtins.tryEval (builtins.addErrorContext (toString e.a) (throw \"x\"))).success e.a ]"
+tests/review/results $ nix --eval -E "builtins.addErrorContext (toString (import $files/late-error.nix).a) (throw \"x\")"
+tests/review/results $ nix --eval -E 'builtins.fromTOML "a = 1\nb = \"\\u0000b\"\nc = \"\\u0000c\"\nd = \"\\u0000d\""'
+tests/review/results $ own_store late-error.nix other-late-error.nix; for i in 1 2; do nix --eval -E "(import ${store}late-error.nix).a"; nix --eval -E "(import ${store}other-late-error.nix).a"; nix --eval -E "builtins.addErrorContext \"\${toString (import ${store}late-error.nix).a} \${toString (import ${store}other-late-error.nix).a}\" (throw \"x\")"; done
+tests/review/results $ own_store with-hash; NIX_REMOTE=unix:///nope nix --eval --strict -E "[ (builtins.getContext (builtins.readFile ${store}with-hash)) (builtins.readFile (builtins.storePath ${store}with-hash)) ]"
+tests/review/results >              |                                                                                                                                             ^
+tests/review/results >          at «string»:1:141:
+tests/review/results > [ true true true true true ]
+tests/review/results > true

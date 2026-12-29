@@ -21,6 +21,12 @@ const ANYWHERE: usize = 0;
 /// file.
 pub const LEAST_PAGE: usize = 4096;
 
+/// The size of a page of this kernel.
+pub fn page() -> usize {
+    // SAFETY: it only gives a number.
+    unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
+}
+
 /// `reserve` without huge pages.
 pub const SMALL_PAGES: usize = usize::MAX;
 
@@ -41,7 +47,8 @@ pub fn limit() -> Option<usize> {
 }
 
 /// Reserves zeroed bytes at exactly `at`, which has to start a page, or anywhere if it is 0. Only touched pages take memory,
-/// and a core dump does not have them. From the byte `huge_from` to `HUGE_TO`, a page is 2 MiB.
+/// and a core dump does not have them. From the byte `huge_from` to `HUGE_TO`, a page is 2 MiB. A kernel with larger pages has huge
+/// pages of 32 or 512 MiB, and then all are small.
 pub fn reserve(at: usize, bytes: usize, huge_from: usize) -> Result<*mut u8> {
     let wanted = without_provenance_mut::<u8>(if at == 0 { ANYWHERE } else { at });
     let got = map_zeros(wanted, bytes, if at == 0 { 0 } else { MAP_FIXED_NOREPLACE })?;
@@ -53,7 +60,7 @@ pub fn reserve(at: usize, bytes: usize, huge_from: usize) -> Result<*mut u8> {
     }
     advise(got, bytes, MADV_DONTDUMP);
     let huge_to = bytes.min(HUGE_TO);
-    if huge_from < huge_to {
+    if huge_from < huge_to && page() == LEAST_PAGE {
         advise(got.wrapping_add(huge_from), huge_to - huge_from, MADV_HUGEPAGE);
     } else {
         // Some systems give huge pages to all that do not refuse them.
@@ -132,7 +139,7 @@ fn used_memory() -> Option<[usize; 2]> {
     let text = std::fs::read_to_string("/proc/self/statm").ok()?;
     let mut numbers = text.split(' ').skip(1).map_while(|number| number.parse::<usize>().ok());
     let (all, of_files) = (numbers.next()?, numbers.next()?);
-    Some([all * LEAST_PAGE, all.saturating_sub(of_files) * LEAST_PAGE])
+    Some([all * page(), all.saturating_sub(of_files) * page()])
 }
 
 /// The memory of this process, if the system tells it.

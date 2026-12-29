@@ -92,15 +92,23 @@ def kill(process):
         pass
 
 
+def memory_of(process):
+    """In bytes."""
+    if not os.path.isdir("/proc/self"):
+        found = subprocess.run(["ps", "-o", "rss=", "-p", str(process.pid)], capture_output=True, check=False).stdout.split()
+        return int(found[0]) << 10
+    return int(open(f"/proc/{process.pid}/statm").read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+
+
 def stop_at_limits(process):
     """Such a program ends with 137, as a crash."""
     end = time.monotonic() + LIMIT
     while process.poll() is None:
         try:
-            pages = int(open(f"/proc/{process.pid}/statm").read().split()[1])
+            memory = memory_of(process)
         except (OSError, IndexError):
             return
-        if pages * 4096 > MEMORY << 20 or time.monotonic() > end:
+        if memory > MEMORY << 20 or time.monotonic() > end:
             return kill(process)
         time.sleep(0.05)
 

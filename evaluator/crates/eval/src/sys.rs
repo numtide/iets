@@ -1207,13 +1207,23 @@ const EISDIR: i32 = 21;
 
 /// The size of a regular file, or 0 if only the host knows it. `None` if it is no file and no folder.
 pub fn size_to_read(path: &[u8]) -> Result<Option<usize>> {
-    let own = own_path(path);
-    let about = match std::fs::metadata(path_of(own.as_deref().unwrap_or(path))) {
-        // The host can have files that are not on the disk. All of them have a small size, or the host has them in the memory.
-        Err(_) if own.is_none() => return Ok((kind_of_host(host::kind(path)?) != FileKind::Other).then_some(0)),
-        about => about?,
-    };
+    let Some(own) = own_path(path) else { return size_by_host(path) };
+    let about = std::fs::metadata(path_of(&own))?;
     Ok(if about.is_file() { Some(about.len() as usize) } else { about.is_dir().then_some(0) })
+}
+
+/// The host comes first: only it knows who may look at the path, and the main thread does not wait for a helper that is in the host.
+/// The path has no links.
+fn size_by_host(path: &[u8]) -> Result<Option<usize>> {
+    Ok(match kind_of_host(host::kind(path)?) {
+        FileKind::Regular { .. } => {
+            // The host can have files that are not on the disk. All of them have a small size, or the host has them in the memory.
+            let about = std::fs::symlink_metadata(path_of(path)).ok().filter(|about| about.is_file());
+            Some(about.map_or(0, |about| about.len() as usize))
+        }
+        FileKind::Other => None,
+        FileKind::Dir | FileKind::Link => Some(0),
+    })
 }
 
 /// The host reads a whole file at once, and it does not tell the size before.

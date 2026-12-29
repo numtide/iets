@@ -10,7 +10,7 @@
 set -eu
 . "$(dirname "$0")/lib.sh"
 root=$(dirname "$tests")
-target=x86_64-unknown-linux-gnu
+target=$(uname -m)-unknown-linux-gnu
 export NIGHTLY=${NIGHTLY:-$(nix build --no-link --print-out-paths "$root/..#legacyPackages.$(uname -m)-linux.rustNightly")}
 export OUT=${OUT:-$root/.build} LIMIT=${LIMIT:-300}
 
@@ -19,10 +19,11 @@ nightly() { nix develop "$root/.." -c bash -c 'PATH=$NIGHTLY/bin:$PATH; "$@"' - 
 build_for_threads() {
   cd "$root" || exit
   # The standard library has to be a part of it: its locks tell which thread waits for which.
-  # Cargo adds the flag to those of .cargo/config.toml, so this is the code that we ship. $RUSTFLAGS would replace them.
+  # Cargo adds the flag to those of .cargo/config.toml, so this is the code that we ship. $RUSTFLAGS would replace them, and
+  # `build.rustflags` has no effect beside them.
   unset RUSTFLAGS
   CARGO_TARGET_DIR=$OUT/thread nightly cargo build -p nixeval --features sanitize --release -Zbuild-std --target $target \
-    --config 'build.rustflags=["-Zsanitizer=thread"]' --config profile.release.lto=false --config profile.release.debug=1 \
+    --config "target.'cfg(target_arch = \"$(uname -m)\")'.rustflags=[\"-Zsanitizer=thread\"]" --config profile.release.lto=false --config profile.release.debug=1 \
     --config profile.release.strip=false >&2
   echo "$OUT/thread/$target/release/nixeval"
 }

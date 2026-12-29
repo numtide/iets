@@ -1,8 +1,17 @@
-# The processor that the program and the library need.
-[build]
+# The processor that the program and the library need, for each architecture.
+#
+# `tail-dup-*`: a copy of the dispatch at the end of each operation. Since LLVM 20, a block with many successors gets no copies.
+#
+# `build.rustflags` has no effect beside these. A script that adds a flag adds it to `target.'cfg(..)'.rustflags`.
+[target.'cfg(target_arch = "x86_64")']
 rustflags = [
   "-C", "target-cpu=x86-64-v3",
-  # A copy of the dispatch at the end of each operation. Since LLVM 20, a block with many successors gets no copies.
+  "-C", "llvm-args=-tail-dup-pred-size=100000",
+  "-C", "llvm-args=-tail-dup-succ-size=100000",
+]
+
+[target.'cfg(target_arch = "aarch64")']
+rustflags = [
   "-C", "llvm-args=-tail-dup-pred-size=100000",
   "-C", "llvm-args=-tail-dup-succ-size=100000",
 ]

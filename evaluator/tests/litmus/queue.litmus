@@ -1,0 +1,8 @@
+AArch64 queue
+(* A new task: queued, then room. A thread that goes to sleep: room, then queued. If both see the old value, nobody takes the task. *)
+{ 0:X1=queued; 0:X3=room; 1:X1=queued; 1:X3=room; }
+ P0               | P1           ;
+ MOV W0,#1        | MOV W0,#1    ;
+ SWPAL W0,W4,[X1] | STLR W0,[X3] ;
+ LDAR W2,[X3]     | LDAR W2,[X1] ;
+exists (0:X2=0 /\ 1:X2=0)

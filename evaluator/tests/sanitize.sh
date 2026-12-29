@@ -3,6 +3,8 @@
 #                              WORKERS=8 threads evaluate, and each cell with work goes to a helper
 # sanitize.sh miri [LINE..]    runs unit tests under Miri, each in its own process. Default: the lines "PACKAGE TEST" of the file
 #                              `miri`. All of these have to pass: a test that cannot run in Miri has no place in this file
+# sanitize.sh order [PACKAGE TEST..]   runs the unit tests of protocols between threads under Miri, each with the SEEDS=0..16. In each
+#                              run, an atomic read can give another value that the memory model allows. x86-64 shows few of them
 # sanitize.sh miri-all         runs all unit tests, to make this file again: $OUT/miri/results has "STATE SECONDS PACKAGE TEST"
 # NIGHTLY is the folder of a nightly Rust with `rust-src` and `miri`. Default: the one of the flake. Its first use downloads the
 # crates of the standard library.
@@ -11,10 +13,11 @@ set -eu
 . "$(dirname "$0")/lib.sh"
 root=$(dirname "$tests")
 target=$(uname -m)-unknown-linux-gnu
-export NIGHTLY=${NIGHTLY:-$(nix build --no-link --print-out-paths "$root/..#legacyPackages.$(uname -m)-linux.rustNightly")}
+export FLAKE=${FLAKE:-$(dirname "$root")}
+export NIGHTLY=${NIGHTLY:-$(nix build --no-link --print-out-paths "$FLAKE#legacyPackages.$(uname -m)-linux.rustNightly")}
 export OUT=${OUT:-$root/.build} LIMIT=${LIMIT:-300}
 
-nightly() { nix develop "$root/.." -c bash -c 'PATH=$NIGHTLY/bin:$PATH; "$@"' - "$@"; }
+nightly() { nix develop "$FLAKE" -c bash -c 'PATH=$NIGHTLY/bin:$PATH; "$@"' - "$@"; }
 
 build_for_threads() {
   cd "$root" || exit
@@ -69,6 +72,26 @@ run_miri() {
   [ "$count" -gt 0 ] && [ "$(grep -c '^ok ' "$OUT/miri/results")" = "$count" ]
 }
 
+order_tests="par::schedule::order::a_new_task_wakes_a_helper par::schedule::order::a_key_comes_with_its_value
+  par::schedule::order::a_number_comes_with_its_thing collect::team::tests::a_pool_ends_when_all_work_is_done
+  collect::team::tests::jobs_wait_for_those_before_them collect::team::tests::jobs_that_end_together_are_done"
+
+# run_orders PACKAGE TEST..
+run_orders() {
+  local package=$1 text code=0; shift
+  text=$OUT/miri/order.$package.txt
+  mkdir -p "$OUT/miri"
+  cd "$root" || return
+  # Tree Borrows takes `&NumberMap` for a read of all its fields, also of those that only a thread with the lock uses.
+  CARGO_TARGET_DIR=$OUT/miri/target MIRIFLAGS="-Zmiri-disable-stacked-borrows -Zmiri-permissive-provenance -Zmiri-disable-isolation
+    -Zmiri-ignore-leaks -Zmiri-many-seeds=${SEEDS:-0..16}" timeout "$LIMIT" \
+    bash -c 'nightly cargo miri test -q -p "$@"' - "$package" --lib -- --exact "$@" >"$text" 2>&1 || code=$?
+  # The lines of two runs can be mixed.
+  echo "$package: $(grep -o "running $# test" "$text" | wc -l) runs of $# tests, with the exit status $code. The details are in $text"
+  [ $code = 0 ] && grep -q "running $# test" "$text"
+}
+export -f nightly
+
 all_miri_tests() {
   local package
   cd "$root"
@@ -81,6 +104,11 @@ all_miri_tests() {
 case ${1:-} in
   thread) run_with_threads ;;
   miri) shift; [ $# != 0 ] || mapfile -t lines < <(grep -v '^#' "$tests/miri"); run_miri "${@:-${lines[@]}}" ;;
+  order)
+    shift
+    if [ $# != 0 ]; then run_orders "$@"; exit; fi
+    # shellcheck disable=SC2086
+    run_orders native host::desk::tests::who_sees_the_limit_sees_the_reason && run_orders nixeval $order_tests ;;
   miri-all) mapfile -t lines < <(all_miri_tests); run_miri "${lines[@]}" ;;
-  *) sed -n '2,10s/^# //p' "$0"; exit 2 ;;
+  *) sed -n '2,12s/^# //p' "$0"; exit 2 ;;
 esac

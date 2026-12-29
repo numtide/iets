@@ -253,7 +253,7 @@ part_files() {
   in_shell cargo build -q -j "$THREADS" -p nixeval && python "$tests/random/files.py" "$SEED" 20000 "$CARGO_TARGET_DIR/debug/nixeval"
 }
 part_races() { "$tests/sanitize.sh" thread; }
-part_miri() { "$tests/sanitize.sh" miri; }
+part_miri() { "$tests/sanitize.sh" miri && "$tests/sanitize.sh" order; }
 # Whether the tests find faults on purpose
 part_faults() { python "$tests/faults/run.py"; }
 # What Nix with this evaluator can read and start. PACKAGE is the folder of that Nix.

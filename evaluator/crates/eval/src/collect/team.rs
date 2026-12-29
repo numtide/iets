@@ -208,8 +208,9 @@ mod tests {
     #[test]
     fn a_pool_ends_when_all_work_is_done() {
         let crew = Crew { count: 4, near: None };
-        for _ in 0..if cfg!(miri) { 1 } else { 200 } {
-            let (pool, sum) = (Pool::new(vec![12u32]), AtomicU64::new(0));
+        let (rounds, first) = if cfg!(miri) { (1, 6) } else { (200, 12) };
+        for _ in 0..rounds {
+            let (pool, sum) = (Pool::new(vec![first]), AtomicU64::new(0));
             crew.together(|| {
                 if !pool.enter() {
                     return;
@@ -224,7 +225,7 @@ mod tests {
                     }
                 }
             });
-            assert_eq!(sum.load(Ordering::Relaxed), 1 << 12);
+            assert_eq!(sum.load(Ordering::Relaxed), 1 << first);
         }
     }
 
@@ -237,5 +238,25 @@ mod tests {
             done.end(job);
         });
         assert!(done.is_done(100));
+    }
+
+    /// Each of the two sees that the other one is ready, or both leave the last step to the other.
+    #[test]
+    fn jobs_that_end_together_are_done() {
+        for _ in 0..if cfg!(miri) { 12 } else { 2000 } {
+            let (done, started) = (Done::new(2), AtomicU64::new(0));
+            let end = |job| {
+                started.fetch_add(1, Ordering::Relaxed);
+                while started.load(Ordering::Relaxed) != 2 {
+                    std::hint::spin_loop();
+                }
+                done.end(job);
+            };
+            std::thread::scope(|scope| {
+                scope.spawn(|| end(1));
+                end(0);
+            });
+            assert!(done.is_done(2));
+        }
     }
 }

@@ -78,9 +78,13 @@ fn needs_a_foreign_process(expression: &str) -> bool {
     expression.contains("/proc/1/") && !is_foreign()
 }
 
-/// Nix prints the sign that the processor gives to the result of `inf - inf`: none on ARM.
-fn of_this_processor(result: &str) -> String {
-    if cfg!(target_arch = "aarch64") { result.replace("-nan", "nan") } else { result.to_string() }
+/// ARM gives the result of `inf - inf` no sign, and on Linux for ARM, a `char` has none.
+fn of_this_processor(file: &str, result: &str) -> String {
+    match file {
+        "numbers" if cfg!(target_arch = "aarch64") => result.replace("-nan", "nan"),
+        "regex" if std::ffi::c_char::MIN == 0 => result.replace("! invalid regular expression '[a-é]'", "= [ ]"),
+        _ => result.to_string(),
+    }
 }
 
 /// The result of Nix on macOS, if it is another one there.
@@ -108,8 +112,7 @@ fn check(files: &[(&str, &str)], threads: u32) {
             }
             options.pure = expression.contains("#pure");
             let strict = !expression.contains("#lazy");
-            let result = if *file == "numbers" { of_this_processor(result) } else { result.to_string() };
-            let result = on_macos(expression).map_or(result, str::to_string);
+            let result = on_macos(expression).map_or_else(|| of_this_processor(file, result), str::to_string);
             let result = (expected(&result), eval_as_program(options, &complete(expression), strict));
             if !is_same(&result.1, &result.0) {
                 wrong.push(format!("{file}: {expression}\n  Nix: {}\n  own: {}", result.0, result.1));

@@ -24,7 +24,7 @@ All numbers are from an Apple M4 with 4 fast and 6 slow processors and 32 GB.
 
 ## Results that differ from those of Linux
 
-Nix has these differences, too. `tests/platform/aarch64-darwin` has the names of 72 results of the tests that differ.
+Nix has these differences, too. `tests/platform/aarch64-darwin` has the names of 71 results of the tests that differ.
 
 - Nix uses the C++ library of LLVM there, and its `std::regex` has other rules: an empty alternative is an error, `(a)|b` in a repetition
   forgets old groups, and there is a limit of steps in place of a limit of memory. Nobody has written these rules down, so the evaluator

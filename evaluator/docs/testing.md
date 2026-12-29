@@ -114,6 +114,19 @@ need. LIBRARY is `target/release/libnixcore.a` (`cargo build --release -p embed`
 `random/items.py reduce SEED WAY BIN` makes the program of a difference small. AddressSanitizer uses the address of the heap for
 itself, so it needs a copy with another `BASE` in `word.rs`, and with a full address for each `pc` and `sp` of 32 bits.
 
+## Another kind of computer
+
+`platform.sh` asks the Nix of that computer for all recorded results again. `platform/SYSTEM` has the names of those that may differ from
+x86-64 Linux. On Linux for ARM, there are four reasons:
+
+- the name of the system;
+- a NaN from `inf - inf`: x86-64 gives it a sign, so Nix prints `-nan` there and `nan` on ARM;
+- a range of characters in a regular expression: a `char` of C++ has no sign there, so `[a-é]` is good, and an error on x86-64;
+- a full stack: Nix finds it only on x86-64. On ARM, a signal ends it. The evaluator alone always gives the error of x86-64. In the package, a
+  full stack of Nix ends the program as Nix does.
+
+An emulator shows nothing about the order of memory accesses. Its programs need a stack of 64 MB (`ulimit -s 65532`) and `SLOWER=20`.
+
 ## With several threads
 
 The program uses 8 threads where it can. So nearly all of these scripts test threads. These

@@ -125,6 +125,13 @@ x86-64 Linux. On Linux for ARM, there are four reasons:
 - a full stack: Nix finds it only on x86-64. On ARM, a signal ends it. The evaluator alone always gives the error of x86-64. In the package, a
   full stack of Nix ends the program as Nix does.
 
+Some parts still say BAD there, and no value is wrong:
+
+- two cases of `cli` with `path:./flake#set."a.b"`: the flake has this attribute only for x86-64. Nix then adds "Did you mean text?" to the
+  error, and `nixeval eval` does not. The package has the text of Nix;
+- on macOS, `ways/copies` and the way `copies` of `random/items.py` are "unused", because the evaluator makes no copies of the process there;
+- on macOS, `errors-of-a-loop`, `set-equal` and `text-trim` of `garbage` need more memory than the limits, which are from Linux.
+
 An emulator shows nothing about the order of memory accesses. Its programs need a stack of 64 MB (`ulimit -s 65532`) and `SLOWER=20`.
 
 ## With several threads

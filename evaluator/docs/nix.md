@@ -90,8 +90,9 @@ processors: `nix-env -qaA python3Packages` then needed 2.4 times the time of Nix
 
 Nix evaluates without this library for: `--debugger`, `-vv`, profilers, `NIX_SHOW_STATS`, the settings for lints, a second `EvalState` in the
 same process, `allow-unsafe-native-code-during-evaluation` (after a new start, `exec` would run its program again), an experimental feature that
-the library does not know, a processor without AVX2, a small address space (`ulimit -v`), and `NIX_EVAL_CORE=off`. A derivation that uses
-content addresses, or a feature like that, is made by Nix.
+the library does not know, a processor without AVX2, a small address space (`ulimit -v`), another `use-case-hack` than the default of the
+system (the library reads sources itself, and this setting changes their names), and `NIX_EVAL_CORE=off`. A derivation that uses content
+addresses, or a feature like that, is made by Nix.
 
 `_NIX_EVAL_CORE_LOG=FILE` says if the library did the work: `on`, `off: REASON`, or `again without the core: REASON`. **A comparison proves
 nothing without this log.** `nix-instantiate --eval FILE` evaluates FILE with Nix itself: use `-E 'import FILE'`.

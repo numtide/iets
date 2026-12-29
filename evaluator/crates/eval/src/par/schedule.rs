@@ -1617,6 +1617,37 @@ mod tests {
     }
 
     #[test]
+    fn the_main_thread_does_not_wait_for_a_result_without_an_end() {
+        let (_lock, mut vm) = vm_with(Options { threads: many(4), ..Options::default() });
+        let team = &mut vm.par.team;
+        // Nobody works for this one, so it never ends.
+        team.queue.results.set_goal(1 << 29, Bytes::now());
+        assert!(team.queue.results.open(Task::new(How::Json, EMPTY_LIST, 1..2), 4, Bytes::now()));
+        let task = team.with_results(|results| results.start(Bytes::now())).expect("a task");
+        assert!(team.has_results());
+        team.wait_for_results(Area::default());
+        assert!(team.has_results());
+        team.end_result(&task, 0, 0);
+        team.close_results();
+    }
+
+    #[test]
+    fn a_helper_that_only_guesses_does_not_serve_the_main_thread() {
+        let (_lock, mut vm) = vm_with(Options { threads: many(4), ..Options::default() });
+        let (first, second) = (owned(&mut vm, 1), owned(&mut vm, 2));
+        let team = &mut vm.par.team;
+        (team.turns.waits[0], team.turns.waits[1]) = (first, second);
+        let serves = [0, 1 << 2, 1 << 1].map(|guesses| {
+            team.signs.guesses.store(guesses, Ordering::SeqCst);
+            [1, 2, 3].map(|thread| team.turns.serves_main(thread, &team.signs))
+        });
+        // The end of the test waits for all helpers.
+        team.signs.guesses.store(0, Ordering::SeqCst);
+        (team.turns.waits[0], team.turns.waits[1]) = (0, 0);
+        assert_eq!(serves, [[true, true, false], [true, false, false], [false; 3]]);
+    }
+
+    #[test]
     fn a_thread_for_the_main_thread_gets_the_next_turn() {
         let (_lock, mut vm) = vm_with(Options { threads: many(4), ..Options::default() });
         let (first, second) = (owned(&mut vm, 1), owned(&mut vm, 2));

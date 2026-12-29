@@ -6,6 +6,7 @@
 //   host dead                too little memory: Nix goes on without the evaluator
 //   host full-tables         the same if the names of sets need it
 //   host small               much garbage below a small limit of the memory
+//   host ignored             errors that Nix ignores (EC_TRY), with several threads
 //   host collections         values that Nix has while the evaluator frees others
 //   host away                a helper that waits in a function of the host, perhaps for ever
 //   host abort PROGRAM FILE  a thread of the evaluator ends in a function of the host
@@ -664,19 +665,25 @@ static void session(const std::string & folder)
     std::cout << fmt("%d files, %d errors, %d different, %d times back\n", files, errors, different, again);
 }
 
-/// The class, the text and the places of the error of the first attribute. Each text is another file.
+/// The class, the text and the places of an error.
+static std::string errorOf(Session & session, ec_failure failure)
+{
+    auto core = session.bridge->core;
+    ec_error error;
+    core->values.error(core->self, failure, &error);
+    auto res = fmt("%d %s %d", error.error_class, view(error.text), uint32_t(error.pos));
+    for (size_t i = 0; i < error.trace_count; i++) res += fmt(", %s %d", view(error.traces[i].text), uint32_t(error.traces[i].pos));
+    return res;
+}
+
+/// The error of the first attribute. Each text is another file.
 static std::string errorOf(Session & session, std::string_view expression, ec_pos pos)
 {
     auto core = session.bridge->core;
     ec_value set, out;
     auto t = text(expression);
     session.bridge->ask(core->file(core->self, text("a text"), &t, 0, &set));
-    auto failure = core->values.force(core->self, set.attrs[0].value.id, pos, 1, &out);
-    ec_error error;
-    core->values.error(core->self, failure, &error);
-    auto res = fmt("%d %s %d", error.error_class, view(error.text), uint32_t(error.pos));
-    for (size_t i = 0; i < error.trace_count; i++) res += fmt(", %s %d", view(error.traces[i].text), uint32_t(error.traces[i].pos));
-    return res;
+    return errorOf(session, core->values.force(core->self, set.attrs[0].value.id, pos, 1, &out));
 }
 
 /// The evaluator does not use this place yet, so it has to be as none.
@@ -790,6 +797,112 @@ static void literals()
         check(isThere ? value.kind == EC_INT && value.number == 2 : !value.kind, "another name has a value when the first one has it");
         session.bridge->ask(core->values.force(core->self, a, 0, 0, &value));
     }
+}
+
+static std::pair<std::vector<uint64_t>, std::vector<ec_soon>> soonOf(const ec_value & list)
+{
+    std::vector<uint64_t> ids;
+    std::vector<ec_soon> next;
+    for (size_t i = 0; i < list.count; i++) {
+        ids.push_back(list.items[i].id);
+        next.push_back({list.items[i].id, 0, nullptr});
+    }
+    return {ids, next};
+}
+
+/// Nix tells which values come next (`soon`), and ignores the errors of `throw` and `assert` (EC_TRY). Another error ends the command.
+/// Each answer has to be that of one thread that knows neither.
+static void ignored()
+{
+    constexpr int count = 400;
+    const std::vector<std::string> ends{
+        "1 + { a = i; }", "abort \"stop ${toString i}\"", "{ }.missing", "let x = x; in x", "1 / (i - i)", "wrong", "({ a }: a) { }",
+        "builtins.deepSeq [ (if work i == 0 then 1 else 1 + { }) (throw \"second\") ] 1",
+        "[ (if work i == 0 then 1 else 1 + { }) (throw \"right\") ] == [ 1 2 ]",
+        "builtins.seq (work (i * 9)) (if (builtins.tryEval (throw \"x\")).success then 1 else 1 + { })",
+        "builtins.addErrorContext \"at ${toString i}\" (1 + { })", "builtins.foldl' (a: b: a + b) (work i) [ 1 2 { } ]",
+    };
+    auto programOf = [&](int round) {
+        return R"(let
+          work = i: builtins.foldl' (a: b: a + b) i (builtins.genList (x: x) 400);
+          shared = throw "a shared value"; wrong = 1 + { };
+          kinds = [
+            (i: i) (i: { a = i; }) (i: "text ${toString i}") (i: throw "no ${toString i}") (i: assert work i == 0; i)
+            (i: (builtins.tryEval (throw "x")).value) (i: builtins.addErrorContext "at ${toString i}" (throw "with context")) (i: shared)
+            (i: [ i (throw "inside") ]) (i: builtins.deepSeq [ (if work i == 0 then 1 else throw "first") (1 + { }) ] 1)
+            (i: [ (if work i == 0 then 1 else throw "left") (1 + { }) ] == [ 1 2 ])
+            (i: if (builtins.tryEval (throw "y")).success then i else throw "after a caught one")
+          ];
+        in builtins.genList (i: if i == )" + fmt("%d then %s else ", 40 + round * 137 % (count - 60), ends[round % ends.size()])
+            + fmt("builtins.seq (work i) (builtins.elemAt kinds (i - i / 12 * 12) i)) %d", count);
+    };
+    auto isOpen = [](const std::string & answer) {
+        // The class comes first.
+        return answer.starts_with(fmt("error %d ", EC_THROWN)) || answer.starts_with(fmt("error %d ", EC_ASSERTION));
+    };
+    int caught = 0, again = 0, different = 0, asked = 0;
+    auto answersOf = [&](Session & session, int round, bool isNew) {
+        std::vector<std::string> answers;
+        auto core = session.bridge->core;
+        auto [ids, next] = soonOf(valueOf(session, programOf(round)));
+        if (isNew) core->soon(core->self, next.data(), next.size(), EC_NEED_SMALL, 1);
+        for (auto id : ids) {
+            ec_value out;
+            auto failure = core->values.force(core->self, id, isNew ? EC_TRY : 0, 1, &out);
+            auto isCaught = failure == EC_CAUGHT;
+            caught += isCaught;
+            auto answer = isCaught ? "caught"
+                : failure          ? "error " + errorOf(session, failure)
+                                   : fmt("%d %d %d %s", out.kind, out.kind == EC_INT ? out.number : 0, out.count, out.kind == EC_STRING ? view(out.text) : "");
+            if (failure && !isCaught && isNew && isOpen(answer)) answer = "caught";
+            answers.push_back(answer);
+            if (answer.starts_with("error ") && !isOpen(answer)) break;
+        }
+        return answers;
+    };
+    constexpr int rounds = 48;
+    for (int round = 0; round < rounds; round++) {
+        auto threads = getEnv("BRIDGE_THREADS").value_or("8");
+        setenv("BRIDGE_THREADS", "1", 1);
+        std::vector<std::string> want, got;
+        {
+            Session session;
+            want = answersOf(session, round, false);
+        }
+        setenv("BRIDGE_THREADS", threads.c_str(), 1);
+        Session session;
+        got = answersOf(session, round, true);
+        asked += countsOf(session)["soon"];
+        if (got.back().starts_with("error ") && std::stoi(got.back().substr(6)) >= EC_CAREFUL) {
+            if (again++ < 3) std::cout << fmt("round %d starts again after %d values: %s\n", round, got.size() - 1, got.back());
+            got.pop_back();
+        } else if (got.size() != want.size()) {
+            different++;
+            std::cout << fmt("BAD: round %d ends after %d values, and with one thread after %d\n", round, got.size(), want.size());
+        }
+        for (size_t i = 0; i < std::min(got.size(), want.size()); i++) {
+            if (got[i] == want[i] || got[i] == "caught" && isOpen(want[i])) continue;
+            if (different++ < 5) std::cout << fmt("BAD: value %d in round %d\n  one thread: %s\n  now: %s\n", i, round, want[i], got[i]);
+        }
+    }
+    // After the work of helpers, only one thread knows how Nix shows a set. If the evaluator said only that Nix ignores the error, nobody
+    // would see that the line of `trace` is missing.
+    Session session;
+    auto [ids, next] = soonOf(valueOf(session, R"(let work = i: builtins.foldl' (a: b: a + b) i (builtins.genList (x: x) 2000);
+        in builtins.genList (i: builtins.seq (work i) (if i != 399 then throw "no ${toString i}" else builtins.seq (builtins.tryEval (throw "x")) (builtins.trace { a = i; } (throw "last")))) 400)"));
+    auto core = session.bridge->core;
+    core->soon(core->self, next.data(), next.size(), EC_NEED_SMALL, 1);
+    std::string last;
+    for (auto id : ids) {
+        ec_value out;
+        auto failure = core->values.force(core->self, id, EC_TRY, 1, &out);
+        last = failure == EC_CAUGHT ? "caught" : "error " + errorOf(session, failure);
+    }
+    check(last.starts_with(fmt("error %d ", EC_CAREFUL)), "a line of `trace` with a set: " + last);
+    check(!different, fmt("%d answers are different", different));
+    check(caught > rounds * count / 5 && asked > 0, fmt("%d errors are caught, and the evaluator got %d values before their questions", caught, asked));
+    check(again <= rounds / 6, fmt("%d of %d rounds have to start again", again, rounds));
+    std::cout << fmt("%d rounds with %d values, %d errors are caught, %d rounds have to start again\n", rounds, count, caught, again);
 }
 
 /// The text of `json`, its contexts and the size of its largest part. Or the class and the message of the error.
@@ -1164,6 +1277,7 @@ int main(int argc, char ** argv)
         else if (mode == "after-error") afterError();
         else if (mode == "abort") abortInside(args.front(), args.back());
         else if (mode == "session") session(args.front());
+        else if (mode == "ignored") ignored();
         else if (mode == "small") small(500000000);
         else if (mode == "memory") memory();
         else if (mode == "unwritten") unwritten();

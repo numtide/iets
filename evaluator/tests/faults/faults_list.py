@@ -365,3 +365,41 @@ fault("goal-for-half-a-result", "unit nixeval --lib a_collection_inside_of_a_lar
       ("eval/src/collect/goal.rs", "let most = if is_inside { most.min(par::room_to_end()) } else { most };", "_ = is_inside;"))
 fault("half-a-result-is-settled", "unit nixeval --lib a_collection_inside_of_a_large_result_does_not_make_the_heap_large",
       ("eval/src/collect/goal.rs", "if self.collector.goal.is_inside && is_program {", "if self.collector.goal.is_inside && is_program && false {"))
+fault("caught-any-class", "host ignored",
+      ("eval/src/host.rs", "            && self.error.current.class.is_caught()\n            && self.may_catch()", "            && self.may_catch()"))
+# The main thread clears an error that `tryEval` caught, and it skips no step. So if it stops for the order, the error is of no class
+# that Nix ignores. The condition is a second guard.
+fault("caught-in-any-order", "none",
+      ("eval/src/host.rs", "            && self.may_catch()\n        {\n            self.par.team.drop_tasks(given);",
+       "        {\n            self.par.team.drop_tasks(given);"))
+# `package/asked.py PACKAGE files` finds it. A Nix for each fault would take too long here, and the test host does not ask for this.
+fault("text-in-read-only", "none",
+      ("eval/src/added.rs", "Ok(self.options.read_only && self.is_given(path) && !self.host_has_object(path)?)", "Ok(false)"))
+fault("condition-said-early", "ways literals-in-a-message-of-a-condition",
+      ("eval/src/slow.rs", "        self.slow.unsaid = Some(Unsaid::Condition(value));\n",
+       "        self.fail_type(\"a Boolean\", value);\n        self.error.set_place(Place::Caller);\n"))
+# No program shows it: 20 divisions of a list, by a list or by 0, most of them inside of a comparison, with a collection at each safe point.
+fault("div-not-saved", "none",
+      ("eval/src/run.rs", "                                    save!();\n                                    try_acc!(self.divide(left, acc));",
+       "                                    try_acc!(self.divide(left, acc));"))
+fault("wait-without-end", "unit nixeval --lib the_main_thread_does_not_wait_for_a_result_without_an_end",
+      ("eval/src/par/schedule.rs", "while self.has_results() && start.elapsed() < most && !native",
+       "while self.has_results() && (true || start.elapsed() < most) && !native"))
+# The program starts again in both cases, and it writes no message twice. Without the line, the first try only goes on for some time.
+fault("after-warning-goes-on", "none",
+      ("eval/src/hash.rs", "assuming '{}'\", digest.text(Format::Sri)));\n        self.go_on()?;\n",
+       "assuming '{}'\", digest.text(Format::Sri)));\n"))
+fault("messages-forgotten", "unit nixeval --lib a_message_comes_once_after_two_new_starts",
+      ("eval/src/builtins/messages.rs", "        for message in std::mem::take(&mut self.now) {",
+       "        self.before.clear();\n        for message in std::mem::take(&mut self.now) {"))
+fault("guess-is-sure", "unit nixeval --lib a_helper_that_only_guesses_does_not_serve_the_main_thread",
+      ("eval/src/par/schedule.rs", "let is_sure = |owner: &u32| guesses >> owner & 1 == 0;",
+       "let is_sure = |owner: &u32| guesses >> owner & 1 == 0 || true;"))
+# Only a race detector sees it, and only a host has such a table. No build here has both.
+fault("given-without-lock", "none",
+      ("eval/src/par.rs", "        let _lock = Guard(is_on().then(|| {\n            part.lock.lock(me);\n            &raw const part.lock\n        }));\n        // SAFETY: see above.",
+       "        _ = me;\n        // SAFETY: see above."))
+# The rest of the results is an ordinary task then. All answers are the same, and only the time is different.
+fault("grown-loses-rest", "none",
+      ("eval/src/offer.rs", "self.par.team.put_back(Task { next: i + 1, stops: 0, ..task });",
+       "self.par.team.put_back(Task { next: i + 1, stops: 0, is_result: false, ..task });"))

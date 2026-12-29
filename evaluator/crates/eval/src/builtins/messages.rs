@@ -82,12 +82,29 @@ struct Messages {
     before: BTreeMap<u64, u32>,
 }
 
+impl Messages {
+    fn start_again(&mut self) {
+        for message in std::mem::take(&mut self.now) {
+            *self.before.entry(message).or_default() += 1;
+        }
+    }
+
+    /// False if an evaluation before this one wrote the message.
+    fn is_new(&mut self, message: u64) -> bool {
+        self.now.push(message);
+        match self.before.get_mut(&message) {
+            Some(count) if *count > 0 => {
+                *count -= 1;
+                false
+            }
+            _ => true,
+        }
+    }
+}
+
 /// Starts another evaluation of the same command. It writes no message that those before wrote already.
 pub fn start_again() {
-    let mut messages = MESSAGES.lock().expect("no panic while it was locked");
-    for message in std::mem::take(&mut messages.now) {
-        *messages.before.entry(message).or_default() += 1;
-    }
+    MESSAGES.lock().expect("no panic while it was locked").start_again();
 }
 
 /// How many messages this evaluation gave.
@@ -102,12 +119,9 @@ pub fn write(message: &[u8]) {
     }
     let mut hasher = DefaultHasher::new();
     message.hash(&mut hasher);
-    let hash = hasher.finish();
     let mut messages = MESSAGES.lock().expect("no panic while it was locked");
-    messages.now.push(hash);
-    match messages.before.get_mut(&hash) {
-        Some(count) if *count > 0 => *count -= 1,
-        _ => drop(std::io::stderr().write_all(message)),
+    if messages.is_new(hasher.finish()) {
+        let _ = std::io::stderr().write_all(message);
     }
 }
 
@@ -199,6 +213,16 @@ fn escape_len(text: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_comes_once_after_two_new_starts() {
+        let mut messages = Messages { now: Vec::new(), before: BTreeMap::new() };
+        assert!([1, 1, 2].iter().all(|&message| messages.is_new(message)));
+        messages.start_again();
+        assert!(!messages.is_new(1));
+        messages.start_again();
+        assert_eq!([1, 1, 2, 2, 1].map(|message| messages.is_new(message)), [false, false, false, true, true]);
+    }
 
     #[test]
     fn filter() {

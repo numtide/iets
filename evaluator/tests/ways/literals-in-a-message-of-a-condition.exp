@@ -1,0 +1,24 @@
+! error:
+!        … while evaluating list element at index 0
+! 
+!        … while calling the 'toString' builtin
+!          at /pwd/literals-in-a-message-of-a-condition.nix:6:27:
+!             5|   list = [ { } 1 ];
+!             6|   f = _: { x = [ 1 ]; z = toString (if list then 1 else 2); };
+!              |                           ^
+!             7| in
+! 
+!        … while evaluating a branch condition
+!          at /pwd/literals-in-a-message-of-a-condition.nix:6:40:
+!             5|   list = [ { } 1 ];
+!             6|   f = _: { x = [ 1 ]; z = toString (if list then 1 else 2); };
+!              |                                        ^
+!             7| in
+! 
+!        error: expected a Boolean but found a list: [ «thunk» 1 ]
+!        at /pwd/literals-in-a-message-of-a-condition.nix:6:40:
+!             5|   list = [ { } 1 ];
+!             6|   f = _: { x = [ 1 ]; z = toString (if list then 1 else 2); };
+!              |                                        ^
+!             7| in
+= 1

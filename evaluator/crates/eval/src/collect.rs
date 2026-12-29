@@ -460,7 +460,8 @@ impl Vm {
         let is_outside = self.is_outside(bytes_before(fence));
         let native = fence;
         let wants_all = self.collector.wants_all;
-        let fence = if wants_all { fence } else { self.fence_after_survivors(fence, all) };
+        let is_program = matches!(active, Active::Native { caller: None, .. });
+        let fence = if wants_all { fence } else { self.fence_after_survivors(fence, all, is_program) };
         let old = bytes_before(fence);
         let is_full = sys::is_memory_full();
         let is_due = is_full || wants_all || self.is_due(is_outside);
@@ -475,7 +476,7 @@ impl Vm {
         let tables = if used - old >= used.saturating_sub(settled) / 2 { self.new_tables() } else { 0 };
         // A collection reads the old part, too. A helper can take a new part before the fence is there.
         let is_good = is_full || wants_all || is_due && used + tables >= Goal::least_after(old);
-        let is_between = matches!(active, Active::Native { caller: None, .. }) && !self.par.team.has_results();
+        let is_between = is_program && !self.par.team.has_results();
         if is_good && par::is_on() && !is_test && !is_between && self.par.team.waits_for_result() {
             self.heap.look_at_huge_pages();
             return self.heap.look_after(MIB, false);
@@ -484,7 +485,8 @@ impl Vm {
             let Some(seen) = self.alone(|vm| unsafe { vm.collect(first, fence, births, active) }) else { return };
             self.collector.goal.rest_helpers(all - settled, self.heap.take_paused_bytes());
             if is_good {
-                self.set_goal_after(seen, old, settled, is_outside, fence == native);
+                let is_inside = !is_program && self.par.team.are_results_large();
+                self.set_goal_after(seen, old, settled, is_outside, fence == native, is_inside);
             }
             if is_full {
                 self.leave_room();

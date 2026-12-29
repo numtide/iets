@@ -22,7 +22,7 @@ use crate::word::*;
 pub mod costs;
 mod results;
 mod schedule;
-pub(crate) use results::LARGE;
+pub(crate) use results::{LARGE, room_to_end};
 pub use schedule::*;
 
 /// The main thread, those that run, and those that wait for a thunk of another one.

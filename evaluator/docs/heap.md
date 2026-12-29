@@ -109,6 +109,8 @@ After the first one, 256 MiB are enough: what leaves little also costs little. T
 All these numbers are smaller if the system gives less memory (`sys::part_of_memory`).
 
 - The next collections look only at what came after the last one, as long as the old part is small enough to keep some garbage.
+- What is live in the middle of a large result is garbage soon. So such a collection gives no larger goal than the limit for large results
+  (`par::room_to_end`), and the next one after the result looks at all of it (`Goal::is_inside`).
 - Free memory goes back to the system only if one of the two areas needs it from the other (`Heap::needed`). More than that costs much: the
   program gets the same memory again.
 - Limits of the tests: 1.3 times the peak of Nix with one thread, and with several threads the larger one of 1 GiB and 1.5 times the peak of Nix.

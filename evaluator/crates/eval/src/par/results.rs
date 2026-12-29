@@ -31,7 +31,7 @@ fn room_to_start() -> usize {
     sys::part_of_memory(ROOM_TO_START, 60)
 }
 
-fn room_to_end() -> usize {
+pub(crate) fn room_to_end() -> usize {
     sys::part_of_memory(ROOM_TO_END, 75)
 }
 
@@ -342,6 +342,7 @@ impl Results {
             }
         }
         limits.has_running.store(self.running.count() > 0, Ordering::Relaxed);
+        limits.are_large.store(self.end != 0 && !self.are_small(now), Ordering::Relaxed);
         limits.oldest.store(self.running.0.front().copied().unwrap_or(usize::MAX), Ordering::Relaxed);
         limits.base.store(self.base, Ordering::Relaxed);
         limits.if_much.store(much, Ordering::Relaxed);
@@ -362,6 +363,7 @@ impl Results {
 pub(super) struct Limits {
     /// A helper has a result.
     has_running: AtomicBool,
+    are_large: AtomicBool,
     /// The limits, if a collection would lose much work of the helpers, and if it would not.
     if_much: AtomicUsize,
     if_little: AtomicUsize,
@@ -374,6 +376,7 @@ impl Limits {
     pub const fn new() -> Limits {
         Limits {
             has_running: AtomicBool::new(false),
+            are_large: AtomicBool::new(false),
             if_much: AtomicUsize::new(0),
             if_little: AtomicUsize::new(0),
             base: AtomicUsize::new(0),
@@ -384,6 +387,11 @@ impl Limits {
     /// How large the heap can become before the next collection because of results. 0: not larger than its goal.
     pub fn most_bytes(&self) -> usize {
         self.if_much.load(Ordering::Relaxed)
+    }
+
+    /// The main thread evaluates results that are large, or nobody knows it yet.
+    pub fn are_large(&self) -> bool {
+        self.are_large.load(Ordering::Relaxed)
     }
 
     pub fn has_running(&self) -> bool {

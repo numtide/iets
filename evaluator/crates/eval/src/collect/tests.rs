@@ -131,15 +131,29 @@ fn helpers_rest_when_they_lose_most_of_their_work() {
 fn the_goal_is_near_the_memory_of_nix() {
     let (_lock, mut vm) = vm_with(Options::default());
     assert!(!vm.is_due(true));
-    vm.set_goal_after(Weight(2000 * MIB), 0, 0, true, true);
+    vm.set_goal_after(Weight(2000 * MIB), 0, 0, true, true, false);
     let goal = vm.collector.goal.bytes;
     assert!((3000 * MIB..3700 * MIB).contains(&goal), "{goal}");
     let mut goals = |is_outside: bool| {
-        vm.set_goal_after(Weight(MIB), 0, MIB, is_outside, true);
+        vm.set_goal_after(Weight(MIB), 0, MIB, is_outside, true, false);
         (vm.collector.goal.low, vm.collector.goal.bytes)
     };
     assert_eq!(goals(false), (goal, 512 * MIB), "inside of native code, this says nothing about the program");
     assert_eq!(goals(true), (512 * MIB, 512 * MIB));
+}
+
+/// One half of a large result is live, and it is garbage soon.
+#[test]
+fn a_collection_inside_of_a_large_result_does_not_make_the_heap_large() {
+    let (_lock, mut vm) = vm_with(Options::default());
+    let fence = vm.heap.end_words();
+    vm.collector.settled = EndWords { objects: fence.objects + 1000, thunks: fence.thunks + 1000 };
+    for (is_inside, is_program, stays) in [(false, true, true), (true, false, true), (true, true, false)] {
+        vm.set_goal_after(Weight(900 * MIB), 0, 0, true, true, is_inside);
+        assert_eq!(vm.collector.goal.bytes <= par::room_to_end(), is_inside);
+        let next = vm.fence_after_survivors(fence, 1 << 30, is_program);
+        assert_eq!(next.objects > fence.objects, stays, "{is_inside} {is_program}");
+    }
 }
 
 #[test]

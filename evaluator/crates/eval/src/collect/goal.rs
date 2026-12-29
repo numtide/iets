@@ -45,6 +45,8 @@ pub(super) struct Goal {
     known: Weight,
     /// How many bytes were live at the last collection of the whole heap.
     whole: usize,
+    /// The last collection came in the middle of a large result. What it left is garbage as soon as this result ends.
+    is_inside: bool,
     /// Where the heap ended at the last look, and what the tables needed.
     last: EndWords,
     last_tables: usize,
@@ -129,7 +131,10 @@ impl Vm {
     /// Most of what the last collection left lives for a long time. So the next ones only look at what came later, until that
     /// has become much, too. The first part can have some garbage then, but not more than what was live before, or a quarter of
     /// the heap. `all` is the size of the heap.
-    pub(super) fn fence_after_survivors(&self, fence: EndWords, all: usize) -> EndWords {
+    pub(super) fn fence_after_survivors(&self, fence: EndWords, all: usize, is_program: bool) -> EndWords {
+        if self.collector.goal.is_inside && is_program {
+            return fence;
+        }
         let settled = self.collector.settled;
         let is_later = settled.objects >= fence.objects && settled.thunks >= fence.thunks;
         let whole = self.collector.goal.whole;
@@ -151,7 +156,7 @@ impl Vm {
     }
 
     /// After a collection that saw this much after the fence. `settled` is the end of the collection before it.
-    /// `is_whole` is false after `fence_after_survivors`.
+    /// `is_whole` is false after `fence_after_survivors`. For `is_inside`, see `Goal`.
     pub(super) fn set_goal_after(
         &mut self,
         seen: Weight,
@@ -159,6 +164,7 @@ impl Vm {
         settled: usize,
         is_outside: bool,
         is_whole: bool,
+        is_inside: bool,
     ) {
         let live = bytes_before(self.heap.end_words());
         // What came between this fence and the collection before it counts as garbage, because nobody knows what is live there. If
@@ -172,6 +178,8 @@ impl Vm {
         }
         let low = self.collector.goal.low;
         self.collector.goal.is_poor = most < live * POOR && live > FIRST_GOAL / 4;
+        self.collector.goal.is_inside = is_inside;
+        let most = if is_inside { most.min(par::room_to_end()) } else { most };
         self.set_goal(most.max(old + Goal::least_after(live - old)));
         if !is_outside {
             self.collector.goal.low = low;

@@ -1011,6 +1011,11 @@ impl Team {
         self.signs.results.most_bytes()
     }
 
+    /// See `Limits::are_large`.
+    pub fn are_results_large(&self) -> bool {
+        self.signs.results.are_large()
+    }
+
     /// Whether a helper has a result now.
     pub fn has_results(&self) -> bool {
         self.signs.results.has_running()

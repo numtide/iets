@@ -96,6 +96,17 @@ one_line='
   /^[$>] / || name ~ /workloads/ {if (n++) print text; text = (name ~ /workloads/ ? $1 : name " " $0) "\t"}
   {gsub(/\t/, " "); text = text " " $0}
   END {print text}'
+# Only on x86-64, Nix finds that its stack is full. On ARM, a signal ends it. The error of x86-64 stays the right result.
+keep_ends() {
+  local file
+  cd "$copy/evaluator/tests" || return
+  for file in {semantics,ways,garbage}/*.exp; do
+    if [ "$(tail -1 "$file")" = "= 139" ] && [ "$(tail -1 "$tests/$file")" != "= 139" ]; then
+      echo "a signal ends Nix: $file"
+      cp "$tests/$file" "$file"
+    fi
+  done
+}
 part_record() {
   local names=(semantics ways garbage cli review caches workloads builtins) name bad=0 expected=$tests/platform/$system
   export copy NIX_ORACLE JOBS
@@ -103,6 +114,7 @@ part_record() {
   new_copy
   printf '%s\n' "${names[@]}" | xargs -P "$JOBS" -I{} bash -c 'record "$1" >"$OUT/record.$1" 2>&1 || echo "{} fails: $(tail -1 "$OUT/record.$1")"' - {} | tee "$OUT/record.bad"
   [ ! -s "$OUT/record.bad" ] || return 1
+  keep_ends
   changed | LC_ALL=C sort -u >"$OUT/changed"
   touch "$OUT/recorded"
   cat "$OUT/changed"

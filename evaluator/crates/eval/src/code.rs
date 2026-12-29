@@ -4,7 +4,7 @@
 //! word forward. There is one accumulator, `acc`. "Force" means that `acc` is a value word when the next operation starts.
 //! `top` is the top of the operand stack. All operations that use it remove it.
 //!
-//! A `pc` is the address of a word. The code lies below 4 GiB, so it has 32 bits.
+//! A `pc` is the address of a word, or its low 32 bits: see `whole_address`.
 
 use crate::heap;
 use crate::par::{self, Shared};
@@ -590,7 +590,7 @@ impl Code {
 
     /// The address comes from a thread that has written the word.
     pub fn word(&self, pc: u32) -> u32 {
-        assert!((CODE_START..CODE_START + CODE_BYTES).contains(&(pc as usize)) && pc & 3 == 0);
+        assert!((CODE_START..CODE_START + CODE_BYTES).contains(&whole_address(pc)) && pc & 3 == 0);
         unsafe { *at(pc) }
     }
 
@@ -726,5 +726,5 @@ impl Code {
 /// See `heap::at`.
 #[inline(always)]
 pub(crate) fn at(pc: u32) -> *const u32 {
-    pc as usize as *const u32
+    whole_address(pc) as *const u32
 }

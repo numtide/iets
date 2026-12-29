@@ -23,7 +23,16 @@ pub type LitId = u32;
 
 /// The address of the heap. It lies directly after the tables of `sys.rs`. So the end of the operand stacks fits in a signed number
 /// of 32 bits, too, and a comparison with it is one instruction.
-pub const BASE: usize = 0x5C00_0000;
+///
+/// macOS closes the first 4 GiB of a process. There, the heap is far above all that the system places itself, and at a multiple of
+/// 32 GiB, so that `word_of` subtracts nothing.
+pub const BASE: usize = if cfg!(target_os = "macos") { 1 << 44 } else { 0x5C00_0000 };
+
+/// The address in the code or in a stack that has these low 32 bits.
+#[inline(always)]
+pub const fn whole_address(low: u32) -> usize {
+    BASE >> 32 << 32 | low as usize
+}
 
 /// "Absent", for every kind of number.
 pub const NONE: u32 = u32::MAX;

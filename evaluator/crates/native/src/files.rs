@@ -8,7 +8,12 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::ptr::null_mut;
 
-use libc::{MAP_ANONYMOUS, MAP_FAILED, MAP_FIXED, MAP_POPULATE, MAP_PRIVATE, PROT_READ, PROT_WRITE};
+#[cfg(target_os = "macos")]
+use crate::macos::MAP_POPULATE;
+#[cfg(not(target_os = "macos"))]
+use libc::MAP_POPULATE;
+pub use libc::O_NONBLOCK;
+use libc::{MAP_ANONYMOUS, MAP_FAILED, MAP_FIXED, MAP_PRIVATE, PROT_READ, PROT_WRITE};
 
 use crate::vm::{LEAST_PAGE, PAGE};
 
@@ -49,7 +54,7 @@ fn open(path: &[u8], follow: bool) -> Result<(File, Metadata)> {
         return Err(Error::from_raw_os_error(libc::EINVAL));
     }
     // An open of a pipe waits for a writer without O_NONBLOCK.
-    let flags = if follow { libc::O_NONBLOCK } else { libc::O_NONBLOCK | libc::O_NOFOLLOW };
+    let flags = if follow { O_NONBLOCK } else { O_NONBLOCK | libc::O_NOFOLLOW };
     let file = File::options().read(true).custom_flags(flags).open(OsStr::from_bytes(path))?;
     let about = file.metadata()?;
     if about.is_file() { Ok((file, about)) } else { Err(Error::from_raw_os_error(libc::EISDIR)) }
@@ -107,7 +112,7 @@ impl FileReader {
 }
 
 /// Maps a large file for the rest of the process, with `AFTER` zeros after its bytes. The second result is the part that is
-/// mapped: `vm::discard` gives its memory back, and the next access reads the file again.
+/// mapped: `vm::let_go` gives its memory back, and the next access reads the file again.
 ///
 /// The rest after the last whole page is a copy, because a map shows there what somebody adds to the file.
 ///
@@ -137,7 +142,6 @@ fn area(at: *mut u8, bytes: usize, rights: i32, flags: i32, file: i32) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::ErrorKind;
 
     fn text_of(reader: &mut FileReader, path: &str) -> Result<Vec<u8>> {
         let mut text = Vec::new();
@@ -164,6 +168,7 @@ mod tests {
     }
 
     /// The status of such a file has no size, and Nix reads as many bytes as the status says.
+    #[cfg(target_os = "linux")]
     #[test]
     fn files_without_a_size_are_empty() {
         let mut reader = FileReader::new();
@@ -173,10 +178,11 @@ mod tests {
     }
 
     /// `/sys/kernel/uevent_seqnum` is shorter than the page that its status gives.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_short_file_is_an_error() {
         let error = text_of(&mut FileReader::new(), "/sys/kernel/uevent_seqnum").unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 
     #[test]
@@ -187,7 +193,7 @@ mod tests {
             let (all, mapped) = unsafe { map(path.as_bytes()).unwrap() };
             let mut longer = File::options().append(true).open(&path).unwrap();
             std::io::Write::write_all(&mut longer, &[8; 100]).unwrap();
-            unsafe { crate::vm::discard(mapped.as_ptr(), mapped.len()).unwrap() };
+            unsafe { crate::vm::let_go(mapped.as_ptr(), mapped.len()).unwrap() };
             let (bytes, after) = all.split_at(size);
             assert!(bytes == vec![7; size]);
             assert_eq!(after, [0; AFTER]);
@@ -197,8 +203,11 @@ mod tests {
 
     #[test]
     fn gives_the_error_of_the_system() {
-        let link = read_with_facts(b"/proc/self/exe", &mut [], false).err().unwrap();
-        assert_eq!(link.raw_os_error(), Some(40));
+        let link = format!("/tmp/native-link-{}", std::process::id());
+        std::os::unix::fs::symlink("/", &link).unwrap();
+        let error = read_with_facts(link.as_bytes(), &mut [], false).err().unwrap();
+        std::fs::remove_file(&link).unwrap();
+        assert_eq!(error.raw_os_error(), Some(libc::ELOOP));
         let mut reader = FileReader::new();
         for (path, error) in [("/", 21), ("/dev/null", 21), ("/dev/zero", 21), ("/none", 2), ("/a\0b", 22)] {
             assert_eq!(text_of(&mut reader, path).unwrap_err().raw_os_error(), Some(error));

@@ -30,7 +30,7 @@ const SPAN: usize = 512;
 /// The places of `Depth::waiting`.
 const KNOWN: usize = 1 << 12;
 /// `Machine::limit` is lower by so many records while `Machine::is_pulled`.
-const PULLED: usize = 1 << 36;
+pub(crate) const PULLED: usize = 1 << 36;
 
 /// Builtins with `Last::Value` where Nix has one more level when it forces the argument.
 const NESTING: [&str; 10] = [

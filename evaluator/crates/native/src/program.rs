@@ -41,6 +41,10 @@ pub fn run(args: &[&[u8]], environment: Environment, input: Option<&[u8]>, outpu
 /// The processor time that this thread has used outside of the system. One page fault can take 300 ms in the system, if it has to make
 /// place for a large page.
 pub fn thread_time() -> Duration {
+    #[cfg(target_os = "macos")]
+    // SAFETY: it only returns the thread.
+    return crate::macos::time_of(unsafe { libc::pthread_self() }).map_or(Duration::ZERO, |[own, _]| own);
+    #[cfg(not(target_os = "macos"))]
     duration(usage(libc::RUSAGE_THREAD).ru_utime)
 }
 

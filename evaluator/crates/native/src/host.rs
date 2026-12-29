@@ -19,6 +19,8 @@ pub use crate::fault::{end, end_by_fault};
 pub use desk::{STOPPED_LIMIT, Seat, Work, open, serve, set_wishes, there, unwatch, was_stopped, watch, while_waiting};
 pub(crate) use desk::{is_waker, on_end, on_fault};
 use layout::{Host, Object, Text};
+#[cfg(target_os = "macos")]
+pub(crate) use way_out::{call, leave as leave_call};
 
 static HAS_HOST: AtomicBool = AtomicBool::new(false);
 

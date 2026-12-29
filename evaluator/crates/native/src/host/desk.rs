@@ -279,26 +279,34 @@ static ASKER: AtomicUsize = AtomicUsize::new(0);
 
 /// The asking thread can wait for this one, for example at a lock. So this wakes it, after a time in which it did nothing.
 fn wake_asker() {
-    let used = |clock| {
+    // The processor time of a thread that did not end.
+    #[cfg(target_os = "macos")]
+    let used = crate::macos::time_of;
+    #[cfg(not(target_os = "macos"))]
+    let used = |thread| {
+        let mut clock = 0;
         let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        // SAFETY: it only writes the time.
-        unsafe { libc::clock_gettime(clock, &mut time) };
-        (time.tv_sec, time.tv_nsec)
+        // SAFETY: both only write these places.
+        unsafe {
+            let is_there = libc::pthread_getcpuclockid(thread, &mut clock) == 0;
+            is_there.then(|| {
+                libc::clock_gettime(clock, &mut time);
+                (time.tv_sec, time.tv_nsec)
+            })
+        }
     };
-    let mut clock = 0;
     let mut before = None;
     // No question starts any more, but one can be on its way.
     let mut pauses = 5;
     while pauses > 0 {
         // SAFETY: it only waits.
         unsafe { libc::nanosleep(&libc::timespec { tv_sec: 0, tv_nsec: 200_000_000 }, null_mut()) };
+        // A thread does not end inside of a question.
         let asker = ASKER.load(SeqCst);
-        // SAFETY: a thread does not end inside of a question.
-        if asker == 0 || unsafe { libc::pthread_getcpuclockid(asker as libc::pthread_t, &mut clock) } != 0 {
+        let Some(now) = (asker != 0).then_some(asker as libc::pthread_t).and_then(used) else {
             pauses -= 1;
             continue;
-        }
-        let now = used(clock);
+        };
         if before.replace(now) == Some(now) {
             // SAFETY: see above. `fault::on_fault` knows this signal.
             unsafe { libc::pthread_kill(asker as libc::pthread_t, fault::WAKER) };
@@ -333,7 +341,11 @@ fn leave() -> ! {
     }
     // SAFETY: the call runs, because it puts the old place back at its end. What the frames of the evaluator own stays for ever, and
     // nobody uses it.
-    unsafe { way_out::leave(place) }
+    unsafe {
+        #[cfg(target_os = "macos")]
+        fault::leave_handler(place);
+        way_out::leave(place)
+    }
 }
 
 fn wait_for_ever() -> ! {

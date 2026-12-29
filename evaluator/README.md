@@ -8,7 +8,8 @@ It is a library with a C interface, `crates/embed/eval_core.h`. A Nix 2.36.0 wit
 
 ## Build
 
-Only rustc and the crate `libc`. The processor needs AVX2, BMI2 and FMA (x86-64-v3); `.cargo/config.toml` sets this.
+Only rustc and the crate `libc`. An x86-64 processor needs AVX2, BMI2 and FMA (x86-64-v3); `.cargo/config.toml` sets this. An ARM
+processor needs nothing beyond ARMv8.0.
 
     nix develop .. -c cargo build --release        target/release/{nixeval,libnixcore.a}
     target/release/nixeval --eval --strict -E '1 + 1'

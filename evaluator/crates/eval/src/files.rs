@@ -534,7 +534,10 @@ impl Vm {
 
     /// Each thread has an area of its own for the texts, so the others do not wait for the disk.
     fn own_texts(&mut self) -> &mut Texts {
-        self.texts.as_mut().unwrap_or(&mut self.files.texts)
+        match &mut self.texts {
+            Some(texts) => texts,
+            None => &mut self.files.texts,
+        }
     }
 
     fn read_text(&mut self, path: &[u8], stays: bool, follow: bool) -> IoResult<SourceText> {

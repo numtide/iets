@@ -106,6 +106,7 @@ field of `Vm`, so a new field does not compile without an answer. A new cache wi
 **When it comes.** `collect/goal.rs` has the rule: when the heap has more bytes than Nix would need for the live values, when the tables
 that it can free have become large, or when an area is half full. Nothing is freed before 512 MiB, so an ordinary system has no collection.
 After the first one, 256 MiB are enough: what leaves little also costs little. The goal does not grow with the number of threads.
+All these numbers are smaller if the system gives less memory (`sys::part_of_memory`).
 
 - The next collections look only at what came after the last one, as long as the old part is small enough to keep some garbage.
 - Free memory goes back to the system only if one of the two areas needs it from the other (`Heap::needed`). More than that costs much: the

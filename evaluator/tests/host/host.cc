@@ -5,6 +5,7 @@
 //   host stop [LOOP]         an interrupt in each kind of loop
 //   host dead                too little memory: Nix goes on without the evaluator
 //   host full-tables         the same if the names of sets need it
+//   host small               much garbage below a small limit of the memory
 //   host collections         values that Nix has while the evaluator frees others
 //   host away                a helper that waits in a function of the host, perhaps for ever
 //   host abort PROGRAM FILE  a thread of the evaluator ends in a function of the host
@@ -115,6 +116,13 @@ struct Session
     }
 };
 
+static std::string createProgram(const std::string & name, const std::string & program)
+{
+    auto file = std::filesystem::path(getEnv("TMPDIR").value_or("/tmp")) / fmt("%s-%d.nix", name, getpid());
+    writeFile(file, program);
+    return file.string();
+}
+
 static std::string byNix(const std::string & path)
 {
     EvalState state(LookupPath{}, openStore(), fetchSettings, evalSettings);
@@ -218,6 +226,22 @@ static void stop(const std::string & only)
     }
     check(!only.empty() || hits >= int(loops.size()), fmt("only %d interrupts", hits));
     std::cout << fmt("%d interrupts, the slowest one took %.0f ms\n", hits, worst);
+}
+
+/// A program with much garbage, as many bytes of objects as of thunks, ends below a small limit.
+static void small(size_t limit)
+{
+    setenv("BRIDGE_BYTES", std::to_string(limit).c_str(), 1);
+    Session session;
+    auto value = session.file(createProgram("small", R"(
+      let
+        inherit (builtins) concatLists foldl' genList length;
+        work = i: foldl' (a: k: a + length (concatLists (genList (x: [ x a k i ]) 300)) - 1200) i (genList (k: k) 14000);
+      in foldl' (a: i: a + work i) 0 (genList (i: i) 8))"));
+    rusage use;
+    getrusage(RUSAGE_SELF, &use);
+    check(value == "28", "the value is " + value);
+    std::cout << fmt("the limit is %d MB, and the process had %d MB\n", limit >> 20, use.ru_maxrss >> 10);
 }
 
 static void dead(size_t limit, const std::string & program)
@@ -1140,6 +1164,7 @@ int main(int argc, char ** argv)
         else if (mode == "after-error") afterError();
         else if (mode == "abort") abortInside(args.front(), args.back());
         else if (mode == "session") session(args.front());
+        else if (mode == "small") small(500000000);
         else if (mode == "memory") memory();
         else if (mode == "unwritten") unwritten();
         else if (mode == "changes") changes();

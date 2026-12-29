@@ -226,12 +226,13 @@ impl Vm {
     pub(super) fn set_goal(&mut self, bytes: usize) {
         let (ends, rooms) = (self.heap.end_words(), self.heap.rooms());
         let unused = self.unused_room();
+        let first = sys::part_of_memory(FIRST_GOAL, 50);
         // The helpers make more until the main thread is at a safe point. That is too much only for a program with garbage.
         let least = match par::is_on() {
-            _ if self.collector.count > 0 => FIRST_GOAL / 2,
-            false if native::host::is_there() => FIRST_GOAL - HOST,
-            false => FIRST_GOAL,
-            true => FIRST_GOAL + sys::Part::BOTH_STEPS,
+            _ if self.collector.count > 0 => first / 2,
+            false if native::host::is_there() => first - HOST.min(first),
+            false => first,
+            true => first + sys::Part::BOTH_STEPS,
         };
         // A thread takes a part of the heap before it fills it.
         let least = least.max(bytes_before(self.collector.settled) + unused);

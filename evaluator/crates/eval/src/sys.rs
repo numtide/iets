@@ -152,6 +152,11 @@ pub fn limit_memory(bytes: usize) {
     MOST_PRIVATE.store(private_bytes().unwrap_or(0).saturating_add(most), Ordering::Relaxed);
 }
 
+/// `bytes`, or so many percent of what objects and thunks can have, if that is less.
+pub(crate) fn part_of_memory(bytes: usize, percent: usize) -> usize {
+    bytes.min(MOST_BYTES.load(Ordering::Relaxed) / 100 * percent)
+}
+
 pub(crate) fn has_memory_limit() -> bool {
     MOST_PRIVATE.load(Ordering::Relaxed) != usize::MAX
 }

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use super::schedule::Task;
 use crate::ahead;
+use crate::sys;
 
 /// How many large ones run at the same time, with that of the main thread. The other threads do the tasks of these results. If more
 /// run, they do not end sooner, and the heap has no room for them: they stop, and start again.
@@ -25,6 +26,14 @@ const LAST: usize = 8;
 /// end of a result until it has so much. Then the whole program stays below 1 GiB.
 const ROOM_TO_START: usize = 640 << 20;
 const ROOM_TO_END: usize = 800 << 20;
+
+fn room_to_start() -> usize {
+    sys::part_of_memory(ROOM_TO_START, 60)
+}
+
+fn room_to_end() -> usize {
+    sys::part_of_memory(ROOM_TO_END, 75)
+}
 
 /// A helper that cannot evaluate a large result has perhaps come too early: the main thread has to ask the host something first.
 /// Then nobody starts one until the main thread comes to the next result, or for so long. After this time only one helper tries it,
@@ -191,7 +200,7 @@ impl Results {
         let started = self.base.saturating_add(each.saturating_mul(self.new as usize));
         let running = (self.running.count() + self.has_own as u32) as usize;
         let running = now.heap.saturating_add(self.large.max(each).saturating_mul(running) / 2);
-        started.max(running).saturating_add(each) <= self.most_bytes(ROOM_TO_START, each, 5)
+        started.max(running).saturating_add(each) <= self.most_bytes(room_to_start(), each, 5)
     }
 
     pub fn may_start(&self, now: Bytes) -> bool {
@@ -326,7 +335,7 @@ impl Results {
         let each = self.measured(now).max(self.large);
         let (mut much, mut little) = (0, 0);
         if self.is_helped && (self.running.count() > 0 || !self.waiting.is_empty() && !self.are_small(now)) {
-            much = self.most_bytes(ROOM_TO_END, each, 6);
+            much = self.most_bytes(room_to_end(), each, 6);
             if self.running.count() == 0 {
                 // The main thread has started its own one below the goal.
                 little = much.min(self.goal.saturating_add(each));

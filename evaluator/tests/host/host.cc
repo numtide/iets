@@ -124,15 +124,20 @@ static std::string createProgram(const std::string & name, const std::string & p
     return file.string();
 }
 
-static std::string byNix(const std::string & path)
+static std::string byNix(EvalState & state, const std::string & path)
 {
-    EvalState state(LookupPath{}, openStore(), fetchSettings, evalSettings);
     Value v;
     state.evalFile(state.rootPath(CanonPath(path)), v);
     NixStringContext context;
     std::ostringstream out;
     printValueAsJSON(state, true, v, noPos, out, context, false);
     return out.str();
+}
+
+static std::string byNix(const std::string & path)
+{
+    EvalState state(LookupPath{}, openStore(), fetchSettings, evalSettings);
+    return byNix(state, path);
 }
 
 /* ---- Modes ---- */
@@ -634,6 +639,8 @@ static void session(const std::string & folder)
     settings.readOnlyMode = true;
     int files = 0, errors = 0, again = 0, different = 0;
     std::optional<Session> now;
+    // The earlier files decide the order of the names, and so which one of two undefined variables an error names.
+    std::shared_ptr<EvalState> nix;
     auto answer = [](auto && value) {
         try {
             return value();
@@ -646,8 +653,11 @@ static void session(const std::string & folder)
     std::sort(paths.begin(), paths.end());
     for (auto & path : paths) {
         if (files++ % 30 == 0) now.reset();
-        if (!now) now.emplace();
-        auto want = answer([&] { return byNix(path); });
+        if (!now) {
+            now.emplace();
+            nix = std::make_shared<EvalState>(LookupPath{}, openStore(), fetchSettings, evalSettings);
+        }
+        auto want = answer([&] { return byNix(*nix, path); });
         std::string got;
         try {
             got = answer([&] { return now->file(path); });

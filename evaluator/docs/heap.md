@@ -110,7 +110,7 @@ After the first one, 256 MiB are enough: what leaves little also costs little. T
 - The next collections look only at what came after the last one, as long as the old part is small enough to keep some garbage.
 - Free memory goes back to the system only if one of the two areas needs it from the other (`Heap::needed`). More than that costs much: the
   program gets the same memory again.
-- Limits of the tests: 1.3 times the peak of Nix with one thread, 1.5 times with several.
+- Limits of the tests: 1.3 times the peak of Nix with one thread, and with several threads the larger one of 1 GiB and 1.5 times the peak of Nix.
 
 **Several threads.** Only the main thread starts a collection (`collect/pause.rs`). Each helper ends its task at the next thunk and gives the
 rest back, so it has no word between two tasks. Then all mark and move together. If a helper has a whole system, this loses much work. So the

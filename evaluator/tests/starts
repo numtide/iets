@@ -69,6 +69,7 @@ ways/borders/error-of-caught-value
 ways/copies/error-of-caught-value
 ways/pauses/alias-of-an-alias
 ways/pauses/cycle-of-items
+ways/pauses/error-of-caught-value
 ways/pauses/sets-with-a-cycle
 ways/race/alias-of-an-alias
 ways/race/cycle-of-items

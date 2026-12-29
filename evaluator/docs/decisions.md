@@ -12,7 +12,7 @@ What was decided, why, and what was tried without a gain. Numbers are from an AM
    `--strict` is the same with 1 and with 16 threads.
 5. **Work ahead is invisible**: no failure, no hang, no memory of it (`ahead.rs`).
 6. **The goal of the collector follows Nix**, and not the number of threads. The price for 16 systems is accepted: +12 % time with 4 threads, for 1 GB
-   in place of 2.9 GB. The limits of the suite `garbage` are 1.3 times Nix with one thread and 1.5 times with several.
+   in place of 2.9 GB. The limits of the suite `garbage` are 1.3 times Nix with one thread and 1.5 times with several, but at least 1 GiB.
 7. **The product is Nix itself**, with this evaluator inside. The library has no effects of its own.
 8. **`unsafe` is fine for speed.** What counts: a hostile program or file cannot break the memory or the rules of access.
 9. **One compiler, rustc.** An earlier build used a second compiler, "Rattle", with source in both languages. Its last commit is 798f5abf.

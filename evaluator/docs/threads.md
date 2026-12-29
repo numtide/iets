@@ -91,6 +91,8 @@ The results of the outermost set or list can be whole systems, and each one make
 - What a helper makes for a later result has its own count (`Task::is_far`). The limit for work ahead does not count it.
 - A helper that needs an answer of the host gives the result back. Then no helper tries one for some time, or until the main thread comes to the
   next one.
+  With 2 or 3 threads, the helpers stop this after two such results if they have ended none. The usual reason is a store that does not
+  have the source of the systems: the answer for each file is "not there", and nobody may keep it.
 - With a host, `soon` starts it, but not with `EC_NEED_SMALL`. See `docs/nix.md`.
 
 ## Depth

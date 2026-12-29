@@ -30,6 +30,9 @@ const ROOM_TO_END: usize = 800 << 20;
 /// Then nobody starts one until the main thread comes to the next result, or for so long. After this time only one helper tries it,
 /// and after each trial that fails, the time doubles.
 const FIRST_REST: Duration = Duration::from_millis(20);
+/// With 2 or 3 threads, a result that a helper gives back costs more time than one that it ends saves. If the store does not have the
+/// source of all systems, no helper ends one: only the main thread can ask for it. After so many, they do other tasks.
+const MOST_LOST: u32 = 2;
 
 #[derive(Clone, Copy)]
 pub(super) struct Bytes {
@@ -102,6 +105,8 @@ pub(super) struct Results {
     rest: Option<(Instant, Duration)>,
     /// The last one started after a rest.
     is_trial: bool,
+    /// How many more large ones the helpers may give back. See `MOST_LOST`.
+    chances: u32,
 }
 
 impl Results {
@@ -124,6 +129,7 @@ impl Results {
             is_helped: false,
             rest: None,
             is_trial: false,
+            chances: 0,
         }
     }
 
@@ -133,6 +139,7 @@ impl Results {
             return false;
         }
         (self.end, self.most) = (task.end, most_of(width));
+        self.chances = if width < 4 { MOST_LOST } else { u32::MAX };
         (self.ended, self.has_own, self.new, self.is_helped) = (0, true, 1, false);
         (self.least, self.least_until, self.large, self.rest) = (0, 0, 0, None);
         (self.first, self.base) = (now.made, now.heap);
@@ -192,7 +199,8 @@ impl Results {
             Some((start, rest)) => self.running.count() == 0 && start.elapsed() >= rest,
             None => true,
         };
-        let has_turn = || self.running.count() + (self.has_own as u32) < self.most && self.has_room(now) && is_ready();
+        let has_place = || self.running.count() + (self.has_own as u32) < self.most && self.has_room(now);
+        let has_turn = || self.chances > 0 && has_place() && is_ready();
         // Among small ones there can be large ones.
         let may_start_small = || self.are_small(now) && (self.running.count() == 0 || self.has_room(now));
         !self.waiting.is_empty() && (may_start_small() || has_turn())
@@ -232,6 +240,7 @@ impl Results {
         self.note_ends(ended, now);
         if ended > 0 && task.is_far && bytes >= LARGE {
             self.large = bytes.max(self.large / 2);
+            self.chances = self.chances.saturating_add(1);
         }
         if ended > 0 {
             self.rest = None;
@@ -242,6 +251,7 @@ impl Results {
     pub fn rest(&mut self) {
         // The heap got nothing from it that counts.
         self.new = self.new.saturating_sub(1);
+        self.chances = self.chances.saturating_sub(1);
         // Others that started together with it change nothing.
         let next = self.rest.map_or(FIRST_REST, |(_, rest)| if self.is_trial { rest * 2 } else { rest });
         self.rest = Some((Instant::now(), next));
@@ -480,6 +490,25 @@ mod tests {
         assert_eq!(results.each(at(400)), 100 * MB);
         results.note_lost(&Task { stops: 2, ..tasks[2] }, at(400));
         assert_eq!(results.each(at(400)), 200 * MB);
+    }
+
+    #[test]
+    fn two_threads_end_the_trials_if_all_fail() {
+        for (width, ends, trials) in [(2, false, 2), (2, true, 8), (4, false, 8)] {
+            let mut results = opened(16, width);
+            let starts = (1..=8).filter(|&i| {
+                let now = Bytes { made: if ends { i * 100 * MB } else { 100 * MB }, heap: 10 * MB, far: 0 };
+                results.set_goal(512 * MB, now);
+                let Some(task) = start(&mut results, now) else { return false };
+                if !ends {
+                    results.rest();
+                }
+                results.end(&task, ends as usize, 90 * MB, now);
+                results.pass(task.next, false, now);
+                true
+            });
+            assert_eq!(starts.count(), trials, "{width} threads");
+        }
     }
 
     #[test]

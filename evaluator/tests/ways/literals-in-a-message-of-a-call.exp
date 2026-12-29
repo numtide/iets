@@ -1,0 +1,21 @@
+! error:
+!        … while evaluating list element at index 0
+! 
+!        … while calling the 'toString' builtin
+!          at /pwd/literals-in-a-message-of-a-call.nix:6:27:
+!             5|   list = [ { } 1 ];
+!             6|   f = _: { x = [ 1 ]; z = toString (({ a }: a) list); };
+!              |                           ^
+!             7| in
+! 
+!        … from call site
+!          at /pwd/literals-in-a-message-of-a-call.nix:6:37:
+!             5|   list = [ { } 1 ];
+!             6|   f = _: { x = [ 1 ]; z = toString (({ a }: a) list); };
+!              |                                     ^
+!             7| in
+! 
+!        (stack trace truncated; use '--show-trace' to show the full, detailed trace)
+! 
+!        error: expected a set but found a list: [ «thunk» 1 ]
+= 1

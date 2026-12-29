@@ -24,8 +24,23 @@ const CALLING_FUNCTOR: &str = "while calling a functor (an attribute set with a 
 const BAD_CONTEXT: &str =
     "while evaluating the error message passed to builtins.addErrorContext, another error occurred: ";
 
+/// A failure of the loop without its message. The message can evaluate a part of a value, and the loop has to save its stacks before.
+#[derive(Clone, Copy)]
+enum Unsaid {
+    Condition(Word),
+    NoSet(Word),
+    NoList(Word),
+    Selection(Word),
+    Overrides(Word),
+    /// The function, the cell of the argument or `HOLE`, and the argument.
+    Argument([Word; 3]),
+    /// The cell of the set, and the address of its descriptor.
+    With(Word, u32),
+}
+
 /// The fields of `Vm` for this module.
 pub(crate) struct SlowState {
+    unsaid: Option<Unsaid>,
     /// By form and shape: the number of a plan.
     plan_of: NumberMap,
     /// For each name of the pattern: its slot in the argument, `CONSTANT | index`, or `NONE` for any other default.
@@ -36,7 +51,7 @@ pub(crate) struct SlowState {
 impl SlowState {
     /// `plans` is a power of two.
     pub fn new(plans: usize) -> SlowState {
-        SlowState { plan_of: NumberMap::new(plans), plans: Vec::new(), copied: Vec::new() }
+        SlowState { unsaid: None, plan_of: NumberMap::new(plans), plans: Vec::new(), copied: Vec::new() }
     }
 
     /// About the memory of all plans.
@@ -252,6 +267,7 @@ impl Vm {
             {
                 return self.apply_functor(regs, function, functor);
             }
+            (self.machine.sp, self.machine.cs) = (regs.sp, regs.cs);
             self.fail_call(function);
             Next::Fail
         }
@@ -352,7 +368,7 @@ impl Vm {
             let (header, outer) = read_pair(at(function));
             let body = self.code.body(header >> 8);
             if !self.is_set(argument) {
-                self.fail_argument(if cell == HOLE { argument } else { cell }, cell == HOLE, function);
+                self.slow.unsaid = Some(Unsaid::Argument([function, cell, argument]));
                 return std::ptr::null_mut();
             }
             let (frame, _) = self.new_frame::<true>(body.header, body.in_heap != 0, sp);
@@ -528,8 +544,53 @@ impl Vm {
     #[cold]
     #[inline(never)]
     pub(crate) fn fail_condition(&mut self, value: Word) {
-        self.fail_type("a Boolean", value);
-        self.error.set_place(Place::Caller);
+        self.slow.unsaid = Some(Unsaid::Condition(value));
+    }
+
+    /// The operand of an operation is no set.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn fail_set(&mut self, value: Word) {
+        self.slow.unsaid = Some(Unsaid::NoSet(value));
+    }
+
+    /// The operand of `++` is no list.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn fail_list(&mut self, value: Word) {
+        self.slow.unsaid = Some(Unsaid::NoList(value));
+    }
+
+    /// Makes the message of the failure, if it has none.
+    fn complete_failure(&mut self) {
+        match self.slow.unsaid.take() {
+            None => {}
+            Some(Unsaid::Condition(value)) => {
+                self.fail_type("a Boolean", value);
+                self.error.set_place(Place::Caller);
+            }
+            Some(Unsaid::NoSet(value)) => _ = self.fail_type("a set", value),
+            Some(Unsaid::NoList(value)) => {
+                self.fail_type("a list", value);
+                self.trace_at("while evaluating one of the elements to concatenate", Place::Caller);
+            }
+            Some(Unsaid::Overrides(value)) => {
+                self.fail_type("a set", value);
+                self.trace("while evaluating the `__overrides` attribute", None);
+            }
+            Some(Unsaid::Selection(value)) => {
+                self.fail_type("a set", value);
+                self.trace_at(SELECTING, Place::Caller);
+            }
+            Some(Unsaid::Argument([function, cell, argument])) => {
+                self.fail_argument(if cell == HOLE { argument } else { cell }, cell == HOLE, function);
+            }
+            Some(Unsaid::With(cell, used)) => {
+                self.fail_cell_type("a set", cell);
+                let text = "while evaluating the first subexpression of a with expression";
+                self.trace_at(text, Place::Used(used));
+            }
+        }
     }
 
     // Failures.
@@ -541,6 +602,7 @@ impl Vm {
         unsafe {
             (self.machine.sp, self.machine.cs) = (regs.sp, regs.cs);
             (*regs.cs).pc = Code::RETURN;
+            self.complete_failure();
             let operator = self.depth.failed.take();
             let pc = operator.unwrap_or(regs.pc.addr() as u32);
             if pc != Code::RETURN && self.needs_details() {
@@ -828,8 +890,7 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn fail_selection(&mut self, value: Word) -> Word {
-        self.fail_type("a set", value);
-        self.trace_at(SELECTING, Place::Caller);
+        self.slow.unsaid = Some(Unsaid::Selection(value));
         ERR
     }
 
@@ -949,9 +1010,7 @@ impl Vm {
                     return (Found::Nothing, ERR);
                 }
                 if !self.is_set(set) {
-                    self.fail_cell_type("a set", *place);
-                    let used = Place::Used(pc.addr() as u32 + 8 + 4 * i);
-                    self.trace_at("while evaluating the first subexpression of a with expression", used);
+                    self.slow.unsaid = Some(Unsaid::With(*place, pc.addr() as u32 + 8 + 4 * i));
                     return (Found::Nothing, ERR);
                 }
                 if let Some(cell) = self.get(set, name) {
@@ -974,8 +1033,7 @@ impl Vm {
     /// Runs `OVERRIDE`.
     pub(crate) unsafe fn override_names(&mut self, literal: LitId, overrides: Word, fp: *mut u32) -> Word {
         if !self.is_set(overrides) {
-            self.fail_type("a set", overrides);
-            self.trace("while evaluating the `__overrides` attribute", None);
+            self.slow.unsaid = Some(Unsaid::Overrides(overrides));
             return ERR;
         }
         let lit = self.code.lits.get(literal);

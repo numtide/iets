@@ -208,6 +208,8 @@ fault("open-words", "ways derivations-again equal-derivations",
 fault("aliases-once", "ways alias-of-an-alias",
       ("eval/src/collect.rs", "while marker.aliases(aliases) {",
        "if marker.aliases(aliases) {"))
+fault("message-below-the-records", "ways literals-in-a-message",
+      ("eval/src/slow.rs", "        self.slow.unsaid = Some(Unsaid::Selection(value));\n", "        self.fail_type(\"a set\", value);\n"))
 fault("sides-old", "ways equal-with-garbage",
       ("eval/src/equal.rs", "b: self.arg(operands, 1), place: sides.place }",
        "b: sides.b, place: sides.place }"))

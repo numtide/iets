@@ -78,14 +78,13 @@ static MESSAGES: Mutex<Messages> = Mutex::new(Messages { now: Vec::new(), before
 
 struct Messages {
     now: Vec<u64>,
-    /// How often the evaluation before wrote each message that this one did not repeat yet.
+    /// How often the evaluations before wrote each message that this one did not repeat yet.
     before: BTreeMap<u64, u32>,
 }
 
-/// Starts another evaluation of the same command. It writes no message that the one before wrote already.
+/// Starts another evaluation of the same command. It writes no message that those before wrote already.
 pub fn start_again() {
     let mut messages = MESSAGES.lock().expect("no panic while it was locked");
-    messages.before.clear();
     for message in std::mem::take(&mut messages.now) {
         *messages.before.entry(message).or_default() += 1;
     }

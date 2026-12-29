@@ -125,7 +125,9 @@ impl Vm {
     /// The kind of a file for `readFileType`, which follows no links at all.
     fn kind_without_links(&mut self, path: &[u8]) -> Result<FileKind, Failed> {
         if let Some(link) = self.link_above(path)? {
-            let msg = Msg::new("path '").bytes(&link).text("' (or its ancestor) is a symlink");
+            // On Linux, Nix opens the whole path at once, and it does not know which part is the link.
+            let shown = if cfg!(target_os = "macos") { &link } else { parent(path) };
+            let msg = Msg::new("path '").bytes(shown).text("' (or its ancestor) is a symlink");
             return Err(self.failed(Class::Io, msg));
         }
         match self.file_kind(path, false)? {

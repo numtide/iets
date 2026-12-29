@@ -458,8 +458,14 @@ impl Vm {
                 Failed
             }
             NarError::Msg(msg) => self.failed(Class::Io, msg),
-            NarError::Io(_, path, error) if is_missing(&error) => self.fail_no_path(&path),
-            NarError::Io(doing, path, error) => self.fail_io(doing, &path, error),
+            NarError::Io(doing, path, error) => {
+                // Nix copies the path without links in its folders.
+                let path = match self.resolved(&path, false) {
+                    Ok(path) => path,
+                    Err(failed) => return failed,
+                };
+                if is_missing(&error) { self.fail_no_path(&path) } else { self.fail_io(doing, &path, error) }
+            }
         }
     }
 }

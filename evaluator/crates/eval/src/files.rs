@@ -560,6 +560,16 @@ impl Vm {
         if error.kind() == ErrorKind::UnexpectedEof {
             return self.failed(Class::Io, Msg::new("unexpected end-of-file reading from \"").bytes(path).text("\""));
         }
+        let is_refused = doing == STATUS && error.kind() == ErrorKind::PermissionDenied;
+        let folder = is_refused.then(|| self.resolved(parent(path), true).ok()).flatten();
+        let real = folder.as_ref().map(|folder| joined(folder, base_name(path)));
+        let (doing, path) = match (&folder, &real) {
+            // Nix opens the folder first.
+            (Some(folder), _) if cfg!(target_os = "macos") => ("opening directory", &folder[..]),
+            (_, Some(real)) => (doing, &real[..]),
+            _ if is_refused && cfg!(target_os = "macos") => ("opening directory", parent(path)),
+            _ => (doing, path),
+        };
         let quote = if doing == STATUS { "\"" } else { "'" };
         let msg = Msg::new(doing).text(" ").text(quote).bytes(path).text(quote).text(": ");
         self.failed(Class::Io, msg.shown(sys::reason(&error)))
@@ -678,8 +688,7 @@ impl Vm {
             );
         }
         let name = store_name(path);
-        let real = self.resolved(path, false)?;
-        let added = self.add_tree(&real, Adding { name, method: Method::Nar, filter: NONE, references: 0 });
+        let added = self.add_tree(path, Adding { name, method: Method::Nar, filter: NONE, references: 0 });
         let item = added.map_err(|_| {
             // `toJSON` copies a path in the same way.
             let path_again = self.heap.path(path);

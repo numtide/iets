@@ -1,5 +1,7 @@
 //! The text of an expression as a tree. It accepts and rejects what `std::regex` with `extended` does.
 
+use std::ffi::c_char;
+
 use super::Error;
 
 pub type Bytes = [bool; 256];
@@ -237,13 +239,13 @@ impl Parser<'_> {
         Ok(bytes)
     }
 
-    /// The rest of `low-high`. The order is that of `char`, which has a sign.
+    /// The rest of `low-high`. The order is that of `char`, which has a sign on x86-64 and macOS, and no sign on Linux for ARM.
     fn range(&mut self, low: u8, bytes: &mut Bytes) -> Parsed<()> {
         let high = self.next()?;
-        if high == b'[' && matches!(self.peek(), Some(b':' | b'=' | b'.')) || low as i8 > high as i8 {
+        if high == b'[' && matches!(self.peek(), Some(b':' | b'=' | b'.')) || low as c_char > high as c_char {
             return Err(Error::Invalid);
         }
-        for c in low as i8..=high as i8 {
+        for c in low as c_char..=high as c_char {
             bytes[c as u8 as usize] = true;
         }
         Ok(())

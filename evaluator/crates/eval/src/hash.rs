@@ -390,6 +390,7 @@ impl Vm {
         };
         let digest = Digest::zero(algo);
         self.warn(&format!("found empty hash, assuming '{}'", digest.text(Format::Sri)));
+        self.go_on()?;
         Ok(digest)
     }
 
@@ -399,6 +400,7 @@ impl Vm {
             b"nix32" => Format::Nix32,
             b"base32" => {
                 self.warn("\"base32\" is a deprecated alias for hash format \"nix32\".");
+                self.go_on()?;
                 Format::Nix32
             }
             b"base64" => Format::Base64,

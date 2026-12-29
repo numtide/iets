@@ -78,10 +78,18 @@ fn needs_a_foreign_process(expression: &str) -> bool {
     expression.contains("/proc/1/") && !is_foreign()
 }
 
-/// Nix prints the sign that the processor gives to the result of `inf - inf`: none on ARM. On macOS, `nan` never has one.
-fn of_this_computer(file: &str, result: &str) -> String {
-    let has_no_sign = cfg!(target_os = "macos") || cfg!(target_arch = "aarch64") && file == "numbers";
-    if has_no_sign { result.replace("-nan", "nan") } else { result.to_string() }
+/// Nix prints the sign that the processor gives to the result of `inf - inf`: none on ARM.
+fn of_this_processor(result: &str) -> String {
+    if cfg!(target_arch = "aarch64") { result.replace("-nan", "nan") } else { result.to_string() }
+}
+
+/// The result of Nix on macOS, if it is another one there.
+fn on_macos(expression: &str) -> Option<&'static str> {
+    if cfg!(not(target_os = "macos")) {
+        return None;
+    }
+    let mut cases = include_str!("../cases/macos/results.txt").split("\n> ").skip(1);
+    cases.find_map(|case| case.strip_prefix(expression)?.strip_prefix('\n'))
 }
 
 fn check(files: &[(&str, &str)], threads: u32) {
@@ -100,8 +108,9 @@ fn check(files: &[(&str, &str)], threads: u32) {
             }
             options.pure = expression.contains("#pure");
             let strict = !expression.contains("#lazy");
-            let result =
-                (expected(&of_this_computer(file, result)), eval_as_program(options, &complete(expression), strict));
+            let result = if *file == "numbers" { of_this_processor(result) } else { result.to_string() };
+            let result = on_macos(expression).map_or(result, str::to_string);
+            let result = (expected(&result), eval_as_program(options, &complete(expression), strict));
             if !is_same(&result.1, &result.0) {
                 wrong.push(format!("{file}: {expression}\n  Nix: {}\n  own: {}", result.0, result.1));
             }

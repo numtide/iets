@@ -374,7 +374,7 @@ mod tests {
             ("builtins.match \"a(b)?(c)\" \"ac\"", "[ null \"c\" ]"),
             ("builtins.match \"a\" \"b\"", "null"),
             ("builtins.split \"(b)\" \"abc\"", "[ \"a\" [ \"b\" ] \"c\" ]"),
-            ("builtins.split \"\" \"ab\"", "[ \"\" [ ] \"a\" [ ] \"b\" [ ] \"\" ]"),
+            ("builtins.split \"b*\" \"ab\"", "[ \"\" [ ] \"a\" [ ] \"\" [ ] \"\" ]"),
             ("builtins.split \"x\" \"ab\"", "[ \"ab\" ]"),
             ("builtins.parseDrvName \"nix-0.12pre\"", "{ name = \"nix\"; version = \"0.12pre\"; }"),
             ("builtins.compareVersions \"1.10\" \"1.9\"", "1"),

@@ -50,12 +50,13 @@ FILES = {
     "bad": "{ a = 1; a = 2; }",
     "bad2": "let x = 1; in y",
     "abort": 'abort "x"',
+    "archive": '"${./tree}"',
 }
 OPTIONS = """
 max-call-depth 100|max-call-depth 300|max-call-depth 350|pure-eval true|restrict-eval true|eval-system zz-linux|system i686-linux
 trace-verbose true|lint-url-literals warn|lint-url-literals fatal|lint-short-path-literals warn|lint-short-path-literals fatal
 lint-absolute-path-literals warn|lint-absolute-path-literals fatal|abort-on-warn true|allow-unsafe-native-code-during-evaluation true
-warn-short-path-literals true
+warn-short-path-literals true|use-case-hack true|use-case-hack false
 """
 FEATURES = ("pipe-operators", "no-url-literals", "fetch-closure", "ca-derivations")
 OTHERS = (["-I", "zz=."], ["--show-trace"], ["--store", "dummy://?store=/other/store"], ["--readonly-mode"], ["--quiet", "--quiet"])
@@ -75,6 +76,10 @@ def main(seed, count, package):
     for name, text in FILES.items():
         with open(f"{folder}/{name}.nix", "w") as file:
             file.write(text)
+    os.mkdir(f"{folder}/tree")
+    for name in ("a", "B~nix~case~hack~1", "b"):
+        with open(f"{folder}/tree/{name}", "w") as file:
+            file.write(name)
 
     def run(program, name, settings, home, **more):
         env = {"PATH": "/none", "HOME": home, "XDG_CACHE_HOME": f"{folder}/cache", "NIX_CONF_DIR": "/var/empty", "NIX_REMOTE": "dummy://", "NIX_PATH": ""}

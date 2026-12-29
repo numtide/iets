@@ -16,7 +16,7 @@
 # BIN=PROGRAM    tests this program, without a build
 # HERE=yes       takes the tools from PATH, and NIXPKGS, NIX_ORACLE and NIX_SRC from the variables
 # JOBS, THREADS  how many programs run at the same time, and how many compilers
-# SLOWER=20      longer limits of time, for an emulator. COUNT=300 is the number of random programs for each tool
+# SLOWER=20      longer limits of time, for an emulator. A busy computer needs 4. COUNT=300 is the number of random programs for each tool
 # The settings of quick.sh go to it: PARTS="semantics cli" runs only these suites.
 set -u
 tests=$(cd "$(dirname "$0")" && pwd)

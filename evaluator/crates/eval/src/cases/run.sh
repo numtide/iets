@@ -24,7 +24,7 @@ evaluate() {
   [[ $expression != *"#flakes"* ]] || flags+=(--extra-experimental-features flakes)
   [[ $expression != *"#pure"* ]] || flags+=(--option pure-eval true)
   error=$(mktemp)
-  timeout 60 "$bin" "${flags[@]}" -E "$start $expression" 2> "$error" | sed 's/^/= /' || true
+  timeout $((60 * ${SLOWER:-1})) "$bin" "${flags[@]}" -E "$start $expression" 2> "$error" | sed 's/^/= /' || true
   sed 's/\x1b\[[0-9;]*m//g' "$error" | normalize
   rm -f "$error"
 }

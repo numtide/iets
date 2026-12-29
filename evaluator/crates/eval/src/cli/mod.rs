@@ -69,7 +69,7 @@ fn execute(command: &Command, mut options: Options, program: &str) -> Result<(),
         counts::note_work(&evaluation.vm);
         let class = evaluation.vm.error.current.class;
         if let Some(why) = reason_to_start(&evaluation.vm, &options, result.is_err()) {
-            counts::note(&format!("again {why}"));
+            counts::note(&format!("again {why}\n# {}", evaluation.vm.reason_for_order()));
             let has_late_error = evaluation.vm.has_late_error();
             options.threads = par::Settings::with_threads(1);
             options.heap_step = usize::MAX;

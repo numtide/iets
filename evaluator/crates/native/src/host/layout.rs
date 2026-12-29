@@ -2,7 +2,7 @@
 
 use std::ffi::c_void;
 
-pub const EC_VERSION: u32 = 8;
+pub const EC_VERSION: u32 = 9;
 
 /// `ec_text`
 #[repr(C)]
@@ -54,6 +54,8 @@ pub struct Ref {
 pub const NOT_MINE: u64 = !0;
 /// `EC_LATER`
 pub const LATER: u64 = !1;
+/// `EC_CAUGHT`
+pub const CAUGHT: u64 = !2;
 /// `EC_ASKER`
 pub const ASKER: u64 = 1;
 /// `EC_THUNK_POS`
@@ -62,6 +64,8 @@ pub const THUNK_POS: u64 = 2;
 pub const ALL_ATTRS: u64 = 3;
 /// `EC_PEEK`
 pub const PEEK: u64 = 4;
+/// `EC_TRY`
+pub const TRY: u64 = 5;
 /// `EC_LONG_LIST`
 pub const LONG_LIST: usize = 64;
 /// `EC_HOST_POS`
@@ -501,6 +505,7 @@ pub struct Core {
     pub attribute: Option<extern "C" fn(*mut c_void, u64, Text, u64, u32, *mut Attribute) -> u64>,
     pub json: Option<extern "C" fn(*mut c_void, u64, u32, u64, u32, *mut c_void, Put, Put, Put) -> u64>,
     pub walk: Option<extern "C" fn(*mut c_void, u64, u32, u64, u32, *mut c_void, PutEvents) -> u64>,
+    pub expect: Option<extern "C" fn(*mut c_void, *const Ref, usize, *const Text, usize)>,
 }
 
 // SAFETY: it never changes, and its functions can be called as `eval_core.h` says.
@@ -516,6 +521,7 @@ pub mod what {
     pub const RELEASE: u32 = 5;
     pub const ATTRIBUTE: u32 = 6;
     pub const JSON: u32 = 7;
+    pub const EXPECT: u32 = 8;
 }
 
 /// `Question.more` of `what::ATTRIBUTE`
@@ -551,6 +557,13 @@ pub struct Question {
     pub out: *mut Value,
     /// What only one kind of question has. `what` tells the type, and it stays until the answer.
     pub more: *const c_void,
+}
+
+/// `Question.more` of `what::EXPECT`
+pub struct Expected<'e> {
+    pub values: &'e [Ref],
+    /// The attributes that the host needs of each of them.
+    pub paths: &'e [Text],
 }
 
 /// What `release` gives back.
@@ -592,6 +605,12 @@ impl Question {
     pub fn released(&self) -> &Released<'_> {
         assert!(self.what == what::RELEASE);
         unsafe { &*self.more.cast::<Released>() }
+    }
+
+    pub fn expected(&self) -> &Expected<'_> {
+        assert!(self.what == what::EXPECT);
+        // SAFETY: a question of this kind has it.
+        unsafe { &*self.more.cast::<Expected>() }
     }
 
     pub fn attribute(&self) -> &AttributeOf {

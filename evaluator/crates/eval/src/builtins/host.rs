@@ -5,7 +5,7 @@
 use super::{Answer, Args, BUILTINS, builtins, short_name, word_of};
 use crate::collect::Caller;
 use crate::error::{Place, calling_builtin};
-use crate::host::HostBuiltin;
+use crate::host::{HostBuiltin, parts_ahead};
 use crate::vm::Vm;
 use crate::word::*;
 
@@ -23,6 +23,7 @@ builtins! {
     "aheadIsEqual" 2 Cell is_equal_ahead;
     "aheadIsLikeItself" 1 Cell is_like_itself_ahead;
     "aheadIsDeep" 1 Cell is_deep_ahead;
+    "aheadParts" 2 Cell |vm: &mut Vm, a| { parts_ahead(vm, vm.arg(a, 0), vm.arg(a, 1)).map(|()| TRUE) };
 }
 
 const NAMED: &str = "hostBuiltin";

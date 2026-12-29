@@ -277,7 +277,7 @@ impl Vm {
     /// Whether a `tryEval` waits.
     pub(crate) fn has_try(&mut self) -> bool {
         let is_marked = self.depth.marks.iter().any(|mark| mark.kind == record::TRY);
-        is_marked || self.records().iter().any(|record| record.kind == record::TRY)
+        is_marked || self.host.is_tried || self.records().iter().any(|record| record.kind == record::TRY)
     }
 
     /// The calls that no record has when a native function runs.

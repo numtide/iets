@@ -630,7 +630,8 @@ impl Vm {
                 record_roots(&mut marker, &mut *machine.first_record.add(first + i), kind);
             }
             let words = drvs.words(are_needed);
-            for word in files.cells().chain(words).chain(collector.handles.words()).chain(host.words()) {
+            let kept = collector.handles.words().chain(host.words()).chain(par.team.kept_words());
+            for word in files.cells().chain(words).chain(kept) {
                 marker.root(word);
             }
             for place in error.places() {

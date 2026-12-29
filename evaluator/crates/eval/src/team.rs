@@ -5,6 +5,7 @@
 //! calls `Vm::need_order`. Then the program starts again with one thread and a new heap.
 
 use std::mem::swap;
+use std::panic::Location;
 use std::time::Instant;
 
 use crate::ahead::pace;
@@ -34,7 +35,8 @@ pub struct Par {
     pub(crate) me: u32,
     /// This thread gives up what it does. No `tryEval` catches it.
     pub(crate) stopped: bool,
-    needs_order: bool,
+    /// The first place that asked for a new start with one thread.
+    order: Option<&'static Location<'static>>,
     is_second: bool,
     /// See `Vm::note_mixed`.
     has_mixed: bool,
@@ -107,7 +109,7 @@ impl Par {
     pub(crate) fn go_on_after(&mut self, second: Par) {
         // The outer second pass needs the recipes of these, too.
         self.failed = second.failed;
-        self.needs_order = second.needs_order;
+        self.order = second.order;
         self.has_mixed = second.has_mixed;
         self.has_new_texts = second.has_new_texts;
         self.is_caught_context = second.is_caught_context;
@@ -123,7 +125,7 @@ impl Par {
             team,
             me,
             stopped: false,
-            needs_order: false,
+            order: None,
             is_second: false,
             has_mixed: false,
             has_new_texts: false,
@@ -297,7 +299,7 @@ impl Vm {
             }
         } else if state != state::FAILED && !self.knows_order() {
             // An application ran a second time inside of itself and has written its value over the function.
-            self.par.needs_order = true;
+            self.note_order();
         }
     }
 
@@ -407,13 +409,20 @@ impl Vm {
 
     /// Whether the program has to start again with one thread.
     pub fn needs_order(&self) -> bool {
-        self.par.needs_order
+        self.par.order.is_some()
+    }
+
+    /// Why, for a log: the line of the evaluator that asked first.
+    pub fn reason_for_order(&self) -> String {
+        let name = |path: &'static str| path.rsplit_once("src/").map_or(path, |(_, name)| name);
+        self.par.order.map_or_else(String::new, |at| format!("{}:{}", name(at.file()), at.line()))
     }
 
     /// For something that only a sequential evaluation does right. `Err` ends this evaluation.
     #[cold]
+    #[track_caller]
     pub fn need_order(&mut self) -> Result<(), Failed> {
-        if self.knows_order() && !self.par.needs_order {
+        if self.knows_order() && !self.needs_order() {
             return Ok(());
         }
         self.note_order();
@@ -422,12 +431,14 @@ impl Vm {
     }
 
     /// As `need_order`, at the end of the evaluation.
+    #[track_caller]
     pub(crate) fn note_order(&mut self) {
-        self.par.needs_order = true;
+        self.par.order.get_or_insert(Location::caller());
     }
 
     /// There are too many calls. A cell that a helper has evaluated makes no calls in the second pass, so the place can be
     /// another one.
+    #[track_caller]
     pub(crate) fn note_deep_error(&mut self) {
         if !self.knows_order() {
             self.note_order();
@@ -467,12 +478,15 @@ impl Vm {
     pub fn prepare_to_show(&mut self) {
         par::wait_idle(self);
         // The thunks of a helper that has left are still busy.
-        self.par.needs_order |= self.par.team.has_left();
+        if self.par.team.has_left() {
+            self.note_order();
+        }
     }
 
     /// Calls a function that goes through so many cells of a set in any order. Its result does not depend on the order, but its
     /// error does. The main thread may only do this with cells that are done: see `settle`.
     #[inline(always)]
+    #[track_caller]
     pub(crate) fn unordered<T>(
         &mut self,
         count: usize,
@@ -520,6 +534,7 @@ impl Vm {
 
     /// For something that only the main thread does, because it reads other places or gives warnings from places that have no `Vm`.
     #[inline]
+    #[track_caller]
     pub(crate) fn need_main(&mut self) -> Result<(), Failed> {
         if self.is_helper() {
             self.stop();
@@ -530,6 +545,7 @@ impl Vm {
 
     /// Whether the evaluation can write a text to stderr now. All texts come through here. If this thread is stopped after a
     /// `false`, the text comes later: from the main thread, or after a new start.
+    #[track_caller]
     pub(crate) fn may_print(&mut self) -> bool {
         let may_print = self.may_print_later();
         if may_print {
@@ -539,10 +555,13 @@ impl Vm {
     }
 
     /// The same for a text that waits.
+    #[track_caller]
     pub(crate) fn may_print_later(&mut self) -> bool {
         if self.par.is_second {
             // The first pass has written all texts up to the error.
-            self.par.needs_order |= self.par.has_new_texts;
+            if self.par.has_new_texts {
+                self.note_order();
+            }
             return false;
         }
         if self.is_helper() {
@@ -571,7 +590,7 @@ impl Vm {
     pub fn go_alone(&mut self) -> bool {
         self.prepare_to_show();
         self.par.team.end();
-        if self.par.needs_order {
+        if self.needs_order() {
             return false;
         }
         for Failure { thunk, state, second } in std::mem::take(&mut self.par.failed).into_iter().rev() {

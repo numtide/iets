@@ -31,7 +31,7 @@ extern "C" {
 
 /* It changes with each change of this file. Each side compares `version` and `size` of the tables of the other side for
  * equality. If one is different, there is no core. */
-#define EC_VERSION 8
+#define EC_VERSION 9
 
 typedef struct ec_text {
   const char *data;
@@ -57,6 +57,8 @@ typedef struct ec_ref {
  *   EC_ALL_ATTRS   only as `pos` of `force`, for a set that the core gave without its attributes: all of them.
  *   EC_PEEK        only as `pos` of `force`, for a value in the state EC_LATE: the value, or the kind 0 if Nix has a thunk
  *                  here. It evaluates nothing.
+ *   EC_TRY         only as `pos` of `force`: Nix ignores an error of the classes EC_ASSERTION and EC_THROWN. For such an error,
+ *                  the core can return EC_CAUGHT. The next `force` without EC_TRY gives the error with all of its text.
  *   EC_HOST_POS|n  a place of the host, n < 2^32. The core gives it back, or asks `place` where it is.
  *   else           a place of the core: EC_CORE_POS(file, byte). `file` starts at 1, and `byte` at 0. */
 typedef uint64_t ec_pos;
@@ -64,6 +66,7 @@ typedef uint64_t ec_pos;
 #define EC_THUNK_POS ((ec_pos)2)
 #define EC_ALL_ATTRS ((ec_pos)3)
 #define EC_PEEK ((ec_pos)4)
+#define EC_TRY ((ec_pos)5)
 #define EC_HOST_POS ((ec_pos)1 << 63)
 #define EC_CORE_POS(file, byte) ((ec_pos)(file) << 32 | (uint32_t)(byte))
 
@@ -75,6 +78,8 @@ typedef uint64_t ec_failure;
 #define EC_NOT_MINE (~(ec_failure)0)
 /* Only from a function of the host for any thread: rule 6. */
 #define EC_LATER (~(ec_failure)1)
+/* Only from the core, for a `force` with EC_TRY. It has no text, and `error` does not know it. */
+#define EC_CAUGHT (~(ec_failure)2)
 
 /* ---- Values -------------------------------------------------------------------------------------------------------- */
 
@@ -513,6 +518,10 @@ struct ec_core {
   /* All of a value, one level after the other. how: enum ec_walk. `put` gets at most 4,096 events. It can call `name` and
    * nothing else, and the pointers stay until it returns. */
   ec_failure (*walk)(void *self, uint64_t value, uint32_t how, ec_pos pos, uint32_t depth, void *to, ec_put_events put);
+  /* Nix is about to `force` these values, one after the other, and of each one that is a set also what these paths of
+   * attributes lead to. The names of a path have a NUL between them. The core can evaluate them before, with threads that have
+   * no other work. It is a hint: nobody can see what the core did ahead, and it asks nothing of the host here. */
+  void (*expect)(void *self, const ec_ref *values, size_t count, const ec_text *paths, size_t path_count);
 };
 
 /* Starts the core, or returns NULL and writes a reason: another version, an old processor, no room in the address space

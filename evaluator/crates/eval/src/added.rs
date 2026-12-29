@@ -14,7 +14,7 @@ use crate::hash::{Algo, Digest, hash, is_nix32};
 use crate::internal::{self, inner_path, plain_path};
 use crate::maps::{HashMap, HashSet};
 use crate::nar::{Guide, Part, Tree, nar_hash, nar_hash_of_files, nar_hash_of_text};
-use crate::par::Work;
+use crate::par::{Parts, Work};
 use crate::spath::{self, HASH_DIGITS, Method};
 use crate::store::{Store, Trouble};
 use crate::sys::{self, FileKind};
@@ -84,7 +84,7 @@ pub struct Added {
     /// the end of the process, also if the source changes.
     sources: HashMap<(Vec<u8>, Method, Vec<u8>), Sym>,
     /// The objects that the host has, and whether it only keeps one until `need_object`.
-    given: HashMap<Sym, bool>,
+    given: Parts<HashMap<Sym, bool>>,
 }
 
 /// Where the bytes of a file are.
@@ -132,7 +132,7 @@ impl Added {
             store: Mutex::default(),
             folders: HashMap::default(),
             sources: HashMap::default(),
-            given: HashMap::default(),
+            given: Parts::new(),
         }
     }
 
@@ -585,11 +585,7 @@ impl Vm {
 
     /// Whether the host knows the object only from this evaluation, and does not write it.
     fn is_only_named(&mut self, path: Sym) -> Result<bool, Failed> {
-        let is_given = {
-            let _lock = self.files.lock();
-            self.options.read_only && self.files.added.given.contains_key(&path)
-        };
-        Ok(is_given && !self.host_has_object(path)?)
+        Ok(self.options.read_only && self.is_given(path) && !self.host_has_object(path)?)
     }
 
     /// Whether this evaluation made the store object.
@@ -748,18 +744,25 @@ impl Vm {
         for &reference in references {
             self.expect_used(reference);
         }
-        {
-            let _lock = self.files.lock();
-            let is_early = self.is_helper();
-            if !self.files.added.given.contains_key(&path) {
-                let references: Vec<&[u8]> = references.iter().map(|&path| self.syms.text(path)).collect();
-                match native::host::add(self.syms.text(path), &references, source, is_early) {
-                    Given::Good => {}
-                    Given::Changed(now) => path = self.syms.intern(&now),
-                    Given::TooEarly => self.need_main()?,
-                }
-                self.files.added.given.insert(path, is_early);
+        let is_early = self.is_helper();
+        let given = self.files.added.given.with(self.par.me, path, |given| {
+            if given.contains_key(&path) {
+                return Given::Good;
             }
+            let references: Vec<&[u8]> = references.iter().map(|&path| self.syms.text(path)).collect();
+            let answer = native::host::add(self.syms.text(path), &references, source, is_early);
+            if matches!(answer, Given::Good) {
+                given.insert(path, is_early);
+            }
+            answer
+        });
+        match given {
+            Given::Good => {}
+            Given::Changed(now) => {
+                path = self.syms.intern(&now);
+                self.files.added.given.with(self.par.me, path, |given| given.insert(path, is_early));
+            }
+            Given::TooEarly => self.need_main()?,
         }
         self.use_object(path);
         Ok(path)
@@ -783,17 +786,21 @@ impl Vm {
 
     /// Whether the host has this object, but does not know if the evaluation needs it.
     pub(crate) fn is_kept_by_host(&self, path: Sym) -> bool {
-        let _lock = self.files.lock();
-        self.files.added.given.get(&path) == Some(&true)
+        self.files.added.given.with(self.par.me, path, |given| given.get(&path) == Some(&true))
+    }
+
+    fn is_given(&self, path: Sym) -> bool {
+        self.files.added.given.with(self.par.me, path, |given| given.contains_key(&path))
     }
 
     /// Says to the host that the evaluation needs an object that `is_kept_by_host`.
     pub(crate) fn need_object(&mut self, path: Sym) {
-        let _lock = self.files.lock();
-        if let Some(is_early @ true) = self.files.added.given.get_mut(&path) {
-            *is_early = false;
-            native::host::need(self.syms.text(path));
-        }
+        self.files.added.given.with(self.par.me, path, |given| {
+            if let Some(is_early @ true) = given.get_mut(&path) {
+                *is_early = false;
+                native::host::need(self.syms.text(path));
+            }
+        });
     }
 
     fn keep_object(&mut self, path: &[u8], object: Object) {

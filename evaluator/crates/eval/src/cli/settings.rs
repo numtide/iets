@@ -69,6 +69,15 @@ const SETTINGS: [(Kind, &str); 6] = [
     ),
 ];
 
+/// The setting `system` of a Nix for this computer
+const SYSTEM: &str = if cfg!(target_os = "macos") {
+    "aarch64-darwin"
+} else if cfg!(target_arch = "aarch64") {
+    "aarch64-linux"
+} else {
+    "x86_64-linux"
+};
+
 const ALIASES: [(&str, &str); 23] = [
     ("binary-cache-public-keys", "trusted-public-keys"),
     ("binary-caches", "substituters"),
@@ -384,9 +393,8 @@ impl Settings {
         options.lint_short_paths = short_paths.unwrap_or(Lint::Ignore);
         options.lint_absolute_paths = absolute_paths.unwrap_or(Lint::Ignore);
         options.features = self.features.clone();
-        if let Some(system) = Some(&self.eval_system).filter(|system| !system.is_empty()).or(self.system.as_ref()) {
-            options.system = system.as_bytes().to_vec();
-        }
+        let system = Some(&self.eval_system).filter(|system| !system.is_empty()).or(self.system.as_ref());
+        options.system = system.map_or(SYSTEM, String::as_str).as_bytes().to_vec();
         if !self.pure {
             let entries = include.iter().chain(&self.nix_path).cloned().chain(channels());
             options.search_path = entries.map(|entry| search_entry(&entry)).collect();

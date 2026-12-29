@@ -74,6 +74,11 @@ fn needs_a_foreign_process(expression: &str) -> bool {
     expression.contains("/proc/1/") && std::fs::read("/proc/1/environ").is_ok()
 }
 
+/// Nix prints the sign that the processor gives to the result of `inf - inf`: none on ARM.
+fn of_this_processor(result: &str) -> String {
+    if cfg!(target_arch = "aarch64") { result.replace("-nan", "nan") } else { result.to_string() }
+}
+
 fn check(files: &[(&str, &str)], threads: u32) {
     let mut wrong = Vec::new();
     for (file, text) in files {
@@ -90,7 +95,8 @@ fn check(files: &[(&str, &str)], threads: u32) {
             }
             options.pure = expression.contains("#pure");
             let strict = !expression.contains("#lazy");
-            let result = (expected(result), eval_as_program(options, &complete(expression), strict));
+            let result = if *file == "numbers" { of_this_processor(result) } else { result.to_string() };
+            let result = (expected(&result), eval_as_program(options, &complete(expression), strict));
             if !is_same(&result.1, &result.0) {
                 wrong.push(format!("{file}: {expression}\n  Nix: {}\n  own: {}", result.0, result.1));
             }

@@ -1568,7 +1568,7 @@ impl Gen<'_> {
         }
         let (line, column) = {
             let mut known = self.origins.lines.borrow_mut();
-            known.entry(self.file).or_insert_with(|| Lines::new(&self.text)).line_col(at)
+            known.entry(self.file).or_insert_with(|| Lines::of_file(self.origins, self.path, &self.text)).line_col(at)
         };
         let path = self.code.text_constant(Kind::Str, self.path);
         let mut entries = [

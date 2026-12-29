@@ -19,6 +19,8 @@ pub use crate::fault::{end, end_by_fault};
 pub use desk::{STOPPED_LIMIT, Seat, Work, open, serve, set_wishes, there, unwatch, was_stopped, watch, while_waiting};
 pub(crate) use desk::{is_waker, on_end, on_fault};
 use layout::{Host, Object, Text};
+#[cfg(target_os = "macos")]
+pub(crate) use way_out::{call, leave as leave_call};
 
 static HAS_HOST: AtomicBool = AtomicBool::new(false);
 
@@ -38,7 +40,12 @@ pub fn start(store: &[u8], home: Vec<u8>) {
 /// How many processors the evaluator can use. The library of Rust reads files of /sys for each answer.
 pub fn processors() -> usize {
     static COUNT: OnceLock<usize> = OnceLock::new();
-    *COUNT.get_or_init(|| std::thread::available_parallelism().map_or(1, |count| count.get()))
+    *COUNT.get_or_init(|| {
+        let all = std::thread::available_parallelism().map_or(1, |count| count.get());
+        #[cfg(target_os = "macos")]
+        let all = crate::macos::fast_processors().map_or(all, |fast| fast.min(all));
+        all
+    })
 }
 
 /// The folder of `~/`.

@@ -1,6 +1,8 @@
 //! Compares results with those of Nix. `src/cases/run.sh` records them. It also compares what this test does not: the
 //! traces and the warnings.
 
+use std::io::ErrorKind;
+
 use crate::testing::{eval_as_program, many};
 use crate::vm::Options;
 
@@ -71,7 +73,9 @@ fn check_with(threads: u32) {
 
 /// Nix recorded the cases with `/proc/1` as a user who cannot read it. In a build sandbox, that process is our own.
 fn needs_a_foreign_process(expression: &str) -> bool {
-    expression.contains("/proc/1/") && std::fs::read("/proc/1/environ").is_ok()
+    let is_foreign =
+        || std::fs::read("/proc/1/environ").is_err_and(|error| error.kind() == ErrorKind::PermissionDenied);
+    expression.contains("/proc/1/") && !is_foreign()
 }
 
 /// ARM gives the result of `inf - inf` no sign, and on Linux for ARM, a `char` has none.
@@ -81,6 +85,15 @@ fn of_this_processor(file: &str, result: &str) -> String {
         "regex" if std::ffi::c_char::MIN == 0 => result.replace("! invalid regular expression '[a-é]'", "= [ ]"),
         _ => result.to_string(),
     }
+}
+
+/// The result of Nix on macOS, if it is another one there.
+fn on_macos(expression: &str) -> Option<&'static str> {
+    if cfg!(not(target_os = "macos")) {
+        return None;
+    }
+    let mut cases = include_str!("../cases/macos/results.txt").split("\n> ").skip(1);
+    cases.find_map(|case| case.strip_prefix(expression)?.strip_prefix('\n'))
 }
 
 fn check(files: &[(&str, &str)], threads: u32) {
@@ -99,8 +112,8 @@ fn check(files: &[(&str, &str)], threads: u32) {
             }
             options.pure = expression.contains("#pure");
             let strict = !expression.contains("#lazy");
-            let result =
-                (expected(&of_this_processor(file, result)), eval_as_program(options, &complete(expression), strict));
+            let result = on_macos(expression).map_or_else(|| of_this_processor(file, result), str::to_string);
+            let result = (expected(&result), eval_as_program(options, &complete(expression), strict));
             if !is_same(&result.1, &result.0) {
                 wrong.push(format!("{file}: {expression}\n  Nix: {}\n  own: {}", result.0, result.1));
             }

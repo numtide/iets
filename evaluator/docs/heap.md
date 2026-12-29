@@ -41,6 +41,7 @@ a constant. From low to high:
   small pages from the start can still be faster: all of Nixpkgs with 8 threads needs 4 to 6 s of system time then, and up to 10 s with
   the rule.
 - One evaluator for each process: the addresses exist once.
+- On macOS, `BASE` is `1 << 44`: see `macos.md`.
 
 ## Sets
 

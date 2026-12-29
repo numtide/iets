@@ -21,6 +21,7 @@ import contextlib
 import ctypes
 import math
 import os
+import platform
 import re
 import resource
 import shutil
@@ -181,12 +182,11 @@ def is_other_output_found(package, folder):
     """Starts the program as after a first run that wrote another output: with other bytes, or with more."""
     statuses = []
     for size, code in ((0, 0), (5, 1), (100000, 1)):
-        file = os.memfd_create("seen")
-        os.write(file, struct.pack("<QQ", size, 1))
-        os.lseek(file, 0, os.SEEK_SET)
-        env = environment(folder, "8", f"{folder}/log") | {"_NIX_EVAL_CORE_MODE": f"in-order {file}"}
-        result = subprocess.run([f"{package}/nix-instantiate", "--eval", "--strict", "-E", "import ./early.nix 3"], capture_output=True, cwd=folder, env=env, pass_fds=[file])
-        os.close(file)
+        with tempfile.TemporaryFile() as file:
+            file.write(struct.pack("<QQ", size, 1))
+            file.seek(0)
+            env = environment(folder, "8", f"{folder}/log") | {"_NIX_EVAL_CORE_MODE": f"in-order {file.fileno()}"}
+            result = subprocess.run([f"{package}/nix-instantiate", "--eval", "--strict", "-E", "import ./early.nix 3"], capture_output=True, cwd=folder, env=env, pass_fds=[file.fileno()])
         statuses.append(result.returncode == code and (b"not the same as before" in result.stderr) == bool(code) and bool(result.stdout) != bool(code))
     return all(statuses)
 
@@ -233,12 +233,20 @@ def count_of_wrong_ends(package, folder):
         system.personality(ADDR_NO_RANDOMIZE)
         resource.setrlimit(resource.RLIMIT_STACK, (1 << 20, resource.getrlimit(resource.RLIMIT_STACK)[1]))
 
+    # Python cannot set this limit on macOS.
+    is_linux = sys.platform == "linux"
+    if not is_linux:
+        command = ["/bin/sh", "-c", 'ulimit -s 1024; exec "$@"', "sh", *command]
+
     def is_good(longer):
         env = environment(folder, "1", f"{folder}/log-full-{longer}") | {"LONGER": "x" * longer}
         try:
-            result = subprocess.run(command, capture_output=True, cwd=folder, env=env, preexec_fn=prepare, timeout=30)
+            result = subprocess.run(command, capture_output=True, cwd=folder, env=env, preexec_fn=prepare if is_linux else None, timeout=30)
         except subprocess.TimeoutExpired:
             return False
+        # Nix finds the address of the stack only on x86-64.
+        if platform.machine() != "x86_64":
+            return result.returncode == -signal.SIGSEGV
         return result.returncode == 1 and b"stack overflow (possible infinite recursion)" in result.stderr
 
     with concurrent.futures.ThreadPoolExecutor(JOBS) as pool:
@@ -328,7 +336,9 @@ def main(arguments):
         wrong = count_without_end(package, folder)
         bad += wrong > 0
         print(f"{'BAD' if wrong else 'good'} Ctrl-C between two questions: {wrong} of 20 programs did not end")
-    if "busy" in parts:
+    if "busy" in parts and not hasattr(os, "sched_setaffinity"):
+        print("not run: this system cannot keep programs on some processors")
+    elif "busy" in parts:
         bad += not is_fast_enough(package, folder)
     if "reload" in parts:
         want, got = (has_error_until_reload(program, folder) for program in (NIX, package))

@@ -31,6 +31,7 @@ const ENTRY: usize = 10;
 const SECONDS: u32 = 10;
 const FAULT: i32 = 10;
 /// `PR_SET_DUMPABLE`. The system would keep the memory of each panic.
+#[cfg(target_os = "linux")]
 const NOT_DUMPABLE: i32 = 4;
 
 /// What the copy says about its evaluation, in its exit status.
@@ -171,6 +172,7 @@ unsafe extern "C" {
     fn pipe(ends: *mut i32) -> i32;
     fn dup2(from: i32, to: i32) -> i32;
     fn alarm(seconds: u32) -> u32;
+    #[cfg(target_os = "linux")]
     fn prctl(what: i32, value: u64) -> i32;
     fn _exit(status: i32) -> !;
 }
@@ -191,6 +193,7 @@ fn in_copy(work: impl FnOnce() -> i32 + Send) -> End {
             dup2(to.as_raw_fd(), 1);
             dup2(to.as_raw_fd(), 2);
             alarm(SECONDS);
+            #[cfg(target_os = "linux")]
             prctl(NOT_DUMPABLE, 0);
         }
         native::fault::catch(FAULT);

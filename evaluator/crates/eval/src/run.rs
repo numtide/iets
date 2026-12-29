@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::builtins::{BUILTINS, Last};
 use crate::code::{self, Body, Code, desc, op};
+use crate::depth::PULLED;
 use crate::error::Step;
 use crate::heap::{
     Ends, SLOTS, at, copy_arguments, copy_words, header, read_pair, read_shared, state, word_of, write_pair,
@@ -30,14 +31,14 @@ pub(crate) struct Record {
     pub kind: u32,
     pub pc: u32,
     pub fp: Word,
-    /// The address.
+    /// The low half of the address.
     pub sp: u32,
 }
 
 impl Record {
     #[inline(always)]
     pub fn stack(self) -> *mut u32 {
-        pointer(self.sp as usize) as *mut u32
+        pointer(whole_address(self.sp)) as *mut u32
     }
 }
 
@@ -167,6 +168,7 @@ pub(crate) const IN_BUILTIN: u32 = 1;
 impl Machine {
     pub fn new(stacks: Stacks) -> Machine {
         let records = pointer(stacks.control) as *mut Record;
+        assert!(stacks.control > PULLED * size_of::<Record>(), "the place of the control stack");
         // `mmap` gives zeros, and the replacement for Miri does not.
         #[cfg(miri)]
         unsafe {
@@ -1342,7 +1344,7 @@ impl Vm {
                         if *then != op::RET {
                             pc = then;
                             fp = at((*top).fp);
-                            sp = pointer((*top).sp as usize) as *mut u32;
+                            sp = pointer(whole_address((*top).sp)) as *mut u32;
                             break false;
                         }
                     };

@@ -32,7 +32,7 @@ own_tree() {
 }
 
 result() {
-  local folder files; folder=$(mktemp -d /tmp/tmp.XXXXXXXXXX) files=$folder/files   # A column in an error counts the letters of a path.
+  local folder files; folder=$(mktemp -d "$(cd /tmp && pwd -P)/tmp.XXXXXXXXXX") files=$folder/files   # A column in an error counts the letters of a path.
   mkdir "$folder"/{work,cache}
   cp -r "$here/files" "$folder"
   (cd "$folder/work" && XDG_CACHE_HOME=$folder/cache recorded eval "$1") | sed "s!$files!/files!g"

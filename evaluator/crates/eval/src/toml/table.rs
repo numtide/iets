@@ -1,9 +1,12 @@
 //! Tables while a document is read, and the rules for what can be added to them.
 
-use super::cxx_map;
+#[cfg(not(target_os = "macos"))]
+use super::cxx_map::order_of_names;
 use super::problem::{Problem, Source};
 use crate::sym::Syms;
 use crate::word::*;
+#[cfg(target_os = "macos")]
+use native::cxx::order_of_names;
 use std::collections::BTreeMap;
 
 /// The items have numbers in the order in which they came.
@@ -25,12 +28,12 @@ impl Table {
 
     /// The items in the order in which Nix takes them.
     pub fn into_items(self, syms: &Syms) -> Vec<(Sym, Item)> {
-        let mut hashes = vec![0; self.0.len()];
+        let mut names: Vec<&[u8]> = vec![b""; self.0.len()];
         for (&name, &(number, _)) in &self.0 {
-            hashes[number as usize] = cxx_map::hash(syms.text(name));
+            names[number as usize] = syms.text(name);
         }
-        let mut places = vec![0; hashes.len()];
-        for (place, number) in cxx_map::order(&hashes).into_iter().enumerate() {
+        let mut places = vec![0; names.len()];
+        for (place, number) in order_of_names(&names).into_iter().enumerate() {
             places[number as usize] = place;
         }
         let mut items: Vec<_> = self.0.into_iter().collect();

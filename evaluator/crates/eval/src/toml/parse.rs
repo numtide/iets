@@ -533,7 +533,11 @@ impl<'v, 't> Parser<'v, 't> {
             "nan" => f64::NAN,
             digits => digits.parse().expect("a float"),
         };
-        if value.is_infinite() && !text.ends_with("inf") {
+        // The C library of macOS also gives an error for a number that is too small.
+        let is_zero =
+            || text.split(['e', 'E']).next().is_some_and(|digits| !digits.contains(|c| ('1'..='9').contains(&c)));
+        let is_too_small = cfg!(target_os = "macos") && (value.is_subnormal() || value == 0.0 && !is_zero());
+        if is_too_small || value.is_infinite() && !text.ends_with("inf") {
             return Err(self.problem("toml::parse_floating: failed to read floating point value from stream", "here"));
         }
         Ok(Content::Value(self.vm.heap.float(if text.starts_with('-') { -value } else { value })))

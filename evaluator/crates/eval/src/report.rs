@@ -137,8 +137,10 @@ impl Vm {
         out.extend_from_slice(format!("{indent}at ").as_bytes());
         out.extend_from_slice(&self.place_text(at));
         out.push(b':');
-        write_source(self.files.text(at.file), line as usize, column as usize, out);
-        out.push(b'\n');
+        if !self.origins.is_below_link(self.files.file(at.file).path) {
+            write_source(self.files.text(at.file), line as usize, column as usize, out);
+            out.push(b'\n');
+        }
         true
     }
 

@@ -74,6 +74,7 @@ table() {
 
 # The evaluator says no before it runs an instruction that is not there. OLD=yes: the library is a build for x86-64-v2.
 processors() {
+  [ "$(uname -m)" = x86_64 ] || { echo "only for x86-64"; return; }
   local qemu cpu want got code=0 good=(Haswell) old
   # Without BMI1 or LZCNT, the C library fails first.
   old=(Nehalem SandyBridge Haswell,-{avx2,bmi2,f16c,fma,movbe})

@@ -52,6 +52,7 @@ fn structs() -> Vec<String> {
             force = "force", call = "call", look = "look", name = "name", error = "error", release = "release",
         }),
         same!(Read = "ec_read" {kind = "kind", zero = "zero", path = "path"}),
+        same!(Soon = "ec_soon" {value = "value", name_count = "name_count", names = "names"}),
         same!(Attribute = "ec_attribute" {found = "found", zero = "zero", value = "value", pos = "pos"}),
         same!(Event = "ec_event" {kind = "kind", name = "name", number = "number", real = "real", text = "text"}),
         same!(Object = "ec_object" {
@@ -81,7 +82,7 @@ fn structs() -> Vec<String> {
             version = "version", size = "size", own = "self", values = "values", file = "file", source = "source",
             names = "names", forget_files = "forget_files", set_flags = "set_flags", statistics = "statistics", stop = "stop",
             end = "end", text = "text", wishes = "wishes", attribute = "attribute", json = "json", walk = "walk",
-            expect = "expect",
+            expect = "expect", soon = "soon",
         }),
     ]
     .concat()
@@ -148,6 +149,9 @@ fn numbers() -> Vec<String> {
         ("EC_ABSENT", found::ABSENT.into()),
         ("EC_NO_SET", found::NO_SET.into()),
         ("EC_JSON_COPY", json::COPY.into()),
+        ("EC_NEED_VALUE", need::VALUE.into()),
+        ("EC_NEED_DERIVATION", need::DERIVATION.into()),
+        ("EC_NEED_JSON", need::JSON.into()),
         ("EC_WALK_STRICT", walk::STRICT.into()),
         ("EC_WALK_PRINT", walk::PRINT.into()),
         ("EC_LEAVE", event::LEAVE.into()),

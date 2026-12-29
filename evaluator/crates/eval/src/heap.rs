@@ -424,6 +424,8 @@ pub struct Heap {
     /// The bytes of the parts that a helper took for the current cell of its task, and for those before.
     cell_bytes: usize,
     paused_bytes: usize,
+    /// See `Task::is_far`.
+    pub(crate) is_far: bool,
     /// The bytes of the area for objects and of the one for thunks that have their memory, at the last collection.
     touched: [usize; 2],
     /// The frame of a file: no slots, no outer frame.
@@ -492,6 +494,7 @@ impl Heap {
             rooms,
             cell_bytes: 0,
             paused_bytes: 0,
+            is_far: false,
             touched: [0; 2],
             root_frame: 0,
             counts: Counts::default(),
@@ -633,9 +636,14 @@ impl Heap {
         (self.cell_bytes, self.paused_bytes) = (0, 0);
     }
 
+    /// The same for the whole cell of the task, with what it needed from `start_task` on.
+    pub(crate) fn task_bytes(&self) -> usize {
+        self.cell_bytes + self.paused_bytes
+    }
+
     /// A helper has to start again with the cell of its task.
     pub(crate) fn lose_cell(&mut self) {
-        PAUSED_BYTES.fetch_add(self.cell_bytes + self.paused_bytes, Ordering::Relaxed);
+        PAUSED_BYTES.fetch_add(self.task_bytes(), Ordering::Relaxed);
     }
 
     /// The bytes of the parts for cells that ended early since the last call, because of a pause.
@@ -648,7 +656,7 @@ impl Heap {
             ahead::note_used(end - start);
         } else {
             self.cell_bytes += end - start;
-            ahead::note_made(end - start);
+            ahead::note_made(end - start, self.is_far);
             // `needs_parts` at the next step, also if the parts always end in the middle of a native operation.
             self.object_limit = 0;
         }

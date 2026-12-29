@@ -84,7 +84,7 @@ impl Vm {
         if self.collector.is_off {
             self.heap.stop_looking();
             self.look_at_memory();
-            return self.par.team.set_room(usize::MAX, usize::MAX);
+            return self.par.team.set_room(usize::MAX);
         }
         self.set_goal(0);
         self.look_later();
@@ -243,7 +243,8 @@ impl Vm {
             objects: half(FIRST_OBJECT, ends.objects, rooms.0),
             thunks: half(FIRST_THUNK, ends.thunks, rooms.1),
         };
-        self.let_helpers_use(self.collector.goal.bytes);
+        self.par.team.set_goal(bytes);
+        self.let_helpers_use(bytes);
     }
 
     /// How many bytes of objects can come before the next look. Thunks and tables have no limit of their own, so this expects as many
@@ -261,7 +262,8 @@ impl Vm {
         let made = [(ends.objects, settled.objects), (ends.thunks, settled.thunks)];
         let made = made.map(|(end, settled)| end.saturating_sub(settled) as usize * 8);
         if self.options.collect_stress == 0
-            && let Some(needed) = self.heap.needed(self.collector.goal.bytes, made)
+            && !self.par.team.has_results()
+            && let Some(needed) = self.heap.needed(self.collector.goal.bytes.max(self.par.team.room_for_results()), made)
         {
             self.alone(|vm| vm.heap.give_back(needed));
         }

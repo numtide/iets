@@ -58,6 +58,8 @@ pub struct Par {
     pub(crate) started: Instant,
     /// How many tasks were too small for another thread.
     pub small: u32,
+    /// This helper evaluates a result of a task that has only small ones, as far as somebody knows.
+    pub has_small_result: bool,
     /// How often `Vm::settle` had to ask the helpers.
     pub asked: u32,
     /// Where the helpers run that this thread starts, if that is not where it runs itself. Threads with one L3 cache need up to
@@ -138,6 +140,7 @@ impl Par {
             offered: 0,
             started: Instant::now(),
             small: 0,
+            has_small_result: false,
             asked: 0,
             near: None,
         }

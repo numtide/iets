@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use super::layout::{
     Attribute, AttributeOf, Core, EC_VERSION, Expected, Failure, Functions, Host, Json, JsonFor, Options, Put, PutNumber,
-    Question, Ref, Released, Text, Value, Values,
+    Question, Ref, Released, Soon, SoonFor, Text, Value, Values,
 };
 use super::layout::{class, items, state, what};
 use super::{context, way_out};
@@ -654,6 +654,11 @@ extern "C" fn expect(_: *mut c_void, values: *const Ref, count: usize, paths: *c
     let expected = unsafe { Expected { values: items(values, count), paths: items(paths, path_count) } };
     ask(Question { what: what::EXPECT, more: (&raw const expected).cast(), ..Question::default() });
 }
+extern "C" fn soon(_: *mut c_void, values: *const Soon, count: usize, need: u32, depth: u32) {
+    // SAFETY: the host gives an array with so many items.
+    let more = SoonFor { values: unsafe { items(values, count) }, need };
+    ask(Question { what: what::SOON, depth, more: (&raw const more).cast(), ..Question::default() });
+}
 
 extern "C" fn forget_files(_: *mut c_void) {
     ask(Question { what: what::FORGET, ..Question::default() });
@@ -781,6 +786,7 @@ static OWN: Core = Core {
     json: Some(json),
     walk: None,
     expect: Some(expect),
+    soon: Some(soon),
 };
 
 /// `prepare` gives the work that calls `serve`, or says why there is none.

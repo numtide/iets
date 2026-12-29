@@ -177,6 +177,20 @@ impl Vm {
         self.ask_one_time(name, 0, arguments)
     }
 
+    /// `findFile`. Nix gives the error for a wrong argument.
+    pub(crate) fn file_of_host(&mut self, search: Word, argument: Word) -> Result<Word, Failed> {
+        match self.plain_text_of(argument) {
+            Some(name) => self.find_file_of_host(search, &name),
+            None => self.host_builtin("findFile", &[search, argument]),
+        }
+    }
+
+    /// The text of a string without a context that is there already.
+    fn plain_text_of(&self, argument: Word) -> Option<Vec<u8>> {
+        let text = self.heap.done(argument).filter(|&text| self.heap.is_string(text) && self.heap.context(text) == 0)?;
+        Some(self.text_of(text).to_vec())
+    }
+
     /// `<name>`. Only the own search path of Nix stays the same.
     pub(crate) fn find_file_of_host(&mut self, search: Word, name: &[u8]) -> Result<Word, Failed> {
         let symbol = self.syms.intern(name);
@@ -200,9 +214,8 @@ impl Vm {
 
     /// `getEnv`. Nix gives the error for a wrong argument.
     pub(crate) fn variable_of_host(&mut self, argument: Word) -> Result<Word, Failed> {
-        let name = self.heap.done(argument).filter(|&name| self.heap.is_string(name) && self.heap.context(name) == 0);
-        let Some(name) = name else { return self.host_builtin("getEnv", &[argument]) };
-        let symbol = self.syms.intern(&self.text_of(name).to_vec());
+        let Some(name) = self.plain_text_of(argument) else { return self.host_builtin("getEnv", &[argument]) };
+        let symbol = self.syms.intern(&name);
         let known = {
             let _lock = self.host.known.lock();
             self.host.known.variables.get(&symbol).copied()

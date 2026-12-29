@@ -24,6 +24,7 @@ builtins! {
     "aheadIsLikeItself" 1 Cell is_like_itself_ahead;
     "aheadIsDeep" 1 Cell is_deep_ahead;
     "aheadParts" 2 Cell |vm: &mut Vm, a| { parts_ahead(vm, vm.arg(a, 0), vm.arg(a, 1)).map(|()| TRUE) };
+    "aheadPart" 2 Cell part_ahead;
 }
 
 const NAMED: &str = "hostBuiltin";
@@ -58,6 +59,7 @@ fn run<const COUNT: usize>(vm: &mut Vm, a: Args) -> Answer {
     let name = String::from_utf8_lossy(vm.syms.text(word_sym(vm.arg(a, 0)))).into_owned();
     let arguments: [Word; COUNT] = std::array::from_fn(|i| vm.arg(a, i as u32 + 1));
     let answer = match &name[..] {
+        "findFile" => vm.file_of_host(arguments[0], arguments[1]),
         "getEnv" => vm.variable_of_host(arguments[0]),
         _ => vm.host_builtin(&name, &arguments),
     };
@@ -85,6 +87,20 @@ fn is_like_itself_ahead(vm: &mut Vm, a: Args) -> Answer {
 fn is_deep_ahead(vm: &mut Vm, a: Args) -> Answer {
     vm.deep(vm.arg(a, 0))?;
     Ok(TRUE)
+}
+
+/// For `soon` of the host: goes through these attributes. Nobody but the helpers has the result, so what is not there is null.
+fn part_ahead(vm: &mut Vm, a: Args) -> Answer {
+    let mut value = vm.forced(vm.arg(a, 1))?;
+    for i in 0..vm.length(vm.arg(a, 0)) {
+        let name = word_sym(vm.heap.item(vm.arg(a, 0), i));
+        if !vm.is_set(value) {
+            return Ok(NULL);
+        }
+        let Some(cell) = vm.get(value, name) else { return Ok(NULL) };
+        value = vm.forced(cell)?;
+    }
+    Ok(value)
 }
 
 /// Whether this value is a builtin of the host that waits for its name.

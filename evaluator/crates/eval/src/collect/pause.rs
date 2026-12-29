@@ -49,28 +49,17 @@ impl Vm {
     pub(super) fn let_helpers_use(&mut self, bytes: usize) {
         let is_resting = self.collector.goal.rest > 0;
         let most = bytes.saturating_add(bytes / 16);
-        self.par.team.set_room(if is_resting { 0 } else { most }, 0);
-        crate::sys::set_heap_goal(bytes, self.par.team.width().max(1) as usize);
+        self.par.team.set_room(if is_resting { 0 } else { most });
+        crate::sys::set_heap_goal(bytes.max(self.par.team.room_for_results()), self.par.team.width().max(1) as usize);
     }
 
-    /// The limit during `Vm::settle`, where nobody can make a pause. The cells that the main thread waits for get much more: with
-    /// no room, they have no answer, and then the whole program starts again with one thread.
+    /// The limit during `Vm::settle` for the cells that the main thread waits for, because nobody can make a pause there. They get
+    /// much more: with no room, they have no answer, and then the whole program starts again with one thread. The other helpers
+    /// make no more than before, also if the heap is near its goal already.
     pub(crate) fn let_helpers_use_for_asked(&mut self) {
-        let taken = Part::Objects.taken() + Part::Thunks.taken();
-        let goal = self.collector.goal.bytes;
-        let most = goal + goal / 16;
-        let for_asked = most.max(taken + (taken / 2).clamp(FIRST_GOAL / 2, 2 * FIRST_GOAL));
-        match self.collector.is_off {
-            true => self.par.team.set_room(usize::MAX, usize::MAX),
-            false => self.par.team.set_room(most, for_asked),
-        }
-    }
-
-    /// The same limit as before `Vm::settle`.
-    pub(crate) fn let_helpers_use_again(&mut self) {
-        if !self.collector.is_off {
-            self.let_helpers_use(self.collector.goal.bytes);
-        }
+        let (goal, taken) = (self.collector.goal.bytes, crate::ahead::heap_bytes());
+        let most = (goal + goal / 16).max(taken + (taken / 2).clamp(FIRST_GOAL / 2, 2 * FIRST_GOAL));
+        self.par.team.set_room_for_asked(most);
     }
 
     /// For a helper that wakes: a collection can have moved or freed all that it remembers.

@@ -51,6 +51,11 @@ And these numbers have no effect:
   An outermost question frees memory between the results of its outermost set or list, as `--json` of `nixeval` does. So the memory for one more
   system in `nix eval --json` stays small. Below another question it cannot: the native code there has words.
   Nix makes the error for a text that is not UTF-8, but it does not ask for the parts of the value again: each `__toString` runs one time.
+- **Nix says what it needs next** (`soon`). It asks for one value after the other, so the helpers would only see one system at a time. Before it goes
+  through many results, it gives their numbers, what it needs of each one, and the attributes that lead there: for `nixosConfigurations`, that is
+  `config.system.build.toplevel.type`. The helpers begin with them as with the results of `--json` (`docs/threads.md`). Nothing else changes: an error, a
+  message or a new object is there only after the question for its value. `EvalCore::soon` and `partsSoon` are the two functions for the code
+  of Nix, and each command with many results calls one of them. The evaluator cannot see systems in a text that Nix evaluates itself.
 - **A literal is no thunk for a printer.** The evaluator reads a long value at its first use, and `b = a` waits for `a`. `look` says `EC_LATE` for
   both, and `EC_PEEK` gives the value if Nix has one there. It says so for a value that only a helper has used, too: the answer to `EC_PEEK` is then a
   new start in order, because nobody knows whether Nix has the value.

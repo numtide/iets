@@ -12,7 +12,6 @@ use crate::error::{Class, Failed, Msg, Place};
 use crate::escape::{write_integer, write_json_string};
 use crate::heap::Pending;
 use crate::host::is_asker;
-use crate::offer::Size;
 use crate::ops::Peeled;
 use crate::par::{self, How};
 use crate::vm::Vm;
@@ -27,8 +26,6 @@ struct Writer<'w> {
     share: Share,
     /// The next set or list is the outermost one of the result.
     is_outer: bool,
-    /// The helpers get the results of this set or list when they are known to be small.
-    later: Option<Size>,
     caller: Caller,
     /// If the caller is known: the sets and lists that have a part that is not written, from the outermost one.
     open: Vec<Word>,
@@ -97,7 +94,6 @@ impl<'w> Writer<'w> {
             strict: true,
             share: NO_COPIES,
             is_outer: false,
-            later: None,
             caller,
             open: Vec::new(),
             results: Results::default(),
@@ -213,7 +209,7 @@ impl Vm {
         // Below another question, native code has words that nobody else knows.
         let is_outer = !self.is_nested_question();
         let caller = if is_outer { Caller::Program } else { Caller::Any };
-        let mut writer = Writer { is_outer, ..Writer::new(caller, out, c) };
+        let mut writer = Writer { is_outer: is_outer && !self.has_soon(), ..Writer::new(caller, out, c) };
         let written = self.write_json(v, copy, at, &mut writer);
         self.end_results(&mut writer.results);
         written?;
@@ -246,19 +242,6 @@ impl Vm {
     pub(crate) fn border(&mut self, done: usize, all: usize) {
         if done == 1 && all >= MANY_RESULTS {
             self.par.team.widen();
-        }
-    }
-
-    /// The same for results of `offer_later`. The first one is not done yet if `done` is 0.
-    #[cold]
-    #[inline(never)]
-    fn border_before_offer(&mut self, whole: Word, done: usize, later: &mut Option<Size>) {
-        if done > 0 && later.as_mut().is_some_and(|size| self.are_small_results(size)) {
-            *later = None;
-            match self.is_set(whole) {
-                true => self.offer_slots(whole, How::Json),
-                false => self.offer_items(whole, How::Json),
-            }
         }
     }
 
@@ -382,19 +365,24 @@ impl Vm {
 
     fn write_json_list(&mut self, list: Word, copy: bool, at: Place, to: &mut Writer) -> Result<(), Failed> {
         to.out.push(b'[');
-        to.later = if to.is_outer { self.offer_later(list, How::Json) } else { None };
-        if to.later.is_none() {
-            self.offer_items(list, How::Json);
+        let is_outer = to.is_outer;
+        match is_outer {
+            true => self.offer_results(list, How::Json),
+            false => self.offer_items(list, How::Json),
         }
         let length = self.length(list);
-        self.write_parts(list, length, to, |vm, list, i, to| {
+        let written = self.write_parts(list, length, to, |vm, list, i, to| {
             if vm.write_json(vm.heap.item(list, i), copy, at, to).is_err() {
                 let of_list = if is_asker(at) { Place::Unknown } else { at };
                 vm.trace_at(Msg::new("while evaluating list element at index ").shown(i), of_list);
                 return Err(Failed);
             }
             Ok(())
-        })?;
+        });
+        if is_outer {
+            self.close_results();
+        }
+        written?;
         to.out.push(b']');
         Ok(())
     }
@@ -412,19 +400,16 @@ impl Vm {
         if to.caller.is_known() {
             to.open.push(whole);
         }
-        let mut later = to.later.take();
         let mut i = 0;
         while i < count {
             if is_outer {
                 self.border(i, count);
+                // The last result can have moved the set.
+                self.pass_result(to.open.last().copied().unwrap_or(whole), i as u32);
             }
             if to.caller.is_known() {
                 self.between_results(to.caller, &mut to.results, &mut to.open);
                 whole = *to.open.last().expect("the whole");
-            }
-            // A collection can have moved the whole, so this needs its new word.
-            if later.is_some() {
-                self.border_before_offer(whole, i, &mut later);
             }
             if self.heap.bytes() >= to.share.limit {
                 let next = self.write_in_copy(whole, i..count, to, &mut write)?;
@@ -537,12 +522,13 @@ impl Vm {
         self.ask_names_of(v)?;
         let shape = self.shape_of(v);
         let size = self.set_size(v) as usize;
-        to.later = if to.is_outer { self.offer_later(v, How::Json) } else { None };
-        if to.later.is_none() {
-            self.offer_slots(v, How::Json);
+        let is_outer = to.is_outer;
+        match is_outer {
+            true => self.offer_results(v, How::Json),
+            false => self.offer_slots(v, How::Json),
         }
         to.out.push(b'{');
-        self.write_parts(v, size, to, |vm, set, k, to| {
+        let written = self.write_parts(v, size, to, |vm, set, k, to| {
             let (name, cell) = vm.nth_by_name(set, shape, k as u32);
             to.string(vm.syms.text(name));
             to.out.push(b':');
@@ -553,7 +539,11 @@ impl Vm {
                 return Err(Failed);
             }
             Ok(())
-        })?;
+        });
+        if is_outer {
+            self.close_results();
+        }
+        written?;
         to.out.push(b'}');
         Ok(())
     }

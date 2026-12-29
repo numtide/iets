@@ -418,6 +418,29 @@ pub struct Attribute {
     pub pos: u64,
 }
 
+/// `ec_soon`
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Soon {
+    pub value: u64,
+    pub name_count: usize,
+    pub names: *const Text,
+}
+
+impl Soon {
+    pub fn names(&self) -> &[Text] {
+        // SAFETY: the host gives an array with so many items.
+        unsafe { items(self.names, self.name_count) }
+    }
+}
+
+/// `ec_need`
+pub mod need {
+    pub const VALUE: u32 = 1;
+    pub const DERIVATION: u32 = 2;
+    pub const JSON: u32 = 3;
+}
+
 /// `ec_json_flag`
 pub mod json {
     pub const COPY: u32 = 1 << 0;
@@ -506,6 +529,7 @@ pub struct Core {
     pub json: Option<extern "C" fn(*mut c_void, u64, u32, u64, u32, *mut c_void, Put, Put, Put) -> u64>,
     pub walk: Option<extern "C" fn(*mut c_void, u64, u32, u64, u32, *mut c_void, PutEvents) -> u64>,
     pub expect: Option<extern "C" fn(*mut c_void, *const Ref, usize, *const Text, usize)>,
+    pub soon: Option<extern "C" fn(*mut c_void, *const Soon, usize, u32, u32)>,
 }
 
 // SAFETY: it never changes, and its functions can be called as `eval_core.h` says.
@@ -522,6 +546,7 @@ pub mod what {
     pub const ATTRIBUTE: u32 = 6;
     pub const JSON: u32 = 7;
     pub const EXPECT: u32 = 8;
+    pub const SOON: u32 = 9;
 }
 
 /// `Question.more` of `what::ATTRIBUTE`
@@ -534,6 +559,12 @@ pub struct AttributeOf {
 pub struct JsonFor {
     pub flags: u32,
     pub out: *mut Json,
+}
+
+/// `Question.more` of `what::SOON`
+pub struct SoonFor<'v> {
+    pub values: &'v [Soon],
+    pub need: u32,
 }
 
 /// The answer to `what::JSON`.
@@ -621,6 +652,12 @@ impl Question {
 
     pub fn answer_attribute(&self, attribute: Attribute) {
         unsafe { *self.attribute().out = attribute };
+    }
+
+    pub fn soon(&self) -> &SoonFor<'_> {
+        assert!(self.what == what::SOON);
+        // SAFETY: a question of this kind has it.
+        unsafe { &*self.more.cast::<SoonFor>() }
     }
 
     pub fn json(&self) -> &JsonFor {

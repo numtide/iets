@@ -461,6 +461,19 @@ typedef struct ec_event {
 
 typedef void (*ec_put_events)(void *to, const ec_event *events, size_t count);
 
+/* What the host will ask for. */
+typedef struct ec_soon {
+  uint64_t value;
+  size_t name_count;
+  const ec_text *names;  /* the attributes that lead from `value` to what the host needs */
+} ec_soon;
+
+enum ec_need {
+  EC_NEED_VALUE = 1,     /* the outermost level */
+  EC_NEED_DERIVATION,    /* and the path of the derivation, if it is one */
+  EC_NEED_JSON,          /* all of it, as in `json` */
+};
+
 typedef struct ec_core ec_core;
 struct ec_core {
   uint32_t version;      /* EC_VERSION */
@@ -522,6 +535,10 @@ struct ec_core {
    * attributes lead to. The names of a path have a NUL between them. The core can evaluate them before, with threads that have
    * no other work. It is a hint: nobody can see what the core did ahead, and it asks nothing of the host here. */
   void (*expect)(void *self, const ec_ref *values, size_t count, const ec_text *paths, size_t path_count);
+  /* Nix will ask for all of these after the return, one after the other, if none of them fails. So the other threads of the core
+   * begin with them. It changes no answer, and nobody can see what they do before the question for it. `need`: enum ec_need.
+   * `depth` is that of the questions. The next call ends this one, and so does a failure. */
+  void (*soon)(void *self, const ec_soon *values, size_t count, uint32_t need, uint32_t depth);
 };
 
 /* Starts the core, or returns NULL and writes a reason: another version, an old processor, no room in the address space

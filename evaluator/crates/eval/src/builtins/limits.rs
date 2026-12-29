@@ -9,7 +9,7 @@ use super::BUILTINS;
 const FIXED: &str = "abort break elemAt functionArgs getAttr getEnv hasAttr hasContext head isAttrs isBool isFloat isFunction isInt \
     isList isNull isPath isString length parseDrvName seq stringLength substring tail throw typeOf unsafeGetAttrPos \
     unsafeDiscardStringContext add sub mul div bitAnd bitOr bitXor ceil floor lineOfPosition columnOfPosition storePath \
-    placeholder convertHash pathExists readFileType tryEval addErrorContext";
+    placeholder convertHash pathExists readFileType tryEval addErrorContext aheadPart";
 
 /// One pass over a set with at most `MOST_NAMES` names, a list or a text with at most `MOST_AT_ONCE` bytes.
 const ONE_PASS: &str = "attrNames attrValues intersectAttrs mapAttrs removeAttrs map genList getContext appendContext \

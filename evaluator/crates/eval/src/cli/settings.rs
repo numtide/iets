@@ -386,12 +386,20 @@ impl Settings {
         options.features = self.features.clone();
         if let Some(system) = Some(&self.eval_system).filter(|system| !system.is_empty()).or(self.system.as_ref()) {
             options.system = system.as_bytes().to_vec();
+        } else {
+            options.system = own_system().into_bytes();
         }
         if !self.pure {
             let entries = include.iter().chain(&self.nix_path).cloned().chain(channels());
             options.search_path = entries.map(|entry| search_entry(&entry)).collect();
         }
     }
+}
+
+/// The system that this program is for, as Nix names it.
+fn own_system() -> String {
+    let system = if cfg!(target_os = "macos") { "darwin" } else { std::env::consts::OS };
+    format!("{}-{system}", std::env::consts::ARCH)
 }
 
 /// The value of a variable that is not empty, or a default.

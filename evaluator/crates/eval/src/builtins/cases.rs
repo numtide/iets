@@ -1,6 +1,8 @@
 //! Compares results with those of Nix. `src/cases/run.sh` records them. It also compares what this test does not: the
 //! traces and the warnings.
 
+use std::io::ErrorKind;
+
 use crate::testing::{eval_as_program, many};
 use crate::vm::Options;
 
@@ -71,7 +73,15 @@ fn check_with(threads: u32) {
 
 /// Nix recorded the cases with `/proc/1` as a user who cannot read it. In a build sandbox, that process is our own.
 fn needs_a_foreign_process(expression: &str) -> bool {
-    expression.contains("/proc/1/") && std::fs::read("/proc/1/environ").is_ok()
+    let is_foreign =
+        || std::fs::read("/proc/1/environ").is_err_and(|error| error.kind() == ErrorKind::PermissionDenied);
+    expression.contains("/proc/1/") && !is_foreign()
+}
+
+/// Nix shows the sign of a number that is none, but not on macOS. For the result of a calculation, the processor makes the sign.
+fn expected_here(expression: &str, result: &str) -> String {
+    let has_no_sign = cfg!(target_os = "macos") || cfg!(target_arch = "aarch64") && expression.contains("i - i");
+    if has_no_sign { expected(result).replace("-nan", "nan") } else { expected(result) }
 }
 
 fn check(files: &[(&str, &str)], threads: u32) {
@@ -90,7 +100,7 @@ fn check(files: &[(&str, &str)], threads: u32) {
             }
             options.pure = expression.contains("#pure");
             let strict = !expression.contains("#lazy");
-            let result = (expected(result), eval_as_program(options, &complete(expression), strict));
+            let result = (expected_here(expression, result), eval_as_program(options, &complete(expression), strict));
             if !is_same(&result.1, &result.0) {
                 wrong.push(format!("{file}: {expression}\n  Nix: {}\n  own: {}", result.0, result.1));
             }

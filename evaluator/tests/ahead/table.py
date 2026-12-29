@@ -371,7 +371,7 @@ def run(program_path, case, folder, limit, variables, has_store):
             "store": store,
             # On a busy machine, a program needs more time, but not more work. One that waits for something is found, too.
             "seconds": round(min(seconds, used.ru_utime + used.ru_stime + 1), 2),
-            "mb": used.ru_maxrss >> 10,
+            "mb": common.peak(used) >> 20,
         }, common.read_counts(counts)
     finally:
         is_over.set()
@@ -398,16 +398,20 @@ def names(folder):
 
 def wait(process, end):
     """The exit status, 137 after a limit, and what the process used."""
-    descriptor = os.pidfd_open(process.pid)
-    poll = select.poll()
-    poll.register(descriptor, select.POLLIN)
-    while not poll.poll(50):
-        with open(f"/proc/{process.pid}/statm") as file:
-            pages = int(file.read().split()[1])
-        if time.monotonic() > end or pages * os.sysconf("SC_PAGE_SIZE") > MOST_MEMORY:
-            os.killpg(process.pid, signal.SIGKILL)
+    if sys.platform == "darwin":
+        queue = select.kqueue()
+        event = select.kevent(process.pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT)
+        has_ended = lambda: bool(queue.control([event], 1, 0.05))
+    else:
+        queue = os.fdopen(os.pidfd_open(process.pid))
+        poll = select.poll()
+        poll.register(queue, select.POLLIN)
+        has_ended = lambda: bool(poll.poll(50))
+    while not has_ended():
+        if time.monotonic() > end or (common.resident(process.pid) or 0) > MOST_MEMORY:
+            common.kill(process)
             break
-    os.close(descriptor)
+    queue.close()
     _, status, used = os.wait4(process.pid, 0)
     process.returncode = os.waitstatus_to_exitcode(status)
     return (process.returncode if process.returncode >= 0 else 128 - process.returncode), used
@@ -638,7 +642,7 @@ def calls(program_path, chosen):
             code, used = wait(process, time.monotonic() + 60)
         counts = common.read_counts(f"{own}/counts")
         is_right = code == 1 and "error: first" in open(f"{own}/err", errors="replace").read()
-        return name, counts if is_right else None, used.ru_maxrss >> 10
+        return name, counts if is_right else None, common.peak(used) >> 20
 
     bad, times = 0, []
     for name, counts, mb in common.in_parallel(one, chosen or list(programs)):

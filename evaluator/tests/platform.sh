@@ -16,7 +16,7 @@
 # BIN=PROGRAM    tests this program, without a build
 # HERE=yes       takes the tools from PATH, and NIXPKGS, NIX_ORACLE and NIX_SRC from the variables
 # JOBS, THREADS  how many programs run at the same time, and how many compilers
-# SLOWER=20      longer limits of time, for an emulator. COUNT=200 is the number of random programs for each tool
+# SLOWER=20      longer limits of time, for an emulator. COUNT=300 is the number of random programs for each tool
 # The settings of quick.sh go to it: PARTS="semantics cli" runs only these suites.
 set -u
 tests=$(cd "$(dirname "$0")" && pwd)
@@ -116,7 +116,7 @@ quick() {
   local name=$1 code; shift
   needs_copy
   env "$@" QUICK="$OUT/quick-$name" "$copy/evaluator/tests/quick.sh" "$bin" | tee "$OUT/$name.lines"; code=${PIPESTATUS[0]}
-  echo "$(cat "$OUT/quick-$name"/*.states | wc -l) cases.$(awk '$2 != "good" && NF > 2 {printf " %s", $0}' "$OUT/$name.lines")"
+  echo "$(cat "$OUT/quick-$name"/*.states | wc -l) cases.$(awk '$2 != "good" && $2 != "s." && NF > 2 {printf " %s", $0}' "$OUT/$name.lines")"
   return "$code"
 }
 part_one() { quick one NIXEVAL_WORKERS=1; }
@@ -144,11 +144,13 @@ part_system() {
 }
 
 part_random() {
-  local code=0 tool
+  local code=0 tool count
   export NIXEVAL_WORKERS=${NIXEVAL_WORKERS:-8}
   for tool in programs growth items regexes heap tables files threads; do
     echo "== $tool"
-    python3 "$tests/random/$tool.py" "${SEED:-1}" "${COUNT:-300}" "$bin" || { code=1; echo "BAD $tool"; }
+    # Few programs of these two give work to a helper.
+    case $tool in items | threads) count=$((4 * ${COUNT:-300})) ;; *) count=${COUNT:-300} ;; esac
+    python3 "$tests/random/$tool.py" "${SEED:-1}" "$count" "$bin" || { code=1; echo "BAD $tool"; }
   done | tee "$OUT/random.lines"
   echo "$(grep '^BAD' "$OUT/random.lines" | tr '\n' ' ')"
   ! grep -q '^BAD' "$OUT/random.lines"

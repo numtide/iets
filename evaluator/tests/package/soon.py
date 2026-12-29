@@ -20,7 +20,7 @@ import tempfile
 
 NIX = os.path.dirname(os.environ.get("NIX_ORACLE", "/nix/store/2k0k60h2bzva1ic8smphmppq7d5fi5s3-nix-2.36.0/bin/nix-instantiate"))
 JOBS = int(os.environ.get("JOBS", "5"))
-THREADS = ("1", "8")
+WAYS = {"1": {}, "8": {}, "8 often": {"_NIX_EVAL_CORE_STRESS": "40"}}
 
 LIB = """rec {
   t = builtins.toString;
@@ -124,8 +124,8 @@ def commands(folder):
     return parts
 
 
-def run(folder, number, command, programs, threads):
-    own = f"{folder}/runs/{number}-{threads}"
+def run(folder, number, command, programs, way):
+    own = f"{folder}/runs/{number}-{way.replace(' ', '-')}"
     os.makedirs(own)
     env = {
         "PATH": os.environ["PATH"],
@@ -133,7 +133,8 @@ def run(folder, number, command, programs, threads):
         "NIX_REMOTE": f"local?root={own}/store",
         "NIX_CONFIG": "experimental-features = nix-command flakes\neval-cache = false",
         "_NIX_EVAL_CORE_LOG": f"{own}/log",
-        "_NIX_EVAL_CORE_THREADS": threads,
+        "_NIX_EVAL_CORE_THREADS": way[0],
+        **WAYS.get(way, {}),
     }
     done = subprocess.run([f"{programs}/{command[0]}", *command[1:]], capture_output=True, env=env, timeout=300)
     try:
@@ -158,17 +159,17 @@ def main():
             jobs = []
             for command in all_of_part:
                 number = f"{part}-{len(jobs)}"
-                runs = [(NIX, "0"), *((package, threads) for threads in THREADS)]
+                runs = [(NIX, "0"), *((package, way) for way in WAYS)]
                 jobs.append((command, [pool.submit(run, folder, number, command, *each) for each in runs]))
             wrong = off = got = 0
             for command, results in jobs:
                 (want, _), *others = [result.result() for result in results]
-                for threads, (is_, log) in zip(THREADS, others):
+                for way, (is_, log) in zip(WAYS, others):
                     if is_ != want:
                         wrong += 1
-                        print(f"WRONG with {threads} threads: {' '.join(command)}\n  is   {is_}\n  want {want}"[:3000])
+                        print(f"WRONG with {way}: {' '.join(command)}\n  is   {is_}\n  want {want}"[:3000])
                     off += "on" not in log.split()
-                    got += threads != "1" and any(int(count) for count in re.findall(r"\bsoon (\d+)", log))
+                    got += way == "8" and any(int(count) for count in re.findall(r"\bsoon (\d+)", log))
             is_good = not wrong and not off and got > len(jobs) // 3
             bad += not is_good
             print(f"{part}: {len(jobs)} commands, {wrong} wrong, {off} without the evaluator, {got} told what they need: {'good' if is_good else 'BAD'}")

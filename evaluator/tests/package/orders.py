@@ -74,6 +74,7 @@ FILES = {
     "caught.nix": """let self = { a = throw "x"; }; f = x: throw x; b = f "y"; e = (import ./throws.nix); in {
       a = [ (builtins.tryEval self.a).success self.a ]; b = [ (builtins.tryEval b).success b ]; e = [ (builtins.tryEval e).success e ]; }""",
     "throws.nix": 'throw "in a file"',
+    "many-lists.nix": "builtins.genList (i: let l = [ i { } ]; in { a = l; b = { c = l; d = i; }; e = { f = { g = l; }; }; }) 30000",
     "empty.nix": """{ a = { }; b = { ${null} = 1; }; c = builtins.intersectAttrs { x = 1; } { y = 1; }; d = builtins.mapAttrs (n: v: v) { }; e = removeAttrs { a = 1; } [ "a" ];
       f = x: removeAttrs x [ "a" ]; id = x: x; two = x: [ x x ]; wrong = x: x + 1; }""",
     "broken.nix": "{ v = 3; ",
@@ -122,6 +123,8 @@ def repeated():
     for empty in ("{ }", "{ ${null} = 1; }", 'removeAttrs { a = 1; } [ "a" ]'):
         forms += [f"let x = {empty}; in [ (e.id x) x {{ }} (e.two x) e.a ]", f"e.wrong [ {{ }} ({empty}) ]", f"e.wrong (let x = {empty}; in [ x x ])"]
     yield from ([*NEW, f"let e = import ./empty.nix; in {form}"] for form in forms)
+    # So many values that Nix gives numbers back between the first and the second time that it prints a list.
+    yield from ([*form, "import ./many-lists.nix"] for form in (NEW, [*STRICT, "-E"]))
 
 
 def results():

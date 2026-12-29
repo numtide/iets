@@ -103,6 +103,7 @@ need. LIBRARY is `target/release/libnixcore.a` (`cargo build --release -p embed`
 | `package/images.py PACKAGE [private\|wrong\|again]` | the cache of compiled code: no text of a private file, changed images with right hashes, and no write that changes nothing |
 | `package/settings.py SEED COUNT PACKAGE` | one cache for commands with many different settings |
 | `package/expected.py SEED COUNT PACKAGE` | commands that ask for many packages one after the other (`nix-env -qa`, `nix search`, `nix flake show` and `check`), where many of them fail: with 1 and 8 threads, and with a collection at many places |
+| `package/asked.py PACKAGE [kinds\|orders\|once\|files\|threads]` | each kind of error in each place that such a command looks at, values of Nix that fail inside of the evaluator, files of the store in read-only mode, and a system that gives few threads |
 | `package/outside.py PACKAGE` | no system call for a path that Nix does not allow, in restricted and in pure mode (with `strace`) |
 | `package/mixed.py SEED COUNT PACKAGE` | random programs with one half in Nix and one half in the evaluator, with a collection at each safe point |
 | `front/front.sh PROGRAM check SEED` | the parser and the checks against `nix-instantiate --parse`, and the parts of the front end with each other. `ends` is for the searches at the end of a text |

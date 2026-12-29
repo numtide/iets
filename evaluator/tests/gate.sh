@@ -272,6 +272,8 @@ part_package() {
   python "$tests/package/mixed.py" "$SEED" 1000 "$PACKAGE" || code=1
   python "$tests/package/orders.py" "$PACKAGE" || code=1
   python "$tests/package/soon.py" "$PACKAGE" || code=1
+  python "$tests/package/expected.py" "$SEED" 60 "$PACKAGE" || code=1
+  python "$tests/package/asked.py" "$PACKAGE" || code=1
   python "$tests/package/outside.py" "$PACKAGE" || code=1
   python "$tests/package/images.py" "$PACKAGE" || code=1
   python "$tests/package/settings.py" "$SEED" 1000 "$PACKAGE" || code=1

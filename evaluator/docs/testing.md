@@ -107,9 +107,25 @@ need. LIBRARY is `target/release/libnixcore.a` (`cargo build --release -p embed`
 | `images FOLDER SEED COUNT FILE..`, a program of `fuzz` | changed images of compiled code with a right hash: no access to a wrong address |
 | `sanitize.sh thread` | `quick.sh` with ThreadSanitizer and 8 threads: the races by place, in 5 minutes |
 | `sanitize.sh miri` | the unit tests in the file `miri` under Miri. `sanitize.sh miri-all` tries all of them |
+| `sanitize.sh order` | small tests of the protocols between threads under Miri, with 16 different orders of the memory accesses, in 4 minutes |
+| `litmus/run.sh` | the hardest protocols as ARM instructions in `herd7`: all orders that the memory model of ARM allows, in some seconds |
+| `platform.sh` | all that a new kind of computer needs, without a path of another one. See its first lines |
 
 `random/items.py reduce SEED WAY BIN` makes the program of a difference small. AddressSanitizer uses the address of the heap for
 itself, so it needs a copy with another `BASE` in `word.rs`, and with a full address for each `pc` and `sp` of 32 bits.
+
+## Another kind of computer
+
+`platform.sh` asks the Nix of that computer for all recorded results again. `platform/SYSTEM` has the names of those that may differ from
+x86-64 Linux. On Linux for ARM, there are four reasons:
+
+- the name of the system;
+- a NaN from `inf - inf`: x86-64 gives it a sign, so Nix prints `-nan` there and `nan` on ARM;
+- a range of characters in a regular expression: a `char` of C++ has no sign there, so `[a-é]` is good, and an error on x86-64;
+- a full stack: Nix finds it only on x86-64. On ARM, a signal ends it. The evaluator alone always gives the error of x86-64. In the package, a
+  full stack of Nix ends the program as Nix does.
+
+An emulator shows nothing about the order of memory accesses. Its programs need a stack of 64 MB (`ulimit -s 65532`) and `SLOWER=20`.
 
 ## With several threads
 

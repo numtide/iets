@@ -8,8 +8,8 @@
 use std::cell::{Cell, UnsafeCell};
 use std::ffi::c_void;
 use std::ptr::null_mut;
-use std::sync::atomic::Ordering::{Relaxed, SeqCst};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize};
+use std::sync::atomic::Ordering::{Acquire, Relaxed, SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, fence};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::thread::Thread;
 use std::time::Duration;
@@ -172,6 +172,8 @@ pub fn unwatch(thread: u32) {
 /// Whether the host wants the end of the question that runs now.
 #[inline]
 pub fn was_stopped() -> bool {
+    // A caller that has read the limit of `lower` sees the reason for it, too.
+    fence(Acquire);
     STOPPED.load(Relaxed)
 }
 
@@ -824,5 +826,32 @@ fn refusal(host: &Host, options: &Options) -> Option<&'static str> {
         Some("the options have another version or size")
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// They are two places, so an ARM processor can show the new limit before the reason for it.
+    #[test]
+    fn who_sees_the_limit_sees_the_reason() {
+        const PLACE: usize = 63;
+        for _ in 0..if cfg!(miri) { 12 } else { 1000 } {
+            let limit = AtomicUsize::new(usize::MAX);
+            watch(PLACE as u32, limit.as_ptr());
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while limit.load(Relaxed) != STOPPED_LIMIT {
+                        std::hint::spin_loop();
+                    }
+                    assert!(was_stopped());
+                });
+                STOPPED.store(true, SeqCst);
+                lower(&LIMITS[PLACE]);
+            });
+            unwatch(PLACE as u32);
+            STOPPED.store(false, SeqCst);
+        }
     }
 }

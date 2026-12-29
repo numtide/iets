@@ -1,0 +1,9 @@
+AArch64 queue-v8.0
+(* The same on a processor without SWPAL. *)
+{ 0:X1=queued; 0:X3=room; 1:X1=queued; 1:X3=room; }
+ P0                | P1           ;
+ MOV W0,#1         | MOV W0,#1    ;
+ LDAXR W4,[X1]     | STLR W0,[X3] ;
+ STLXR W5,W0,[X1]  | LDAR W2,[X1] ;
+ LDAR W2,[X3]      |              ;
+exists (0:X5=0 /\ 0:X2=0 /\ 1:X2=0)

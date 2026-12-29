@@ -29,6 +29,28 @@ runs, `team.rs` has claims and passes, `offer.rs` gives cells to the helpers, an
 - After a call that can evaluate, `Err(Failed)` or `ERR` can also mean "this thread gives up". So return it at once. Only `tryEval` catches
   an error, and it asks `vm.may_catch()`.
 
+**Order of memory accesses**
+
+A processor of the type x86-64 shows the writes of a thread to all others in their order. An ARM processor does not. So each word that
+another thread can write needs a pair: the writer publishes it, and the reader reads it with an acquire. Two `Relaxed` accesses to
+different words have no order at all, also if an `if` lies between them.
+
+| What a thread reads | Pair | Why this is enough |
+|---|---|---|
+| state and second word of a thunk | `swap_both`, `change_both` → `read_both`, one access of 64 bits | who sees the state sees the value, and all that it points to |
+| the bit `WAITED` | CAS of the 32 bits of the state ↔ the swap of 64 bits at the end | both change the same word, so the owner sees the bit or the CAS fails. The thread sleeps only after that |
+| slots of mapped sets, caches in the code, late code | `fill`, `replace`, `publish` → `read` | who sees the word sees the object or the code behind it |
+| `NumberMap`, `Numbers`, their address | `publish` of the last word → `read` | who sees `high` or the number sees the rest of the entry |
+| entries of tables (`Table`), such as shapes, symbols, contexts, bodies | plain | the number of an entry comes to a thread only through one of the pairs above. The start of a table never moves |
+| `Signs::queued` and `Signs::room` | all `SeqCst` | each side writes its own word and then reads that of the other one. An acquire and a release are not enough: both can see the old value, and nobody wakes the helper |
+| `asked`, `needed`, `guesses`, `Turns`, tasks | the lock of the turns or of the queue | outside of it, `ready`, `open`, `stops`, `is_over` and `heap` are hints. The thread looks again with the lock, or asks again in the next step |
+| all of another thread in a pause of the collector | the lock of the turns, `Seat` | each helper writes that it rests, and only then the main thread reads |
+| cells that the threads of the collector move | `publish` → `read`; `Done`, all `SeqCst` | mark bits are `Relaxed`: they say who does the work, and the end of the threads makes all visible |
+| `INSIDE` and `IS_BROKEN` of `desk.rs` | all `SeqCst` | as `queued` and `room` |
+| the limit of the depth, then `was_stopped` | `Relaxed`, then a fence | the hot path compares only the limit. The fence is on the path of the error |
+
+`tests/litmus` has the hard ones with their ARM instructions, and `par/schedule/order.rs` has them for Miri.
+
 **Locks**
 
 - Change a shared table only with its lock. A debug build tests this at each write.
@@ -95,6 +117,7 @@ deep, no helper takes a task until the end of the evaluation: in a chain that is
 
 ## Prove a change
 
-Before a change of `par*`, `team`, `offer`, `heap` or a shared table is ready, `tests/gate.sh` has to be good. Only its part `races` finds a wrong
-order of memory. The random programs find less than half of the faults that somebody puts into the threads on purpose, so a second reader looks
-for races, too. A setting that has no effect makes a test good for nothing: the suites count the tasks of the helpers.
+Before a change of `par*`, `team`, `offer`, `heap` or a shared table is ready, `tests/gate.sh` has to be good. Its part `races` finds an
+access without a pair, but not a `Relaxed` one, and not an acquire that has to be `SeqCst`. `sanitize.sh order` finds these, if there is a
+test of the protocol. The random programs find less than half of the faults that somebody puts into the threads on purpose, so a
+second reader looks for races, too. A setting that has no effect makes a test good for nothing: the suites count the tasks of the helpers.

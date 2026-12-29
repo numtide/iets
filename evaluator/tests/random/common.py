@@ -16,7 +16,7 @@ import time
 NIX = os.environ.get("NIX_ORACLE", "/nix/store/2k0k60h2bzva1ic8smphmppq7d5fi5s3-nix-2.36.0/bin/nix-instantiate")
 JOBS = int(os.environ.get("JOBS", "5"))
 TESTS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-LIMIT = int(os.environ.get("LIMIT", "30"))
+LIMIT = int(os.environ.get("LIMIT", "0")) or 30 * int(os.environ.get("SLOWER", "1"))
 # In MB. A random program can need any amount, and several of them run at the same time.
 MEMORY = int(os.environ.get("MEMORY", "2000"))
 
@@ -92,15 +92,23 @@ def kill(process):
         pass
 
 
+def memory_of(process):
+    """In bytes."""
+    if not os.path.isdir("/proc/self"):
+        found = subprocess.run(["ps", "-o", "rss=", "-p", str(process.pid)], capture_output=True, check=False).stdout.split()
+        return int(found[0]) << 10
+    return int(open(f"/proc/{process.pid}/statm").read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+
+
 def stop_at_limits(process):
     """Such a program ends with 137, as a crash."""
     end = time.monotonic() + LIMIT
     while process.poll() is None:
         try:
-            pages = int(open(f"/proc/{process.pid}/statm").read().split()[1])
+            memory = memory_of(process)
         except (OSError, IndexError):
             return
-        if pages * 4096 > MEMORY << 20 or time.monotonic() > end:
+        if memory > MEMORY << 20 or time.monotonic() > end:
             return kill(process)
         time.sleep(0.05)
 

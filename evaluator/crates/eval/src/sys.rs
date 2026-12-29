@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use native::files::{AFTER, Facts, FileReader};
 use native::host;
-use native::vm::PAGE;
+use native::vm::{PAGE, page};
 
 use crate::ahead::{self, Pace};
 use crate::hash::{Algo, Digest, Hasher};
@@ -708,7 +708,9 @@ mod memory {
         static HEAP: Once = Once::new();
         let (last, last_bytes) = TABLE_AREAS[CONSTANT_OBJECTS - 1];
         HEAP.call_once(|| assert!(allocate(last + last_bytes) <= TABLES));
-        Ok(std::ptr::with_exposed_provenance_mut(if at == 0 { allocate(bytes) } else { at }))
+        let line = super::TEXT_ALIGN;
+        let start = if at == 0 { allocate(bytes + line).next_multiple_of(line) } else { at };
+        Ok(std::ptr::with_exposed_provenance_mut(start))
     }
 
     // With a larger alignment than 16, Miri writes zeros to all of these gigabytes.
@@ -812,13 +814,13 @@ pub(crate) fn set_heap_goal(bytes: usize, threads: usize) {
 
 /// The memory of the process in bytes, if the system tells it.
 pub(crate) fn resident() -> Option<usize> {
-    Some(pages()?[0] * 4096)
+    Some(pages()?[0] * page())
 }
 
 /// Without the pages of files.
 fn private_bytes() -> Option<usize> {
     let [all, of_files] = pages()?;
-    Some(all.saturating_sub(of_files) * 4096)
+    Some(all.saturating_sub(of_files) * page())
 }
 
 fn pages() -> Option<[usize; 2]> {

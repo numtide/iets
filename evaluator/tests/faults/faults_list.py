@@ -10,6 +10,7 @@ A test is one of these. `ways*8` runs up to 8 times, for a fault that only some 
   random TOOL COUNT  a tool of ../random
   host PART..        parts of ../host/run.sh, with a collection and a look for dead numbers at each place where one is possible
   unit PACKAGE ..    unit tests: the arguments of `cargo test -p`
+  order PACKAGE TEST..   unit tests of ../sanitize.sh order, for a wrong order of memory accesses
   none               no test finds it. The comment has the reason
 A fault whose text is not in the source any more is BAD: write it again for the new source, or take it out with the code that it was in.
 """
@@ -355,3 +356,18 @@ fault("host-limit-pulled", "host collections",
        "        self.machine.limit.set(self.machine.first_record.wrapping_add(self.depth.limit));\n"))
 fault("host-argument-early", "host numbers",
       ("eval/src/host.rs", " && !self.host.arguments.contains(number)", ""))
+ORDER = "par::schedule::order::"
+fault("order-stopped", "order native host::desk::tests::who_sees_the_limit_sees_the_reason",
+      ("native/src/host/desk.rs", "    fence(Acquire);\n", "    let _ = fence;\n    let _ = Acquire;\n"))
+fault("order-queue", f"order nixeval {ORDER}a_new_task_wakes_a_helper",
+      ("eval/src/par/schedule.rs", "signs.room.store(if has_idle { free } else { 0 }, Ordering::SeqCst);",
+       "signs.room.store(if has_idle { free } else { 0 }, Ordering::Release);"))
+fault("order-key", f"order nixeval {ORDER}a_key_comes_with_its_value",
+      ("eval/src/table.rs", "par::publish(&raw mut (*entry).high, (key >> 32) as u32);",
+       "(*(&raw mut (*entry).high as *const std::sync::atomic::AtomicU32)).store((key >> 32) as u32, std::sync::atomic::Ordering::Relaxed);"))
+fault("order-number", f"order nixeval {ORDER}a_number_comes_with_its_thing",
+      ("eval/src/par.rs", "(*(p as *const AtomicU32)).load(Ordering::Acquire)",
+       "(*(p as *const AtomicU32)).load(Ordering::Relaxed)"))
+fault("order-jobs", "order nixeval collect::team::tests::jobs_that_end_together_are_done",
+      ("eval/src/collect/team.rs", "self.jobs[job].store(true, Ordering::SeqCst);",
+       "self.jobs[job].store(true, Ordering::Release);"))

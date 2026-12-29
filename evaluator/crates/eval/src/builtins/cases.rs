@@ -74,6 +74,15 @@ fn needs_a_foreign_process(expression: &str) -> bool {
     expression.contains("/proc/1/") && std::fs::read("/proc/1/environ").is_ok()
 }
 
+/// ARM gives the result of `inf - inf` no sign, and on Linux for ARM, a `char` has none.
+fn of_this_processor(file: &str, result: &str) -> String {
+    match file {
+        "numbers" if cfg!(target_arch = "aarch64") => result.replace("-nan", "nan"),
+        "regex" if std::ffi::c_char::MIN == 0 => result.replace("! invalid regular expression '[a-é]'", "= [ ]"),
+        _ => result.to_string(),
+    }
+}
+
 fn check(files: &[(&str, &str)], threads: u32) {
     let mut wrong = Vec::new();
     for (file, text) in files {
@@ -90,7 +99,8 @@ fn check(files: &[(&str, &str)], threads: u32) {
             }
             options.pure = expression.contains("#pure");
             let strict = !expression.contains("#lazy");
-            let result = (expected(result), eval_as_program(options, &complete(expression), strict));
+            let result =
+                (expected(&of_this_processor(file, result)), eval_as_program(options, &complete(expression), strict));
             if !is_same(&result.1, &result.0) {
                 wrong.push(format!("{file}: {expression}\n  Nix: {}\n  own: {}", result.0, result.1));
             }

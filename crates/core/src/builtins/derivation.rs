@@ -108,9 +108,12 @@ struct Kept {
 pub struct DrvState {
     pub hash_cache: Arc<Mutex<DrvHashCache>>,
     pub drvs: SharedMap<StorePath, DrvInfo>,
+    /// Populated only when `keep_drv` is set, keeping `DrvInfo` unchanged.
+    parsed: SharedMap<StorePath, Arc<Derivation>>,
     dump_dir: Option<PathBuf>,
     pub nr_derivations: u64,
     keep_aterm: bool,
+    keep_drv: bool,
     keep_site: bool,
     /// Without `keep_aterm`: keep a [`Source`] instead.
     keep_source: bool,
@@ -140,21 +143,72 @@ pub(crate) fn write_dump(
     tmp::replace(&file, |f| f.write_all(text)).map_err(|e| (file, e))
 }
 
+fn drv_references(drv: &Derivation) -> BTreeSet<StorePath> {
+    (drv.input_srcs.iter())
+        .chain(drv.input_drvs.keys())
+        .cloned()
+        .collect()
+}
+
 impl DrvState {
-    pub(crate) fn aterm(&self, path: &StorePath) -> Option<Arc<Vec<u8>>> {
-        self.drvs.lock().get(path)?.aterm.clone()
+    /// The `.drv` references of a known derivation, computed lazily from
+    /// `parsed` when `keep_drv` skipped populating `DrvInfo::references`.
+    pub(crate) fn references(&self, path: &StorePath) -> Option<BTreeSet<StorePath>> {
+        {
+            let g = self.drvs.lock();
+            let info = g.get(path)?;
+            if !info.references.is_empty() || !self.keep_drv {
+                return Some(info.references.clone());
+            }
+        }
+        Some(
+            self.parsed
+                .get(path)
+                .map_or_else(BTreeSet::new, |d| drv_references(&d)),
+        )
     }
 
-    /// Read this evaluator's ATerm when retained, otherwise use the caller's store reader.
+    pub(crate) fn aterm(&self, path: &StorePath) -> Option<Arc<Vec<u8>>> {
+        if let Some(text) = self.drvs.lock().get(path)?.aterm.clone() {
+            return Some(text);
+        }
+        if !self.keep_drv {
+            return None;
+        }
+        let drv = self.parsed.get(path)?;
+        drv.with_aterm(|t| Arc::new(t.to_vec())).ok()
+    }
+
+    /// Read this evaluator's retained derivation or ATerm, otherwise use the caller's store reader.
     pub(crate) fn read_derivation(
         &self,
         path: &StorePath,
         from_store: impl FnOnce(&StorePath) -> Result<Derivation, DrvError>,
     ) -> Result<Derivation, DrvError> {
+        if self.keep_drv
+            && let Some(drv) = self.parsed.get(path)
+        {
+            return Ok((*drv).clone());
+        }
         match self.aterm(path) {
             Some(text) => Derivation::parse(&text, Derivation::name_from_path(path)?),
             None => from_store(path),
         }
+    }
+
+    /// Like [`Self::read_derivation`], sharing the retained `Arc<Derivation>` without cloning or parsing.
+    #[cfg(not(target_os = "wasi"))]
+    pub(crate) fn read_derivation_arc(
+        &self,
+        path: &StorePath,
+        from_store: impl FnOnce(&StorePath) -> Result<Derivation, DrvError>,
+    ) -> Result<Arc<Derivation>, DrvError> {
+        if self.keep_drv
+            && let Some(drv) = self.parsed.get(path)
+        {
+            return Ok(drv);
+        }
+        self.read_derivation(path, from_store).map(Arc::new)
     }
 
     /// Records the attribute path a cli walk reached `p` by. The first walk
@@ -182,8 +236,11 @@ impl DrvState {
                     info.attr = old.attr.take();
                     info.pos = old.pos.or(info.pos);
                 }
-                if info.aterm.is_none() {
+                if info.aterm.is_none() && old.aterm.is_some() {
                     info.aterm = old.aterm.take();
+                    if info.references.is_empty() {
+                        info.references = mem::take(&mut old.references);
+                    }
                 }
             })
             .insert_entry(info);
@@ -199,14 +256,21 @@ impl DrvState {
         DrvState {
             hash_cache: Default::default(),
             drvs: Default::default(),
+            parsed: Default::default(),
             dump_dir,
             nr_derivations: 0,
             keep_aterm,
+            keep_drv: false,
             keep_site,
             keep_source,
             syms: None,
             imported_drv_fn: None,
         }
+    }
+
+    pub(crate) fn with_keep_drv(mut self, keep: bool) -> Self {
+        self.keep_drv = keep;
+        self
     }
 }
 
@@ -965,10 +1029,20 @@ fn derivation_strict_internal(
         })?;
     }
 
-    // the inputs are not read after hashing
-    let references = (mem::take(&mut drv.input_srcs).into_iter())
-        .chain(mem::take(&mut drv.input_drvs).into_keys())
-        .collect();
+    let keep_text = ev.drv.keep_aterm || produces_drv;
+    let references = if ev.drv.keep_drv {
+        if keep_text {
+            drv_references(&drv)
+        } else {
+            // Computed lazily via `DrvState::references` from `parsed`.
+            BTreeSet::new()
+        }
+    } else {
+        // the inputs are not read after hashing
+        (mem::take(&mut drv.input_srcs).into_iter())
+            .chain(mem::take(&mut drv.input_drvs).into_keys())
+            .collect()
+    };
     // stdenv.mkDerivation computes `name` in make-derivation.nix but passes
     // the package's own `pname` through, as nixpkgs' meta.position does. A
     // name-only builder (runCommand) loses the caller's `name` binding the
@@ -996,22 +1070,7 @@ fn derivation_strict_internal(
             kept: captured,
         })
     });
-    ev.drv.record_created(
-        drv_path.clone(),
-        DrvInfo {
-            outputs,
-            references,
-            aterm: (ev.drv.keep_aterm || produces_drv).then(|| Arc::new(text)),
-            pos: site,
-            attr: None,
-            source,
-        },
-    );
-
     let (dp, drv_path_bytes) = drv_path_string(ev, drv_path.to_full_string().as_bytes());
-    if ev.drv.keep_site {
-        ev.session().jobs.record_drv_site(dp, site);
-    }
     let mut entries = Vec::with_capacity(1 + drv.outputs.len());
     entries.push((ev.s.drv_path, Pos::NONE, dp));
     for (name, out) in &drv.outputs {
@@ -1020,6 +1079,24 @@ fn derivation_strict_internal(
             Pos::NONE,
             output_string(ev, &drv_path, drv_path_bytes, drv_name, name, out, pos)?,
         ));
+    }
+    // Publish `parsed` before `drvs` so readers seeing the entry always find its `Derivation`.
+    if ev.drv.keep_drv {
+        ev.drv.parsed.get_or_insert(drv_path.clone(), Arc::new(drv));
+    }
+    ev.drv.record_created(
+        drv_path,
+        DrvInfo {
+            outputs,
+            references,
+            aterm: keep_text.then(|| Arc::new(text)),
+            pos: site,
+            attr: None,
+            source,
+        },
+    );
+    if ev.drv.keep_site {
+        ev.session().jobs.record_drv_site(dp, site);
     }
     ev.mk_attrs(&mut entries, pos)
 }
@@ -1185,7 +1262,7 @@ pub fn load_drv_traced(trace: &Trace, p: &StorePath) -> Result<Derivation, DrvEr
 /// Renders the ATerm of `root` and of the derivations it depends on from
 /// their [`Source`], for an import that uploads them. Evaluates no Nix code.
 pub fn materialize(ev: &mut Evaluator, root: &StorePath, pos: Pos) -> EvalResult<()> {
-    if !ev.drv.keep_source {
+    if !ev.drv.keep_source && !ev.drv.keep_drv {
         return Ok(());
     }
     let mut todo = vec![root.clone()];
@@ -1197,13 +1274,46 @@ pub fn materialize(ev: &mut Evaluator, root: &StorePath, pos: Pos) -> EvalResult
         let Some(info) = ev.drv.drvs.get(&p) else {
             continue;
         };
-        todo.extend(
-            info.references
-                .iter()
-                .filter(|r| r.is_derivation())
-                .cloned(),
-        );
-        let (None, Some(source)) = (&info.aterm, &info.source) else {
+        let parsed = (ev.drv.keep_drv && (info.references.is_empty() || info.aterm.is_none()))
+            .then(|| ev.drv.parsed.get(&p))
+            .flatten();
+        if let Some(drv) = &parsed
+            && info.references.is_empty()
+        {
+            todo.extend(
+                drv.input_srcs
+                    .iter()
+                    .filter(|r| r.is_derivation())
+                    .chain(drv.input_drvs.keys())
+                    .cloned(),
+            );
+        } else {
+            todo.extend(
+                info.references
+                    .iter()
+                    .filter(|r| r.is_derivation())
+                    .cloned(),
+            );
+        }
+        if info.aterm.is_some() {
+            continue;
+        }
+        if let Some(drv) = parsed {
+            let text = drv
+                .with_aterm(|t| Arc::new(t.to_vec()))
+                .map_err(|e| drv_err(e, pos))?;
+            let refs = info.references.is_empty().then(|| drv_references(&drv));
+            if let Some(i) = ev.drv.drvs.lock().get_mut(&p) {
+                i.aterm.get_or_insert(text);
+                if let Some(refs) = refs
+                    && i.references.is_empty()
+                {
+                    i.references = refs;
+                }
+            }
+            continue;
+        }
+        let Some(source) = &info.source else {
             continue;
         };
         ev.muted(|ev| render_again(ev, &p, source, pos))?;
@@ -1236,7 +1346,13 @@ pub fn load_drv(ev: &Evaluator, p: &StorePath) -> Result<Derivation, DrvError> {
 /// Output names and `.drv` references of `p`: from this evaluation's table,
 /// else parsed from `/nix/store`.
 fn drv_info(ev: &mut Evaluator, p: &StorePath, pos: Pos) -> EvalResult<DrvInfo> {
-    if let Some(i) = ev.drv.drvs.get(p) {
+    if let Some(mut i) = ev.drv.drvs.get(p) {
+        if i.references.is_empty()
+            && ev.drv.keep_drv
+            && let Some(drv) = ev.drv.parsed.get(p)
+        {
+            i.references = drv_references(&drv);
+        }
         return Ok(i);
     }
     let drv = load_drv_traced(ev.trace(), p).map_err(|e| drv_err(e, pos))?;
@@ -1418,6 +1534,42 @@ mod tests {
             state.aterm(&p).as_deref().map(Vec::as_slice),
             Some(&b"Derive(...)"[..])
         );
+    }
+
+    #[test]
+    fn keep_drv_shares_derivation_and_renders_aterm_on_demand() {
+        let state = DrvState::new(false, false, None, false).with_keep_drv(true);
+        let p = StorePath::parse("/nix/store/y86qixskwxs9z8i9gbd9x06h3q0hy1ji-p.drv").unwrap();
+        let src = StorePath::parse("/nix/store/y86qixskwxs9z8i9gbd9x06h3q0hy1ji-src").unwrap();
+        let drv = Arc::new(Derivation {
+            name: "p".into(),
+            platform: "x86_64-linux".into(),
+            builder: "/bin/sh".into(),
+            input_srcs: BTreeSet::from([src.clone()]),
+            ..Default::default()
+        });
+        let want = drv.with_aterm(<[u8]>::to_vec).unwrap();
+        state.parsed.get_or_insert(p.clone(), Arc::clone(&drv));
+        state.record_created(
+            p.clone(),
+            DrvInfo {
+                outputs: BTreeSet::new(),
+                references: BTreeSet::new(),
+                aterm: None,
+                pos: None,
+                attr: None,
+                source: None,
+            },
+        );
+        #[cfg(not(target_os = "wasi"))]
+        {
+            let got = state
+                .read_derivation_arc(&p, |_| panic!("must not read store"))
+                .unwrap();
+            assert!(Arc::ptr_eq(&got, &drv));
+        }
+        assert_eq!(state.aterm(&p).as_deref(), Some(&want));
+        assert_eq!(state.references(&p), Some(BTreeSet::from([src])));
     }
 
     /// `hashPlaceholder` is the env value of a floating output and is not the

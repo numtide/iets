@@ -30,10 +30,10 @@ use tower::service_fn;
 
 use super::line::{ErrorLine, Job, Line};
 use super::lower::{
-    BATCH_TARGET_BYTES, ByteSlab, EVENT_OVERHEAD, FilterHint, Filters, INLINE_MAX_BYTES,
-    MAX_FRAME_BYTES, SourceWriter, encode_build_node, encode_error_bounded, encode_nar,
-    encode_outputs, encode_source_node, encode_target, frame_size, modulo_bytes, offered_outputs,
-    shared_bytes, store_path_digest, store_path_with_digest,
+    BATCH_TARGET_BYTES, ByteSlab, EVENT_OVERHEAD, FilterHint, Filters, HandleMaps,
+    INLINE_MAX_BYTES, MAX_FRAME_BYTES, SourceWriter, encode_build_node, encode_error_bounded,
+    encode_nar, encode_outputs, encode_source_node, encode_target, frame_size, modulo_bytes,
+    offered_outputs, shared_bytes, store_path_digest, store_path_with_digest,
 };
 use super::proto;
 use super::proto::__buffa::view::oneof::submit_response::Message as RespMsgView;
@@ -817,7 +817,7 @@ enum SourcePlan {
 }
 
 struct LoadedDrv {
-    drv: Derivation,
+    drv: Arc<Derivation>,
     outputs: Vec<proto::Output>,
     modulo: Option<Bytes>,
     digest: [u8; 20],
@@ -922,10 +922,10 @@ impl SubmitSession {
     }
 
     fn load_drv_source(&self, path: &StorePath) -> Result<(Arc<Vec<u8>>, BTreeSet<StorePath>)> {
-        if let Some(info) = self.drv.drvs.get(path)
-            && let Some(aterm) = info.aterm
+        if let Some(aterm) = self.drv.aterm(path)
+            && let Some(references) = self.drv.references(path)
         {
-            return Ok((aterm, info.references));
+            return Ok((aterm, references));
         }
         self.check_store_read(path)?;
         let (text, references, _) = load_drv(path, &|_| None)?;
@@ -934,6 +934,14 @@ impl SubmitSession {
 
     fn read_derivation(&self, path: &StorePath) -> result::Result<Derivation, DrvError> {
         self.drv.read_derivation(path, |p| {
+            self.check_store_read(p)
+                .map_err(|e| DrvError(e.to_string()))?;
+            load_derivation_from_store(p)
+        })
+    }
+
+    fn read_derivation_arc(&self, path: &StorePath) -> result::Result<Arc<Derivation>, DrvError> {
+        self.drv.read_derivation_arc(path, |p| {
             self.check_store_read(p)
                 .map_err(|e| DrvError(e.to_string()))?;
             load_derivation_from_store(p)
@@ -962,7 +970,7 @@ impl SubmitSession {
 
     fn load_drv_entry(&mut self, path: &StorePath) -> Result<LoadedDrv> {
         let digest = store_path_digest(path)?;
-        let drv = self.read_derivation(path)?;
+        let drv = self.read_derivation_arc(path)?;
         let hash = self.modulo_hash(path, &drv)?;
         let outputs = encode_outputs(&drv, &mut self.slab)?;
         let digest_bytes = self.slab.copy(&digest);
@@ -1614,11 +1622,14 @@ impl SubmitSession {
                         Event::Build(Box::new(encode_build_node(
                             handle,
                             drv_path,
-                            entry.drv,
+                            &entry.drv,
                             entry.outputs,
                             entry.modulo,
-                            &self.sources,
-                            &self.builds,
+                            HandleMaps {
+                                sources: &self.sources,
+                                builds: &self.builds,
+                            },
+                            &mut self.slab,
                         )))
                     };
                     if !self

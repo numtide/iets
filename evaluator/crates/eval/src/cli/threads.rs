@@ -28,10 +28,9 @@ pub fn threads(command: &Command, options: &Options) -> Settings {
     if is_ordered || sys::has_address_limit() {
         return Settings::with_threads(1);
     }
-    let processors = || std::thread::available_parallelism().map_or(1, |count| count.get());
     let settings = match command.workers.or_else(|| number(WORKERS)) {
         Some(count) => Settings::with_threads(count),
-        None => Settings::for_processors(processors()),
+        None => Settings::for_processors(native::host::processors()),
     };
     Settings {
         batch: number(BATCH).filter(|&batch| batch > 0).unwrap_or(settings.batch),

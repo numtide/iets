@@ -349,3 +349,20 @@ mod tests {
         assert!(time_of(thread).unwrap()[0] - used > Duration::from_millis(5));
     }
 }
+
+/// The processors of the first kind, if there are two kinds. All threads wait for the slowest one at a collection, so a program with
+/// the slow processors of an M4 needs more time.
+pub fn fast_processors() -> Option<usize> {
+    let (mut count, mut size) = (0i32, size_of::<i32>());
+    // SAFETY: the name ends with a zero, and the number has the size that the call gets.
+    let status = unsafe {
+        libc::sysctlbyname(
+            c"hw.perflevel0.logicalcpu".as_ptr(),
+            (&raw mut count).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (status == 0 && count > 0).then_some(count as usize)
+}

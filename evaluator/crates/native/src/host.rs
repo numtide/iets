@@ -40,7 +40,12 @@ pub fn start(store: &[u8], home: Vec<u8>) {
 /// How many processors the evaluator can use. The library of Rust reads files of /sys for each answer.
 pub fn processors() -> usize {
     static COUNT: OnceLock<usize> = OnceLock::new();
-    *COUNT.get_or_init(|| std::thread::available_parallelism().map_or(1, |count| count.get()))
+    *COUNT.get_or_init(|| {
+        let all = std::thread::available_parallelism().map_or(1, |count| count.get());
+        #[cfg(target_os = "macos")]
+        let all = crate::macos::fast_processors().map_or(all, |fast| fast.min(all));
+        all
+    })
 }
 
 /// The folder of `~/`.

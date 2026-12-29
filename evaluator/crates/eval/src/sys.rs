@@ -708,7 +708,9 @@ mod memory {
         static HEAP: Once = Once::new();
         let (last, last_bytes) = TABLE_AREAS[CONSTANT_OBJECTS - 1];
         HEAP.call_once(|| assert!(allocate(last + last_bytes) <= TABLES));
-        Ok(std::ptr::with_exposed_provenance_mut(if at == 0 { allocate(bytes) } else { at }))
+        let line = super::TEXT_ALIGN;
+        let start = if at == 0 { allocate(bytes + line).next_multiple_of(line) } else { at };
+        Ok(std::ptr::with_exposed_provenance_mut(start))
     }
 
     // With a larger alignment than 16, Miri writes zeros to all of these gigabytes.

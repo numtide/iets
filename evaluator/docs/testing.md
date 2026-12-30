@@ -137,6 +137,7 @@ Some parts still say BAD there, and no value is wrong:
   error, and `nixeval eval` does not. The package has the text of Nix;
 - on macOS, `ways/copies` and the way `copies` of `random/items.py` are "unused", because the evaluator makes no copies of the process there;
 - `errors-of-a-loop` of `garbage` needs more memory than its limit, and on macOS also `set-equal` and `text-trim`, and with 8 threads sometimes `loop-try` (75 to 80 MB, the limit is 76);
+- `edits/time` says "value" or "test" if its first runs need more than 3 seconds, as on a busy computer;
 - on macOS, `garbage` and `ways/cycle-of-items` need a Nix that may use more than 3 GB, and `package/texts.py` needs more than 3 GB itself;
 - a computer where the user root has channels gives them in `builtins.nixPath`. `semantics/misc-names` and `nix/eval-okay-search-path` do
   not expect them. Nix has the same result there.
@@ -159,8 +160,8 @@ What ran on real processors, 2026-12-30. All results are those of Nix, except th
 | `gate.sh`: `old-processor` and `instructions` | yes | no | no |
 | `nix-env -qaP -A haskellPackages --drv-path`, 20 times with 3, 4 and 8 threads | yes | yes | yes |
 
-These ran before the work for large evaluations came in, and not again after it: `gate.sh one-processor` and `old-processor`, the other
-programs of `garbage` with ThreadSanitizer, `sanitize.sh miri`, and the pages of 16 KiB.
+These ran before the work for large evaluations came in, and not again after it: `gate.sh old-processor`, the other programs of `garbage` with
+ThreadSanitizer, and Linux with pages of 16 KiB.
 
 The Neoverse N1 also ran a Linux with pages of 16 KiB: the unit tests, all scripts in `package/`, and `platform.sh eight system random`. The
 results are the same. Six cases of `garbage` need more memory than their limit, which is for pages of 4 KiB. Nix needs more there, too.

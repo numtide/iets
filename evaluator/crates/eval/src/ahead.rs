@@ -18,7 +18,7 @@
 //! between two questions of rule 3. `builtins/limits.rs` says for each builtin what limits it.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -35,7 +35,7 @@ const CELL_AHEAD: usize = 32 << 20;
 /// The same for all tasks together, and twice what the main thread has used. For the same work, Nix needs two to three times the
 /// memory. With these limits, no helper rests in a NixOS system, in 16 systems or in all of nixpkgs, with up to 16 threads.
 const ALL_AHEAD: usize = 64 << 20;
-/// All work ahead together never needs more than this.
+/// All work ahead together never needs more than this, with the parts of the heap that the helpers have not filled.
 const MOST_AHEAD: usize = 1 << 30;
 /// A helper makes no larger text, list or buffer. The main thread does that.
 pub(crate) const MOST_AT_ONCE: usize = 4 << 20;
@@ -64,14 +64,14 @@ struct Root {
     /// The thread, and `MAX_THREADS` for each start and each end. 0 is for all that has no root.
     number: AtomicU32,
     /// See `Task::order`.
-    order: AtomicU32,
+    order: AtomicU64,
     /// See `Task::is_far`.
     is_far: AtomicBool,
     made: AtomicUsize,
 }
 
 static ROOTS: [Root; MAX_THREADS] = [const {
-    Root { number: AtomicU32::new(0), order: AtomicU32::new(0), is_far: AtomicBool::new(false), made: AtomicUsize::new(0) }
+    Root { number: AtomicU32::new(0), order: AtomicU64::new(0), is_far: AtomicBool::new(false), made: AtomicUsize::new(0) }
 }; MAX_THREADS];
 
 /// A part of the heap that one thread filled for one root: words of objects or of thunks.
@@ -84,7 +84,7 @@ pub(crate) const SMALL_ROOT: usize = 128 << 10;
 struct Ended {
     /// `None`: the main thread left it before a collection, but something else has a part of its value.
     cell: Option<Word>,
-    order: u32,
+    order: u64,
     is_far: bool,
     bytes: usize,
     pieces: Vec<Piece>,
@@ -126,7 +126,7 @@ fn root_of(number: u32) -> Option<&'static Root> {
 }
 
 /// The helper `me` starts with a cell that the main thread gave away.
-pub(crate) fn start_root(me: u32, order: u32, is_far: bool) -> u32 {
+pub(crate) fn start_root(me: u32, order: u64, is_far: bool) -> u32 {
     let root = &ROOTS[me as usize];
     let number = (root.number.load(Ordering::Relaxed) & !(MAX_THREADS as u32 - 1) | me).wrapping_add(MAX_THREADS as u32);
     root.is_far.store(is_far, Ordering::Relaxed);
@@ -316,8 +316,8 @@ fn count_used() {
 }
 
 /// For the tasks that this root gives away. Something without a root is for a question of the main thread, which waits.
-pub(crate) fn order_of(root: u32) -> u32 {
-    root_of(root).map_or(u32::MAX, |root| root.order.load(Ordering::Relaxed))
+pub(crate) fn order_of(root: u32) -> u64 {
+    root_of(root).map_or(u64::MAX, |root| root.order.load(Ordering::Relaxed))
 }
 
 /// What the helpers made for this root and for those that the main thread needs before it.
@@ -328,6 +328,11 @@ fn made_until(root: u32) -> usize {
     let table = table();
     let ended = table.ended.iter().filter(|ended| ended.order >= first && !ended.is_far);
     now + ended.map(|ended| ended.bytes).sum::<usize>()
+}
+
+/// The limit for all work ahead together, without the parts of the heap that the threads have perhaps not filled.
+fn most_ahead() -> usize {
+    MOST_AHEAD - sys::unfilled().min(MOST_AHEAD / 2)
 }
 
 /// Whether a helper can take more for this root, if its cell has needed so many bytes. The work for cells that the main thread needs
@@ -344,7 +349,7 @@ fn has_share(cell: usize, more: usize, root: u32) -> bool {
             false => made(is_far).load(Ordering::Relaxed),
         };
         let most = ALL_AHEAD + if sys::is_over_goal(heap_bytes()) { used / 2 } else { 2 * used };
-        cell + more <= CELL_AHEAD + used && ahead + more <= most && all + more <= MOST_AHEAD
+        cell + more <= CELL_AHEAD + used && ahead + more <= most && all + more <= most_ahead()
     };
     is_fine(false) || {
         count_used();
@@ -773,7 +778,7 @@ mod tests {
         MADE.store(ALL_AHEAD, Ordering::Relaxed);
         assert!(has_share(0, 0, 0) && !has_share(0, 1, 0));
         USED.store(MOST_AHEAD, Ordering::Relaxed);
-        MADE.store(MOST_AHEAD, Ordering::Relaxed);
+        MADE.store(most_ahead(), Ordering::Relaxed);
         assert!(has_share(0, 0, 0) && !has_share(0, 1, 0));
         sys::set_due(0);
         assert!(!has_share(0, 0, 0), "a collection is due");
@@ -787,7 +792,7 @@ mod tests {
         forget();
         let far = start_root(1, 0, true);
         FREED.store(MOST_AHEAD, Ordering::Relaxed);
-        MADE_FAR.store(MOST_AHEAD - 1, Ordering::Relaxed);
+        MADE_FAR.store(most_ahead() - 1, Ordering::Relaxed);
         assert!(!has_share(0, ALL_AHEAD + 1, 0) && has_share(0, 1, far) && !has_share(0, 2, far));
         MADE_FAR.store(MOST_AHEAD, Ordering::Relaxed);
         assert!(!has_share(0, 1, far) && !has_share(0, 1, 0), "all work ahead together");
@@ -800,7 +805,7 @@ mod tests {
     fn work_that_the_main_thread_needs_later_does_not_stop_a_helper() {
         let (_lock, mut vm) = vm();
         forget();
-        let [late, soon] = [1, 2].map(|order| start_root(order, order, false));
+        let [late, soon] = [1, 2].map(|order| start_root(order, order as u64, false));
         note_made(ALL_AHEAD, late);
         assert!(!has_share(0, 1, late) && has_share(0, CELL_AHEAD, soon));
         note_made(ALL_AHEAD, soon);
@@ -811,7 +816,7 @@ mod tests {
         end_root(late, true, cell, Some(Vec::new()));
         assert_eq!(root_of(late).map(|root| root.number.load(Ordering::Relaxed)), None);
         let next = start_root(1, 1, false);
-        assert_eq!((order_of(late), made_until(next)), (u32::MAX, ALL_AHEAD), "nobody has used it");
+        assert_eq!((order_of(late), made_until(next)), (u64::MAX, ALL_AHEAD), "nobody has used it");
         forget();
     }
 
@@ -820,32 +825,36 @@ mod tests {
         let (_lock, mut vm) = vm();
         forget();
         USED.store(MOST_AHEAD, Ordering::Relaxed);
-        for order in 1..=8 {
-            let root = start_root(order, order, false);
-            assert!(has_share(0, MOST_AHEAD / 8, root));
-            note_made(MOST_AHEAD / 8, root);
+        const EACH: usize = MOST_AHEAD / 8;
+        sys::set_heap_goal(usize::MAX, EACH.div_ceil(Part::BOTH_STEPS));
+        for order in 1..=7 {
+            let root = start_root(order, order as u64, false);
+            assert!(has_share(0, EACH - Part::BOTH_STEPS, root));
+            note_made(EACH, root);
             end_root(root, true, vm.heap.app(TRUE, &[TRUE]), Some(Vec::new()));
         }
         assert!(!has_share(0, 1, start_root(9, 9, false)), "also not for the newest one");
         assert!(!has_share(0, 1, start_root(9, 9, true)));
+        sys::set_heap_goal(usize::MAX, 1);
         forget();
     }
 
     #[test]
     fn a_collection_counts_what_is_live_of_the_work_ahead() {
-        let (_lock, _vm) = vm();
+        let (_lock, mut vm) = vm();
+        let live = vm.heap.app(TRUE, &[TRUE]);
         forget();
         for (order, cell) in [(1, 100), (2, 200)] {
             let root = start_root(1, order, false);
             note_made(16 << 20, root);
             end_root(root, true, FIRST_THUNK + cell, Some(vec![(cell, cell + 50), (FIRST_THUNK + cell, FIRST_THUNK + cell + 50)]));
         }
-        move_pieces(|cell| (cell != FIRST_THUNK + 200).then_some(cell - 60), |place| if (place & 0xFFFF) % 100 == 0 { place - 60 } else { place - 90 });
+        move_pieces(|cell| (cell != FIRST_THUNK + 200).then_some(live), |place| if (place & 0xFFFF) % 100 == 0 { place - 60 } else { place - 90 });
         end_pause();
         assert_eq!(ahead_bytes(), 4 * 20 * 8, "the pieces of a dead cell, too");
         assert_eq!(USED.load(Ordering::Relaxed), heap_bytes().saturating_sub(640));
         count_used();
-        assert_eq!(table().ended.iter().map(|ended| ended.cell).collect::<Vec<_>>(), [Some(FIRST_THUNK + 40), None]);
+        assert_eq!(table().ended.iter().map(|ended| ended.cell).collect::<Vec<_>>(), [Some(live), None]);
         forget();
     }
 }

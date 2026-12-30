@@ -826,6 +826,11 @@ pub(crate) fn set_heap_goal(bytes: usize, threads: usize) {
     HEAP_THREADS.store(threads, Ordering::Relaxed);
 }
 
+/// The parts that all threads together can have taken before they fill them.
+pub(crate) fn unfilled() -> usize {
+    HEAP_THREADS.load(Ordering::Relaxed) * Part::BOTH_STEPS
+}
+
 /// The memory of the process in bytes, if the system tells it.
 pub(crate) fn resident() -> Option<usize> {
     Some(pages()?[0] * 4096)

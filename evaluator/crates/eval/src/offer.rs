@@ -443,7 +443,7 @@ impl Vm {
             self.par.start_task();
             self.par.has_small_result = task.is_result && !task.is_far;
             let is_root = task.giver.is_main();
-            self.heap.root = if is_root { ahead::start_root(self.par.me, task.order, task.is_far) } else { task.root };
+            self.heap.root = if is_root { ahead::start_root(self.par.me, task.order_at(i), task.is_far) } else { task.root };
             let cell = self.cell_of(&task, i);
             let code = self.heap.code_of(cell);
             let is_done = self.is_running(cell) || self.help_with(cell, task.how, 0).is_ok();

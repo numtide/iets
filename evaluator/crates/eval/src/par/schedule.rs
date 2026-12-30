@@ -106,12 +106,23 @@ pub struct Task {
     pub is_far: bool,
     /// The evaluation of this cell of the main thread gave the task away: see `ahead::start_root`. 0: the main thread itself.
     pub root: u32,
-    /// `Giver::number` of the task for the root. The main thread needs the cells that it gave away last first, because they belong to
-    /// what it evaluates now.
-    pub order: u32,
+    /// A larger one comes first: `Giver::number` of the task for the root, and then the place of the root in it. The main thread needs
+    /// the cells that it gave away last first, because they belong to what it evaluates now. And the helpers end one cell before
+    /// they start the next one, because a half of a large one needs much memory.
+    pub order: u64,
 }
 
 impl Task {
+    /// The order if this cell is the first one.
+    pub fn order_at(&self, cell: u32) -> u64 {
+        match self.how {
+            // It is short, and others would come before it for ever.
+            How::Work => u64::MAX,
+            _ if self.giver.is_main() => (self.giver.number as u64) << 32 | (u32::MAX - cell) as u64,
+            _ => self.order,
+        }
+    }
+
     pub fn new(how: How, source: Word, cells: Range<u32>) -> Task {
         Task {
             how,
@@ -233,16 +244,18 @@ impl Queue {
     }
 
     /// Only a task of `Team::ask` comes before this one.
-    fn add_first(&mut self, task: Task) {
+    fn add_first(&mut self, mut task: Task) {
         if task.is_result {
             return self.results.give_back(task);
         }
+        task.order = task.order_at(task.next);
         let place = self.tasks.partition_point(|other| other.is_asked || other.order > task.order);
         self.tasks.insert(place, task);
     }
 
     /// Behind those that the main thread needs at the same time or before.
-    fn add(&mut self, task: Task) {
+    fn add(&mut self, mut task: Task) {
+        task.order = task.order_at(task.next);
         let place = self.tasks.partition_point(|other| other.is_asked || other.order >= task.order);
         self.tasks.insert(place, task);
         if self.tasks.len() > MOST_TASKS as usize
@@ -922,21 +935,14 @@ impl Team {
             return;
         }
         let giver = Giver { thread: self.me, number: self.given };
-        let order = match task.how {
-            // It is short, and others come before it for ever.
-            How::Work => u32::MAX,
-            _ if self.me == 0 => self.given,
-            _ => task.order,
-        };
         self.given += 1;
-        self.queue_task(Task { giver, order, ..task }, Queue::add);
+        self.queue_task(Task { giver, ..task }, Queue::add);
     }
 
     pub fn push_first(&mut self, task: Task) {
         let giver = Giver { thread: self.me, number: self.given };
         self.given += 1;
-        let order = if self.me == 0 { giver.number } else { task.order };
-        self.queue_task(Task { giver, order, ..task }, Queue::add_first);
+        self.queue_task(Task { giver, ..task }, Queue::add_first);
     }
 
     /// Gives the rest of a task back, which was the oldest one.

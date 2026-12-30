@@ -20,9 +20,6 @@ use crate::word::*;
 /// In a plan: the name takes its default, which is this constant.
 const CONSTANT: u32 = 1 << 31;
 
-/// The words of an open set before its new names. See `Vm::add_dynamic`.
-const OPEN_NAMES: usize = 2;
-
 const SELECTED_NAME: &str = "while evaluating an attribute name";
 const CALLING_FUNCTOR: &str = "while calling a functor (an attribute set with a '__functor' attribute)";
 const BAD_CONTEXT: &str =
@@ -979,14 +976,15 @@ impl Vm {
         let Ok(name) = self.used_name(name, "while evaluating the name of a dynamic attribute", Place::Caller) else {
             return ERR;
         };
-        let is_open = self.heap.is_kind(set, Kind::List);
-        let first = if is_open { self.heap.item(set, 0) } else { set };
+        let mut first = set;
+        while let Some((before, other)) = self.last_name(first) {
+            if other.name == name {
+                return self.fail_defined(other.origin, name);
+            }
+            first = before;
+        }
         if self.get(first, name).is_some() {
             return self.fail_defined(self.origin_of(first), name);
-        }
-        let other = if is_open { self.new_names(set).find(|other| other.name == name) } else { None };
-        if let Some(other) = other {
-            return self.fail_defined(other.origin, name);
         }
         sym_word(name)
     }
@@ -1000,7 +998,8 @@ impl Vm {
 
     /// `name` comes from `check_dynamic`. In a program with many names, each part of the names of a set would need more memory than
     /// Nix needs for the whole set. So before the last name, the result can be an open set, which only the next `ADYN` sees. It is a
-    /// list of the set, the number of the new names, and three words for each of them.
+    /// list of the set or the open set before, and the three words of the new name. It does not grow in place: a collection does not
+    /// look for new words in an old list.
     pub(crate) fn add_dynamic(
         &mut self,
         set: Word,
@@ -1021,18 +1020,8 @@ impl Vm {
         if !is_open && together.is_last() {
             return self.with_names(set, &mut [NewName { name, cell, origin }]);
         }
-        let open = if is_open {
-            set
-        } else {
-            let places = OPEN_NAMES + 3 * (together.count - together.index);
-            self.heap.list_of(places, |_, i| if i == 0 { set } else { FIRST_INT })
-        };
-        let used = small_int(self.heap.item(open, 1)) as usize;
-        let [origin, count] = [origin as usize, used + 1].map(|n| small_int_word(n as i64).expect("24 bits"));
-        for (i, word) in [sym_word(name), cell, origin].into_iter().enumerate() {
-            self.heap.set_item(open, OPEN_NAMES + 3 * used + i, word);
-        }
-        self.heap.set_item(open, 1, count);
+        let open = [set, sym_word(name), cell, small_int_word(origin as i64).expect("24 bits")];
+        let open = self.heap.list_of(open.len(), |_, i| open[i]);
         if together.is_last() { self.close_set(open) } else { open }
     }
 
@@ -1046,20 +1035,23 @@ impl Vm {
         }
     }
 
-    fn close_set(&mut self, open: Word) -> Word {
-        let mut names: Vec<NewName> = self.new_names(open).collect();
-        self.with_names(self.heap.item(open, 0), &mut names)
+    fn close_set(&mut self, mut set: Word) -> Word {
+        let mut names = Vec::new();
+        while let Some((before, name)) = self.last_name(set) {
+            names.push(name);
+            set = before;
+        }
+        names.reverse();
+        self.with_names(set, &mut names)
     }
 
-    fn new_names(&self, open: Word) -> impl Iterator<Item = NewName> {
-        let items = self.heap.items(open).expect("an open set");
-        let (names, _) = items[OPEN_NAMES..].as_chunks::<3>();
-        let new = |&[name, cell, origin]: &[Word; 3]| NewName {
-            name: word_sym(name),
-            cell,
-            origin: small_int(origin) as OriginId,
-        };
-        names[..small_int(items[1]) as usize].iter().map(new)
+    /// The last name of an open set, and what was there before it.
+    fn last_name(&self, set: Word) -> Option<(Word, NewName)> {
+        if !self.heap.is_kind(set, Kind::List) {
+            return None;
+        }
+        let &[before, name, cell, origin] = self.heap.items(set)? else { return None };
+        Some((before, NewName { name: word_sym(name), cell, origin: small_int(origin) as OriginId }))
     }
 
     /// Runs `WVAR` at `pc`.

@@ -1400,13 +1400,6 @@ impl Heap {
         }
     }
 
-    /// Changes a list that no other code has seen.
-    pub(crate) fn set_item(&mut self, list: Word, i: usize, item: Word) {
-        let place = std::ptr::from_ref(&self.items(list).expect("a list")[i]).addr();
-        // SAFETY: an item, and nobody holds a reference to the items here.
-        unsafe { *sys::pointer(place).cast::<Word>() = item };
-    }
-
     /// A list of `n > 0` items that the caller fills.
     #[inline(always)]
     pub(crate) fn new_list(&mut self, n: usize) -> (Word, *mut Word) {

@@ -5,7 +5,7 @@ use crate::testing::{check_heap, eval, eval_as_program, many, vm_with};
 use crate::vm::Options;
 
 /// Loops of native code and of the code of the evaluator, with values that live and values that die.
-const PROGRAMS: [&str; 13] = [
+const PROGRAMS: [&str; 14] = [
     "builtins.foldl' (a: i: a + toString i) \"\" (builtins.genList (i: i) 300)",
     "let go = n: s: if n == 0 then s else go (n - 1) (s // { ${toString n} = [ n s.a ]; }); in go 60 { a = 1; }",
     "builtins.sort (a: b: a.k < b.k) (builtins.genList (i: { k = builtins.bitAnd (i * 7) 31; v = [ i ]; }) 100)",
@@ -25,6 +25,8 @@ const PROGRAMS: [&str; 13] = [
     "let long = n: builtins.concatStringsSep \"\" (builtins.genList (i: toString (n + i)) 600); in
       map (n: builtins.concatStringsSep \"-\" [ (toString n) (long n) (toString (builtins.stringLength (long 1))) (toString [ n (n + 1) ]) ]) [ 1 2 3 ]",
     "builtins.mapAttrs (n: v: builtins.concatStringsSep n v) (builtins.groupBy (s: builtins.substring 0 1 s) (map toString (builtins.genList (i: i) 40)))",
+    // The names of one literal come after each other, and each name makes garbage while the values before it wait.
+    "let name = a: b: a + b; long = n: \"${n}${toString 1}\"; in map (i: { ${name \"x\" \"0\"} = name \"a\" \"1\"; ${name \"y\" \"1\"} = [ i ]; ${long \"b\"} = [ (i + 1) ]; ${long \"c\"} = name \"k\" \"2\"; ${long \"d\"} = [ i ]; }) [ 1 2 3 ]",
 ];
 
 /// Its first result makes most of the others. The names say what they need of each other.

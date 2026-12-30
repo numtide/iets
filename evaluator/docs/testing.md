@@ -154,13 +154,13 @@ What ran on real processors, 2026-12-30. All results are those of Nix, except th
 | nixpkgs | all names, 1 to 16 threads | 1 name of 20, `platform.sh system` | 1 name of 20, `platform.sh system` |
 | random programs: heap, threads | 3,000 and 20,000 | 3,000 and 20,000 | 3,000 and 20,000 |
 | all scripts in `package/` | yes | yes | yes, without `outside.py` and the part `threads` of `asked.py`, which need Linux |
-| order of memory accesses | ThreadSanitizer, Miri | ThreadSanitizer without `ways` and `garbage`, which need hours there, `litmus/run.sh real`, `cargo test real::` | `cargo test real::` |
+| order of memory accesses | ThreadSanitizer, but only 21 of the 86 programs of `garbage`, and `sanitize.sh order` | ThreadSanitizer without `ways` and `garbage`, which need hours there, `litmus/run.sh real`, `cargo test real::` | `cargo test real::` |
 | `host/run.sh` | yes, also with one processor | yes, without `processors` and `ahead` | the same, without two loops of `stop` that need more than 6 GB there |
 | `gate.sh`: `old-processor` and `instructions` | yes | no | no |
 | `nix-env -qaP -A haskellPackages --drv-path`, 20 times with 3, 4 and 8 threads | yes | yes | yes |
 
-These ran before the work for large evaluations came in, and not again after it: `gate.sh one-processor` and `old-processor`, and the pages
-of 16 KiB.
+These ran before the work for large evaluations came in, and not again after it: `gate.sh one-processor` and `old-processor`, the other
+programs of `garbage` with ThreadSanitizer, `sanitize.sh miri`, and the pages of 16 KiB.
 
 The Neoverse N1 also ran a Linux with pages of 16 KiB: the unit tests, all scripts in `package/`, and `platform.sh eight system random`. The
 results are the same. Six cases of `garbage` need more memory than their limit, which is for pages of 4 KiB. Nix needs more there, too.

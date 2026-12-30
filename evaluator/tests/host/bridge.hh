@@ -228,7 +228,13 @@ struct Bridge
             .read = [](void * self, ec_text path, uint64_t most, uint64_t * size, void * to, ec_put put) {
                 auto & c = of(self);
                 c.counts["read"]++;
-                if (view(path).ends_with(getEnv("BRIDGE_ABORTS").value_or("//"))) abort();
+                if (view(path).ends_with(getEnv("BRIDGE_ABORTS").value_or("//"))) {
+                    // The asking thread comes to the same value in this time, and waits for this thread.
+                    sleep(1);
+                    abort();
+                }
+                // No thread of the evaluator may get this answer here, so it ends in its own code.
+                if (view(path).ends_with(getEnv("BRIDGE_IS_LATE").value_or("//"))) return EC_LATER;
                 if (!c.waits.empty() && view(path).ends_with(c.waits)) c.wait();
                 return c.guarded([&] {
                     CanonPath p(view(path));

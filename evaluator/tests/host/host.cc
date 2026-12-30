@@ -8,6 +8,7 @@
 //   host collections         values that Nix has while the evaluator frees others
 //   host away                a helper that waits in a function of the host, perhaps for ever
 //   host abort PROGRAM FILE  a thread of the evaluator ends in a function of the host
+//   host late PROGRAM FILE   it ends after a wrong answer of the host
 //   host fork FILE           children of a process with an evaluator
 //   host questions           many small questions: how much memory each one keeps
 //   host memory              a flake that no disk has
@@ -563,9 +564,9 @@ static void away()
 }
 
 /// A thread of the evaluator ends in a function of the host.
-static void abortInside(const std::string & program, const std::string & file)
+static void abortInside(const char * how, const std::string & program, const std::string & file)
 {
-    setenv("BRIDGE_ABORTS", file.c_str(), 1);
+    setenv(how, file.c_str(), 1);
     Session session;
     uint32_t why = 0;
     try {
@@ -1173,7 +1174,8 @@ int main(int argc, char ** argv)
         else if (mode == "ends") ends(args.front());
         else if (mode == "questions") questions();
         else if (mode == "after-error") afterError();
-        else if (mode == "abort") abortInside(args.front(), args.back());
+        else if (mode == "abort") abortInside("BRIDGE_ABORTS", args.front(), args.back());
+        else if (mode == "late") abortInside("BRIDGE_IS_LATE", args.front(), args.back());
         else if (mode == "session") session(args.front());
         else if (mode == "memory") memory();
         else if (mode == "unwritten") unwritten();

@@ -356,6 +356,8 @@ fault("host-limit-pulled", "host collections",
        "        self.machine.limit.set(self.machine.first_record.wrapping_add(self.depth.limit));\n"))
 fault("host-argument-early", "host numbers",
       ("eval/src/host.rs", " && !self.host.arguments.contains(number)", ""))
+fault("asker-waits-for-a-lost-helper", "host abort",
+      ("eval/src/par/schedule.rs", "sleep_for(Duration::from_millis(1));\n            native::host::while_waiting();\n", "sleep_for(Duration::from_millis(1));\n"))
 ORDER = "par::schedule::order::"
 fault("order-stopped", "order native host::desk::tests::who_sees_the_limit_sees_the_reason",
       ("native/src/host/desk.rs", "    fence(Acquire);\n", "    let _ = fence;\n    let _ = Acquire;\n"))

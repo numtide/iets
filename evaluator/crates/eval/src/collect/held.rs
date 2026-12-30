@@ -2,7 +2,9 @@
 
 use std::collections::{HashSet, VecDeque};
 
+use crate::heap::at;
 use crate::run::Args;
+use crate::vm::Vm;
 use crate::word::Word;
 
 /// What native code keeps in its variables at a safe point.
@@ -83,6 +85,39 @@ impl Held for Seen {
 
     fn renewed(&mut self) {
         self.index = self.all.iter().copied().collect();
+    }
+}
+
+/// Native code that waits for a function or for a cell, and all words that it has. See `Vm::opened`.
+pub(super) struct Opened {
+    /// Where the `run` that it calls has its `NATIVE` record.
+    pub place: usize,
+    pub args: *mut Word,
+    held: *mut [&'static mut dyn Held],
+}
+
+impl Opened {
+    /// The places for the variables of the caller, which waits.
+    ///
+    /// # Safety
+    /// The call that made this must still run.
+    pub unsafe fn held(&self) -> &mut [&'static mut dyn Held] {
+        unsafe { &mut *self.held }
+    }
+}
+
+impl Vm {
+    /// Calls `f`, which only runs a function or forces a cell. The caller is a builtin with these arguments, and it may have no words
+    /// but those in `held`, as at a `safe_point`. So a collection in the middle of `f` can also free what the builtin and the code
+    /// around it made.
+    #[inline(always)]
+    pub(crate) fn opened<T>(&mut self, args: Args, held: &mut [&mut dyn Held], f: impl FnOnce(&mut Vm) -> T) -> T {
+        let held = std::ptr::from_mut(held) as *mut [&'static mut dyn Held];
+        let place = self.records().len();
+        self.collector.opened.push(Opened { place, args: at(0).wrapping_add(args.0 as usize), held });
+        let result = f(self);
+        self.collector.opened.pop();
+        result
     }
 }
 

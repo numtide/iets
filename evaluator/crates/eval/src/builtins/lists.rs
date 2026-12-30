@@ -106,7 +106,8 @@ fn filter(vm: &mut Vm, a: Args) -> Answer {
     let mut calls = vm.calls(a, f, list);
     for i in 0..n {
         safe_point!(vm, Caller::Builtin(a), [], [calls]);
-        let result = vm.do_call(&calls, i)?;
+        let now = calls;
+        let result = vm.opened(a, &mut [&mut calls], |vm| vm.do_call(now, i))?;
         let why = "while evaluating the return value of the filtering function passed to builtins.filter";
         if vm.need(Vm::need_bool, result, why)? {
             kept.push(i as u32);
@@ -225,8 +226,11 @@ fn concat_map(vm: &mut Vm, a: Args) -> Answer {
     let mut calls = vm.calls(a, f, list);
     for i in 0..count {
         safe_point!(vm, Caller::Builtin(a), [], [lists, calls]);
-        let result = vm.do_call(&calls, i)?;
-        let result = vm.forced(result)?;
+        let now = calls;
+        let result = vm.opened(a, &mut [&mut lists, &mut calls], |vm| {
+            let result = vm.do_call(now, i)?;
+            vm.forced(result)
+        })?;
         if !vm.heap.is_list(result) {
             vm.fail_type("a list", result);
             let (own, function) = (vm.place_of_value(result), vm.place_of_value(vm.arg(a, 0)));
@@ -246,7 +250,8 @@ fn foldl_strict(vm: &mut Vm, a: Args) -> Answer {
     vm.set_arg(a, 2, list);
     for i in 0..vm.length(list) {
         safe_point!(vm, Caller::Builtin(a), [], []);
-        let result = vm.called(vm.arg(a, 0), &[vm.arg(a, 1), vm.heap.item(vm.arg(a, 2), i)])?;
+        let result =
+            vm.opened(a, &mut [], |vm| vm.called(vm.arg(a, 0), &[vm.arg(a, 1), vm.heap.item(vm.arg(a, 2), i)]))?;
         vm.set_arg(a, 1, result);
     }
     Ok(vm.arg(a, 1))
@@ -302,7 +307,7 @@ fn any_or_all(vm: &mut Vm, a: Args, any: bool, why: &Reasons) -> Answer {
     vm.set_arg(a, 1, list);
     for i in 0..vm.length(list) {
         safe_point!(vm, Caller::Builtin(a), [], []);
-        let result = vm.called(vm.arg(a, 0), &[vm.heap.item(vm.arg(a, 1), i)])?;
+        let result = vm.opened(a, &mut [], |vm| vm.called(vm.arg(a, 0), &[vm.heap.item(vm.arg(a, 1), i)]))?;
         if vm.need(Vm::need_bool, result, why.result)? == any {
             return Ok(bool_word(any));
         }
@@ -337,7 +342,7 @@ fn sort(vm: &mut Vm, a: Args) -> Answer {
         peeksort(&mut places, |x, y| {
             safe_point!(vm, Caller::Builtin(a), [], []);
             let items = [x, y].map(|place| vm.heap.item(vm.arg(a, 1), place as usize));
-            let result = vm.called(vm.arg(a, 0), &items)?;
+            let result = vm.opened(a, &mut [], |vm| vm.called(vm.arg(a, 0), &items))?;
             let why = "while evaluating the return value of the sorting function passed to builtins.sort";
             vm.need(Vm::need_bool, result, why)
         })?;
@@ -351,8 +356,10 @@ fn partition(vm: &mut Vm, a: Args) -> Answer {
     let mut calls = vm.calls(a, f, list);
     for i in 0..vm.length(list) {
         safe_point!(vm, Caller::Builtin(a), [], [calls]);
-        vm.forced(vm.item_of(&calls, i))?;
-        let result = vm.do_call(&calls, i)?;
+        let now = calls;
+        vm.opened(a, &mut [&mut calls], |vm| vm.forced(vm.item_of(&now, i)))?;
+        let now = calls;
+        let result = vm.opened(a, &mut [&mut calls], |vm| vm.do_call(now, i))?;
         let is_right = vm.need(Vm::need_bool, result, PARTITION.result)?;
         if is_right { right.push(i as u32) } else { wrong.push(i as u32) }
     }
@@ -369,7 +376,8 @@ fn group_by(vm: &mut Vm, a: Args) -> Answer {
     let mut calls = vm.calls(a, f, list);
     for i in 0..vm.length(list) {
         safe_point!(vm, Caller::Builtin(a), [], [named, calls]);
-        let name = vm.do_call(&calls, i)?;
+        let now = calls;
+        let name = vm.opened(a, &mut [&mut named, &mut calls], |vm| vm.do_call(now, i))?;
         named.push((vm.need(Vm::need_name, name, GROUP_BY.result)?, vm.item_of(&calls, i)));
     }
     grouped(vm, named, |_, _, group| group)

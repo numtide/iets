@@ -34,6 +34,7 @@ const LARGE_SET: u32 = 1000;
 const MOST_LOOKS: usize = 1 << 13;
 
 /// See `Vm::calls`.
+#[derive(Clone, Copy)]
 pub(crate) struct Calls {
     /// The place of the function and of the list among the arguments of a builtin.
     args: Args,
@@ -238,11 +239,12 @@ impl Vm {
         self.heap.item(self.arg(calls.args, 1), i)
     }
 
+    /// `calls` is not good any more after it, if it runs in `Vm::opened`.
     #[inline(always)]
-    pub(crate) fn do_call(&mut self, calls: &Calls, i: usize) -> Result<Word, Failed> {
+    pub(crate) fn do_call(&mut self, calls: Calls, i: usize) -> Result<Word, Failed> {
         match calls.made {
             Some(made) => self.forced(self.heap.item(made, i)),
-            None => self.called(self.arg(calls.args, 0), &[self.item_of(calls, i)]),
+            None => self.called(self.arg(calls.args, 0), &[self.item_of(&calls, i)]),
         }
     }
 

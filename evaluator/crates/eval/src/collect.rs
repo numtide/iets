@@ -36,7 +36,8 @@
 //! `run`, which has nothing else when a function starts.
 //!
 //! So a loop in Nix code can free all that it made. A builtin that calls functions, such as `sort`, can free what these calls
-//! make, but its own part only with a `safe_point`. For shapes and origins, the first look at the heap after such a start notes how
+//! make, but its own part only with a `safe_point`, or if it calls them in `Vm::opened`. Then it has said what it has, and belongs to
+//! what runs above the next lower native code. For shapes and origins, the first look at the heap after such a start notes how
 //! many there are (`Look`), because that needs a lock. So the ones that came between both stay until the native code ends.
 //!
 //! Native code that makes much without a frame, such as `//`, calls `Vm::look_soon`, or the next look would come too late.
@@ -79,7 +80,7 @@ pub use results::Results;
 
 use area::Area;
 use goal::{Goal, Weight};
-use held::Handles;
+use held::{Handles, Opened};
 use mark::{Ground, Marker};
 use old::Crossings;
 use results::Copy;
@@ -142,6 +143,8 @@ pub(crate) struct Collector {
     copies: u64,
     /// The origins that native code reads after a call with a safe point of its own. See `Vm::keeping`.
     origins: Vec<OriginId>,
+    /// From the lower one to the upper one. Two can have the same place.
+    opened: Vec<Opened>,
     /// The safe points after the last collection, and all of them, for `Options::collect_stress`.
     points: usize,
     all_points: usize,
@@ -203,6 +206,7 @@ impl Collector {
             copy: None,
             copies: 0,
             origins: Vec::new(),
+            opened: Vec::new(),
             points: 0,
             all_points: 0,
             waits_for_new: false,
@@ -215,7 +219,7 @@ impl Collector {
 
     /// Whether no native code has given something to keep.
     pub(super) fn is_empty(&mut self) -> bool {
-        self.origins.is_empty() && self.handles.words().next().is_none()
+        self.origins.is_empty() && self.opened.is_empty() && self.handles.words().next().is_none()
     }
 
     /// `last` is the upper record that has a look. The records of all later looks are gone.
@@ -537,7 +541,24 @@ impl Vm {
         (true, true)
     }
 
-    /// The first record that belongs to the active `run`, the fence, and what else is older than this `run`.
+    /// The first record above the upper native code that has not said what it has. `top` is the first one of the active `run`.
+    fn first_closed(&mut self, top: usize) -> usize {
+        let mut count = self.collector.opened.len();
+        for place in (0..top).rev() {
+            if !record::is_native(unsafe { *self.place_of_kind(place) }) {
+                continue;
+            }
+            while count > 0 && self.collector.opened[count - 1].place > place {
+                count -= 1;
+            }
+            if count == 0 || self.collector.opened[count - 1].place != place {
+                return place + 1;
+            }
+        }
+        0
+    }
+
+    /// The first record after the native code that can have unknown words, the fence, and what else is older than this.
     fn fence(&mut self) -> (usize, EndWords, Births) {
         // The `NATIVE` records from the top down to one with a look. All lower ones have one, too.
         let (mut first, mut known, mut new) = (0, None, Vec::new());
@@ -562,11 +583,15 @@ impl Vm {
             self.collector.looks.push(Look { last: first - 1, births: self.births() });
             new.into_iter().for_each(|kind| unsafe { *kind |= record::HAS_LOOK });
         }
+        let first = self.first_closed(first);
+        if first == 0 {
+            return (0, self.collector.floor, self.collector.floor_births);
+        }
         let depth = record::native_depth(unsafe { *self.place_of_kind(first - 1) });
         assert!((depth as usize) < self.machine.starts.capacity());
         // SAFETY: each active `run` has written its own.
         let fence = unsafe { self.machine.starts.as_ptr().add(depth as usize).read() }.words();
-        let births = self.collector.looks.last().expect("a look").births;
+        let births = self.collector.looks.iter().find(|look| look.last >= first - 1).expect("a look").births;
         let (floor, floor_births) = (self.collector.floor, self.collector.floor_births);
         let shapes = births.shapes.max(floor_births.shapes);
         let births = Births { shapes, origins: births.origins.max(floor_births.origins) };
@@ -603,7 +628,7 @@ impl Vm {
         }
     }
 
-    /// Frees all dead objects and thunks after the fence. The records before `first` belong to native code.
+    /// Frees all dead objects and thunks after the fence. The records before `first` belong to closed native code.
     #[inline(never)]
     unsafe fn collect_with<const MANY: bool>(
         &mut self,
@@ -652,7 +677,16 @@ impl Vm {
                 }
             }
             for (i, &kind) in kinds.iter().enumerate() {
-                record_roots(&mut marker, &mut *machine.first_record.add(first + i), kind);
+                if !record::is_native(*kind) {
+                    record_roots(&mut marker, &mut *machine.first_record.add(first + i), kind);
+                }
+            }
+            for opened in collector.opened.iter().filter(|opened| opened.place >= first) {
+                let record = &mut *machine.first_record.add(opened.place);
+                let count = record.stack().offset_from_unsigned(opened.args);
+                code_roots(&mut marker, record, opened.args);
+                (0..count).for_each(|i| marker.root(opened.args.add(i)));
+                opened.held().iter_mut().for_each(|held| held.places(&mut |place| marker.root(place)));
             }
             let words = drvs.words(are_needed);
             let kept = collector.handles.words().chain(host.words()).chain(par.team.kept_words());
@@ -731,6 +765,9 @@ impl Vm {
             Active::Value(_) => {}
             Active::Function(regs) => regs.fp = at(fp),
             Active::Native { held, .. } => held.iter_mut().for_each(|held| held.renewed()),
+        }
+        for opened in self.collector.opened.iter().filter(|opened| opened.place >= first) {
+            unsafe { opened.held() }.iter_mut().for_each(|held| held.renewed());
         }
         #[cfg(debug_assertions)]
         check::check_words(self);

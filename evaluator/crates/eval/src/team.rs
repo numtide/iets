@@ -40,6 +40,8 @@ pub struct Par {
     /// The first place that asked for a new start with one thread, and why.
     order: Option<(&'static Location<'static>, String)>,
     is_second: bool,
+    /// See `Vm::stay_alone`.
+    pub(crate) stays_alone: bool,
     /// The text of an `addErrorContext` runs whose error a `tryEval` catches. So an error in it has no second pass.
     pub(crate) is_caught_context: bool,
     caught: u32,
@@ -121,6 +123,7 @@ impl Par {
             stopped: false,
             order: None,
             is_second: false,
+            stays_alone: false,
             is_caught_context: false,
             caught: 0,
             failed: Vec::new(),
@@ -523,7 +526,20 @@ impl Vm {
 
     /// Runs something that the last pass evaluates for the first time, if `are_new`. So it prints its messages.
     pub(crate) fn with_new_texts<T>(&mut self, are_new: bool, run: impl FnOnce(&mut Vm) -> T) -> T {
-        if are_new && self.par.is_second { messages::aloud(|| run(self)) } else { run(self) }
+        if are_new && self.par.is_second {
+            return messages::aloud(|| run(self));
+        }
+        self.stay_alone(run)
+    }
+
+    /// Runs something for the text of an error, and starts no first helper there. It would make a second pass necessary, and that
+    /// one gives again all messages of the text.
+    pub(crate) fn stay_alone<T>(&mut self, run: impl FnOnce(&mut Vm) -> T) -> T {
+        let is_alone = self.is_sequential();
+        let before = std::mem::replace(&mut self.par.stays_alone, is_alone);
+        let result = run(self);
+        self.par.stays_alone = before;
+        result
     }
 
     /// Prepares the second pass, after an error of the first one. The caller evaluates the same cells again. If this gives

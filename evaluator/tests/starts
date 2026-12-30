@@ -2,7 +2,7 @@
 # a printed value, the trace of an error that came in a `tryEval` before, too many calls, or a store or a file that fails. A message is
 # never a reason. Most of them are so only if each cell with work is a task for a helper (`NIXEVAL_START=0 NIXEVAL_BATCH=1`), and some
 # in only a few runs. A new line needs a reason: a real program can lose half of its time there. The programs of `random/items` and
-# `random/messages` are full of errors that something catches: 3 % start again with small tasks, and none with 8 threads.
+# `random/messages` are full of errors that something catches: 1 to 6 % start again with small tasks, and 7 of 5,000 with usual ones.
 builtins/argument_order.txt
 cli/d=$(scratch); touch $d/{100..399}; chmod 0 $d/166; nix --eval -E "builtins.path { path = $d; filter = p: _: builtins.trace (baseNameOf p) true; }" 2>&1 | sed "s!$d!/folder!"
 cli/d=$(scratch); touch $d/{100..399}; chmod 0 $d/250; nix --eval -E "builtins.path { path = $d; filter = p: _: baseNameOf p != \"260\" || throw \"late\"; }" 2>&1 | sed "s!$d!/folder!"

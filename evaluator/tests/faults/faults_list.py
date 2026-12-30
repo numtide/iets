@@ -291,6 +291,8 @@ fault("early-shown", "random messages 400",
       ("eval/src/gen.rs", "if let Some(value) = self.heap.done(cell) {", "if let Some(value) = self.heap.settled(cell) {"))
 fault("message-of-a-failure", "ways messages-before-an-error",
       ("eval/src/early.rs", "self.par.has_skipped |= self.early.said > start;", "_ = start;"))
+fault("helper-for-a-text", "ways messages-in-the-text-of-an-error",
+      ("eval/src/offer.rs", "while !self.par.stays_alone && self.start_helper() {}", "while self.start_helper() {}"))
 fault("trace-of-a-number", "random messages 400",
       ("eval/src/builtins/basics.rs", "} else if !vm.print_scalar(value, &mut text) {", "} else if vm.knows_order() || !vm.print_scalar(value, &mut Vec::new()) {"))
 fault("message-of-a-guess", "quick names",

@@ -276,17 +276,22 @@ impl Vm {
         let Some(failed) = operations.ending_at(end) else { return };
         let paths = self.paths_around(body, &operations, failed, part);
         let failure = Failure { operations, failed, frame, paths, is_caught, is_quick };
+        self.stay_alone(|vm| vm.add_failure(&failure, waiting));
+    }
+
+    fn add_failure(&mut self, failure: &Failure, waiting: Waiting) {
+        let failed = failure.failed;
         if failure.operations.0[failed].kind == op::CALL && waiting != Waiting::Not {
-            self.add_called_builtin(&failure);
+            self.add_called_builtin(failure);
         }
         for path in &failure.paths {
             // The names that come later were not needed yet. In the value after `or`, no name is left.
             let next = path.iter().position(|&taker| taker >= failed).unwrap_or(path.len());
             match waiting {
                 Waiting::For(thunk) if path.get(next) == Some(&failed) => {
-                    self.add_selection(&failure, path, next + 1, thunk);
+                    self.add_selection(failure, path, next + 1, thunk);
                 }
-                _ => self.add_selection(&failure, path, next, None),
+                _ => self.add_selection(failure, path, next, None),
             }
         }
     }

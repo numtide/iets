@@ -305,7 +305,7 @@ impl Vm {
     /// Without a new thread, the others do the work.
     #[cold]
     pub(crate) fn start_helpers(&mut self) {
-        while self.start_helper() {}
+        while !self.par.stays_alone && self.start_helper() {}
     }
 
     /// Starts one more helper if it is of use.

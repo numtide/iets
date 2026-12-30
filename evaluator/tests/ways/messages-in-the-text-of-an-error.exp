@@ -1,0 +1,27 @@
+! trace: one
+! trace: one
+! trace: two
+! error:
+!        … while evaluating the attribute 'a.b.c'
+!          at /pwd/messages-in-the-text-of-an-error.nix:4:1:
+!             3| let work = i: builtins.foldl' (a: b: a + b) i (builtins.genList (x: x) 300); x = { a = throw "x"; }; in
+!             4| x.a.${builtins.trace "one" "b"}.${builtins.deepSeq (builtins.genList work 50) (builtins.trace "two" "c")}
+!              | ^
+!             5|
+! 
+!        … from the definition of 'a'
+!          at /pwd/messages-in-the-text-of-an-error.nix:3:84:
+!             2| # fails
+!             3| let work = i: builtins.foldl' (a: b: a + b) i (builtins.genList (x: x) 300); x = { a = throw "x"; }; in
+!              |                                                                                    ^
+!             4| x.a.${builtins.trace "one" "b"}.${builtins.deepSeq (builtins.genList work 50) (builtins.trace "two" "c")}
+! 
+!        … while calling the 'throw' builtin
+!          at /pwd/messages-in-the-text-of-an-error.nix:3:88:
+!             2| # fails
+!             3| let work = i: builtins.foldl' (a: b: a + b) i (builtins.genList (x: x) 300); x = { a = throw "x"; }; in
+!              |                                                                                        ^
+!             4| x.a.${builtins.trace "one" "b"}.${builtins.deepSeq (builtins.genList work 50) (builtins.trace "two" "c")}
+! 
+!        error: x
+= 1

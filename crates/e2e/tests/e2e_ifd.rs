@@ -265,6 +265,42 @@ fn a_cache_hit_needs_no_output() {
     assert!(Path::new(path).exists());
 }
 
+/// A read-only run builds nothing. After a recorded run built the output and
+/// the output is gone, a read-only run must refuse as it does with no cache.
+#[test]
+fn a_read_only_run_does_not_replay_a_build() {
+    let s = store!();
+    fixture(&s);
+    s.write(
+        "import.nix",
+        r#"let d = import ./drv.nix "rocache.nix" "echo 7 > $out"; in { v = import d; p = d.outPath; }"#,
+    );
+    let args = ["--json", "--strict", "--timings", "import.nix"];
+    let cold = eval(&s, &args);
+    let v: serde_json::Value = serde_json::from_str(&out(cold)).unwrap();
+    let path = v["p"].as_str().unwrap();
+    s.nix_store(&["--delete", path]);
+    assert!(!Path::new(path).exists());
+
+    let fresh = eval(
+        &s,
+        &[&["--readonly-mode", "--no-tracing-cache"], &args[..]].concat(),
+    );
+    assert!(
+        !fresh.status.success(),
+        "fresh read-only run: {}",
+        stderr(&fresh)
+    );
+
+    let cached = eval(&s, &[&["--readonly-mode"], &args[..]].concat());
+    let err = stderr(&cached);
+    assert!(
+        !cached.status.success(),
+        "a read-only run with the cache printed {} ({err})",
+        stdout(&cached)
+    );
+}
+
 /// primops.cc:realiseContext allows the whole closure.
 #[test]
 fn a_pure_evaluation_reads_the_closure_of_an_output() {

@@ -80,7 +80,7 @@ pub use results::Results;
 
 use area::Area;
 use goal::{Goal, Weight};
-use held::{Handles, Opened};
+use held::{AllOpened, Handles};
 use mark::{Ground, Marker};
 use old::Crossings;
 use results::Copy;
@@ -145,8 +145,7 @@ pub(crate) struct Collector {
     places: Vec<Place>,
     /// See `Vm::keep`.
     kept: Vec<Word>,
-    /// From the lower one to the upper one. Two can have the same place.
-    opened: Vec<Opened>,
+    opened: AllOpened,
     /// The safe points after the last collection, and all of them, for `Options::collect_stress`.
     points: usize,
     all_points: usize,
@@ -209,7 +208,7 @@ impl Collector {
             copies: 0,
             places: Vec::new(),
             kept: Vec::new(),
-            opened: Vec::new(),
+            opened: AllOpened::NONE,
             points: 0,
             all_points: 0,
             waits_for_new: false,
@@ -492,6 +491,9 @@ impl Vm {
             self.collector.goal.rest_helpers(all - settled, crate::ahead::take_lost());
             if is_good {
                 let is_inside = !is_program && self.par.team.are_results_large();
+                if !is_full {
+                    self.collector.goal.note_size(all);
+                }
                 self.set_goal_after(seen, top, old, settled, fence == closed, is_inside);
             }
             if is_full {
@@ -544,15 +546,15 @@ impl Vm {
 
     /// The first record above the upper native code that has not said what it has. `top` is the first one of the active `run`.
     fn first_closed(&mut self, top: usize) -> usize {
-        let mut count = self.collector.opened.len();
+        // SAFETY: native code that waits has its entry on its stack.
+        let mut opened = unsafe { self.collector.opened.iter() }.map(|opened| opened.record).peekable();
         for place in (0..top).rev() {
             if !record::is_native(unsafe { *self.place_of_kind(place) }) {
                 continue;
             }
-            while count > 0 && self.collector.opened[count - 1].place > place {
-                count -= 1;
-            }
-            if count == 0 || self.collector.opened[count - 1].place != place {
+            let record = self.machine.first_record.wrapping_add(place);
+            while opened.next_if(|&upper| upper > record).is_some() {}
+            if opened.peek() != Some(&record) {
                 return place + 1;
             }
         }
@@ -683,11 +685,12 @@ impl Vm {
                     record_roots(&mut marker, &mut *machine.first_record.add(first + i), kind);
                 }
             }
-            for opened in collector.opened.iter().filter(|opened| opened.place >= first) {
-                let record = &mut *machine.first_record.add(opened.place);
-                let count = record.stack().offset_from_unsigned(opened.args);
-                code_roots(&mut marker, record, opened.args);
-                (0..count).for_each(|i| marker.root(opened.args.add(i)));
+            let lowest = machine.first_record.add(first);
+            for opened in collector.opened.iter().take_while(|opened| opened.record >= lowest) {
+                let (record, args) = (&mut *opened.record, opened.args());
+                let count = record.stack().offset_from_unsigned(args);
+                code_roots(&mut marker, record, args);
+                (0..count).for_each(|i| marker.root(args.add(i)));
                 if !opened.cell.is_null() {
                     marker.root(opened.cell);
                 }
@@ -769,8 +772,11 @@ impl Vm {
             Active::Function(regs) => regs.fp = at(fp),
             Active::Native { held, .. } => held.iter_mut().for_each(|held| held.renewed()),
         }
-        for opened in self.collector.opened.iter().filter(|opened| opened.place >= first) {
-            unsafe { opened.held() }.iter_mut().for_each(|held| held.renewed());
+        let lowest = self.machine.first_record.wrapping_add(first);
+        // SAFETY: as in `first_closed`.
+        unsafe {
+            let opened = self.collector.opened.iter().take_while(|opened| opened.record >= lowest);
+            opened.for_each(|opened| opened.held().iter_mut().for_each(|held| held.renewed()));
         }
         #[cfg(debug_assertions)]
         check::check_words(self);

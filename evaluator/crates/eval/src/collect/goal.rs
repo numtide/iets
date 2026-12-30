@@ -46,6 +46,8 @@ pub(super) struct Goal {
     known: Weight,
     /// How many bytes were live at the last collection of the whole heap.
     whole: usize,
+    /// The most bytes that the heap had at a collection. The process has needed them already, so the heap may have them again.
+    highest: usize,
     /// The last collection came in the middle of a large result. What it left is garbage as soon as this result ends.
     is_inside: bool,
     /// Where the heap ended at the last look, and what the tables needed.
@@ -65,6 +67,11 @@ pub(super) struct Goal {
 const MOST_ABOVE: usize = 1000 * MIB;
 
 impl Goal {
+    /// A collection starts with so many bytes in the heap.
+    pub fn note_size(&mut self, bytes: usize) {
+        self.highest = self.highest.max(bytes);
+    }
+
     /// The goal for a collection in the `run` whose first record is this one.
     pub fn at(&self, place: usize) -> usize {
         let level = self.levels.iter().rfind(|level| level.0 <= place).or(self.levels.first());
@@ -190,6 +197,7 @@ impl Vm {
         let known = Weight(known as usize + seen.0);
         let most = known.most_heap(self.other_bytes());
         let most = if self.par.team.width() > 1 { most.min((2 * live).max(MOST_ABOVE)) } else { most };
+        let most = most.max(self.collector.goal.highest);
         self.collector.goal.known = known;
         if is_whole && (old < self.collector.goal.whole || old <= self.least_old()) {
             self.collector.goal.whole = live;

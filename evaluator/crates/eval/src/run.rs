@@ -195,9 +195,14 @@ impl Vm {
     pub fn force(&mut self, cell: Word) -> Word {
         match self.heap.settled(cell) {
             Some(value) => value,
-            None if par::is_on() => self.force_early(cell),
-            None => unsafe { self.run::<false, false>(cell, 0, Next::Force) },
+            None => self.force_open(cell),
         }
+    }
+
+    /// As `force`, for a cell that is not settled.
+    #[inline(always)]
+    pub(crate) fn force_open(&mut self, cell: Word) -> Word {
+        if par::is_on() { self.force_early(cell) } else { unsafe { self.run::<false, false>(cell, 0, Next::Force) } }
     }
 
     /// The value of a cell if using it now needs no evaluation and is no error.

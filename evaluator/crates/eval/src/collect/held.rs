@@ -4,9 +4,9 @@ use std::collections::{HashSet, VecDeque};
 
 use crate::error::Failed;
 use crate::heap::at;
-use crate::run::Args;
+use crate::run::{Args, Record};
 use crate::vm::Vm;
-use crate::word::Word;
+use crate::word::{ERR, Word};
 
 /// What native code keeps in its variables at a safe point.
 pub trait Held {
@@ -89,18 +89,45 @@ impl Held for Seen {
     }
 }
 
-/// Native code that waits for a function or for a cell, and all words that it has. See `Vm::opened`.
+/// Native code that waits for a function or for a cell, and all words that it has. It lies on the stack of this native code. See
+/// `Vm::opened`.
 pub(super) struct Opened {
-    /// Where the `run` that it calls has its `NATIVE` record.
-    pub place: usize,
-    /// The end of the operands of the code around it.
-    pub args: *mut Word,
+    /// The next lower one, or null.
+    before: *const Opened,
+    /// The `NATIVE` record of the `run` that it calls.
+    pub record: *mut Record,
+    caller: Caller,
     /// Null, or the place of the cell that it waits for.
     pub cell: *mut Word,
     held: *mut [&'static mut dyn Held],
 }
 
+/// The upper one, or null.
+#[derive(Clone, Copy)]
+pub(super) struct AllOpened(*const Opened);
+
+impl AllOpened {
+    pub const NONE: AllOpened = AllOpened(std::ptr::null());
+
+    pub fn is_empty(self) -> bool {
+        self.0.is_null()
+    }
+
+    /// From the upper one down. Two can have the same record.
+    ///
+    /// # Safety
+    /// All of them must still wait.
+    pub unsafe fn iter<'a>(self) -> impl Iterator<Item = &'a Opened> {
+        std::iter::successors(unsafe { self.0.as_ref() }, |opened| unsafe { opened.before.as_ref() })
+    }
+}
+
 impl Opened {
+    /// The end of the operands of the code around it.
+    pub fn args(&self) -> *mut Word {
+        self.caller.operands().expect("a known caller")
+    }
+
     /// The places for the variables of the caller, which waits.
     ///
     /// # Safety
@@ -116,22 +143,23 @@ impl Vm {
     /// around it made.
     #[inline(always)]
     pub(crate) fn opened<T>(&mut self, args: Args, held: &mut [&mut dyn Held], f: impl FnOnce(&mut Vm) -> T) -> T {
-        self.opened_at(at(0).wrapping_add(args.0 as usize), std::ptr::null_mut(), held, f)
+        self.opened_at(Caller::Builtin(args), std::ptr::null_mut(), held, f)
     }
 
     #[inline(always)]
     fn opened_at<T>(
         &mut self,
-        args: *mut Word,
+        caller: Caller,
         cell: *mut Word,
         held: &mut [&mut dyn Held],
         f: impl FnOnce(&mut Vm) -> T,
     ) -> T {
         let held = std::ptr::from_mut(held) as *mut [&'static mut dyn Held];
-        let place = self.records().len();
-        self.collector.opened.push(Opened { place, args, cell, held });
+        let before = self.collector.opened;
+        let opened = Opened { before: before.0, record: self.machine.cs, caller, cell, held };
+        self.collector.opened = AllOpened(&raw const opened);
         let result = f(self);
-        self.collector.opened.pop();
+        self.collector.opened = before;
         result
     }
 
@@ -143,10 +171,7 @@ impl Vm {
         held: &mut [&mut dyn Held],
         f: impl FnOnce(&mut Vm) -> T,
     ) -> T {
-        match caller.operands() {
-            Some(args) => self.opened_at(args, std::ptr::null_mut(), held, f),
-            None => f(self),
-        }
+        if caller.can_open() { self.opened_at(caller, std::ptr::null_mut(), held, f) } else { f(self) }
     }
 
     /// Forces a cell and returns it. After that it can have another word, as all words of the caller but those in `held`. A caller
@@ -161,15 +186,15 @@ impl Vm {
 
     #[inline(never)]
     fn ready_later(&mut self, caller: Caller, mut cell: Word, held: &mut [&mut dyn Held]) -> Result<Word, Failed> {
-        let Some(args) = caller.operands() else {
-            self.forced(cell)?;
-            return Ok(cell);
-        };
         let place = &raw mut cell;
-        // SAFETY: a collection writes the word only while `forced` runs.
+        // SAFETY: a collection writes the word only while `force_open` runs.
         unsafe {
-            self.opened_at(args, place, held, |vm| vm.forced(place.read()))?;
-            Ok(place.read())
+            let value = if caller.can_open() {
+                self.opened_at(caller, place, held, |vm| vm.force_open(cell))
+            } else {
+                self.force_open(cell)
+            };
+            if value == ERR { Err(Failed) } else { Ok(place.read()) }
         }
     }
 
@@ -215,7 +240,13 @@ impl Caller {
         !matches!(self, Caller::Any)
     }
 
-    /// The end of the operands of the code around the caller. `None` if a call from here cannot be in `Vm::opened`.
+    /// Whether a call from here can be in `Vm::opened`.
+    #[inline(always)]
+    fn can_open(self) -> bool {
+        matches!(self, Caller::Builtin(_) | Caller::Operation(_))
+    }
+
+    /// The end of the operands of the code around the caller. `None` if there is no such code.
     #[inline(always)]
     pub(super) fn operands(self) -> Option<*mut Word> {
         match self {

@@ -249,7 +249,10 @@ impl Vm {
         how: impl Fn(&mut Vm, Word) -> Result<T, Failed>,
         why: &str,
     ) -> Result<T, Failed> {
-        let result = self.ready(Caller::Builtin(a), self.arg(a, i), held).and_then(|cell| how(self, cell));
+        let result = match self.ready(Caller::Builtin(a), self.arg(a, i), held) {
+            Ok(cell) => how(self, cell),
+            Err(failed) => Err(failed),
+        };
         self.explain(result, why)
     }
 

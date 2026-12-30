@@ -267,7 +267,7 @@ impl Vm {
             self.trace("in the attrset passed as argument to builtins.derivationStrict", None);
             return Err(failed);
         };
-        let name = self.ready(caller, name, &mut [&mut attrs]);
+        let name = self.ready_value(caller, name, &mut [&mut attrs]);
         let name = name.and_then(|name| self.need_plain_string(name));
         let name = self.explain(name, "while evaluating the `name` attribute passed to builtins.derivationStrict");
         let name = name.map_err(|_| {
@@ -377,7 +377,7 @@ impl Vm {
 
     fn flag(&mut self, caller: Caller, set: usize, name: Sym, shown: &str) -> Result<bool, Failed> {
         let Some(cell) = self.get(self.kept(set), name) else { return Ok(false) };
-        let cell = self.ready(caller, cell, &mut []);
+        let cell = self.ready_value(caller, cell, &mut []);
         cell.and_then(|cell| self.need_bool(cell)).inspect_err(|_| {
             let text = format!("while evaluating the {shown} attribute passed to builtins.derivationStrict");
             self.trace(text, None);
@@ -403,12 +403,12 @@ impl Vm {
         }
         match key {
             sym::CONTENT_ADDRESSED => {
-                cell = self.ready(caller, cell, &mut [])?;
+                cell = self.ready_value(caller, cell, &mut [])?;
                 draft.content_addressed = self.need_bool(cell)?;
                 if draft.content_addressed { self.need_feature("ca-derivations", "") } else { Ok(()) }
             }
             sym::IMPURE => {
-                cell = self.ready(caller, cell, &mut [])?;
+                cell = self.ready_value(caller, cell, &mut [])?;
                 draft.impure = self.need_bool(cell)?;
                 if draft.impure { self.need_feature("impure-derivations", "") } else { Ok(()) }
             }
@@ -421,7 +421,7 @@ impl Vm {
     }
 
     fn read_args(&mut self, caller: Caller, cell: Word, draft: &mut Draft) -> Result<(), Failed> {
-        let cell = self.ready(caller, cell, &mut [])?;
+        let cell = self.ready_value(caller, cell, &mut [])?;
         let args = self.need_list(cell)?;
         let count = self.length(args);
         let args = self.keep(args);

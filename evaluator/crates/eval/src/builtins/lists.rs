@@ -77,7 +77,7 @@ fn map(vm: &mut Vm, a: Args) -> Answer {
         return Ok(list);
     }
     let why = "while evaluating the first argument passed to builtins.map";
-    let f = vm.need_arg(a, 0, &mut [&mut list], Vm::need_function, why)?;
+    let f = vm.function_arg(a, 0, &mut [&mut list], why)?;
     vm.list_of(vm.length(list), |heap, i| heap.app(f, &[heap.item(list, i)]))
 }
 
@@ -87,7 +87,7 @@ fn gen_list(vm: &mut Vm, a: Args) -> Answer {
         return Err(vm.failed(Class::Eval, Msg::new("cannot create list of size ").shown(n)));
     };
     let why = "while evaluating the first argument passed to builtins.genList";
-    let f = vm.need_arg(a, 0, &mut [], Vm::need_function, why)?;
+    let f = vm.function_arg(a, 0, &mut [], why)?;
     vm.list_of(n, |heap, i| {
         let index = heap.int(i as i64);
         heap.app(f, &[index])
@@ -100,7 +100,7 @@ fn filter(vm: &mut Vm, a: Args) -> Answer {
         return Ok(list);
     }
     let why = "while evaluating the first argument passed to builtins.filter";
-    let f = vm.need_arg(a, 0, &mut [&mut list], Vm::need_function, why)?;
+    let f = vm.function_arg(a, 0, &mut [&mut list], why)?;
     let n = vm.length(list);
     let mut kept = vm.ops.words.take();
     let mut calls = vm.calls(a, f, list);
@@ -247,7 +247,7 @@ fn concat_map(vm: &mut Vm, a: Args) -> Answer {
 
 fn foldl_strict(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the first argument passed to builtins.foldlStrict";
-    let mut f = vm.need_arg(a, 0, &mut [], Vm::need_function, why)?;
+    let mut f = vm.function_arg(a, 0, &mut [], why)?;
     let why = "while evaluating the third argument passed to builtins.foldlStrict";
     let list = vm.list_arg(a, 2, &mut [&mut f], why)?;
     vm.set_arg(a, 0, f);
@@ -300,7 +300,7 @@ const CONCAT_MAP: Reasons = Reasons {
 
 #[inline(always)]
 fn function_and_list(vm: &mut Vm, a: Args, why: &Reasons) -> Result<(Word, Word), Failed> {
-    let mut f = vm.need_arg(a, 0, &mut [], Vm::need_function, why.function)?;
+    let mut f = vm.function_arg(a, 0, &mut [], why.function)?;
     let list = vm.list_arg(a, 1, &mut [&mut f], why.list)?;
     Ok((f, list))
 }
@@ -325,7 +325,7 @@ fn sort(vm: &mut Vm, a: Args) -> Answer {
         return Ok(list);
     }
     let why = "while evaluating the first argument passed to builtins.sort";
-    let f = vm.need_arg(a, 0, &mut [&mut list], Vm::need_function, why)?;
+    let f = vm.function_arg(a, 0, &mut [&mut list], why)?;
     vm.set_arg(a, 0, f);
     vm.set_arg(a, 1, list);
     vm.offer_items(list, How::Value);

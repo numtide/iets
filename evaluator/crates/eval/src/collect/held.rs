@@ -4,6 +4,7 @@ use std::collections::{HashSet, VecDeque};
 
 use crate::error::Failed;
 use crate::heap::at;
+use crate::par;
 use crate::run::{Args, Record};
 use crate::vm::Vm;
 use crate::word::{ERR, Word};
@@ -181,21 +182,36 @@ impl Vm {
         if self.heap.settled(cell).is_some() {
             return Ok(cell);
         }
-        self.ready_later(caller, cell, held)
+        let (cell, value) = self.ready_later(caller, cell, held);
+        if value == ERR { Err(Failed) } else { Ok(cell) }
     }
 
+    /// As `ready`, but it returns the value.
+    #[inline(always)]
+    pub(crate) fn ready_value(
+        &mut self,
+        caller: Caller,
+        cell: Word,
+        held: &mut [&mut dyn Held],
+    ) -> Result<Word, Failed> {
+        let value = match self.heap.settled(cell) {
+            Some(value) => value,
+            None => self.ready_later(caller, cell, held).1,
+        };
+        if value == ERR { Err(Failed) } else { Ok(value) }
+    }
+
+    /// The cell, and its value or `ERR`.
     #[inline(never)]
-    fn ready_later(&mut self, caller: Caller, mut cell: Word, held: &mut [&mut dyn Held]) -> Result<Word, Failed> {
-        let place = &raw mut cell;
-        // SAFETY: a collection writes the word only while `force_open` runs.
-        unsafe {
-            let value = if caller.can_open() {
-                self.opened_at(caller, place, held, |vm| vm.force_open(cell))
-            } else {
-                self.force_open(cell)
-            };
-            if value == ERR { Err(Failed) } else { Ok(place.read()) }
+    fn ready_later(&mut self, caller: Caller, mut cell: Word, held: &mut [&mut dyn Held]) -> (Word, Word) {
+        // No collection comes while a helper has words.
+        if par::is_on() && (self.is_helper() || self.heap.has_value(cell)) || !caller.can_open() {
+            return (cell, self.force_open(cell));
         }
+        let place = &raw mut cell;
+        let value = self.opened_at(caller, place, held, |vm| vm.force_open(cell));
+        // SAFETY: a collection wrote the word only while `force_open` ran.
+        (unsafe { place.read() }, value)
     }
 
     /// Puts a word on the stack of words that all safe points know, and returns its number. For native code that calls something

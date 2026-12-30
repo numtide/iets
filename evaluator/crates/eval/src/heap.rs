@@ -1099,6 +1099,12 @@ impl Heap {
         if state & self.unsettled == 0 { Some(value) } else { None }
     }
 
+    /// Whether nobody has to evaluate this thunk any more. It can be too early for its value: see `state::EARLY`.
+    pub(crate) fn has_value(&self, thunk: Word) -> bool {
+        // SAFETY: the address of a thunk.
+        unsafe { par::read(at(thunk)) & 3 == state::DONE }
+    }
+
     /// See `state::EARLY`.
     pub(crate) fn is_early(&self, cell: Word) -> bool {
         // SAFETY: the address of a thunk.

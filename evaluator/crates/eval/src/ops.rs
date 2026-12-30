@@ -1089,7 +1089,7 @@ impl Vm {
             });
         }
         if let Some(cell) = self.get_known(v, sym::OUT_PATH) {
-            let Ok(value) = self.ready(caller, cell, &mut [&mut v]).and_then(|cell| self.forced(cell)) else {
+            let Ok(value) = self.ready_value(caller, cell, &mut [&mut v]) else {
                 self.place_call(v, sym::OUT_PATH);
                 return Err(self.trace_part(v, sym::OUT_PATH, while_using("evaluating", "the `outPath` attribute")));
             };

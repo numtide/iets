@@ -249,24 +249,36 @@ impl Vm {
         how: impl Fn(&mut Vm, Word) -> Result<T, Failed>,
         why: &str,
     ) -> Result<T, Failed> {
-        let result = match self.ready(Caller::Builtin(a), self.arg(a, i), held) {
-            Ok(cell) => how(self, cell),
+        let result = match self.ready_value(Caller::Builtin(a), self.arg(a, i), held) {
+            Ok(value) => how(self, value),
             Err(failed) => Err(failed),
         };
         self.explain(result, why)
     }
 
+    /// `need_arg` for a function.
+    #[inline(always)]
+    pub fn function_arg(&mut self, a: Args, i: u32, held: &mut [&mut dyn Held], why: &str) -> Result<Word, Failed> {
+        self.need_arg(
+            a,
+            i,
+            held,
+            |vm, value| if vm.heap.is_function(value) { Ok(value) } else { vm.need_function(value) },
+            why,
+        )
+    }
+
     /// As `list_for`, for an argument, as in `need_arg`.
     #[inline(always)]
     pub fn list_arg(&mut self, a: Args, i: u32, held: &mut [&mut dyn Held], why: &str) -> Result<Word, Failed> {
-        let list = self.ready(Caller::Builtin(a), self.arg(a, i), held)?;
+        let list = self.ready_value(Caller::Builtin(a), self.arg(a, i), held)?;
         self.list_for(list, why)
     }
 
     /// As `set_for`, for an argument, as in `need_arg`.
     #[inline(always)]
     pub fn set_from_arg(&mut self, a: Args, i: u32, held: &mut [&mut dyn Held], why: &str) -> Result<Word, Failed> {
-        let set = self.ready(Caller::Builtin(a), self.arg(a, i), held)?;
+        let set = self.ready_value(Caller::Builtin(a), self.arg(a, i), held)?;
         self.set_for(set, why)
     }
 

@@ -240,7 +240,7 @@ fn list_to_attrs(vm: &mut Vm, a: Args) -> Answer {
 
 fn zip_attrs_with(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the first argument passed to builtins.zipAttrsWith";
-    let mut f = vm.need_arg(a, 0, &mut [], Vm::need_function, why)?;
+    let mut f = vm.function_arg(a, 0, &mut [], why)?;
     let why = "while evaluating the second argument passed to builtins.zipAttrsWith";
     let mut list = vm.list_arg(a, 1, &mut [&mut f], why)?;
     let mut named = vm.ops.pairs.take();

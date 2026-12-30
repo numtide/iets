@@ -336,12 +336,19 @@ fn check_jobs_args(j: &JobsArgs) -> error::Result<Transport> {
             )));
         }
     }
-    Transport::parse(&j.eval_store).ok_or_else(|| {
+    let transport = Transport::parse(&j.eval_store).ok_or_else(|| {
         CrateError::Usage(format!(
             "--eval-store '{}': eval-jobs needs a Nix daemon: daemon, unix:///path or ssh-ng://host",
             j.eval_store
         ))
-    })
+    })?;
+    if matches!(transport, Transport::Rpc(_)) {
+        return Err(CrateError::Usage(format!(
+            "--eval-store '{}': connect+ stores do not store .drv files; use --submit",
+            j.eval_store
+        )));
+    }
+    Ok(transport)
 }
 
 /// `iets eval-jobs`: nix-eval-jobs's JSON lines. Worker processes

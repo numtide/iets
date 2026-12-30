@@ -24,6 +24,7 @@ use crate::remote::copy::{self, Copying};
 use crate::remote::event::Event;
 use crate::remote::grpc;
 use crate::remote::plan::{self, Object, Plan};
+use crate::remote::rpc;
 use crate::remote::worker::wire::{self, write_object};
 use crate::remote::worker::{Connection, Missing, Options, Stats, Transport, default_socket};
 use crate::store::nar;
@@ -218,6 +219,9 @@ pub fn open(
 ) -> Result<Box<dyn Backend>> {
     if let Transport::Grpc(cfg) = transport {
         return grpc::open(cfg, options);
+    }
+    if let Transport::Rpc(cfg) = transport {
+        return rpc::open(cfg, options);
     }
     Ok(Box::new(Worker::open(transport, options, on_event)?))
 }

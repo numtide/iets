@@ -384,6 +384,7 @@ fn build_roots(
     };
     match transport {
         worker::Transport::Grpc(_) => config::note_grpc(&b.overrides),
+        worker::Transport::Rpc(_) => config::note_rpc(&b.overrides),
         worker::Transport::Ssh { .. } => config::note_ssh(&b.overrides),
         _ => config::note_unsent_overrides(&b.overrides),
     }

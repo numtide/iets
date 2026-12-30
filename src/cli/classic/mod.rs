@@ -211,13 +211,17 @@ pub fn common_flag(c: &mut Common, a: &mut Argv, s: &str) -> Result<bool, String
 pub fn transport_of(store: &str, system: &str) -> Result<Transport, String> {
     match store {
         "auto" | "" | "daemon" => Ok(Transport::Unix(default_socket())),
-        s if s.starts_with("unix://") || s.starts_with("ssh-ng://") || s.starts_with("grpc://") => {
+        s if s.starts_with("unix://")
+            || s.starts_with("ssh-ng://")
+            || s.starts_with("grpc://")
+            || s.starts_with("connect+") =>
+        {
             Transport::parse_checked(s, system)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("cannot parse the store URL '{s}'"))
         }
         s => Err(format!(
-            "store '{s}' is not supported; iets speaks the worker protocol and grpc:// only"
+            "store '{s}' is not supported; iets speaks the worker protocol, grpc:// and connect+ only"
         )),
     }
 }
@@ -273,6 +277,8 @@ fn settings_with(c: &Common, use_builder: bool) -> Result<(Config, Transport, Op
     let transport = transport_of(&url, &cfg.system())?;
     if matches!(transport, Transport::Grpc(_)) {
         config::note_grpc(&c.flags.overrides);
+    } else if matches!(transport, Transport::Rpc(_)) {
+        config::note_rpc(&c.flags.overrides);
     }
     let options = Options::try_from(&cfg).map_err(|e| e.to_string())?;
     Ok((cfg, transport, options))

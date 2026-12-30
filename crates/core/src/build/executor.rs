@@ -108,7 +108,7 @@ impl Places {
 
 fn unsupported(url: &str) -> String {
     format!(
-        "unsupported builder '{url}': expected daemon, unix:///path, ssh-ng://[user@]host or grpc://host:port"
+        "unsupported builder '{url}': expected daemon, unix:///path, ssh-ng://[user@]host, grpc://host:port or connect+{{http,https,unix}}://..."
     )
 }
 

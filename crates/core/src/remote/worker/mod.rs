@@ -18,6 +18,7 @@ use super::super::store::path;
 use super::event::{Event, Failed, Log, Phase, Started, Stopped};
 use super::grpc::GrpcConfig;
 use super::grpc::drvwire::PathInfo;
+use super::rpc::RpcConfig;
 use crate::config::{self, Config};
 use crate::env::Env;
 use crate::error::{self, Error, Result};
@@ -171,6 +172,9 @@ pub enum Transport {
     /// nix-grpc-store, which does not speak the worker protocol; see
     /// `crate::remote::grpc`.
     Grpc(Box<GrpcConfig>),
+    /// ConnectRPC `StoreService` and `BuildService`; see
+    /// `crate::remote::rpc`.
+    Rpc(Box<RpcConfig>),
     Ssh {
         user: Option<String>,
         host: String,
@@ -200,6 +204,9 @@ impl Transport {
         if let Some(cfg) = GrpcConfig::parse(url, default_system) {
             return Ok(Some(Transport::Grpc(Box::new(cfg?))));
         }
+        if let Some(cfg) = RpcConfig::parse(url) {
+            return Ok(Some(Transport::Rpc(Box::new(cfg?))));
+        }
         Transport::parse_worker(url, &Env::process())
     }
 
@@ -209,6 +216,7 @@ impl Transport {
             Transport::Unix(p) if *p == default_socket() => "daemon".into(),
             Transport::Unix(p) => format!("unix://{}", p.display()),
             Transport::Grpc(cfg) => cfg.url(),
+            Transport::Rpc(cfg) => cfg.url(),
             Transport::Ssh {
                 user: Some(u),
                 host,
@@ -653,6 +661,12 @@ impl Connection {
                 Transport::Grpc(cfg) => {
                     return Err(Error::Usage(format!(
                         "'{}' is a gRPC store, not a worker-protocol daemon",
+                        cfg.url()
+                    )));
+                }
+                Transport::Rpc(cfg) => {
+                    return Err(Error::Usage(format!(
+                        "'{}' is a ConnectRPC store, not a worker-protocol daemon",
                         cfg.url()
                     )));
                 }
@@ -1283,15 +1297,7 @@ impl Connection {
     /// indirect-root-store.cc:addPermRoot: a symlink at `root` to
     /// `store_path`, then `AddIndirectRoot`.
     pub fn add_perm_root(&mut self, store_path: &str, root: &Path) -> Result<()> {
-        if root.starts_with(path::store_dir()) {
-            return Err(Error::Protocol(format!(
-                "creating a garbage collector root ({}) in the Nix store is forbidden",
-                root.display()
-            )));
-        }
-        free_for_a_root(root)?;
-        replace_symlink(store_path, root)
-            .map_err(|e| Error::io(format!("cannot create {}", root.display()), e))?;
+        create_root_symlink(store_path, root)?;
         self.add_indirect_root(root, &mut |_| {})
     }
 
@@ -1308,6 +1314,19 @@ impl Connection {
         sink(&mut self.from).map_err(conn)?;
         Ok(())
     }
+}
+
+/// Validates `root` and atomically replaces it with a symlink to `store_path`.
+pub(crate) fn create_root_symlink(store_path: &str, root: &Path) -> Result<()> {
+    if root.starts_with(path::store_dir()) {
+        return Err(Error::Protocol(format!(
+            "creating a garbage collector root ({}) in the Nix store is forbidden",
+            root.display()
+        )));
+    }
+    free_for_a_root(root)?;
+    replace_symlink(store_path, root)
+        .map_err(|e| Error::io(format!("cannot create {}", root.display()), e))
 }
 
 /// indirect-root-store.cc:addPermRoot: a root replaces nothing but a symlink

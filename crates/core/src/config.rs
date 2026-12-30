@@ -425,6 +425,26 @@ pub fn note_grpc(overrides: &[(String, String)]) {
     ignored::flush();
 }
 
+/// The settings a `connect+` builder sends in `BuildOptions`.
+pub const RPC_APPLIED: &[&str] = &[
+    "store",
+    "system",
+    "cores",
+    "keep-going",
+    "keep-failed",
+    "substitute",
+    "fallback",
+    "timeout",
+    "max-silent-time",
+];
+
+/// `note_unsent` for a `connect+` builder, which has no `SetOptions`.
+pub fn note_rpc(overrides: &[(String, String)]) {
+    let why = "a connect+ builder sends only the fields of BuildOptions";
+    note_unsent(overrides, RPC_APPLIED, why);
+    ignored::flush();
+}
+
 fn unimplemented(name: &str) -> Option<(&'static str, &'static str)> {
     let mut all = UNIMPLEMENTED.iter();
     all.find(|(n, _, _)| *n == name)

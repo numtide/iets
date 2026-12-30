@@ -1,8 +1,10 @@
 # Builders and the wire
 
 `iets build` sends a build somewhere. This page covers where, what it
-sends, and the two protocols it speaks: the Nix worker protocol and
-`grpc://`. Both carry NARs.
+sends, and the three protocols it speaks: the Nix worker protocol,
+`grpc://`, and `connect+`. The first two carry NARs; `connect+` carries
+typed file system entries and typed store derivations without NAR or ATerm
+framing.
 
 `iets build` evaluates in memory, works out the closure of the root
 derivations, and sends only what the store lacks.
@@ -16,6 +18,9 @@ derivations, and sends only what the store lacks.
 --builder unix:///path
 --builder ssh-ng://[user@]host[?remote-program=CMD]
 --builder grpc://host:port[?k=v&…]
+--builder connect+http://host:port[?store=URL]
+--builder connect+https://host[:port][?token-file=PATH&store=URL]
+--builder connect+unix:///path[?token-file=PATH&store=URL]
 ```
 
 Without the flag, the URL is the `builder` setting in your user
@@ -28,9 +33,12 @@ Without the flag, the URL is the `builder` setting in your user
 - `ssh-ng://` runs `ssh host nix-daemon --stdio` and talks over its stdio,
   as Nix's `ssh-ng` store does. It reads `NIX_SSHOPTS`.
 - `grpc://` is a protocol of its own, described under "`grpc://`".
+- `connect+` speaks ConnectRPC over HTTP/2 using `nix.store.v1.StoreService`
+  and `nix.build.v1.BuildService`, described under "`connect+`".
 
 Any other store URL is the usage error `unsupported builder 'URL':
-expected daemon, unix:///path, ssh-ng://[user@]host or grpc://host:port`.
+expected daemon, unix:///path, ssh-ng://[user@]host, grpc://host:port or
+connect+{http,https,unix}://...`.
 In classic mode, iets falls back to the real nix.
 
 ## What iets sends
@@ -353,6 +361,39 @@ The NAR iets writes is byte-identical to `nix-store --dump`. The tracing
 cache keeps the NAR hash of each copied tree, and dumps the tree again only
 when its metadata changed (`docs/explanation/caching.md`).
 `docs/explanation/transports.md` says how this is tested and how fast it is.
+
+## `connect+`
+
+`connect+` separates storage from execution into two ConnectRPC services over
+HTTP/2, reusing the types in `crates/core/proto/nix/eval/v1/eval.proto`:
+
+- `nix.store.v1.StoreService` (`crates/core/proto/nix/store/v1/store.proto`)
+  queries, reads, writes, and fetches store objects. A read-only cache or
+  upstream store is a `StoreService` with `writable = false`. Objects travel
+  as inline bytes (small non-executable regular files), typed file system
+  entries, or a same-host `local_hint` path on `connect+unix://` when the
+  server advertises `accepts_local_paths` or `serves_local_paths`. No NAR
+  framing is sent on the wire, and `.drv` ATerm files are never uploaded to
+  the store. On `connect+unix://`, a store that sets `supports_roots = true`
+  also registers `-o` GC roots directly via `AddRoot` without contacting a
+  local `nix-daemon`.
+- `nix.build.v1.BuildService` (`crates/core/proto/nix/build/v1/build.proto`)
+  executes builds from typed `BuildNode` graphs, and plans them for
+  `--dry-run`, which fails when the builder sets `supports_plan = false`.
+  Derivations whose declared outputs are all statically known and already
+  present in the store are sent as `PrunedNode` stubs without their
+  transitive inputs.
+
+By default both services are called on the same endpoint. Pass
+`?store=connect+...` (percent-encoded when it carries its own query string)
+to point `StoreService` at a separate endpoint. iets does not tell the builder
+about it: configure the builder to read its inputs from the same store.
+
+Authentication matches `eval-jobs --submit`: `?token-file=PATH` sends a
+bearer token on `connect+https://` and `connect+unix://`, and
+`connect+https://` also reads URL userinfo and `netrc-file`. Credentials are
+rejected on cleartext `connect+http://`. Request compression uses zstd over
+TCP and is skipped on `connect+unix://`.
 
 ## Known limits
 

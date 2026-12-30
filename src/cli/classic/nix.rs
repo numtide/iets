@@ -517,6 +517,13 @@ fn dev_env_main(argv: &[String], rest: &[String]) -> i32 {
             "print-dev-env needs a Nix daemon; grpc:// only builds",
         );
     }
+    if matches!(transport, Transport::Rpc(_)) {
+        fallback(
+            NAME,
+            argv,
+            "print-dev-env needs a Nix daemon; connect+ only builds",
+        );
+    }
     let ec = building(eval_config(&n.c, &cfg), &transport, &options);
     let mut a = EvalArgs::new();
     a.includes = n.c.flags.includes.clone();

@@ -271,6 +271,10 @@ pub fn cmd_print_dev_env(argv: &[String]) -> i32 {
         return CrateError::Usage("print-dev-env needs a Nix daemon; grpc:// only builds".into())
             .report();
     }
+    if matches!(transport, crate::remote::worker::Transport::Rpc(_)) {
+        return CrateError::Usage("print-dev-env needs a Nix daemon; connect+ only builds".into())
+            .report();
+    }
     if gc_root.given().is_some() && !matches!(transport, crate::remote::worker::Transport::Unix(_))
     {
         return CrateError::Usage("--gc-root needs a local daemon (daemon or unix://)".into())
@@ -708,7 +712,7 @@ fn read_env_output(
             Transport::Unix(_) => {
                 fs::read(p).map_err(|e| CrateError::io(format!("cannot read '{p}'"), e))?
             }
-            Transport::Ssh { .. } | Transport::Grpc(_) => {
+            Transport::Ssh { .. } | Transport::Grpc(_) | Transport::Rpc(_) => {
                 let dir = tmp::private_dir("iets-dev-env-")?;
                 let dest = dir.join(StorePath::parse(p)?.base_name());
                 conn.nar_from_path(p, &mut |e| sink.event(e), &mut |r| {

@@ -48,11 +48,19 @@ fn main() -> Result<(), Box<dyn error::Error>> {
                 ".nix.eval.v1.Output",
                 ".nix.eval.v1.SourceNode",
                 ".nix.eval.v1.SubmitResponse",
+                ".nix.store.v1.ObjectHeader",
+                ".nix.store.v1.EnsureResult",
+                ".nix.build.v1.BuildResponse",
+                ".nix.build.v1.BuildFinished",
             ]
             .map(String::from),
         );
         connectrpc_build::Config::new()
-            .files(&["proto/nix/eval/v1/eval.proto"])
+            .files(&[
+                "proto/nix/eval/v1/eval.proto",
+                "proto/nix/store/v1/store.proto",
+                "proto/nix/build/v1/build.proto",
+            ])
             .includes(&["proto"])
             .buffa_config(buffa)
             .file_per_package(true)

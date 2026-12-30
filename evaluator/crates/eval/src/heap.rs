@@ -610,18 +610,20 @@ impl Heap {
         }
     }
 
-    /// After a cell of a task. The pieces of small ones stay for the next one.
-    pub(crate) fn end_pieces(&mut self, has_value: bool, has_parts: bool) -> Option<Vec<Piece>> {
+    /// After a cell of a task. The pieces of small ones stay for the next one. The number is what a cell without a value has filled.
+    pub(crate) fn end_pieces(&mut self, has_value: bool, has_parts: bool) -> (usize, Option<Vec<Piece>>) {
         self.end_piece();
-        if has_value {
-            self.join_pieces();
-            if has_parts || self.bytes_of_pieces >= ahead::SMALL_ROOT {
-                (self.earlier_pieces, self.bytes_of_pieces) = (0, 0);
-                return Some(std::mem::take(&mut self.pieces));
-            }
+        if !has_value {
+            let lost = ahead::bytes_of(&self.pieces[self.earlier_pieces..]);
+            self.pieces.truncate(self.earlier_pieces);
+            return (lost, None);
         }
-        self.pieces.truncate(self.earlier_pieces);
-        None
+        self.join_pieces();
+        if !has_parts && self.bytes_of_pieces < ahead::SMALL_ROOT {
+            return (0, None);
+        }
+        (self.earlier_pieces, self.bytes_of_pieces) = (0, 0);
+        (0, Some(std::mem::take(&mut self.pieces)))
     }
 
     /// The last cell has a value, so its pieces belong to the earlier ones. Mostly each of them starts at the end of one of these.
@@ -638,6 +640,7 @@ impl Heap {
                 }
             }
         }
+        self.pieces.truncate(count);
         self.earlier_pieces = count;
     }
 
@@ -1775,7 +1778,8 @@ mod tests {
         let most = (ahead::SMALL_ROOT / 8) as Word;
         let mut end_cell = |new: &[Piece], has_value: bool| {
             heap.pieces.extend_from_slice(new);
-            let ended = heap.end_pieces(has_value, false);
+            let (lost, ended) = heap.end_pieces(has_value, false);
+            assert_eq!(lost, if has_value { 0 } else { ahead::bytes_of(new) });
             (heap.pieces.clone(), ended)
         };
         for i in 0..100 {

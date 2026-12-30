@@ -452,9 +452,10 @@ impl Vm {
             let has_grown = task.is_result && !task.is_far && !self.par.has_small_result;
             task.is_far |= has_grown || ahead::is_far(self.heap.root);
             let has_new_value = is_done && is_thunk(cell);
-            let pieces = self.heap.end_pieces(has_new_value, is_root && ahead::has_parts(self.heap.root));
+            let (lost, pieces) = self.heap.end_pieces(has_new_value, is_root && ahead::has_parts(self.heap.root));
+            ahead::note_lost(self.heap.root, is_done, lost);
             if is_root {
-                ahead::end_root(self.heap.root, is_done, cell, pieces);
+                ahead::end_root(self.heap.root, cell, pieces);
             } else if let Some(pieces) = pieces {
                 ahead::end_part(self.heap.root, pieces);
             }

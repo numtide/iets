@@ -48,7 +48,8 @@ const MOST_NS: usize = 1_000_000;
 /// Something smaller needs no question.
 pub(crate) const SMALL: usize = 64 << 10;
 
-/// The bytes of the parts of the heap that the helpers took, without those that the main thread has used.
+/// The bytes of the parts of the heap that the helpers took, without those that the main thread has used. A cell of `Table::ended` has
+/// what it filled. Nobody knows yet for which cell the rest of a part will be.
 static MADE: AtomicUsize = AtomicUsize::new(0);
 /// The same for tasks with `Task::is_far`.
 static MADE_FAR: AtomicUsize = AtomicUsize::new(0);
@@ -67,6 +68,7 @@ struct Root {
     order: AtomicU64,
     /// See `Task::is_far`.
     is_far: AtomicBool,
+    /// The bytes of the parts that the threads took for it.
     made: AtomicUsize,
 }
 
@@ -135,24 +137,28 @@ pub(crate) fn start_root(me: u32, order: u64, is_far: bool) -> u32 {
     number
 }
 
-/// `cell` has a value, and the root has these pieces if they are enough. If `is_done` is false, another thread makes the same garbage
-/// again.
-pub(crate) fn end_root(number: u32, is_done: bool, cell: Word, pieces: Option<Vec<Piece>>) {
+/// The root has these pieces if `cell` has a value and they are enough.
+pub(crate) fn end_root(number: u32, cell: Word, pieces: Option<Vec<Piece>>) {
     let root = &ROOTS[number as usize % MAX_THREADS];
     let (order, is_far) = (root.order.load(Ordering::Relaxed), root.is_far.load(Ordering::Relaxed));
     root.number.fetch_add(MAX_THREADS as u32, Ordering::Relaxed);
-    if !is_done || !is_thunk(cell) {
-        let bytes = root.made.swap(0, Ordering::Relaxed);
+    root.made.store(0, Ordering::Relaxed);
+    if let Some(mut pieces) = pieces {
+        let mut table = table();
+        pieces.append(&mut table.pieces[number as usize % MAX_THREADS]);
+        let bytes = bytes_of(&pieces);
+        table.ended.push(Ended { cell: Some(cell), order, is_far, bytes, pieces });
+    }
+}
+
+/// A cell for this root has no value, or none that lies in the heap, but it filled so many bytes. If `is_done` is false, another
+/// thread makes the same garbage again.
+pub(crate) fn note_lost(root: u32, is_done: bool, bytes: usize) {
+    if bytes != 0 {
         if !is_done {
             LOST.fetch_add(bytes, Ordering::Relaxed);
         }
-        return use_made(is_far, bytes);
-    }
-    if let Some(mut pieces) = pieces {
-        let bytes = root.made.swap(0, Ordering::Relaxed);
-        let mut table = table();
-        pieces.append(&mut table.pieces[number as usize % MAX_THREADS]);
-        table.ended.push(Ended { cell: Some(cell), order, is_far, bytes, pieces });
+        use_made(is_far(root), bytes);
     }
 }
 
@@ -289,6 +295,8 @@ fn made(is_far: bool) -> &'static AtomicUsize {
 
 /// The main thread comes to the next result. It has used all that the helpers made, but at most so many bytes of the far tasks.
 pub(crate) fn note_next_result(most: usize) {
+    count_used();
+    table().ended.retain(|ended| ended.is_far);
     for (is_far, most) in [(false, 0), (true, most)] {
         use_made(is_far, made(is_far).load(Ordering::Relaxed).saturating_sub(most));
     }
@@ -810,10 +818,11 @@ mod tests {
         assert!(!has_share(0, 1, late) && has_share(0, CELL_AHEAD, soon));
         note_made(ALL_AHEAD, soon);
         assert!(!has_share(0, 1, soon));
-        end_root(soon, false, 0, None);
+        note_lost(soon, false, ALL_AHEAD);
+        end_root(soon, 0, None);
         assert_eq!((made_until(late), USED.load(Ordering::Relaxed)), (ALL_AHEAD, ALL_AHEAD));
         let cell = vm.heap.app(TRUE, &[TRUE]);
-        end_root(late, true, cell, Some(Vec::new()));
+        end_root(late, cell, Some(vec![(0, (ALL_AHEAD / 8) as Word)]));
         assert_eq!(root_of(late).map(|root| root.number.load(Ordering::Relaxed)), None);
         let next = start_root(1, 1, false);
         assert_eq!((order_of(late), made_until(next)), (u64::MAX, ALL_AHEAD), "nobody has used it");
@@ -831,7 +840,7 @@ mod tests {
             let root = start_root(order, order as u64, false);
             assert!(has_share(0, EACH - Part::BOTH_STEPS, root));
             note_made(EACH, root);
-            end_root(root, true, vm.heap.app(TRUE, &[TRUE]), Some(Vec::new()));
+            end_root(root, vm.heap.app(TRUE, &[TRUE]), Some(vec![(0, (EACH / 8) as Word)]));
         }
         assert!(!has_share(0, 1, start_root(9, 9, false)), "also not for the newest one");
         assert!(!has_share(0, 1, start_root(9, 9, true)));
@@ -847,7 +856,7 @@ mod tests {
         for (order, cell) in [(1, 100), (2, 200)] {
             let root = start_root(1, order, false);
             note_made(16 << 20, root);
-            end_root(root, true, FIRST_THUNK + cell, Some(vec![(cell, cell + 50), (FIRST_THUNK + cell, FIRST_THUNK + cell + 50)]));
+            end_root(root, FIRST_THUNK + cell, Some(vec![(cell, cell + 50), (FIRST_THUNK + cell, FIRST_THUNK + cell + 50)]));
         }
         move_pieces(|cell| (cell != FIRST_THUNK + 200).then_some(live), |place| if (place & 0xFFFF) % 100 == 0 { place - 60 } else { place - 90 });
         end_pause();
@@ -855,6 +864,27 @@ mod tests {
         assert_eq!(USED.load(Ordering::Relaxed), heap_bytes().saturating_sub(640));
         count_used();
         assert_eq!(table().ended.iter().map(|ended| ended.cell).collect::<Vec<_>>(), [Some(live), None]);
+        forget();
+    }
+
+    /// A helper takes a part for a cell that fails, and fills the rest of it for many small ones.
+    #[test]
+    fn the_rest_of_a_part_counts_for_the_next_cells() {
+        let (_lock, mut vm) = vm();
+        forget();
+        const PART: usize = 16 << 20;
+        let root = start_root(1, 2, false);
+        note_made(PART, root);
+        note_lost(root, false, PART / 4);
+        end_root(root, 0, None);
+        assert_eq!(ahead_bytes(), PART / 4 * 3);
+        let words = (PART / 8) as Word;
+        let early = vm.heap.app(TRUE, &[TRUE]);
+        end_root(start_root(1, 1, false), early, Some(vec![(words / 4, words)]));
+        assert_eq!(ahead_bytes(), PART / 4 * 3);
+        assert_eq!(table().ended.iter().map(|ended| ended.bytes).sum::<usize>(), ahead_bytes());
+        note_next_result(0);
+        assert_eq!((ahead_bytes(), table().ended.len()), (0, 0));
         forget();
     }
 }

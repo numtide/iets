@@ -266,6 +266,7 @@ fn a_host(core: *mut *const Core) -> &'static Host {
         recall: None,
         keep: None,
         aside: Some(aside),
+        known: None,
     }))
 }
 

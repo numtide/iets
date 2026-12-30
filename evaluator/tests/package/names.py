@@ -2,7 +2,8 @@
 """names.py PACKAGE    names of files that a file system can change or find in another form, against Nix 2.36.0
 
 On macOS, `a` and `A` can be one file, `é` has two forms, and Nix adds a suffix to a name that it cannot write. An evaluation copies such
-sources to the store and reads the copies. A folder that can be read but not searched is a case, too.
+sources to the store and reads the copies. A folder that can be read but not searched is a case, too. So is a source whose hash is in the
+cache of Nix: here it is a wrong one, and Nix believes it.
 JOBS=N (default 5) is for this script. IN=FOLDER is on the file system to test."""
 
 import collections
@@ -10,6 +11,7 @@ import concurrent.futures
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -17,9 +19,10 @@ import tempfile
 NIX = os.path.dirname(os.environ.get("NIX_ORACLE", "/nix/store/2k0k60h2bzva1ic8smphmppq7d5fi5s3-nix-2.36.0/bin/nix-instantiate"))
 JOBS = int(os.environ.get("JOBS", "5"))
 MARK = "~nix~case~hack~"
+WRONG = "sha256-" + "A" * 43 + "="
 FLAKE = """{ outputs = { self }: let copy = "${./.}"; in { a = builtins.pathExists "${copy}/README.nix"; b = import "${copy}/README.nix"; c = builtins.pathExists "${self}/README.nix";
   d = import "${self}/Readme.nix"; e = builtins.pathExists ./README.nix; f = builtins.readDir "${self}/dir"; g = builtins.readDir "${./Dir}"; h = builtins.pathExists "${./Dir}/X";
-  i = builtins.hashFile "md5" "${copy}/README.nix"; j = builtins.readDir copy; k = builtins.path { path = ./.; name = "k"; filter = p: t: builtins.trace "${baseNameOf p} ${t}" true; }; }; }"""
+  i = builtins.hashFile "md5" "${copy}/README.nix"; j = builtins.readDir copy; k = builtins.path { path = ./.; name = "k"; filter = p: t: builtins.trace "${baseNameOf p} ${t}" true; }; l = "${./.} ${./Dir}"; }; }"""
 
 
 def write(path, text):
@@ -71,7 +74,8 @@ def commands(folder):
         yield f'builtins.filterSource (p: t: t != "directory") ./{name}'
         yield f'builtins.path {{ path = ./{name}; name = "n"; filter = p: t: builtins.trace "${{baseNameOf p}} ${{t}}" true; }}'
         yield f'"${{./{name}}}"'
-    yield from (f"git+file://{folder}/g#{letter}" for letter in "abcdefghijk")
+    yield from (f"git+file://{folder}/g#{letter}" for letter in "abcdefghijkl")
+    yield f"--read-only git+file://{folder}/g#l"
 
 
 def run(program, text, folder, number, threads):
@@ -79,8 +83,10 @@ def run(program, text, folder, number, threads):
     os.mkdir(place)
     config = "experimental-features = nix-command flakes\nfsync-metadata = false\nbuild-users-group =\nsubstituters =\nsandbox = false\nflake-registry ="
     env = {"PATH": os.environ["PATH"], "HOME": place, "NIX_REMOTE": f"local?root={place}/root", "NIX_CONF_DIR": place, "NIX_CONFIG": config, "NIX_PATH": "", "_NIX_EVAL_CORE_LOG": f"{place}/log", "_NIX_EVAL_CORE_THREADS": threads}
-    if text.startswith("git+"):
-        command = [f"{program}/nix", "eval", "--json", text]
+    if text.startswith("--"):
+        shutil.copytree(f"{folder}/cached/.cache", f"{place}/.cache")
+    if "git+" in text:
+        command = [f"{program}/nix", "eval", "--json", *text.split()]
     else:
         write(f"{folder}/t{number}.nix", text)
         command = [f"{program}/nix-instantiate", "--eval", "--strict", "--read-write-mode", "-E", f"import {folder}/t{number}.nix"]
@@ -96,6 +102,12 @@ def main(package):
     try:
         make(folder)
         texts = list(commands(folder))
+        run(NIX, f"git+file://{folder}/g#l", folder, "", "0")
+        os.rename(f"{folder}/run-0", f"{folder}/cached")
+        with sqlite3.connect(f"{folder}/cached/.cache/nix/fetcher-cache-v4.sqlite") as cache:
+            changed = cache.execute("update Cache set value = json_object('hash', ?) where domain = 'sourcePathToHash'", (WRONG,)).rowcount
+        cache.close()
+        assert changed == 2, changed
         with concurrent.futures.ThreadPoolExecutor(JOBS) as pool:
             wanted = [pool.submit(run, NIX, text, folder, i, "0") for i, text in enumerate(texts)]
             concurrent.futures.wait(wanted)

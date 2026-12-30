@@ -661,6 +661,15 @@ impl Vm {
             Located::Nothing if adding.method != Method::Nar => return Err(self.fail_absent(path)),
             Located::Nothing => return Err(self.fail_no_path(path)),
         };
+        if adding.filter == NONE
+            && adding.references == 0
+            && self.kept_below(path).0.is_none()
+            && let Some(hash) = native::host::known_hash(path, adding.method == Method::Nar)
+        {
+            self.go_on_ahead()?;
+            let object = Object::Tree { source: source.into_owned(), kept: None, references: 0 };
+            return self.add_object(&adding, &Digest::of_sha256(hash), object, None);
+        }
         let mut kept = None;
         let size;
         let digest = if adding.method == Method::Nar {

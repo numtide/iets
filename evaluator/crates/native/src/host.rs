@@ -311,6 +311,14 @@ pub(crate) fn recall(key: &[u8; 32], offset: u64, to: &mut [u8]) -> usize {
     count.min(size)
 }
 
+/// The SHA-256 of a source that cannot have changed since the host learned it.
+pub fn known_hash(source: &[u8], is_tree: bool) -> Option<[u8; 32]> {
+    let mut hash = [0; 32];
+    let kind = if is_tree { 3 } else { 4 };
+    let is_known = desk::any(|host| host.known.map_or(0, |known| known(host.own, Text::new(source), kind, hash.as_mut_ptr())));
+    (is_known != 0).then_some(hash)
+}
+
 /// Says that the evaluation needs an object that was early.
 pub fn need(path: &[u8]) {
     desk::any(|host| (host.need)(host.own, Text::new(path)))

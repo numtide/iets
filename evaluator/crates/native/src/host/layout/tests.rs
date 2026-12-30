@@ -64,7 +64,7 @@ fn structs() -> Vec<String> {
             version = "version", size = "size", own = "self", values = "values", kind = "type", read = "read", list = "list",
             locate = "locate", references = "references", add = "add", need = "need", message = "message",
             builtin = "builtin", realise = "realise", place = "place", file = "file", shown = "shown", reads = "reads",
-            recall = "recall", keep = "keep", aside = "aside",
+            recall = "recall", keep = "keep", aside = "aside", known = "known",
         }),
         same!(Builtin = "ec_builtin" {
             name = "name", arity = "arity", is_internal = "is_internal", is_global = "is_global",

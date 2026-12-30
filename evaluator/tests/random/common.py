@@ -124,7 +124,7 @@ def last_error(text):
 
 
 def state(expected, found):
-    """As `state` in ../lib.sh. `order` is for the same texts in another order."""
+    """As `state` in ../lib.sh."""
     if found.code >= 124:
         return "crash"
     if expected.code >= 124:
@@ -135,8 +135,10 @@ def state(expected, found):
         return "value"
     if expected.err == found.err:
         return "ok"
+    if found.counts["threads"] > 1 and sorted(expected.err.splitlines()) == sorted(found.err.splitlines()):
+        return "order"
     if expected.code == 0:
-        return "order" if sorted(expected.err.splitlines()) == sorted(found.err.splitlines()) else "stderr"
+        return "stderr"
     if last_error(expected.err) != last_error(found.err):
         return "message"
     return "place"
@@ -196,7 +198,7 @@ class Report:
     def add(self, name, way, seed, expected, found):
         self.states[f"{way} {name}"] += 1
         self.sums[way].update(found.counts)
-        if name not in WRONG + ("place", "order", "again") or self.states[f"{way} {name}"] > self.most:
+        if name not in WRONG + ("place", "again") or self.states[f"{way} {name}"] > self.most:
             return
         print(f"{name} {way}: program {seed}")
         print(f"  Nix: {first_difference(expected, found):.200}\n  now: {first_difference(found, expected):.200}")
@@ -212,7 +214,7 @@ class Report:
             for line in open(f"{TESTS}/known")
             if line.split()[1:] == [f"random/{tool}"]
         } | {f"{line.strip().rsplit('/')[-1]} again" for line in open(f"{TESTS}/starts") if line.startswith(f"random/{tool}/")}
-        bad = [name for name in self.states if name.split()[-1] in WRONG + ("place", "order", "again")]
+        bad = [name for name in self.states if name.split()[-1] in WRONG + ("place", "again")]
         status = int(any(name not in known for name in bad))
         for way in used:
             for key, least in way.needs:

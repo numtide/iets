@@ -103,8 +103,6 @@ check_whole() {
   cp "$kept"/want.* "$work"
   NIXEVAL_COUNTS=$work/got.counts whole "$bin" "$work/got"
   state=$(state "$work")
-  # The order of the warnings can differ and all be there.
-  [ "$state" != stderr ] || ! cmp -s <(sort "$work/want.err") <(sort "$work/got.err") || state=order
   echo "$state nixpkgs/all" >"$STATES"
   [ $state = ok ] || differences "$work"
   [ -z "${OUTPUT:-}" ] || cp "$work"/got.{out,err} "$OUTPUT"

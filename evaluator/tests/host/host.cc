@@ -820,6 +820,13 @@ static std::pair<std::vector<uint64_t>, std::vector<ec_soon>> soonOf(const ec_va
     return {ids, next};
 }
 
+struct Lines : Logger
+{
+    std::vector<std::string> all;
+    void log(Verbosity, std::string_view line) noexcept override { all.emplace_back(line); }
+    void logEI(const ErrorInfo &) noexcept override {}
+};
+
 /// Nix tells which values come next (`soon`), and ignores the errors of `throw` and `assert` (EC_TRY). Another error ends the command.
 /// Each answer has to be that of one thread that knows neither.
 static void ignored()
@@ -895,20 +902,23 @@ static void ignored()
             if (different++ < 5) std::cout << fmt("BAD: value %d in round %d\n  one thread: %s\n  now: %s\n", i, round, want[i], got[i]);
         }
     }
-    // After the work of helpers, only one thread knows how Nix shows a set. If the evaluator said only that Nix ignores the error, nobody
-    // would see that the line of `trace` is missing.
+    // A helper perhaps knows the value with the line of `trace`, but Nix ignores the error of this value. The line must come, one time.
     Session session;
     auto [ids, next] = soonOf(valueOf(session, R"(let work = i: builtins.foldl' (a: b: a + b) i (builtins.genList (x: x) 2000);
         in builtins.genList (i: builtins.seq (work i) (if i != 399 then throw "no ${toString i}" else builtins.seq (builtins.tryEval (throw "x")) (builtins.trace { a = i; } (throw "last")))) 400)"));
     auto core = session.bridge->core;
     core->soon(core->self, next.data(), next.size(), EC_NEED_SMALL, 1);
     std::string last;
+    Lines lines;
+    auto usual = std::exchange(logger, &lines);
     for (auto id : ids) {
         ec_value out;
         auto failure = core->values.force(core->self, id, EC_TRY, 1, &out);
         last = failure == EC_CAUGHT ? "caught" : "error " + errorOf(session, failure);
     }
-    check(last.starts_with(fmt("error %d ", EC_CAREFUL)), "a line of `trace` with a set: " + last);
+    logger = usual;
+    check(last == "caught" && lines.all == std::vector<std::string>{"trace: { a = 399; }"},
+        fmt("a line of `trace` with a set: %s, %d lines", last, lines.all.size()));
     check(!different, fmt("%d answers are different", different));
     check(caught > rounds * count / 5 && asked > 0, fmt("%d errors are caught, and the evaluator got %d values before their questions", caught, asked));
     check(again <= rounds / 6, fmt("%d of %d rounds have to start again", again, rounds));

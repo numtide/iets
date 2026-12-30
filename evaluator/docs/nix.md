@@ -198,6 +198,7 @@ again, or a panic. Then all values of the evaluator are lost, also those that Ni
 - A derivation gives the same warning two times, if one of its attributes prints a trace and one of its inputs uses an experimental feature.
 - An error in a flake in a Git repository shows the store path of a file, and Nix shows its place in the repository (`tests/access/known`).
 - After `fork`, the child cannot use a value that the parent imported.
+- `stats.allocBytes` of `nix-eval-jobs` is nearly 0: it asks the collector of Nix, and nobody can add other memory to its number.
 
 The package, its documents and the scripts that compare it with Nix are in `~/tmp/nix-fast-core` and `~/tmp/nix-evaluator-seam`. They are not in this
 repository yet.

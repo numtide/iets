@@ -40,7 +40,7 @@
 //! So a loop in Nix code can free all that it made. Native code that waits in `Vm::opened` or `Vm::ready` has said what it has: it is
 //! *open*, its words are roots, and the fence is that of the next lower native code that is not. In Nixpkgs, nearly all code runs below
 //! `derivationStrict`, `map`, `foldl'` or a comparison. If one of them is not open, all garbage before it stays, for example the whole
-//! system before this one. In a small heap (`Heap::is_small`), none is open, because there is little to free. For shapes and origins, the first look at the heap after such a start notes how many there are (`Look`),
+//! system before this one. For shapes and origins, the first look at the heap after such a start notes how many there are (`Look`),
 //! because that needs a lock. So the ones that came between both stay until the native code ends.
 //!
 //! Native code that makes much without a frame, such as `//`, calls `Vm::look_soon`, or the next look would come too late.
@@ -632,7 +632,6 @@ impl Vm {
     unsafe fn collect(&mut self, first: usize, fence: EndWords, births: Births, active: Active) -> Weight {
         assert!(!self.collector.is_off, "a collection, but another one has words");
         self.collector.count += 1;
-        self.heap.note_large();
         self.drop_copy_after(fence);
         let crew = self.crew(bytes_before(self.heap.end_words()) - bytes_before(fence));
         let seen = unsafe {

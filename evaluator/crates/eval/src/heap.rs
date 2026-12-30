@@ -392,9 +392,6 @@ pub(crate) unsafe fn fill_text<'t>(object: *mut u32, header: u32, len: usize, co
     }
 }
 
-/// See `Heap::is_small`. With 128 MiB, a large evaluation needs a fifth more memory.
-const SMALL: usize = 64 << 20;
-
 pub struct Heap {
     pub(crate) ends: Ends,
     /// `Space::limit` and `Space::end` of both areas. With one thread, `object_limit` is where `collect.rs` looks at the heap.
@@ -402,8 +399,6 @@ pub struct Heap {
     /// The same for native code between two evaluations, which can free more.
     outer_limit: usize,
     object_end: usize,
-    /// See `Heap::is_small`.
-    small_end: usize,
     /// The last `new_border` or `ends_at_start`.
     border: Ends,
     thunk_limit: usize,
@@ -486,7 +481,6 @@ impl Heap {
             object_limit: 0,
             outer_limit: usize::MAX,
             object_end: 0,
-            small_end: at(FIRST_OBJECT).addr() + SMALL,
             border: Ends { objects: std::ptr::null_mut(), thunks: std::ptr::null_mut() },
             thunk_limit: 0,
             thunk_end: 0,
@@ -818,19 +812,6 @@ impl Heap {
     #[inline(always)]
     pub fn is_past_outer_limit(&self) -> bool {
         self.ends.objects.addr() > self.outer_limit || self.has_new_part()
-    }
-
-    /// Whether so little lies before a new object that native code need not tell what it has. All of this counts as live then, and most
-    /// small programs never have more. After the first collection, the answer is always no: the parts of the helpers can lie above
-    /// that of the main thread then.
-    #[inline(always)]
-    pub(crate) fn is_small(&self) -> bool {
-        self.ends.objects.addr() < self.small_end
-    }
-
-    /// From now on, native code always tells what it has.
-    pub(crate) fn note_large(&mut self) {
-        self.small_end = 0;
     }
 
     /// Whether any thread has a new part since the last look. Only for the main thread.

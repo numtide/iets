@@ -286,10 +286,9 @@ fn garbage_between_two_items_goes_away_inside_of_native_code() {
     let program =
         format!("let live = {live}; in builtins.deepSeq live (builtins.length live + builtins.length ({part}))");
     let (_lock, mut vm) = vm_with(Options::default());
-    assert!(vm.heap.is_small());
     let cell = vm.eval_text(program.as_bytes(), b"/");
     let value = vm.forced(cell).expect("a number");
-    assert!(vm.collections() > 0 && !vm.heap.is_small());
+    assert!(vm.collections() > 0);
     assert_eq!(vm.heap.as_int(value), Some(1_000_100));
     assert!(vm.heap.resident() < 900 * MIB, "{} MB", vm.heap.resident() / MIB);
 }

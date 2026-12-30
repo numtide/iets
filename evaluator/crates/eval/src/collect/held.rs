@@ -144,8 +144,7 @@ impl Vm {
     /// around it made.
     #[inline(always)]
     pub(crate) fn opened<T>(&mut self, args: Args, held: &mut [&mut dyn Held], f: impl FnOnce(&mut Vm) -> T) -> T {
-        let is_open = !self.heap.is_small();
-        self.opened_if(is_open, Caller::Builtin(args), held, f)
+        self.opened_at(Caller::Builtin(args), std::ptr::null_mut(), held, f)
     }
 
     #[inline(always)]
@@ -165,28 +164,6 @@ impl Vm {
         result
     }
 
-    #[inline(always)]
-    fn opened_if<T>(
-        &mut self,
-        is_open: bool,
-        caller: Caller,
-        held: &mut [&mut dyn Held],
-        f: impl FnOnce(&mut Vm) -> T,
-    ) -> T {
-        let before = self.collector.opened;
-        let mut opened = std::mem::MaybeUninit::uninit();
-        if is_open {
-            let held = std::ptr::from_mut(held) as *mut [&'static mut dyn Held];
-            let cell = std::ptr::null_mut();
-            let opened = opened.write(Opened { before: before.0, record: self.machine.cs, caller, cell, held });
-            self.collector.opened = AllOpened(opened);
-        }
-        // One call for both: with two, the compiler puts `f` into a function of its own.
-        let result = f(self);
-        self.collector.opened = before;
-        result
-    }
-
     /// As `opened`, if the caller is known. Then the caller has only the words in `held`.
     #[inline(always)]
     pub(crate) fn opened_by<T>(
@@ -195,8 +172,7 @@ impl Vm {
         held: &mut [&mut dyn Held],
         f: impl FnOnce(&mut Vm) -> T,
     ) -> T {
-        let is_open = caller.can_open() && !self.heap.is_small();
-        self.opened_if(is_open, caller, held, f)
+        if caller.can_open() { self.opened_at(caller, std::ptr::null_mut(), held, f) } else { f(self) }
     }
 
     /// Forces a cell and returns it. After that it can have another word, as all words of the caller but those in `held`. A caller
@@ -206,10 +182,7 @@ impl Vm {
         if self.heap.settled(cell).is_some() {
             return Ok(cell);
         }
-        let (cell, value) = match self.heap.is_small() {
-            true => (cell, self.force_open(cell)),
-            false => self.ready_later(caller, cell, held),
-        };
+        let (cell, value) = self.ready_later(caller, cell, held);
         if value == ERR { Err(Failed) } else { Ok(cell) }
     }
 
@@ -223,7 +196,6 @@ impl Vm {
     ) -> Result<Word, Failed> {
         let value = match self.heap.settled(cell) {
             Some(value) => value,
-            None if self.heap.is_small() => self.force_open(cell),
             None => self.ready_later(caller, cell, held).1,
         };
         if value == ERR { Err(Failed) } else { Ok(value) }

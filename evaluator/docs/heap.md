@@ -88,7 +88,8 @@ keep words over a call, because a safe point in the call frees only what was mad
 
 If a builtin runs a loop that calls a function or forces cells, add a `safe_point!`, or only what each single call makes can be freed. If it
 forces something that can be large, use `vm.ready(caller, cell, held)`, and `vm.opened(args, held, f)` for a call: without them, all garbage that
-is older than the call stays until its end. Both do nothing in the first 64 MiB before the first collection, so most programs do not pay for them. If a later change gives such code one more word, also inside of a struct, name it there.
+is older than the call stays until its end, with all that it reaches later. This is worst for the outermost calls, which start in a small heap.
+If a later change gives such code one more word, also inside of a struct, name it there.
 
 | Name | Use |
 |---|---|

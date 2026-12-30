@@ -202,6 +202,7 @@ pub mod class {
     pub const INFINITE_RECURSION: u32 = 9;
     pub const STACK_OVERFLOW: u32 = 10;
     pub const RECOVERABLE: u32 = 12;
+    pub const INVALID_PATH: u32 = 13;
     pub const PARSE: u32 = 14;
     pub const RESTRICTED_PATH: u32 = 15;
     pub const INTERRUPTED: u32 = 17;

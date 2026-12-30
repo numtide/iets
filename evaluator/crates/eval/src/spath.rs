@@ -173,11 +173,8 @@ pub fn check_name(name: &[u8]) -> Result<(), NameError> {
             return error("is not valid");
         }
         if name[dots] == b'-' {
-            return error(if dots == 1 {
-                "is not valid: first dash-separated component must not be '.'"
-            } else {
-                "is not valid: first dash-separated component must not be '..'"
-            });
+            let msg = Msg::new("name '").bytes(name).text("' is not valid: first dash-separated component must not be '");
+            return Err(NameError(msg.bytes(&name[..dots]).text("'")));
         }
     }
     match name.iter().find(|&&c| !NAME_BYTES[c as usize]) {

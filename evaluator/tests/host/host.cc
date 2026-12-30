@@ -645,7 +645,12 @@ static void session(const std::string & folder, int most)
         try {
             return value();
         } catch (Error & e) {
-            return "error: " + e.info().msg.str();
+            // Programs ask for the class: `nix search` ignores each EvalError.
+            return fmt("error: %d %s", Bridge::classOf(e), e.info().msg.str());
+        } catch (CoreStopped &) {
+            throw;
+        } catch (std::exception & e) {
+            return fmt("error: none %s", e.what());
         }
     };
     std::vector<std::filesystem::path> paths;

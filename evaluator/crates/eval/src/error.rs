@@ -25,7 +25,11 @@ pub enum Class {
     Recursion,
     Overflow,
     Syntax,
+    /// An `Error` of Nix that is no `EvalError`: `nix search` does not ignore it.
+    Plain,
     Io,
+    /// The context of a string has a store path that is not there.
+    InvalidPath,
     /// A path that pure evaluation may not read. `pathExists` catches it.
     Forbidden,
     /// Nix takes it for a wrong command line, and says how to get help.
@@ -50,6 +54,11 @@ impl Class {
     /// `tryEval` catches it.
     pub fn is_caught(self) -> bool {
         matches!(self, Class::Throw | Class::Assert | Class::HostCaught)
+    }
+
+    /// It comes from an operation with files.
+    pub(crate) fn is_of_file(self) -> bool {
+        matches!(self, Class::Io | Class::InvalidPath)
     }
 
     /// The next question for the value evaluates it again.

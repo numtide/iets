@@ -85,6 +85,7 @@ fn class_number(class: Class, text: &[u8]) -> u32 {
         Class::Recursion if text == TOO_MANY_CALLS.as_bytes() => class::STACK_OVERFLOW,
         Class::Recursion => class::INFINITE_RECURSION,
         Class::Syntax => class::PARSE,
+        Class::InvalidPath => class::INVALID_PATH,
         Class::Forbidden => class::RESTRICTED_PATH,
         Class::Interrupted => class::INTERRUPTED,
         Class::Usage => class::USAGE,

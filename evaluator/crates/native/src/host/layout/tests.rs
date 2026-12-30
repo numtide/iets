@@ -130,6 +130,7 @@ fn numbers() -> Vec<String> {
         ("EC_INFINITE_RECURSION", class::INFINITE_RECURSION.into()),
         ("EC_STACK_OVERFLOW", class::STACK_OVERFLOW.into()),
         ("EC_RECOVERABLE", class::RECOVERABLE.into()),
+        ("EC_INVALID_PATH", class::INVALID_PATH.into()),
         ("EC_PARSE", class::PARSE.into()),
         ("EC_RESTRICTED_PATH", class::RESTRICTED_PATH.into()),
         ("EC_INTERRUPTED", class::INTERRUPTED.into()),

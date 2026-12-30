@@ -268,7 +268,7 @@ impl Vm {
     /// `access` for a builtin that reads a file. Nix follows the links before it reads: `realisePath` in N/primops.cc.
     pub(crate) fn access_to_read<'p>(&mut self, path: &'p [u8]) -> Result<Located<'p>, Failed> {
         self.access(path, true).inspect_err(|_| {
-            if self.error.current.class == Class::Io {
+            if self.error.current.class.is_of_file() {
                 self.trace_reading(path);
             }
         })

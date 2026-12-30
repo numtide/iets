@@ -472,7 +472,7 @@ impl Vm {
         }
         for _ in 1..MAX_LINKS {
             let kind = self.file_kind(&path, false).or_else(|_| {
-                if self.error.current.class == Class::Io {
+                if self.error.current.class.is_of_file() {
                     // Links without an end: Nix names the folder, because it follows the links of the folder first.
                     self.resolved(parent(&path), true)?;
                 }

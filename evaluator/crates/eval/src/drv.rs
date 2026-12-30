@@ -444,11 +444,12 @@ impl Vm {
             let why = match read {
                 ERR => std::mem::take(&mut self.error.current.msg),
                 _ => {
-                    Msg::new("[json.exception.type_error.302] type must be object, but is ").text(self.json_type(read))
+                    let why = "[json.exception.type_error.302] type must be object, but is ";
+                    Msg::default().shown(format!("{why}{}", self.json_type(read)))
                 }
             };
-            let msg = Msg::new("cannot process ").shown("__json").text(" attribute: ").bytes(why.as_bytes());
-            return Err(self.failed(Class::Eval, msg));
+            let msg = Msg::new("cannot process ").shown("__json").text(" attribute: ").plain(why.as_bytes());
+            return Err(self.failed(Class::Plain, msg));
         }
         draft.options.extend_from_slice(&draft.env[start..]);
         end_entry(sym::JSON, start, draft);
@@ -717,7 +718,7 @@ impl Vm {
 
     #[cold]
     pub(crate) fn fail_name(&mut self, NameError(why): NameError) -> Failed {
-        self.failed(Class::Eval, why)
+        self.failed(Class::Plain, why)
     }
 
     /// The set that `derivationStrict` returns.

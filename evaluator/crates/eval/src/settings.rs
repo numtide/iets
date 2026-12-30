@@ -60,7 +60,7 @@ impl Vm {
         if self.has_feature(name) {
             return Ok(());
         }
-        Err(self.failed(Class::Eval, disabled_feature(name, reason)))
+        Err(self.failed(Class::Plain, disabled_feature(name, reason)))
     }
 
     /// A warning without a position.

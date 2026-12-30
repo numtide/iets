@@ -231,7 +231,7 @@ impl Vm {
                 if let Some(&other) = outputs.iter().find(|&&output| output != out) {
                     let msg = Msg::new("no hash for output '").bytes(self.syms.text(other));
                     let msg = msg.text("' of derivation '").bytes(self.syms.text(drv)).text("'");
-                    return Err(self.failed(Class::Eval, msg));
+                    return Err(self.failed(Class::Plain, msg));
                 }
                 inputs.masked.push((hash, vec![out]));
             }
@@ -313,7 +313,7 @@ impl Vm {
             Some(text) => Ok(self.text_of(text).to_vec()),
             None => {
                 let msg = Msg::new("derivation '").bytes(self.syms.text(drv)).text("' does not have wanted outputs '");
-                Err(self.failed(Class::Eval, msg.bytes(self.syms.text(output)).text("'")))
+                Err(self.failed(Class::Plain, msg.bytes(self.syms.text(output)).text("'")))
             }
         }
     }
@@ -329,7 +329,7 @@ impl Vm {
         for elem in &whole {
             if !self.is_valid(elem.item)? {
                 let msg = Msg::new("path '").bytes(self.syms.text(elem.item)).text("' is not valid");
-                return Err(self.failed(Class::Eval, msg));
+                return Err(self.failed(Class::Plain, msg));
             }
         }
         for item in self.closure(whole.iter().map(|elem| elem.item).collect())? {

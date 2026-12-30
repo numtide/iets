@@ -425,7 +425,7 @@ impl Vm {
             Token::Large(_) if !reader.is_for_nix => self.heap.int(0),
             Token::Large(i) => {
                 let msg = Msg::new("unsigned json number ").shown(i).text(" outside of Nix integer range");
-                return Err(self.failed(Class::Eval, msg));
+                return Err(self.failed(Class::Plain, msg));
             }
             Token::Float(f) if !f.is_finite() => {
                 let msg = Msg::new("[json.exception.out_of_range.406] number overflow parsing '");
@@ -498,7 +498,7 @@ impl Vm {
 
     #[cold]
     fn fail_json(&mut self, msg: Msg) -> Failed {
-        self.fail(Class::Eval, Msg::default().bytes(msg.as_bytes()));
+        self.fail(Class::Plain, Msg::default().bytes(msg.as_bytes()));
         self.trace("while decoding a JSON string", None);
         Failed
     }
@@ -509,7 +509,7 @@ impl Vm {
 
     /// A string of Nix has no NUL.
     pub(crate) fn check_no_nul(&mut self, text: &[u8]) -> Result<(), Failed> {
-        if text.contains(&0) { Err(self.failed(Class::Eval, nul_message(text))) } else { Ok(()) }
+        if text.contains(&0) { Err(self.failed(Class::Plain, nul_message(text))) } else { Ok(()) }
     }
 }
 

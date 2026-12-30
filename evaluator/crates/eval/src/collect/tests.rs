@@ -277,16 +277,18 @@ fn each_level_of_native_code_has_its_own_goal() {
     assert_eq!(goal.bytes, 600);
 }
 
-/// Each item leaves 40 MB of garbage. The first ones come while native code around the loop runs.
+/// Each item leaves more than 10 MB of garbage. The first ones come while native code around the loop runs.
 #[test]
 fn garbage_between_two_items_goes_away_inside_of_native_code() {
-    let part = "builtins.concatMap (i: [ (builtins.length (builtins.genList (x: x + i) 500000)) ]) (builtins.genList (i: i) 100)";
+    let item = "let n = builtins.length (builtins.genList (x: x + i) 500000); in builtins.seq n [ n ]";
+    let part = format!("builtins.concatMap (i: {item}) (builtins.genList (i: i) 100)");
     let live = "builtins.genList (x: { inherit x; }) 1000000";
     let program =
         format!("let live = {live}; in builtins.deepSeq live (builtins.length live + builtins.length ({part}))");
     let (_lock, mut vm) = vm_with(Options::default());
     let cell = vm.eval_text(program.as_bytes(), b"/");
     let value = vm.forced(cell).expect("a number");
+    assert!(vm.collections() > 0);
     assert_eq!(vm.heap.as_int(value), Some(1_000_100));
     assert!(vm.heap.resident() < 900 * MIB, "{} MB", vm.heap.resident() / MIB);
 }

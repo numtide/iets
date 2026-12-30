@@ -15,7 +15,7 @@ writes, prints and has the settings.
 sides compare the version and the sizes. `native::host::desk` moves the work between the stacks, `host.rs` answers questions, and `host/*`
 translates values, calls and errors.
 
-Version 9 has more than both sides use. These functions are NULL on both sides:
+Version 10 has more than both sides use. These functions are NULL on both sides:
 
 | Function | What happens without it |
 |---|---|
@@ -66,6 +66,9 @@ And these numbers have no effect:
 - The evaluator never prints. `message` gets each text on the asking thread, in the order of Nix.
 - `add` gets each object for the store one time, references first. The writer thread of the bridge writes them, and Nix waits for it after
   each question. If the store cannot take an object, the evaluation that made it fails. A later one fails only if it needs this object.
+- Nix checks the output paths of each new derivation. For that it needs the hash that stands for each input. `add` gives this hash of each derivation
+  (`masked`), so a local store does not read and parse the inputs again. A daemon does not get these hashes: it trusts only what it reads.
+  `host/bridge.hh` compares each hash with that of Nix.
 - `read` gives a file in parts, so `hashFile` and a copy of a source need no memory for the whole file.
 - Builtins with effects (`fetch*`, `getFlake`, plugins) go to Nix by name (`ec_host.builtin`), builds to `ec_host.realise`. They must not run
   two times: the evaluator keeps their answers and their failures.

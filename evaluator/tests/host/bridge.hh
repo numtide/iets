@@ -637,9 +637,11 @@ struct Bridge
             writeFull(2, fmt("BRIDGE: another sum for '%s'\n", view(o.path)));
     }
 
-    void checkMasked(const ec_object & o, const Derivation & drv)
+    void checkMasked(const ec_object & o)
     {
         if (!o.masked_kind) return;
+        auto path = state.store->parseStorePath(view(o.path));
+        auto drv = derivation::parse(*state.store, std::string(view(o.text)), Derivation::nameFromPath(path));
         auto hash = Hash::dummy;
         std::ranges::copy(view(o.masked), hash.hash);
         derivation::masked::MaskedHash own = o.masked_kind == EC_MASKED_OUTPUT
@@ -663,11 +665,10 @@ struct Bridge
             if (o.kind == EC_DERIVATION) unwritten.emplace(path, std::string(view(o.text)));
             return std::nullopt;
         }
+        if (o.kind == EC_DERIVATION) checkMasked(o);
         std::optional<StorePath> got;
         if (o.kind == EC_DERIVATION && parses) {
-            auto drv = derivation::parse(store, std::string(view(o.text)), Derivation::nameFromPath(path));
-            checkMasked(o, drv);
-            got = store.writeDerivation(drv);
+            got = store.writeDerivation(derivation::parse(store, std::string(view(o.text)), Derivation::nameFromPath(path)));
         } else if (o.kind == EC_DERIVATION || o.kind == EC_TEXT) {
             store.addTempRoot(path);
             if (store.isValidPath(path)) return std::nullopt;

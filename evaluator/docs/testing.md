@@ -108,7 +108,7 @@ need. LIBRARY is `target/release/libnixcore.a` (`cargo build --release -p embed`
 | `sanitize.sh thread` | `quick.sh` with ThreadSanitizer and 8 threads: the races by place, in 5 minutes |
 | `sanitize.sh miri` | the unit tests in the file `miri` under Miri. `sanitize.sh miri-all` tries all of them |
 | `sanitize.sh order` | small tests of the protocols between threads under Miri, with 16 different orders of the memory accesses, in 4 minutes |
-| `litmus/run.sh` | the hardest protocols as ARM instructions in `herd7`: all orders that the memory model of ARM allows, in some seconds |
+| `litmus/run.sh` | the hardest protocols as ARM instructions in `herd7`: all orders that the memory model of ARM allows, in some seconds. `litmus/run.sh real` runs them on an ARM processor |
 | `platform.sh` | all that a new kind of computer needs, without a path of another one. See its first lines |
 
 `random/items.py reduce SEED WAY BIN` makes the program of a difference small. AddressSanitizer uses the address of the heap for
@@ -130,7 +130,9 @@ Some parts still say BAD there, and no value is wrong:
 - two cases of `cli` with `path:./flake#set."a.b"`: the flake has this attribute only for x86-64. Nix then adds "Did you mean text?" to the
   error, and `nixeval eval` does not. The package has the text of Nix;
 - on macOS, `ways/copies` and the way `copies` of `random/items.py` are "unused", because the evaluator makes no copies of the process there;
-- on macOS, `errors-of-a-loop`, `set-equal` and `text-trim` of `garbage` need more memory than the limits, which are from Linux.
+- `errors-of-a-loop` of `garbage` needs more memory than its limit, and on macOS also `set-equal` and `text-trim`;
+- a computer where the user root has channels gives them in `builtins.nixPath`. `semantics/misc-names` and `nix/eval-okay-search-path` do
+  not expect them. Nix has the same result there.
 
 An emulator shows nothing about the order of memory accesses. Its programs need a stack of 64 MB (`ulimit -s 65532`) and `SLOWER=20`.
 

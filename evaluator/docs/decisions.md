@@ -16,8 +16,9 @@ What was decided, why, and what was tried without a gain. Numbers are from an AM
 7. **The product is Nix itself**, with this evaluator inside. The library has no effects of its own.
 8. **`unsafe` is fine for speed.** What counts: a hostile program or file cannot break the memory or the rules of access.
 9. **One compiler, rustc.** An earlier build used a second compiler, "Rattle", with source in both languages. Its last commit is 798f5abf.
-10. **macOS on Apple silicon is ready, and ARM Linux is not** until somebody has run the tests on a real ARM computer with Linux. An emulator
-    shows nothing about the order of memory accesses.
+10. **ARM is on, for macOS and for Linux.** `platform.sh`, the tests of the package and those of Nix ran on an Apple M4 and on a Neoverse N1.
+    An emulator shows nothing about the order of memory accesses. So a change of a protocol between threads needs a real ARM processor:
+    `platform.sh` and `litmus/run.sh real`. Linux with pages of 16 or 64 KiB has not been tried.
 11. **8 threads by default**, on one group of processors with a common L3 cache if there is one. 16 threads were not faster.
     On macOS: one for each fast processor, at most 8.
 12. **Compare instructions first**, then memory. The place of the code changes the cycles of a build by 4 to 5 %, so a claim below that needs five places.

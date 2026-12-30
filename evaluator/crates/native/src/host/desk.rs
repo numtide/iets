@@ -762,6 +762,8 @@ extern "C" fn close_core(_: *mut c_void) {
     if is_whole() {
         fault::uncatch();
         THE_HOST.store(null_mut(), SeqCst);
+        // Before `IS_ENDING`: with it, another thread can take this place, and then it waits only for this.
+        IS_FINISHED.store(0, SeqCst);
         IS_ENDING.store(true, SeqCst);
         finish();
     }

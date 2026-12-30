@@ -57,6 +57,7 @@ use crate::store::path::{StorePath, store_dir};
 use crate::store::source::{SourceKind, SourceOrigin, Src, SrcPath};
 use crate::syntax::symbol::{FxHashMap, FxHashSet};
 use crate::sys::path_to_internal;
+use crate::trace::run::LazyTables;
 
 const PRODUCER: &str = concat!("iets/", env!("CARGO_PKG_VERSION"));
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -730,20 +731,58 @@ impl Submitter {
         run_id: Option<RunId>,
         on_settled: Option<SettledFn>,
     ) -> Result<Self> {
-        let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
-        let drv = ev.drv.clone();
-        let known = ev.known.clone();
         let confined_mode = ev.confined().then(|| store_hooks::mode_name(ev));
+        Self::spawn(
+            SubmitInputs::Live {
+                drv: ev.drv.clone(),
+                known: ev.known.clone(),
+            },
+            confined_mode,
+            endpoint,
+            run_id,
+            on_settled,
+        )
+    }
+
+    /// Starts a single submission stream over lazily indexed cached tables,
+    /// without building an evaluator or decoding pruned derivations.
+    pub fn start_from_tables(
+        tables: LazyTables,
+        pure: bool,
+        restrict_eval: bool,
+        endpoint: SubmitEndpoint,
+    ) -> Result<Self> {
+        let confined_mode =
+            (pure || restrict_eval).then(|| store_hooks::mode_name_for(restrict_eval));
+        Self::spawn(
+            SubmitInputs::Cached(tables),
+            confined_mode,
+            endpoint,
+            None,
+            None,
+        )
+    }
+
+    fn spawn(
+        inputs: SubmitInputs,
+        confined_mode: Option<&'static str>,
+        endpoint: SubmitEndpoint,
+        run_id: Option<RunId>,
+        on_settled: Option<SettledFn>,
+    ) -> Result<Self> {
+        let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
         let thread = thread::Builder::new()
             .name("eval-submit".into())
+            // hashing a derivation recurses through inputs missing from the
+            // modulo-hash cache (for example, an entry without Part::DrvHashes)
+            .stack_size(64 << 20)
             .spawn(session::bind(move || {
                 let allow_local_hint = endpoint.is_unix();
                 let mut wire = Wire::open(&endpoint)?;
                 wire.push_event(header_event(run_id))?;
                 let session = SubmitSession {
                     wire,
-                    drv,
-                    known,
+                    inputs,
                     confined_mode,
                     allow_local_hint,
                     is_worker: run_id.is_some(),
@@ -847,10 +886,26 @@ struct Batch {
     srcs: FxHashMap<StorePath, result::Result<LoadedSrc, String>>,
 }
 
+enum SubmitInputs {
+    Live {
+        drv: DrvState,
+        known: SharedMap<StorePath, Known>,
+    },
+    Cached(LazyTables),
+}
+
+impl SubmitInputs {
+    fn known(&self) -> &SharedMap<StorePath, Known> {
+        match self {
+            Self::Live { known, .. } => known,
+            Self::Cached(tables) => tables.known(),
+        }
+    }
+}
+
 struct SubmitSession {
     wire: Wire,
-    drv: DrvState,
-    known: SharedMap<StorePath, Known>,
+    inputs: SubmitInputs,
     confined_mode: Option<&'static str>,
     allow_local_hint: bool,
     is_worker: bool,
@@ -912,7 +967,7 @@ impl SubmitSession {
 
     fn check_store_read(&self, path: &StorePath) -> Result<()> {
         if let Some(mode) = self.confined_mode
-            && !self.known.lock().contains_key(path)
+            && !self.inputs.known().lock().contains_key(path)
         {
             return Err(Error::Store(format!(
                 "access to absolute path '{path}' is forbidden in {mode}"
@@ -922,10 +977,19 @@ impl SubmitSession {
     }
 
     fn load_drv_source(&self, path: &StorePath) -> Result<(Arc<Vec<u8>>, BTreeSet<StorePath>)> {
-        if let Some(aterm) = self.drv.aterm(path)
-            && let Some(references) = self.drv.references(path)
-        {
-            return Ok((aterm, references));
+        match &self.inputs {
+            SubmitInputs::Live { drv, .. } => {
+                if let Some(aterm) = drv.aterm(path)
+                    && let Some(references) = drv.references(path)
+                {
+                    return Ok((aterm, references));
+                }
+            }
+            SubmitInputs::Cached(tables) => {
+                if let Some((aterm, references)) = tables.aterm_and_refs(path) {
+                    return Ok((Arc::new(aterm.to_vec()), references));
+                }
+            }
         }
         self.check_store_read(path)?;
         let (text, references, _) = load_drv(path, &|_| None)?;
@@ -933,37 +997,56 @@ impl SubmitSession {
     }
 
     fn read_derivation(&self, path: &StorePath) -> result::Result<Derivation, DrvError> {
-        self.drv.read_derivation(path, |p| {
+        let from_store = |p: &StorePath| {
             self.check_store_read(p)
                 .map_err(|e| DrvError(e.to_string()))?;
             load_derivation_from_store(p)
-        })
+        };
+        match &self.inputs {
+            SubmitInputs::Live { drv, .. } => drv.read_derivation(path, from_store),
+            SubmitInputs::Cached(tables) => match tables.aterm(path) {
+                Some(aterm) => Derivation::parse(aterm, Derivation::name_from_path(path)?),
+                None => from_store(path),
+            },
+        }
     }
 
     fn read_derivation_arc(&self, path: &StorePath) -> result::Result<Arc<Derivation>, DrvError> {
-        self.drv.read_derivation_arc(path, |p| {
-            self.check_store_read(p)
-                .map_err(|e| DrvError(e.to_string()))?;
-            load_derivation_from_store(p)
-        })
+        match &self.inputs {
+            SubmitInputs::Live { drv, .. } => drv.read_derivation_arc(path, |p| {
+                self.check_store_read(p)
+                    .map_err(|e| DrvError(e.to_string()))?;
+                load_derivation_from_store(p)
+            }),
+            SubmitInputs::Cached(_) => self.read_derivation(path).map(Arc::new),
+        }
     }
 
     fn modulo_hash(&self, path: &StorePath, drv: &Derivation) -> Result<Arc<DrvHash>> {
-        let (mut local, known) = {
-            let cache = self.drv.hash_cache.lock().unwrap();
-            if let Some(hit) = cache.get(path) {
-                return Ok(Arc::clone(hit));
+        let cache_lock = match &self.inputs {
+            SubmitInputs::Live { drv, .. } => &*drv.hash_cache,
+            SubmitInputs::Cached(tables) => {
+                if let Some(hit) = tables.cached_hash(path) {
+                    return Ok(hit);
+                }
+                tables.hash_cache()
             }
-            let subset = cache.subset(drv.input_drvs.keys());
-            let len = subset.len();
-            (subset, len)
         };
-        let hash =
-            hash_derivation_modulo(drv, false, &mut local, &mut |p| self.read_derivation(p))?;
-        let mut cache = self.drv.hash_cache.lock().unwrap();
-        if local.len() > known {
-            cache.absorb(local);
+        let mut cache = cache_lock.lock().unwrap();
+        if let Some(hit) = cache.get(path) {
+            return Ok(Arc::clone(hit));
         }
+        if let SubmitInputs::Cached(tables) = &self.inputs {
+            for dep in drv.input_drvs.keys() {
+                if !cache.contains_key(dep)
+                    && let Some(h) = tables.cached_hash(dep)
+                {
+                    cache.insert(dep.clone(), h);
+                }
+            }
+        }
+        let hash =
+            hash_derivation_modulo(drv, false, &mut cache, &mut |p| self.read_derivation(p))?;
         cache.insert(path.clone(), Arc::clone(&hash));
         Ok(hash)
     }
@@ -987,7 +1070,7 @@ impl SubmitSession {
 
     fn load_src_entry(&mut self, path: &StorePath) -> Result<LoadedSrc> {
         let digest = store_path_digest(path)?;
-        let origin = match self.known.origin(path) {
+        let origin = match self.inputs.known().origin(path) {
             None if path.is_derivation() => {
                 let (text, references) = self.load_drv_source(path)?;
                 Some(SourceOrigin {
@@ -1034,14 +1117,15 @@ impl SubmitSession {
         for mut job in jobs.drain(..) {
             match self.emit_job_graph(&mut batch, &job.drv_path)? {
                 Ok(handle) => {
-                    let attr_path = if self.on_settled.is_some() {
+                    let keep = self.on_settled.is_some();
+                    let attr_path = if keep {
                         job.attr_path.clone()
                     } else {
                         mem::take(&mut job.attr_path)
                     };
                     let target = proto::EvalEvent {
                         event: Some(Event::Target(Box::new(encode_target(
-                            &mut job, attr_path, handle,
+                            &mut job, attr_path, handle, keep,
                         )))),
                     };
                     let size = frame_size(&target, EVENT_OVERHEAD);

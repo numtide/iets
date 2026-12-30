@@ -5,6 +5,7 @@ use std::fmt;
 use super::Line;
 use crate::error::{Error, Result};
 use crate::eval::Evaluator;
+use crate::trace::run::LazyTables;
 
 pub type SettledFn = Box<dyn FnMut(Line) + Send>;
 
@@ -57,6 +58,15 @@ impl Submitter {
         _endpoint: SubmitEndpoint,
         _run_id: Option<RunId>,
         _on_settled: Option<SettledFn>,
+    ) -> Result<Self> {
+        Err(unsupported())
+    }
+
+    pub fn start_from_tables(
+        _tables: LazyTables,
+        _pure: bool,
+        _restrict_eval: bool,
+        _endpoint: SubmitEndpoint,
     ) -> Result<Self> {
         Err(unsupported())
     }

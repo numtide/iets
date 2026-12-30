@@ -15,7 +15,9 @@ use crate::jobs::collector::{
 use crate::jobs::emit::Emitter;
 use crate::jobs::instantiate::{self, Instantiator, Store};
 use crate::jobs::submit::{RunId, SubmitEndpoint, Submitter, submit_run_end};
-use crate::jobs::trace_handoff::{self, CachedJobs, Handoff, KeyFields, SharedTables, capture};
+use crate::jobs::trace_handoff::{
+    self, CachedJobs, CachedSubmit, Handoff, KeyFields, SharedTables, capture,
+};
 use crate::jobs::{self, Line, Opts};
 use crate::remote::worker::{self, Connection, Transport};
 use crate::runtime::Word;
@@ -225,6 +227,8 @@ fn parse_jobs_args(argv: &[String]) -> (JobsArgs, EvalArgs) {
     }
     if j.submit.is_some() {
         j.opts.no_instantiate = true;
+        // Every `BuildNode` already carries `input_builds`, so keep one cache key.
+        j.opts.show_input_drvs = false;
         if j.apply.is_some() {
             arg_error("--submit has no place for the result of --apply");
         }
@@ -392,7 +396,7 @@ pub fn cmd_eval_jobs(argv: &[String]) -> i32 {
     let t0 = Instant::now();
     // WASI cannot start a worker, so it is always one process.
     let has_worker_stats = j.max_memory > 0 && !cfg!(target_os = "wasi");
-    j.tables = !j.opts.no_instantiate || a.dump_drvs.is_some();
+    j.tables = !j.opts.no_instantiate || j.submit.is_some() || a.dump_drvs.is_some();
     let key = |k: &mut _| {
         KeyFields {
             opts: j.opts,
@@ -448,29 +452,36 @@ pub fn cmd_eval_jobs(argv: &[String]) -> i32 {
             )
         });
     }
-    if let Some(endpoint) = submit_endpoint {
-        // not cached: a tracing-cache entry holds JSON lines, not a submission stream
-        if j.collector() {
-            let (worker_args, _snapshots) = match worker_argv(argv, &j, run.cfg.is_pure()) {
-                Ok(w) => w,
-                Err(e) => {
-                    return CrateError::io("cannot keep the argument values for the workers", e)
-                        .report();
-                }
-            };
-            return jobs_submit_collector(&worker_args, a.workers, &j, &endpoint, t0);
-        }
-        run.cfg = run.cfg.keep_aterm(false).keep_drv(true);
-        return cli::run_parallel(run, move |ev, _| jobs_submit(ev, a, &j, endpoint, t0));
-    }
     let mut run = run.cached_with(&a, "eval-jobs", key);
-    run.cfg = run.cfg.keep_aterm(keep_aterm(run.cache.is_some()));
+    run.cfg = run
+        .cfg
+        .keep_aterm(keep_aterm(run.cache.is_some()))
+        .keep_drv(j.submit.is_some());
     let j = Arc::new(j);
     if has_worker_stats {
         // what the workers evaluate on, so the reservation a hit checks
         run = run.workers(1);
     }
-    if let Some(cached) = run.hit(|c| trace_handoff::cached_jobs(c, j.tables)) {
+    if let Some(endpoint) = submit_endpoint.as_ref()
+        && let Some(cached) = run.hit(trace_handoff::cached_submit)
+    {
+        if !has_worker_stats {
+            run.cfg.prefetch_search_path();
+        }
+        let dump_drvs = a.dump_drvs.as_deref().map(|d| PathBuf::from(argv::os(d)));
+        return replay_cached_submit(
+            cached,
+            &j,
+            dump_drvs.as_deref(),
+            endpoint.clone(),
+            run.cfg.is_pure(),
+            run.cfg.is_restrict_eval(),
+            t0,
+        );
+    }
+    if submit_endpoint.is_none()
+        && let Some(cached) = run.hit(|c| trace_handoff::cached_jobs(c, j.tables))
+    {
         // what a one-process miss starts as it builds its evaluator; a
         // collector's evaluators are its workers, in processes of their own
         if !has_worker_stats {
@@ -490,6 +501,9 @@ pub fn cmd_eval_jobs(argv: &[String]) -> i32 {
                     .report();
             }
         };
+        if let Some(endpoint) = submit_endpoint {
+            return jobs_submit_collector(&worker_args, a.workers, &j, &endpoint, handoff, t0);
+        }
         return jobs_collector(&worker_args, a.workers, &j, &transport, handoff, t0);
     }
     let before = run.cfg.configured_session().log.diagnostic_lines();
@@ -499,7 +513,11 @@ pub fn cmd_eval_jobs(argv: &[String]) -> i32 {
             c.release_read();
             (c, ev.recorder(jobs.tables).since(before))
         });
-        let (finished, out) = jobs_single(ev, a, &jobs, &transport, entry.is_some());
+        let capture_out = entry.is_some();
+        let (finished, out) = match submit_endpoint {
+            Some(endpoint) => jobs_submit(ev, a, &jobs, endpoint, capture_out),
+            None => jobs_single(ev, a, &jobs, &transport, capture_out),
+        };
         (finished, entry, out)
     });
     // before the summary, which is a diagnostic line to the cache
@@ -556,6 +574,46 @@ fn replay_cached_jobs(
         }
     };
     finished.summarize(j, t0)
+}
+
+/// A `--submit` hit: streams the cached job lines and tables in one `Submit`
+/// call with live node negotiation, starting no workers.
+fn replay_cached_submit(
+    cached: CachedSubmit,
+    j: &JobsArgs,
+    dump_drvs: Option<&Path>,
+    endpoint: SubmitEndpoint,
+    pure: bool,
+    restrict_eval: bool,
+    t0: Instant,
+) -> i32 {
+    let CachedSubmit { lines, tables } = cached;
+    if let Some(dir) = dump_drvs
+        && let Err(e) = trace_handoff::dump_lazy(&tables, dir)
+    {
+        return e.report();
+    }
+    let submitter = match Submitter::start_from_tables(tables, pure, restrict_eval, endpoint) {
+        Ok(s) => s,
+        Err(e) => return e.report(),
+    };
+    let mut code = 0;
+    for line in lines {
+        if matches!(&line, Line::Error(e) if e.fatal) {
+            code = 1;
+        }
+        submitter.push(line);
+    }
+    let submitted = match submitter.finish() {
+        Ok(s) => s,
+        Err(e) => return e.report(),
+    };
+    let stats = jobs::Stats {
+        jobs: submitted.targets,
+        errors: submitted.errors,
+    };
+    jobs_summary(j, stats, None, t0);
+    code
 }
 
 /// Instantiation on a thread beside the walk: each batch is resolved for
@@ -808,11 +866,12 @@ fn jobs_submit(
     a: EvalArgs,
     j: &JobsArgs,
     endpoint: SubmitEndpoint,
-    t0: Instant,
-) -> i32 {
+    capture_out: bool,
+) -> (Finished, Option<Vec<u8>>) {
+    let mut out = capture_out.then(Vec::new);
     let submitter = match Submitter::start(ev, endpoint, None, None) {
         Ok(s) => s,
-        Err(e) => return e.report(),
+        Err(e) => return (Finished::failed(e.report()), None),
     };
     let mut code = 0;
     let walked = jobs_root(ev, a, j).and_then(|root| {
@@ -820,6 +879,7 @@ fn jobs_submit(
             if matches!(&line, Line::Error(e) if e.fatal) {
                 code = 1;
             }
+            capture(&mut out, &line);
             submitter.push(line);
         })
     });
@@ -829,17 +889,20 @@ fn jobs_submit(
     }
     let submitted = match submitter.finish() {
         Ok(s) => s,
-        Err(e) => return e.report(),
+        Err(e) => return (Finished::failed(e.report()), None),
     };
     if ev.session().settings().stats >= 1 {
         ev.print_stats();
     }
-    let stats = jobs::Stats {
-        jobs: submitted.targets,
-        errors: submitted.errors,
+    let finished = Finished {
+        code,
+        stats: Some(jobs::Stats {
+            jobs: submitted.targets,
+            errors: submitted.errors,
+        }),
+        inst: None,
     };
-    jobs_summary(j, stats, None, t0);
-    code
+    (finished, out)
 }
 
 /// Drives `--max-memory-size` workers for `--submit`, then sends the closing
@@ -849,6 +912,7 @@ fn jobs_submit_collector(
     workers: usize,
     j: &JobsArgs,
     endpoint: &SubmitEndpoint,
+    handoff: Option<Handoff>,
     t0: Instant,
 ) -> i32 {
     let run_id = match RunId::generate() {
@@ -858,10 +922,18 @@ fn jobs_submit_collector(
     let mut worker_args = argv.to_vec();
     worker_args.push("--iets-submit-run-id".into());
     worker_args.push(run_id.to_hex());
+    if let Some(h) = &handoff {
+        worker_args.push("--iets-jobs-trace-dir".into());
+        worker_args.push(argv::encode(h.dir().as_os_str().to_owned()));
+    }
 
     let counts = Arc::new(Mutex::new((jobs::Stats::default(), false)));
     let c = Arc::clone(&counts);
+    let out = handoff.as_ref().map(Handoff::output);
     let sink: Sink = Arc::new(Mutex::new(Box::new(move |line| {
+        if let Some(out) = &out {
+            out.lock().unwrap().push(&line);
+        }
         let mut st = c.lock().unwrap();
         match line {
             Line::Job(_) => st.0.jobs += 1,
@@ -890,6 +962,12 @@ fn jobs_submit_collector(
         }
     }
     jobs_summary(j, stats, None, t0);
+    if code == 0
+        && stats.errors == 0
+        && let Some(h) = handoff
+    {
+        h.write(j.tables);
+    }
     code
 }
 

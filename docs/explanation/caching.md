@@ -161,7 +161,8 @@ says what each entry holds).
 
 `iets eval-jobs` has one entry per `--chunk` slice, merged from the read sets
 of its workers; a hit starts no workers. Instantiation, `--check-cache-status`,
-`--gc-roots-dir` and `--constituents` still go to the live daemon.
+`--gc-roots-dir` and `--constituents` still go to the live daemon, and
+`--submit` replays the cached jobs and tables to the live endpoint.
 
 Every primop that looks at the world records one observation.
 

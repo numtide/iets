@@ -8,6 +8,7 @@
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::cachefs;
 use crate::trace::{Obs, wire};
@@ -43,6 +44,10 @@ pub enum Part {
     Fetched,
     /// Byte lengths of all but the last stdout write of a multi-attr `eval`.
     OutputSizes,
+    /// The store paths the run could read that `Sources` and `Fetched` lack.
+    OnDisk,
+    /// Memoized `hash_derivation_modulo` results for derivations of the run.
+    DrvHashes,
 }
 
 impl Part {
@@ -56,6 +61,8 @@ impl Part {
             Part::NixConfig => 5,
             Part::Fetched => 6,
             Part::OutputSizes => 7,
+            Part::OnDisk => 8,
+            Part::DrvHashes => 9,
         }
     }
 }
@@ -65,9 +72,10 @@ impl Part {
 /// what makes the snapshot — a publish renames a new file over the name, and
 /// this keeps the bytes it read — and the integrity check needs all of them
 /// before any part is decoded.
+#[derive(Clone)]
 pub struct Entry {
-    data: Vec<u8>,
-    slots: Vec<(u8, u64, u64)>,
+    data: Arc<Vec<u8>>,
+    slots: Arc<[(u8, u64, u64)]>,
 }
 
 impl Entry {
@@ -96,7 +104,10 @@ impl Entry {
             }
             slots.push((s[0], at, n));
         }
-        Some(Entry { data, slots })
+        Some(Entry {
+            data: Arc::new(data),
+            slots: slots.into(),
+        })
     }
 
     /// The entry file at `path`, for `iets cache dump`. The key is the name

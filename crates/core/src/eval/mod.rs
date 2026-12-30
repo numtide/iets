@@ -10,7 +10,7 @@ mod tests;
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::str::from_utf8;
@@ -505,6 +505,14 @@ impl SharedMap<StorePath, Known> {
     pub fn all_fetched(&self) -> HashMap<StorePath, Arc<Fetched>> {
         (self.lock().iter())
             .filter_map(|(p, k)| k.fetched.clone().map(|v| (p.clone(), v)))
+            .collect()
+    }
+
+    /// The paths evaluation may read that have nothing to upload them from.
+    pub fn on_disk(&self) -> BTreeSet<StorePath> {
+        (self.lock().iter())
+            .filter(|(_, k)| k.origin.is_none() && k.fetched.is_none())
+            .map(|(p, _)| p.clone())
             .collect()
     }
 

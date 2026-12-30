@@ -28,11 +28,13 @@ use crate::store::path::StorePath;
 use crate::sys;
 use crate::sys::tmp;
 use crate::trace::key::{Key, has_relative_path};
-use crate::trace::run::{Cache, EvalTables, Recorded, RecordedRun, Tables};
+use crate::trace::run::{
+    Cache, EvalTables, LazyTables, Recorded, RecordedRun, Tables, shared_known,
+};
 use crate::trace::store::Part;
 use crate::trace::wire;
 
-const MAGIC: &[u8; 4] = b"IJT1";
+const MAGIC: &[u8; 4] = b"IJT2";
 const UNREADABLE: &str = "unreadable worker trace";
 
 pub type SharedTables = (SharedMap<StorePath, DrvInfo>, SharedMap<StorePath, Known>);
@@ -42,6 +44,13 @@ pub type SharedTables = (SharedMap<StorePath, DrvInfo>, SharedMap<StorePath, Kno
 pub struct CachedJobs {
     pub lines: Vec<Line>,
     pub tables: Option<EvalTables>,
+}
+
+/// What a `--submit` hit replays: the job lines and the entry's tables, so
+/// that pruned roots do not decode the full closure.
+pub struct CachedSubmit {
+    pub lines: Vec<Line>,
+    pub tables: LazyTables,
 }
 
 /// The fields of an `eval-jobs` key beyond those of `iets eval`: every flag
@@ -100,10 +109,7 @@ pub fn capture(out: &mut Option<Vec<u8>>, line: &Line) {
 /// replayed, and under `tables` its tables. An entry that does not decode is
 /// discarded, and the run evaluates.
 pub fn cached_jobs(cache: &Cache, tables: bool) -> Option<CachedJobs> {
-    let Some(lines) = cache
-        .part(Part::Result)
-        .and_then(|r| parse_cached_lines(&r))
-    else {
+    let Some(lines) = cache.part_bytes(Part::Result).and_then(parse_cached_lines) else {
         cache.discard_bad();
         return None;
     };
@@ -114,6 +120,27 @@ pub fn cached_jobs(cache: &Cache, tables: bool) -> Option<CachedJobs> {
     };
     cache.replay_warnings();
     Some(CachedJobs { lines, tables })
+}
+
+/// Like [`cached_jobs`], keeping the entry's tables lazily indexed for
+/// `--submit` replay.
+pub fn cached_submit(cache: &Cache) -> Option<CachedSubmit> {
+    let Some(lines) = cache.part_bytes(Part::Result).and_then(parse_cached_lines) else {
+        cache.discard_bad();
+        return None;
+    };
+    let tables = cache.read_lazy_tables()?;
+    cache.replay_warnings();
+    Some(CachedSubmit { lines, tables })
+}
+
+/// Writes `--dump-drvs` files straight from a lazily indexed cache entry.
+pub fn dump_lazy(tables: &LazyTables, dir: &Path) -> error::Result<()> {
+    for (path, aterm) in tables.iter_drvs() {
+        write_dump(dir, &path, aterm)
+            .map_err(|(file, e)| Error::io(format!("writing '{}'", file.display()), e))?;
+    }
+    Ok(())
 }
 
 /// On a hit: the `.drv` files of `--dump-drvs`, from the entry's tables, into
@@ -243,13 +270,7 @@ fn parse_cached_lines(bytes: &[u8]) -> Option<Vec<Line>> {
 pub fn tables_to_shared(tables: EvalTables) -> SharedTables {
     let drvs = SharedMap::default();
     drvs.lock().extend(tables.drvs);
-    let known = SharedMap::default();
-    for (p, origin) in tables.sources {
-        known.add(p, origin);
-    }
-    for (p, fetched) in tables.fetched {
-        known.add_fetched(p, fetched);
-    }
+    let known = shared_known(tables.sources, tables.fetched, tables.on_disk);
     (drvs, known)
 }
 
@@ -273,8 +294,14 @@ pub fn write_worker_run(dir: &Path, run: Recorded, key: Option<&str>) {
     if let Ok(run) = run {
         blobs.extend([wire::encode_readset(&run.obs), run.warnings]);
         if let Some(t) = run.tables {
-            // an empty blob is no fetched closures, as an entry without the part is
-            blobs.extend([t.drvs, t.sources, t.fetched.unwrap_or_default()]);
+            // an empty blob omits an optional part, as an entry without it does
+            blobs.extend([
+                t.drvs,
+                t.sources,
+                t.fetched.unwrap_or_default(),
+                t.on_disk,
+                t.drv_hashes.unwrap_or_default(),
+            ]);
         }
     }
     let Some(lens) = blobs
@@ -334,11 +361,14 @@ fn read_worker_run(raw: &[u8], tables: bool, key: &str) -> Recorded {
     let obs = wire::decode_readset(blob()?).ok_or(UNREADABLE)?;
     let warnings = blob()?.to_vec();
     let tables = if tables {
-        let (drvs, sources, fetched) = (blob()?, blob()?, blob()?);
+        let (drvs, sources, fetched, on_disk, drv_hashes) =
+            (blob()?, blob()?, blob()?, blob()?, blob()?);
         Some(Tables {
             drvs: drvs.to_vec(),
             sources: sources.to_vec(),
             fetched: (!fetched.is_empty()).then(|| fetched.to_vec()),
+            on_disk: on_disk.to_vec(),
+            drv_hashes: (!drv_hashes.is_empty()).then(|| drv_hashes.to_vec()),
         })
     } else {
         None
@@ -358,6 +388,8 @@ fn read_worker_run(raw: &[u8], tables: bool, key: &str) -> Recorded {
 mod tests {
     use super::*;
     use crate::eval::EvalConfig;
+    use crate::store::drv::{DrvHash, DrvHashKind};
+    use crate::store::nar;
 
     #[test]
     fn an_entry_needs_a_trace_from_every_worker() {
@@ -396,5 +428,40 @@ mod tests {
         trace("other");
         let merged = read_worker_runs(dir.path(), false, 2, "parent");
         assert_eq!(merged.err(), Some("a worker's key differs"));
+    }
+
+    #[test]
+    fn worker_handoff_merges_drv_hashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Session::new();
+        let _entered = session.enter();
+        let p1 = StorePath::from_base_name("a3ck4d9zzk4l1r76rz5zv2wgycmpsy1y-a.drv").unwrap();
+        let p2 = StorePath::from_base_name("b3ck4d9zzk4l1r76rz5zv2wgycmpsy1y-b.drv").unwrap();
+        let h1 = Arc::new(DrvHash::new(
+            [("out".into(), nar::nar_hash_of_string(b"a"))].into(),
+            DrvHashKind::Regular,
+        ));
+        let h2 = Arc::new(DrvHash::new(
+            [("out".into(), nar::nar_hash_of_string(b"b"))].into(),
+            DrvHashKind::Deferred,
+        ));
+        for (p, h) in [(&p1, &h1), (&p2, &h2)] {
+            let ev = EvalConfig::new()
+                .session(session.clone())
+                .trace(true)
+                .build();
+            ev.drv
+                .hash_cache
+                .lock()
+                .unwrap()
+                .insert(p.clone(), Arc::clone(h));
+            write_worker_run(dir.path(), ev.recorder(true).finish(), Some("k"));
+        }
+        let merged = read_worker_runs(dir.path(), true, 2, "k").unwrap();
+        let raw = merged.tables.unwrap().drv_hashes.unwrap();
+        let decoded = wire::decode_drv_hashes(&raw).unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded.get(&p1), Some(&h1));
+        assert_eq!(decoded.get(&p2), Some(&h2));
     }
 }

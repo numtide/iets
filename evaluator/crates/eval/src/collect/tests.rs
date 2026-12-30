@@ -28,6 +28,37 @@ const PROGRAMS: [&str; 13] = [
     "builtins.mapAttrs (n: v: builtins.concatStringsSep n v) (builtins.groupBy (s: builtins.substring 0 1 s) (map toString (builtins.genList (i: i) 40)))",
 ];
 
+/// Native code that waits for something that makes garbage, at each place where it can wait. `w` is such a call.
+const WAITING: &[&str] = &[
+    "toJSON { a = w { outPath = w \"x\"; b = w 1; }; c = w { __toString = s: w \"y${w s.d}\"; d = \"z\"; }; e = [ (w 1) (w [ (w 2) ]) ]; }",
+    "map (i: toJSON (w { outPath = w { outPath = w \"n${toString i}\"; }; })) [ 1 2 3 ]",
+    "\"${w { __toString = s: w \"1\"; }}\"",
+    "map (i: \"a${w \"b${toString i}\"}c${w { outPath = w \"/x\"; }}\") [ 1 2 3 ]",
+    "map (i: w { outPath = w \"a\"; } + w \"b${toString i}\") [ 1 2 3 ]",
+    "map (i: [ (toString (w i)) ([ (w i) { a = w [ i ]; } ] == [ (w i) { a = w [ i ]; } ]) (w \"z\") ]) [ 1 2 3 ]",
+    "map (i: (w { a = w i; b = w \"t${toString i}\"; }) == (w { a = w i; b = w \"t${toString i}\"; })) [ 1 2 3 ]",
+    "concatMap (i: w [ (w i) (w (i + 1)) ]) (w [ (w 1) (w 2) (w 3) ])",
+    "filter (i: w (i > 1)) (w [ (w 1) (w 2) (w 3) ])",
+    "[ (any (i: w (i > 5)) (w [ (w 1) (w 2) ])) (all (i: w (i > 0)) (w [ (w 1) (w 2) ])) ]",
+    "foldl' (a: i: w { n = w (a.n + i); }) { n = 0; } (w [ (w 1) (w 2) (w 3) ])",
+    "sort (a: b: w (a < b)) (w [ (w 3) (w 1) (w 2) (w 5) (w 4) ])",
+    "[ (partition (i: w (i > 1)) (w [ (w 1) (w 2) ])) (groupBy (i: w \"g${toString (w (i / 2))}\") (w [ 1 2 3 4 ])) ]",
+    "[ (elem (w 7) (w [ (w 1) (w \"x\") (w 7) ])) (elem { a = w 1; } (w [ (w { a = w 2; }) (w { a = w 1; }) ])) ]",
+    "map (e: e.key) (genericClosure (w { startSet = w [ (w { key = w 1; }) ]; operator = e: if e.key > 20 then [ ] else w [ (w { key = w (e.key * 2); }) ]; }))",
+    "listToAttrs (w (map (i: w { name = w \"n${toString i}\"; value = w i; }) [ 1 2 3 1 ]))",
+    "[ (catAttrs (w \"a\") (w [ (w { a = w 1; }) (w { }) (w { a = 2; }) ])) (removeAttrs (w { a = 1; b = 2; c = 3; }) (w [ (w \"a\") (w \"c\") ])) ]",
+    "[ (intersectAttrs (w { a = 1; }) (w { a = w 2; b = 3; })) (hasAttr (w \"a\") (w { a = 1; })) (getAttr (w \"a\") (w { a = w 1; })) ]",
+    "zipAttrsWith (w (n: vs: w (foldl' (a: b: a + w b) 0 vs))) (w [ (w { a = w 1; }) (w { a = 2; b = 3; }) ])",
+    "replaceStrings (w [ (w \"a\") (w \"b\") ]) (w [ (w \"1${w \"-\"}\") (w \"2\") ]) (w \"abcab\")",
+    "[ (concatStringsSep (w \",\") (w [ (w \"a\") (w { outPath = w \"b\"; }) (w \"c\") ])) (substring (w 1) (w 2) (w \"abcd\")) ]",
+    "[ (match (w \"(a)(b)?\") (w \"ab\")) (split (w \"(x)\") (w \"axbxc\")) (toString (w [ (w 1) (w [ (w { outPath = w \"p\"; }) ]) ])) ]",
+    "let s = { a = w 1; b = w [ (w 2) s ]; }; in deepSeq (w s) (seq (w s.a) (w s.a))",
+    "[ (elemAt (w [ 1 (w 2) ]) (w 1)) (head (w [ (w 1) ])) (length (w [ 1 2 ])) (attrNames (w { a = 1; })) (tryEval (w (throw (w \"x\")))) ]",
+    "map (i: (derivation { name = w \"n${toString i}\"; system = w \"s\"; builder = w \"/b\"; args = w [ (w \"x\") (w { outPath = w \"y\"; }) ]; e = w [ (w 1) (w \"z\") ]; }).drvPath) [ 1 2 3 ]",
+    "map (i: (derivation { name = w \"n${toString i}\"; system = w \"s\"; builder = w \"/b\"; __structuredAttrs = w true; e = w { a = w [ (w 1) ]; o.outPath = w \"q\"; }; }).drvPath) [ 1 2 3 ]",
+    "map (i: (derivation { name = w \"n${toString i}\"; system = w \"s\"; builder = w \"/b\"; __ignoreNulls = w true; x = w null; outputs = w [ (w \"out\") (w \"dev\") ]; }).dev.outPath) [ 1 2 3 ]",
+];
+
 /// Its first result makes most of the others. The names say what they need of each other.
 const RESULTS: &str = "let
     work = i: builtins.foldl' (a: b: a + b) i (builtins.genList (x: x) 50);
@@ -71,6 +102,29 @@ fn collections_change_no_value() {
             assert_eq!(String::from_utf8_lossy(&out), expected, "{count} {program}");
             assert!(vm.collections() > 0, "{count} {program}");
         }
+    }
+}
+
+#[test]
+fn collections_change_no_value_for_native_code_that_waits() {
+    for program in WAITING {
+        let start = "with builtins; let w = v: let old = genList (i: [ i ]) 9; in seq (foldl' (a: b: a + length b) 0 old) v; in ";
+        let (program, as_json) = (format!("{start}({program})"), format!("{start}toJSON ({program})"));
+        let expected = eval(&as_json);
+        assert!(!expected.starts_with("error"), "{expected} {program}");
+        for count in [1, 2, 3, 7] {
+            let (_lock, mut vm) = vm_with(stress(count));
+            let cell = vm.eval_text(as_json.as_bytes(), b"/");
+            let value = vm.forced(cell).expect("a value");
+            let mut out = Vec::new();
+            vm.print(value, &mut out).expect("a text");
+            check_heap(&vm);
+            assert_eq!(String::from_utf8_lossy(&out), expected, "{count} {program}");
+            assert_eq!(vm.collector.most_closed, 1, "only this test is native code with unknown words: {program}");
+        }
+        let threads = Options { threads: many(4), ..stress(3) };
+        assert_eq!(eval_as_program(threads, &as_json, true), expected, "{program}");
+        assert_eq!(json(stress(2), &program).0, json(Options::default(), &program).0, "{program}");
     }
 }
 

@@ -77,7 +77,15 @@ checks it, and `builtins/limits.rs` says for each builtin what limits it.
   `EC_NEED_SMALL`). The helpers do this before all that waits already. Before each question, the main thread looks if they still work on it.
 - A guess is something that a helper evaluates and Nix perhaps not, inside of a value that Nix needs: `vm.guess(|vm| ..)`. The main thread does
   not wait for it, and makes no guess.
-- All helpers together may be 64 MB and twice the memory of the main thread ahead of it, but at most 1 GB. At this limit, they rest.
+- The main thread needs the cells that it gave away last first, because they belong to what it evaluates now. So the queue has the order of the
+  main thread (`Task::order`), and a task that a cell gives away has the order of this cell, its *root*. The helpers end one test of NixOS before
+  they start the next one: many halves need much memory, and a collection stops them all.
+- All helpers together may be 64 MB and twice the memory of the main thread ahead of it, for this root and those before it. All work ahead
+  together, with large results, may need 1 GB. At these limits, they rest.
+- `ahead.rs` counts the pieces of the heap that a helper filled for a cell. When the main thread has used the cell, they are no work ahead any
+  more. After a collection, only what is live in them counts.
+- A helper that has to stop in the middle of a cell loses what it did. If a collection finds that most of the new heap is such a loss, and that the
+  main thread used little of the rest, the helpers rest until there are 128 MB more, and each time for twice as long (`Goal::rest_helpers`).
 
 ## Many results
 
@@ -88,7 +96,7 @@ The results of the outermost set or list can be whole systems, and each one make
   takes one, and at most four run at the same time: with more, they end no sooner, and a collection stops them in the middle.
 - One starts only if the heap has room for all of it before the next collection. A collection waits for the end of a result, but not if the
   heap gets larger than `ROOM_TO_END`. So many systems need less than 1 GiB, more or less, and one more adds nothing.
-- What a helper makes for a later result has its own count (`Task::is_far`). The limit for work ahead does not count it.
+- What a helper makes for a later result has its own count (`Task::is_far`). Only the limit for all work ahead together counts it.
 - A helper that needs an answer of the host gives the result back. Then no helper tries one for some time, or until the main thread comes to the
   next one.
   With 2 or 3 threads, the helpers stop this after two such results if they have ended none. The usual reason is a store that does not

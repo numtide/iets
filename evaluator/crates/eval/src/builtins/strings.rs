@@ -213,7 +213,7 @@ fn replace_strings(vm: &mut Vm, a: Args) -> Answer {
         }
     }
     let why = "while evaluating the third argument passed to builtins.replaceStrings";
-    let text = vm.need(Vm::need_string, vm.arg(a, 2), why)?;
+    let text = vm.need_arg(a, 2, &mut [&mut to], Vm::need_string, why)?;
     let mut contexts = Union::default();
     contexts.add(vm.heap.context(text));
     vm.ask_room(vm.text_of(text).len())?;
@@ -314,7 +314,7 @@ fn split(vm: &mut Vm, a: Args) -> Answer {
 
 fn parse_drv_name(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the first argument passed to builtins.parseDrvName";
-    let text = vm.need(Vm::need_plain_text, vm.arg(a, 0), why)?;
+    let text = vm.need_arg(a, 0, &mut [], Vm::need_plain_text, why)?;
     let (name, version) = version::split_name(&text);
     let (name, version) = (vm.heap.string(name, 0), vm.heap.string(version, 0));
     let mut entries = [(sym::NAME, name), (vm.name_of(b"version"), version)];
@@ -323,9 +323,9 @@ fn parse_drv_name(vm: &mut Vm, a: Args) -> Answer {
 
 fn compare_versions(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the first argument passed to builtins.compareVersions";
-    let first = vm.need(Vm::need_plain_string, vm.arg(a, 0), why)?;
+    let mut first = vm.need_arg(a, 0, &mut [], Vm::need_plain_string, why)?;
     let why = "while evaluating the second argument passed to builtins.compareVersions";
-    let second = vm.need(Vm::need_plain_string, vm.arg(a, 1), why)?;
+    let second = vm.need_arg(a, 1, &mut [&mut first], Vm::need_plain_string, why)?;
     vm.ask_time(4 * (vm.text_of(first).len() + vm.text_of(second).len()))?;
     let order = version::compare(vm.text_of(first), vm.text_of(second));
     Ok(vm.heap.int(order))
@@ -333,7 +333,7 @@ fn compare_versions(vm: &mut Vm, a: Args) -> Answer {
 
 fn split_version(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the first argument passed to builtins.splitVersion";
-    let text = vm.need(Vm::need_plain_text, vm.arg(a, 0), why)?;
+    let text = vm.need_arg(a, 0, &mut [], Vm::need_plain_text, why)?;
     vm.ask_time(20 * text.len())?;
     let parts: Vec<Word> = version::components(&text).iter().map(|part| sym_word(vm.syms.intern(part))).collect();
     Ok(vm.heap.list(&parts))
@@ -357,13 +357,13 @@ fn to_xml(vm: &mut Vm, a: Args) -> Answer {
 
 fn from_json(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the first argument passed to builtins.fromJSON";
-    let text = vm.need(Vm::need_plain_text, vm.arg(a, 0), why)?;
+    let text = vm.need_arg(a, 0, &mut [], Vm::need_plain_text, why)?;
     result(vm.from_json(&text))
 }
 
 fn from_toml(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the argument passed to builtins.fromTOML";
-    let text = vm.need(Vm::need_plain_text, vm.arg(a, 0), why)?;
+    let text = vm.need_arg(a, 0, &mut [], Vm::need_plain_text, why)?;
     result(vm.from_toml(&text))
 }
 

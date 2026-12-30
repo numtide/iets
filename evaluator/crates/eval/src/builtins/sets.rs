@@ -30,12 +30,12 @@ builtins! {
 }
 
 fn attr_names(vm: &mut Vm, a: Args) -> Answer {
-    let set = vm.whole_set_for(vm.arg(a, 0), "while evaluating the argument passed to builtins.attrNames")?;
+    let set = vm.whole_set_from_arg(a, 0, "while evaluating the argument passed to builtins.attrNames")?;
     Ok(vm.names_by_name(set))
 }
 
 fn attr_values(vm: &mut Vm, a: Args) -> Answer {
-    let set = vm.whole_set_for(vm.arg(a, 0), "while evaluating the argument passed to builtins.attrValues")?;
+    let set = vm.whole_set_from_arg(a, 0, "while evaluating the argument passed to builtins.attrValues")?;
     Ok(vm.values_by_name(set))
 }
 
@@ -193,14 +193,14 @@ fn cat_attrs(vm: &mut Vm, a: Args) -> Answer {
 }
 
 fn map_attrs(vm: &mut Vm, a: Args) -> Answer {
-    let set = vm.whole_set_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.mapAttrs")?;
+    let set = vm.whole_set_from_arg(a, 1, "while evaluating the second argument passed to builtins.mapAttrs")?;
     Ok(vm.mapped(vm.arg(a, 0), set))
 }
 
 const PAIR: &str = "in a {name=...; value=...;} pair";
 
 fn list_to_attrs(vm: &mut Vm, a: Args) -> Answer {
-    let mut list = vm.list_for(vm.arg(a, 0), "while evaluating the argument passed to builtins.listToAttrs")?;
+    let mut list = vm.list_arg(a, 0, &mut [], "while evaluating the argument passed to builtins.listToAttrs")?;
     let mut named = Vec::with_capacity(vm.length(list));
     let mut origins = None;
     vm.offer_items(list, How::Value);

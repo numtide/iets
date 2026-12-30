@@ -86,12 +86,16 @@ maintainer wants speed: a check comes into the release only for a fault that a p
 The header of `collect.rs` has the design and the rule for all code. In short: only a *safe point* frees or moves something. Native code can
 keep words over a call, because a safe point in the call frees only what was made later. So a new builtin needs nothing.
 
-If a builtin runs a loop that calls a function or forces cells, add a `safe_point!`, or only what each single call makes can be freed. If a
-later change gives such a loop one more word, also inside of a struct, name it there.
+If a builtin runs a loop that calls a function or forces cells, add a `safe_point!`, or only what each single call makes can be freed. If it
+forces something that can be large, use `vm.ready(caller, cell, held)`, and `vm.opened(args, held, f)` for a call: without them, all garbage that
+is older than the call stays until its end. If a later change gives such code one more word, also inside of a struct, name it there.
 
 | Name | Use |
 |---|---|
 | `safe_point!(vm, caller, [WORD..], [HELD..])` | between two steps of a long loop. The words that it names get their new values. All others are wrong after it |
+| `Vm::ready`, `Vm::ready_value` | forces a cell and returns it, or its value. The words in `held` get their new values, and all others are wrong after it |
+| `Vm::opened`, `Vm::opened_by` | the same for a call |
+| `Vm::{keep, kept, keep_other, forget}` | a stack of words for native code that calls something with its own `Caller`, such as the writer of JSON |
 | `Caller::{Builtin, Operation, Program, Any}` | who called a function with a safe point. A function that has other words gives `Any` to what it calls |
 | `Vm::{hold, held, drop_handle}` | the words of the program, or of a host, which has nothing on the stacks |
 | `Vm::between_results`, `Vm::end_results` | for a loop that turns one value after the other into text. The heap can go back to an older state there |
@@ -108,7 +112,13 @@ that it can free have become large, or when an area is half full. Nothing is fre
 After the first one, 256 MiB are enough: what leaves little also costs little. The goal does not grow with the number of threads.
 All these numbers are smaller if the system gives less memory (`sys::part_of_memory`).
 
-- The next collections look only at what came after the last one, as long as the old part is small enough to keep some garbage.
+- Nix needs three to five times the bytes of the same live values, so its memory alone is a bad goal. A heap of more than 1000 MiB is only good
+  if at least half of it is live, or a third with one thread.
+- The heap may always become as large again as it was: the process has had this memory, and fewer collections need less time.
+- It becomes larger only after a collection of all of it. A collection of the new part counts the old garbage as live, and the goal would be
+  twice of that.
+
+- In a smaller heap, the next collections look only at what came after the last one, as long as the old part is small enough to keep some garbage.
 - What is live in the middle of a large result is garbage soon. So such a collection gives no larger goal than the limit for large results
   (`par::room_to_end`), and the next one after the result looks at all of it (`Goal::is_inside`).
 - Free memory goes back to the system only if one of the two areas needs it from the other (`Heap::needed`). More than that costs much: the

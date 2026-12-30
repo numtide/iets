@@ -10,6 +10,8 @@
 //! 3. A builtin with a `safe_point` says that it has no words but its arguments and those that it names there. All other
 //!    words, addresses and slices that it had are wrong after the call. Only the function in the table of the builtins can say so.
 //!    A function that it calls needs a `Caller`, and it gives `Caller::Any` to what it calls while it has other words.
+//!    The same holds for `Vm::ready`, `Vm::opened` and all functions with a `Caller`: what the native code has goes into `held`, or onto
+//!    the stack of `Vm::keep` if something in between has its own `Caller`.
 //! 4. The program has only handles while it calls something that takes `Caller::Program`.
 //! 5. A safe point can free a `ShapeId`, an `OriginId` or its list, and the number of an error, if nothing live has it. An origin or
 //!    an error can get this number again. Native code keeps the shapes and origins that are older than its `run`. Code that reads an
@@ -35,10 +37,11 @@
 //! before the fence as roots, and frees and moves only the part after it. The records and the operand stack from there on belong to
 //! `run`, which has nothing else when a function starts.
 //!
-//! So a loop in Nix code can free all that it made. A builtin that calls functions, such as `sort`, can free what these calls
-//! make, but its own part only with a `safe_point`, or if it calls them in `Vm::opened`. Then it has said what it has, and belongs to
-//! what runs above the next lower native code. For shapes and origins, the first look at the heap after such a start notes how
-//! many there are (`Look`), because that needs a lock. So the ones that came between both stay until the native code ends.
+//! So a loop in Nix code can free all that it made. Native code that waits in `Vm::opened` or `Vm::ready` has said what it has: it is
+//! *open*, its words are roots, and the fence is that of the next lower native code that is not. In Nixpkgs, nearly all code runs below
+//! `derivationStrict`, `map`, `foldl'` or a comparison. If one of them is not open, all garbage before it stays, for example the whole
+//! system before this one. For shapes and origins, the first look at the heap after such a start notes how many there are (`Look`),
+//! because that needs a lock. So the ones that came between both stay until the native code ends.
 //!
 //! Native code that makes much without a frame, such as `//`, calls `Vm::look_soon`, or the next look would come too late.
 //!
@@ -148,6 +151,9 @@ pub(crate) struct Collector {
     /// See `Vm::keep`.
     kept: Vec<Word>,
     opened: AllOpened,
+    /// The highest `Vm::first_closed` of all looks.
+    #[cfg(test)]
+    most_closed: usize,
     /// The safe points after the last collection, and all of them, for `Options::collect_stress`.
     points: usize,
     all_points: usize,
@@ -212,6 +218,8 @@ impl Collector {
             places: Vec::new(),
             kept: Vec::new(),
             opened: AllOpened::NONE,
+            #[cfg(test)]
+            most_closed: 0,
             points: 0,
             all_points: 0,
             waits_for_new: false,
@@ -552,6 +560,15 @@ impl Vm {
 
     /// The first record above the upper native code that has not said what it has. `top` is the first one of the active `run`.
     fn first_closed(&mut self, top: usize) -> usize {
+        let first = self.find_first_closed(top);
+        #[cfg(test)]
+        {
+            self.collector.most_closed = self.collector.most_closed.max(first);
+        }
+        first
+    }
+
+    fn find_first_closed(&mut self, top: usize) -> usize {
         // SAFETY: native code that waits has its entry on its stack.
         let mut opened = unsafe { self.collector.opened.iter() }.map(|opened| opened.record).peekable();
         for place in (0..top).rev() {

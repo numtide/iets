@@ -53,7 +53,7 @@ fn hash_string(vm: &mut Vm, a: Args) -> Answer {
     let algo = vm.need_arg(a, 0, &mut [], Vm::need_plain_text, why)?;
     let algo = vm.need_algo(&algo)?;
     let why = "while evaluating the second argument passed to builtins.hashString";
-    let text = vm.need(Vm::need_string, vm.arg(a, 1), why)?;
+    let text = vm.need_arg(a, 1, &mut [], Vm::need_string, why)?;
     vm.ask_room(vm.text_of(text).len())?;
     let digest = hash::hash(algo, vm.text_of(text));
     Ok(vm.heap.string(digest.base16().as_bytes(), 0))

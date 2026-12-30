@@ -312,6 +312,14 @@ impl Vm {
         Ok(set)
     }
 
+    /// As `whole_set_for`, for an argument of a builtin that has no words.
+    #[inline(always)]
+    pub fn whole_set_from_arg(&mut self, a: Args, i: u32, why: &str) -> Result<Word, Failed> {
+        let set = self.set_from_arg(a, i, &mut [], why)?;
+        self.ask_names_of(set)?;
+        Ok(set)
+    }
+
     /// The string for an argument of a builtin that has no words. Nix gives the reason only for a value that has no text.
     pub fn text_arg(&mut self, a: Args, i: u32, how: Coerce, why: &'static str) -> Result<Word, Failed> {
         self.coerced_by(Caller::Builtin(a), self.arg(a, i), how, why)

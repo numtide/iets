@@ -484,7 +484,6 @@ impl Vm {
         }
         if is_good || is_test_due {
             let Some(seen) = self.alone(|vm| unsafe { vm.collect(first, fence, births, active) }) else { return };
-            self.collector.goal.rest_helpers(all - settled, self.heap.take_paused_bytes());
             if is_good {
                 let is_inside = !is_program && self.par.team.are_results_large();
                 self.set_goal_after(seen, native, old, settled, is_inside);
@@ -500,13 +499,10 @@ impl Vm {
             return self.look_later();
         }
         if is_due {
-            // The main thread goes on, and it can be a long time until a collection is possible.
-            let (goal, results) = (self.collector.goal.bytes, self.par.team.room_for_results());
-            self.let_helpers_use(if all >= 2 * goal.max(results) {
-                all
-            } else {
-                all.clamp(goal, (goal / 4 * 5).max(results))
-            });
+            // The main thread goes on, and it can be a long time until a collection is possible. So the helpers get more than the goal:
+            // `ahead::has_share` is the limit then.
+            const LEAD: usize = 128 * MIB;
+            self.let_helpers_use((all + LEAD).max(self.par.team.room_for_results()));
         }
         let step = self.next_step(old);
         let is_due_outside = self.is_due(0);

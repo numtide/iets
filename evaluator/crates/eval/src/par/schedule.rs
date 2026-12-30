@@ -78,6 +78,12 @@ pub struct Giver {
     number: u32,
 }
 
+impl Giver {
+    pub fn is_main(self) -> bool {
+        self.thread == 0
+    }
+}
+
 /// Some cells of a list or of a set, which is a value.
 #[derive(Clone, Copy)]
 pub struct Task {
@@ -98,6 +104,8 @@ pub struct Task {
     pub is_result: bool,
     /// The task is for a later result than that of the main thread.
     pub is_far: bool,
+    /// The evaluation of this cell of the main thread gave the task away: see `ahead::start_root`. 0: the main thread itself.
+    pub root: u32,
 }
 
 impl Task {
@@ -114,6 +122,7 @@ impl Task {
             is_kept: false,
             is_result: false,
             is_far: false,
+            root: 0,
         }
     }
 }
@@ -1072,8 +1081,9 @@ impl Team {
         let caught = std::mem::take(&mut *self.caught);
         *self.caught = caught.into_iter().filter_map(|(thunk, place)| Some((renew(thunk)?, place))).collect();
         let stays = |task: &mut Task| renew(task.source).map(|source| task.source = source).is_some();
-        // Those of `kept_words` have their new words already.
-        self.queue.tasks.retain_mut(|task| task.is_kept || stays(task));
+        // Those of `kept_words` have their new words already. The roots have no numbers any more, but their cells give the same tasks
+        // away again.
+        self.queue.tasks.retain_mut(|task| task.is_kept || task.root == 0 && stays(task));
         self.queue.results.retain(stays);
     }
 

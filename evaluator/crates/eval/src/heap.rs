@@ -28,7 +28,6 @@
 //!
 //! A debug build knows where each object and each thunk starts, and checks each word that these functions get.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::ahead;
 use crate::by_word::ByWord;
@@ -423,9 +422,9 @@ pub struct Heap {
     rooms: (usize, usize),
     /// The bytes of the parts that a helper took for the current cell of its task, and for those before.
     cell_bytes: usize,
-    paused_bytes: usize,
-    /// See `Task::is_far`.
-    pub(crate) is_far: bool,
+    earlier_bytes: usize,
+    /// See `Task::root`.
+    pub(crate) root: u32,
     /// The bytes of the area for objects and of the one for thunks that have their memory, at the last collection.
     touched: [usize; 2],
     /// The frame of a file: no slots, no outer frame.
@@ -443,14 +442,10 @@ pub(crate) const FIRST_OBJECT: Word = (OBJECT_START / 8) as Word;
 /// These thunks do not exist, because the state of an application that runs looks like the word of one of them.
 pub(crate) const NO_THUNKS: u32 = 1 << 10;
 
-/// See `Heap::take_paused_bytes`.
-static PAUSED_BYTES: AtomicUsize = AtomicUsize::new(0);
-
 impl Heap {
     pub fn new() -> std::io::Result<Heap> {
         let region = Region::new()?;
         ahead::start();
-        PAUSED_BYTES.store(0, Ordering::Relaxed);
         let mut heap = Heap::empty(region.rooms());
         heap.region = Some(region);
         if !par::is_on() {
@@ -493,8 +488,8 @@ impl Heap {
             unsettled: 3 | state::EARLY,
             rooms,
             cell_bytes: 0,
-            paused_bytes: 0,
-            is_far: false,
+            earlier_bytes: 0,
+            root: 0,
             touched: [0; 2],
             root_frame: 0,
             counts: Counts::default(),
@@ -625,30 +620,19 @@ impl Heap {
         self.cell_bytes
     }
 
-    /// For a helper, before the next cell. The result is `cell_bytes`.
-    pub(crate) fn start_cell(&mut self) -> usize {
-        self.paused_bytes += self.cell_bytes;
-        std::mem::take(&mut self.cell_bytes)
+    /// For a helper, before the next cell.
+    pub(crate) fn start_cell(&mut self) {
+        self.earlier_bytes += std::mem::take(&mut self.cell_bytes);
     }
 
     /// For a helper, before a task.
     pub(crate) fn start_task(&mut self) {
-        (self.cell_bytes, self.paused_bytes) = (0, 0);
+        (self.cell_bytes, self.earlier_bytes) = (0, 0);
     }
 
     /// The same for the whole cell of the task, with what it needed from `start_task` on.
     pub(crate) fn task_bytes(&self) -> usize {
-        self.cell_bytes + self.paused_bytes
-    }
-
-    /// A helper has to start again with the cell of its task.
-    pub(crate) fn lose_cell(&mut self) {
-        PAUSED_BYTES.fetch_add(self.task_bytes(), Ordering::Relaxed);
-    }
-
-    /// The bytes of the parts for cells that ended early since the last call, because of a pause.
-    pub(crate) fn take_paused_bytes(&self) -> usize {
-        PAUSED_BYTES.swap(0, Ordering::Relaxed)
+        self.cell_bytes + self.earlier_bytes
     }
 
     fn note_part(&mut self, (start, end): (usize, usize)) {
@@ -656,7 +640,7 @@ impl Heap {
             ahead::note_used(end - start);
         } else {
             self.cell_bytes += end - start;
-            ahead::note_made(end - start, self.is_far);
+            ahead::note_made(end - start, self.root);
             // `needs_parts` at the next step, also if the parts always end in the middle of a native operation.
             self.object_limit = 0;
         }

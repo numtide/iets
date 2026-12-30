@@ -55,9 +55,6 @@ pub(super) struct Goal {
     others: f64,
     /// What the tables needed after the last collection.
     pub tables: usize,
-    /// The helpers rest until after so many collections, and how long they rested the last time. See `rest_helpers`.
-    pub rest: u32,
-    last_rest: u32,
 }
 
 impl Goal {
@@ -81,20 +78,6 @@ impl Goal {
     /// How large the heap has to be for a collection that cannot free the first `old` bytes, but reads them, too.
     pub fn least_after(old: usize) -> usize {
         old + (old / 2).max(old.min(FIRST_GOAL / 2))
-    }
-
-    /// After a collection of a heap that got so many new bytes. A helper that has to stop in the middle of a cell loses all that it
-    /// did for it. If that is most of what the helpers do, the next collection only comes earlier because of them. Then the main
-    /// thread goes on alone for some time.
-    pub fn rest_helpers(&mut self, made: usize, lost: usize) {
-        if self.rest > 0 {
-            self.rest -= 1;
-        } else if lost > made / 2 {
-            self.last_rest = (self.last_rest * 2).max(1);
-            self.rest = self.last_rest;
-        } else {
-            self.last_rest = 0;
-        }
     }
 }
 
@@ -258,6 +241,7 @@ impl Vm {
             thunks: half(FIRST_THUNK, ends.thunks, rooms.1),
         };
         self.par.team.set_goal(bytes);
+        sys::set_due(bytes);
         self.let_helpers_use(bytes);
     }
 

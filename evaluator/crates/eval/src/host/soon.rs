@@ -166,7 +166,7 @@ impl Vm {
 
 /// Evaluates a cell and some attributes of its value, as the host does it. The first error ends this.
 pub(crate) fn parts_ahead(vm: &mut Vm, cell: Word, paths: Word) -> Result<(), Failed> {
-    let whole = vm.forced_ahead(cell)?;
+    let whole = vm.forced(cell)?;
     for i in 0..vm.length(paths) {
         let path = vm.heap.item(paths, i);
         let mut value = whole;
@@ -175,7 +175,7 @@ pub(crate) fn parts_ahead(vm: &mut Vm, cell: Word, paths: Word) -> Result<(), Fa
                 break;
             }
             let Some(part) = vm.get(value, word_sym(vm.heap.item(path, k))) else { break };
-            value = vm.forced_ahead(part)?;
+            value = vm.forced(part)?;
         }
     }
     Ok(())

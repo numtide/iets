@@ -234,6 +234,16 @@ static OLD_OBJECTS: AtomicUsize = AtomicUsize::new(0);
 static OLD_THUNKS: AtomicUsize = AtomicUsize::new(0);
 /// How many bytes the heap can have before the next collection, and how many threads there are.
 static HEAP_GOAL: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// The next collection is due when the heap has so many bytes. `HEAP_GOAL` is larger if none is possible then.
+static DUE: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+pub(crate) fn set_due(bytes: usize) {
+    DUE.store(bytes, Ordering::Relaxed);
+}
+
+pub(crate) fn is_over_goal(bytes: usize) -> bool {
+    bytes > DUE.load(Ordering::Relaxed)
+}
 static HEAP_THREADS: AtomicUsize = AtomicUsize::new(1);
 
 /// The memory of one heap. The address is fixed, so a process has one at a time.

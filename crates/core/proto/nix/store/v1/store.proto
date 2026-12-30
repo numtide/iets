@@ -89,6 +89,9 @@ message GetStoreInfoResponse {
   bool accepts_unsigned = 6;
   // Whether the store implements `AddRoot` for same-host indirect GC roots.
   bool supports_roots = 7;
+  // Maximum uncompressed message size this store accepts, in bytes, at least
+  // 1 MiB. Unset or 0 means the 16 MiB protocol default.
+  uint64 max_frame_bytes = 8;
 }
 
 message BatchGetObjectInfoRequest {

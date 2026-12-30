@@ -30,8 +30,8 @@ use super::store_proto::{
 };
 use super::transport::Endpoint;
 use super::{
-    MAX_CONCURRENT_RPCS, REPLY_TIMEOUT, SEND_QUEUE_CAPACITY, block_timeout, rpc_err as fmt_rpc_err,
-    timeout_err as fmt_timeout_err,
+    MAX_CONCURRENT_RPCS, REPLY_TIMEOUT, SEND_QUEUE_CAPACITY, block_timeout, frame_limit,
+    rpc_err as fmt_rpc_err, timeout_err as fmt_timeout_err,
 };
 use crate::error::{Error, Result};
 use crate::fetch::http::Compression;
@@ -63,6 +63,7 @@ pub(crate) struct StoreCaps {
     pub(crate) supports_ensure: bool,
     pub(crate) accepts_unsigned: Option<bool>,
     pub(crate) supports_roots: bool,
+    pub(crate) max_frame_bytes: usize,
 }
 
 /// Decoded store object metadata returned by `StoreService`.
@@ -130,6 +131,7 @@ impl StoreClient {
             supports_ensure: v.supports_ensure.unwrap_or(false),
             accepts_unsigned: v.accepts_unsigned,
             supports_roots: v.supports_roots.unwrap_or(false),
+            max_frame_bytes: frame_limit("store", &url, v.max_frame_bytes)?,
         };
         Ok(Self {
             client,
@@ -468,7 +470,9 @@ impl StoreClient {
                             delivery: Some(delivery),
                         };
                         // the bound on a filter leaves out the rest of the header
-                        if is_hint && frame_size(&header, EVENT_OVERHEAD) > MAX_FRAME_BYTES {
+                        if is_hint
+                            && frame_size(&header, EVENT_OVERHEAD) > self.caps.max_frame_bytes
+                        {
                             header.delivery =
                                 Some(Delivery::Streamed(sp::StreamedContent::default()));
                             needs_stream = true;

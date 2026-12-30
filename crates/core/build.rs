@@ -40,6 +40,7 @@ fn main() -> Result<(), Box<dyn error::Error>> {
         // iets produces and consumes these messages directly rather than
         // proxying them; omitting unknown-field vectors shrinks every struct.
         buffa.preserve_unknown_fields = false;
+        buffa.generate_with_setters = false;
         // Keep hot, small, non-recursive oneofs inline to avoid per-entry Box
         // allocations when streaming large source trees and derivation outputs.
         buffa.unboxed_oneof_fields.extend(

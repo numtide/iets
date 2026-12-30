@@ -56,6 +56,9 @@ message GetBuilderInfoResponse {
   repeated string features = 3;
   // Whether the builder implements `PlanBuild`.
   bool supports_plan = 4;
+  // Maximum uncompressed message size this builder accepts, in bytes, at least
+  // 1 MiB. Unset or 0 means the 16 MiB protocol default.
+  uint64 max_frame_bytes = 5;
 }
 
 message BuildRequest {
@@ -80,6 +83,9 @@ message BuildHeader {
   // Store directory prefix without a trailing slash, such as "/nix/store".
   string store_dir = 1;
   BuildOptions options = 2;
+  // Optional caller-chosen key so a retried `Build` request can be
+  // deduplicated by the builder.
+  string idempotency_key = 3;
 }
 
 // Per-request execution options.
@@ -99,21 +105,23 @@ message BuildOptions {
   uint64 max_silent_secs = 6;
   // Maximum wall-clock seconds per build. 0 means no limit.
   uint64 timeout_secs = 7;
+  // Rebuild requested targets and verify outputs match existing ones.
+  bool check = 8;
+  // Rebuild requested targets even when their outputs are already present.
+  bool force_rebuild = 9;
+  // Whether to stream live `BuildLog` messages. Defaults to true when unset;
+  // callers running wide builds may set false to avoid delaying `BuildFinished`.
+  bool stream_logs = 10;
 }
 
-// Consecutive graph nodes packed into one frame for compression.
+// Graph nodes packed into one frame for compression. Handles are stream-local,
+// 1-based, and unique across all `sources`, `pruned`, and `builds` in the
+// stream. Within a batch, `sources` and `pruned` have no dependencies and are
+// registered before `builds`; `builds` appear in topological order.
 message GraphBatch {
-  repeated GraphNode nodes = 1;
-}
-
-// One node in a build graph. Handles are stream-local, 1-based, and unique
-// across all `SourceRef`, `BuildNode`, and `PrunedNode` records in the stream.
-message GraphNode {
-  oneof node {
-    SourceRef source = 1;
-    BuildNode build = 2;
-    PrunedNode pruned = 3;
-  }
+  repeated SourceRef sources = 1;
+  repeated PrunedNode pruned = 2;
+  repeated BuildNode builds = 3;
 }
 
 // Reference to an input store object already present in the store.
@@ -146,7 +154,16 @@ message BuildResponse {
     BuildLog log = 3;
     BuildFinished finished = 4;
     Heartbeat heartbeat = 5;
+    BuildProgress progress = 6;
   }
+}
+
+// Optional aggregate progress snapshot across the active `Build` request.
+message BuildProgress {
+  uint64 done = 1;
+  uint64 expected = 2;
+  uint64 running = 3;
+  uint64 failed = 4;
 }
 
 message BuildStarted {
@@ -208,6 +225,8 @@ enum FailureKind {
   FAILURE_KIND_OUTPUT_REJECTED = 8;
   FAILURE_KIND_NOT_DETERMINISTIC = 9;
   FAILURE_KIND_INTERNAL = 10;
+  FAILURE_KIND_OOM_KILLED = 11;
+  FAILURE_KIND_INPUT_MISSING = 12;
 }
 
 message BuildFailure {

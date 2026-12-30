@@ -264,7 +264,8 @@ impl Vm {
     fn offer(&mut self, task: Task) {
         if self.is_worth(&task) {
             let calls = self.active_calls();
-            self.par.team.push(Task { calls, is_far: ahead::is_far(self.heap.root), root: self.heap.root, ..task });
+            let root = self.heap.root;
+            self.par.team.push(Task { calls, is_far: ahead::is_far(root), root, order: ahead::order_of(root), ..task });
             self.start_for_task();
         }
     }
@@ -442,7 +443,7 @@ impl Vm {
             self.par.start_task();
             self.par.has_small_result = task.is_result && !task.is_far;
             let is_root = task.giver.is_main();
-            self.heap.root = if is_root { ahead::start_root(task.is_far) } else { task.root };
+            self.heap.root = if is_root { ahead::start_root(task.order, task.is_far) } else { task.root };
             let cell = self.cell_of(&task, i);
             let code = self.heap.code_of(cell);
             let is_done = self.is_running(cell) || self.help_with(cell, task.how, 0).is_ok();

@@ -18,7 +18,7 @@
 //! between two questions of rule 3. `builtins/limits.rs` says for each builtin what limits it.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -62,12 +62,14 @@ struct Root {
     made: AtomicUsize,
     /// See `Task::is_far`.
     is_far: AtomicBool,
+    /// See `Task::order`.
+    order: AtomicU32,
 }
 
 const MOST_ROOTS: usize = 4096;
 /// The main thread has used a cell with less at once, so that thousands of them do not fill the table.
 const SMALL_ROOT: usize = 256 << 10;
-static ROOTS: [Root; MOST_ROOTS] = [const { Root { made: AtomicUsize::new(0), is_far: AtomicBool::new(false) } }; MOST_ROOTS];
+static ROOTS: [Root; MOST_ROOTS] = [const { Root { made: AtomicUsize::new(0), is_far: AtomicBool::new(false), order: AtomicU32::new(0) } }; MOST_ROOTS];
 
 struct Ended {
     /// Roots with a value that the main thread has perhaps not used.
@@ -92,7 +94,7 @@ fn ended() -> MutexGuard<'static, Ended> {
 }
 
 /// A helper starts with a cell that the main thread gave away.
-pub(crate) fn start_root(is_far: bool) -> u32 {
+pub(crate) fn start_root(order: u32, is_far: bool) -> u32 {
     let mut ended = ended();
     let number = match ended.free.pop() {
         Some(number) => number,
@@ -102,7 +104,9 @@ pub(crate) fn start_root(is_far: bool) -> u32 {
         }
         None => return 0,
     };
-    ROOTS[number as usize].is_far.store(is_far, Ordering::Relaxed);
+    let root = &ROOTS[number as usize];
+    root.is_far.store(is_far, Ordering::Relaxed);
+    root.order.store(order, Ordering::Relaxed);
     number
 }
 
@@ -239,19 +243,36 @@ fn count_used() {
     });
 }
 
-/// Whether a helper can take more, if its cell has needed so many bytes. A result needs as much as the one before it, which a
+/// For the tasks that this root gives away. Something without a root is for a question of the main thread, which waits.
+pub(crate) fn order_of(root: u32) -> u32 {
+    if root == 0 { u32::MAX } else { ROOTS[root as usize].order.load(Ordering::Relaxed) }
+}
+
+/// What the helpers made for this root and for those that the main thread needs before it.
+fn made_until(root: u32) -> usize {
+    let (first, next) = (order_of(root), ended().next as usize);
+    let is_before = |other: &&Root| other.order.load(Ordering::Relaxed) >= first && !other.is_far.load(Ordering::Relaxed);
+    ROOTS[1..next].iter().filter(is_before).map(|other| other.made.load(Ordering::Relaxed)).sum()
+}
+
+/// Whether a helper can take more for this root, if its cell has needed so many bytes. The work for cells that the main thread needs
+/// later does not stop it. A result needs as much as the one before it, which a
 /// collection has freed. So for a far task, all counts that the main thread has ever used. If the heap is larger than its goal, the
 /// main thread is at a place where it cannot make a collection. Then the helpers go on, but less far ahead of it.
-fn has_share(cell: usize, more: usize, is_far: bool) -> bool {
-    let is_fine = || {
-        let ahead = [&MADE, &MADE_FAR].map(|made| made.load(Ordering::Relaxed));
+fn has_share(cell: usize, more: usize, root: u32) -> bool {
+    let is_far = is_far(root);
+    let is_fine = |is_exact: bool| {
+        let mut ahead = [&MADE, &MADE_FAR].map(|made| made.load(Ordering::Relaxed));
         let used = if is_far { all_bytes().saturating_sub(ahead[0] + ahead[1]) } else { USED.load(Ordering::Relaxed) };
+        if is_exact && root != 0 && !is_far {
+            ahead[0] = made_until(root);
+        }
         let most = ALL_AHEAD + if sys::is_over_goal(heap_bytes()) { used / 2 } else { 2 * used };
         cell + more <= CELL_AHEAD + used && ahead[is_far as usize] + more <= most.min(MOST_AHEAD)
     };
-    is_fine() || {
+    is_fine(false) || {
         count_used();
-        is_fine()
+        is_fine(true)
     }
 }
 
@@ -522,7 +543,7 @@ impl Vm {
             if self.par.stopped || must_end() || !self.par.team.has_room() {
                 return false;
             }
-            if has_share(self.heap.cell_bytes(), more, is_far(self.heap.root)) || self.par.team.serves_main() {
+            if has_share(self.heap.cell_bytes(), more, self.heap.root) || self.par.team.serves_main() {
                 return true;
             }
             debug_assert!(par::holds_no_lock());
@@ -671,12 +692,12 @@ mod tests {
     fn helpers_have_a_small_part_of_the_memory() {
         let (_lock, _vm) = vm();
         forget();
-        assert!(has_share(CELL_AHEAD, 0, false) && !has_share(CELL_AHEAD, 1, false));
+        assert!(has_share(CELL_AHEAD, 0, 0) && !has_share(CELL_AHEAD, 1, 0));
         MADE.store(ALL_AHEAD, Ordering::Relaxed);
-        assert!(has_share(0, 0, false) && !has_share(0, 1, false));
+        assert!(has_share(0, 0, 0) && !has_share(0, 1, 0));
         USED.store(MOST_AHEAD, Ordering::Relaxed);
         MADE.store(MOST_AHEAD, Ordering::Relaxed);
-        assert!(has_share(0, 0, false) && !has_share(0, 1, false));
+        assert!(has_share(0, 0, 0) && !has_share(0, 1, 0));
         forget();
     }
 
@@ -684,14 +705,29 @@ mod tests {
     fn a_far_task_has_a_part_of_all_that_was_ever_used() {
         let (_lock, _vm) = vm();
         forget();
+        let far = start_root(0, true);
         FREED.store(MOST_AHEAD, Ordering::Relaxed);
         MADE_FAR.store(MOST_AHEAD - 1, Ordering::Relaxed);
-        assert!(!has_share(0, ALL_AHEAD + 1, false) && has_share(0, 1, true) && !has_share(0, 2, true));
+        assert!(!has_share(0, ALL_AHEAD + 1, 0) && has_share(0, 1, far) && !has_share(0, 2, far));
         FREED.store(0, Ordering::Relaxed);
         MADE_FAR.store(all_bytes().max(ALL_AHEAD), Ordering::Relaxed);
-        assert!(!has_share(0, 1, true) && has_share(0, 1, false));
+        assert!(!has_share(0, 1, far) && has_share(0, 1, 0));
         note_next_result(4);
         assert_eq!(MADE_FAR.load(Ordering::Relaxed), 4);
+        forget();
+    }
+
+    #[test]
+    fn work_that_the_main_thread_needs_later_does_not_stop_a_helper() {
+        let (_lock, _vm) = vm();
+        forget();
+        let [late, soon] = [1, 2].map(|order| start_root(order, false));
+        note_made(ALL_AHEAD, late);
+        assert!(!has_share(0, 1, late) && has_share(0, ALL_AHEAD, soon));
+        note_made(ALL_AHEAD, soon);
+        assert!(!has_share(0, 1, soon));
+        end_root(soon, None);
+        assert_eq!((made_until(late), USED.load(Ordering::Relaxed)), (ALL_AHEAD, ALL_AHEAD));
         forget();
     }
 }

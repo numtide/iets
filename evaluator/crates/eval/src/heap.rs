@@ -28,7 +28,6 @@
 //!
 //! A debug build knows where each object and each thunk starts, and checks each word that these functions get.
 
-
 use crate::ahead;
 use crate::by_word::ByWord;
 use crate::par::{self, Team};

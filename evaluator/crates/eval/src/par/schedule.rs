@@ -106,6 +106,9 @@ pub struct Task {
     pub is_far: bool,
     /// The evaluation of this cell of the main thread gave the task away: see `ahead::start_root`. 0: the main thread itself.
     pub root: u32,
+    /// `Giver::number` of the task for the root. The main thread needs the cells that it gave away last first, because they belong to
+    /// what it evaluates now.
+    pub order: u32,
 }
 
 impl Task {
@@ -123,6 +126,7 @@ impl Task {
             is_result: false,
             is_far: false,
             root: 0,
+            order: 0,
         }
     }
 }
@@ -233,8 +237,17 @@ impl Queue {
         if task.is_result {
             return self.results.give_back(task);
         }
-        let place = self.tasks.front().is_some_and(|first| first.is_asked) as usize;
+        let place = self.tasks.partition_point(|other| other.is_asked || other.order > task.order);
         self.tasks.insert(place, task);
+    }
+
+    /// Behind those that the main thread needs at the same time or before.
+    fn add(&mut self, task: Task) {
+        let place = self.tasks.partition_point(|other| other.is_asked || other.order >= task.order);
+        self.tasks.insert(place, task);
+        if self.tasks.len() > MOST_TASKS as usize {
+            self.tasks.pop_back_if(|last| last.how != How::Work && !last.is_kept);
+        }
     }
 
     /// Whether a cell of `Team::ask` waits. A helper can have it also if the queue is closed for all others.
@@ -903,18 +916,20 @@ impl Team {
 
     /// Gives cells to the helpers, if they do not have much to do already.
     pub fn push(&mut self, task: Task) {
-        if self.signs.queued.load(Ordering::Relaxed) >= MOST_TASKS && task.how != How::Work {
+        if self.signs.queued.load(Ordering::Relaxed) >= MOST_TASKS && task.how != How::Work && self.me != 0 {
             return;
         }
         let giver = Giver { thread: self.me, number: self.given };
+        let order = if self.me == 0 { self.given } else { task.order };
         self.given += 1;
-        self.queue_task(Task { giver, ..task }, |queue, task| queue.tasks.push_back(task));
+        self.queue_task(Task { giver, order, ..task }, Queue::add);
     }
 
     pub fn push_first(&mut self, task: Task) {
         let giver = Giver { thread: self.me, number: self.given };
         self.given += 1;
-        self.queue_task(Task { giver, ..task }, Queue::add_first);
+        let order = if self.me == 0 { giver.number } else { task.order };
+        self.queue_task(Task { giver, order, ..task }, Queue::add_first);
     }
 
     /// Gives the rest of a task back, which was the oldest one.

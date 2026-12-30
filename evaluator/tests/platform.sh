@@ -39,6 +39,8 @@ NIX_SRC=$(readlink -f "$NIX_SRC")
 . "$tests/lib.sh"
 needs NIXPKGS
 system=$("$NIX_ORACLE" --eval --raw -E builtins.currentSystem)
+# In a new folder, `readlink` would give nothing for a program that is not built yet.
+[ -n "${BIN:-}" ] || mkdir -p "$CARGO_TARGET_DIR/release"
 bin=$(readlink -f "${BIN:-$CARGO_TARGET_DIR/release/nixeval}")
 copy=$OUT/copy
 
@@ -66,6 +68,8 @@ needs_copy() { [ -e "$OUT/recorded" ] || not_run "the part record has to come fi
 not_run() { echo "$*"; exit 3; }
 
 record() {
+  # A limit that ends Nix would become its recorded result.
+  export SLOWER=$((4 * SLOWER))
   cd "$copy/evaluator/tests" || return
   case $1 in
     semantics | ways) "./$1/run.sh" record "$NIX_ORACLE" ;;

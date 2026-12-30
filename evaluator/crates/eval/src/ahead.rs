@@ -82,7 +82,8 @@ pub(crate) const SMALL_ROOT: usize = 128 << 10;
 
 /// A root with a value that the main thread has perhaps not used.
 struct Ended {
-    cell: Word,
+    /// `None`: the main thread left it before a collection, but something else has a part of its value.
+    cell: Option<Word>,
     order: u32,
     is_far: bool,
     bytes: usize,
@@ -151,7 +152,7 @@ pub(crate) fn end_root(number: u32, is_done: bool, cell: Word, pieces: Option<Ve
         let bytes = root.made.swap(0, Ordering::Relaxed);
         let mut table = table();
         pieces.append(&mut table.pieces[number as usize % MAX_THREADS]);
-        table.ended.push(Ended { cell, order, is_far, bytes, pieces });
+        table.ended.push(Ended { cell: Some(cell), order, is_far, bytes, pieces });
     }
 }
 
@@ -235,7 +236,7 @@ pub(crate) fn start_pause(rest: usize) {
 }
 
 /// In a collection: `renew` gives the new word of a cell, and `place` that of the end of a piece. What is live in the pieces is work
-/// ahead, also if something else has it, too. The main thread needs no cell that is garbage.
+/// ahead, also if the cell is garbage: the main thread perhaps had an error before it came to the cell.
 pub(crate) fn move_pieces(renew: impl Fn(Word) -> Option<Word>, place: impl Fn(Word) -> Word) {
     table().ended.retain_mut(|ended| {
         for (start, end) in &mut ended.pieces {
@@ -243,7 +244,8 @@ pub(crate) fn move_pieces(renew: impl Fn(Word) -> Option<Word>, place: impl Fn(W
         }
         ended.pieces.retain(|&(start, end)| start < end);
         ended.bytes = bytes_of(&ended.pieces);
-        renew(ended.cell).map(|cell| ended.cell = cell).is_some()
+        ended.cell = ended.cell.and_then(&renew);
+        ended.bytes != 0
     });
 }
 
@@ -301,8 +303,9 @@ fn use_made(is_far: bool, used: usize) {
 /// Takes what the main thread has used away from what the helpers made.
 fn count_used() {
     table().ended.retain(|ended| {
+        let Some(cell) = ended.cell else { return true };
         // SAFETY: the address of a thunk. A collection gives it its new word.
-        let now = unsafe { par::read(at(ended.cell)) };
+        let now = unsafe { par::read(at(cell)) };
         let is_ahead = now & 3 != state::DONE || now & state::EARLY != 0;
         if !is_ahead {
             HELPED.fetch_add(ended.bytes, Ordering::Relaxed);
@@ -839,9 +842,10 @@ mod tests {
         }
         move_pieces(|cell| (cell != FIRST_THUNK + 200).then_some(cell - 60), |place| if (place & 0xFFFF) % 100 == 0 { place - 60 } else { place - 90 });
         end_pause();
-        assert_eq!(ahead_bytes(), 2 * 20 * 8);
-        assert_eq!(USED.load(Ordering::Relaxed), heap_bytes().saturating_sub(320));
-        assert_eq!(table().ended[0].cell, FIRST_THUNK + 40);
+        assert_eq!(ahead_bytes(), 4 * 20 * 8, "the pieces of a dead cell, too");
+        assert_eq!(USED.load(Ordering::Relaxed), heap_bytes().saturating_sub(640));
+        count_used();
+        assert_eq!(table().ended.iter().map(|ended| ended.cell).collect::<Vec<_>>(), [Some(FIRST_THUNK + 40), None]);
         forget();
     }
 }

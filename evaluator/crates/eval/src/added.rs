@@ -13,7 +13,7 @@ use crate::files::{STATUS, base_name, joined, parent};
 use crate::hash::{Algo, Digest, hash, is_nix32};
 use crate::internal::{self, inner_path, plain_path};
 use crate::maps::{HashMap, HashSet};
-use crate::nar::{Guide, Part, Tree, nar_hash, nar_hash_of_files, nar_hash_of_text};
+use crate::nar::{Guide, Part, Tree, file_for_filter, nar_hash, nar_hash_of_files, nar_hash_of_text};
 use crate::par::Work;
 use crate::spath::{self, HASH_DIGITS, Method};
 use crate::store::{Store, Trouble};
@@ -732,7 +732,7 @@ impl Vm {
 
     fn filter_keeps(&mut self, filter: Word, root: &[u8], file: &[u8], kind: FileKind) -> Result<bool, Failed> {
         let root = if root == b"/" { &b""[..] } else { root };
-        let path = self.heap.string(&[root, file].concat(), 0);
+        let path = self.heap.string(&[root, file_for_filter(file)].concat(), 0);
         let kind = self.word_of_kind(kind);
         let kept = self.called(filter, &[path, kind])?;
         let kept = self.need_bool(kept);

@@ -482,6 +482,11 @@ impl Vm {
     }
 }
 
+/// A name that is only the mark of the setting has no text in an archive. The filter then gets the path of the folder.
+pub fn file_for_filter(file: &[u8]) -> &[u8] {
+    if HAS_CASE_HACK { file.strip_suffix(b"/").unwrap_or(file) } else { file }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -42,6 +42,7 @@ def make(folder):
     write(f"{folder}/m2/A/y", "y"), write(f"{folder}/m2/a{MARK}1", "f")
     write(f"{folder}/m3/A", "f"), os.symlink("A", f"{folder}/m3/a{MARK}1")
     write(f"{folder}/m4/B", "f"), write(f"{folder}/m4/a{MARK}1", "f")
+    write(f"{folder}/m5/sub/{MARK}1", "f"), write(f"{folder}/m5/{MARK}1", "f")
     write(f"{folder}/closed/x.nix", "1"), write(f"{folder}/closed/y", "2")
     os.chmod(f"{folder}/closed", 0o644)
     shutil.copytree(f"{folder}/s", f"{folder}/g")
@@ -75,6 +76,7 @@ def commands(folder):
         yield f'builtins.filterSource (p: t: t != "directory") ./{name}'
         yield f'builtins.path {{ path = ./{name}; name = "n"; filter = p: t: builtins.trace "${{baseNameOf p}} ${{t}}" true; }}'
         yield f'"${{./{name}}}"'
+    yield "builtins.filterSource (p: t: builtins.trace p true) ./m5"
     yield from (f"git+file://{folder}/g#{letter}" for letter in "abcdefghijklmn")
     yield f"--read-only git+file://{folder}/g#l"
 

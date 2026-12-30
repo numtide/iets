@@ -178,6 +178,8 @@ impl StoreService for MockStore {
             accepts_unsigned: Some(true),
             supports_roots: Some(st.supports_roots),
             max_frame_bytes: None,
+            max_batch_digests: None,
+            accepts_local_path_filter: Some(st.accepts_local_paths),
         }))
     }
 
@@ -204,7 +206,10 @@ impl StoreService for MockStore {
                 }
             }
         }
-        Ok(Response::new(BatchGetObjectInfoResponse { objects: out }))
+        Ok(Response::new(BatchGetObjectInfoResponse {
+            objects: out,
+            errors: Vec::new(),
+        }))
     }
 
     async fn get_closure(

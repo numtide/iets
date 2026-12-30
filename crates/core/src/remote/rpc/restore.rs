@@ -120,9 +120,7 @@ impl Restorer {
             }
             EntryView::Abort(abort) => {
                 let msg = abort.message.unwrap_or("server aborted stream");
-                Err(Error::Protocol(format!(
-                    "store aborted object stream: {msg}"
-                )))
+                Err(Error::Store(format!("store aborted object stream: {msg}")).local())
             }
             EntryView::End(_) => {
                 self.finish_open_file()?;

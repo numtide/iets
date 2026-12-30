@@ -137,9 +137,11 @@ Some parts still say BAD there, and no value is wrong:
 - two cases of `cli` with `path:./flake#set."a.b"`: the flake has this attribute only for x86-64. Nix then adds "Did you mean text?" to the
   error, and `nixeval eval` does not. The package has the text of Nix;
 - on macOS, `ways/copies` and the way `copies` of `random/items.py` are "unused", because the evaluator makes no copies of the process there;
-- `errors-of-a-loop` of `garbage` needs more memory than its limit, and on macOS also `set-equal` and `text-trim`, and with 8 threads sometimes `loop-try` (75 to 80 MB, the limit is 76);
+- `errors-of-a-loop` of `garbage` needs more memory than its limit, and on macOS also `set-equal`, `set-names` and `text-trim`, and with 8 threads sometimes `loop-try` (75 to 80 MB, the limit is 76);
 - `ways/copies/equal-with-large-results` says "crash" in the part `collections`: a collection and a copy at each place need more than 8 minutes, and the
   limit is 4. It is the same on x86-64;
+- `host/run.sh small` with 8 threads sometimes says "evaluator memory is full": 6 of 60 times on x86-64, and 28 of 120 times on the Neoverse N1. A
+  package then starts again with one thread. With one thread it was good in 60 of 60 runs;
 - `edits/time` says "value" or "test" if its first runs need more than 3 seconds, as on a busy computer;
 - on macOS, `garbage` and `ways/cycle-of-items` need a Nix that may use more than 3 GB, and `package/texts.py` needs more than 3 GB itself;
 - a computer where the user root has channels gives them in `builtins.nixPath`. `semantics/misc-names` and `nix/eval-okay-search-path` do
@@ -153,8 +155,8 @@ What ran on real processors, 2026-12-30. All results are those of Nix, except th
 |---|---|---|---|
 | size of a page | 4 KiB | 4 KiB | 16 KiB |
 | the tests of Nix, in the build of the package | 227 good, 7 skipped | 227 good, 7 skipped | 202 good, 32 skipped |
-| unit tests | 342 | 342 | 338 |
-| `quick.sh` with 1 thread, with 8, and with small tasks | 4,698 cases each | 4,698 cases each | 4,698 cases each |
+| unit tests | 344 | 344 | 340 |
+| `quick.sh` with 1 thread, with 8, and with small tasks | 4,702 cases each | 4,702 cases each | 4,702 cases each |
 | nixpkgs | all names, 1 to 16 threads | 1 name of 20, `platform.sh system` | 1 name of 20, `platform.sh system` |
 | random programs: heap, threads | 3,000 and 20,000 | 3,000 and 20,000 | 3,000 and 20,000 |
 | all scripts in `package/` | yes | yes | yes, without `outside.py` and the part `threads` of `asked.py`, which need Linux |
@@ -165,6 +167,9 @@ What ran on real processors, 2026-12-30. All results are those of Nix, except th
 
 These ran before the work for large evaluations came in, and not again after it: the other programs of `garbage` with ThreadSanitizer, and
 Linux with pages of 16 KiB.
+
+These ran before the repairs for little memory, and not again after them: `ways` and `garbage` with ThreadSanitizer, ThreadSanitizer on ARM,
+`sanitize.sh order`, `litmus/run.sh real`, `old-processor`, and `host/run.sh` with one processor.
 
 The Neoverse N1 also ran a Linux with pages of 16 KiB: the unit tests, all scripts in `package/`, and `platform.sh eight system random`. The
 results are the same. Six cases of `garbage` need more memory than their limit, which is for pages of 4 KiB. Nix needs more there, too.

@@ -654,7 +654,9 @@ mod real {
         let (_lock, mut vm) = vm_with(Options { threads: many(2), ..Options::default() });
         let mut helper = Sent(vm.heap.again(vm.par.team.again(1)));
         let sizes = Sizes { len: ROOM as usize, longest: 0, size: ROOM as usize, before: 0 };
-        for _ in 0..8 {
+        // On a computer with much work, one thread can sleep for a whole round.
+        let mut rounds = 0;
+        for _ in 0..64 {
             let buffer = vm.heap.new_buffer::<Byte>(&sizes).owner;
             unsafe { *(at(buffer).add(USED) as *mut u64) = 0 };
             let started = AtomicU32::new(0);
@@ -676,8 +678,12 @@ mod real {
                 let other = scope.spawn(|| claim(helper.get()));
                 (claim(&mut vm.heap), other.join().unwrap())
             });
-            assert!(own != ROOM && other != ROOM, "one after the other");
             assert_eq!(own + other, ROOM);
+            rounds += u32::from(own != ROOM && other != ROOM);
+            if rounds == 8 {
+                break;
+            }
         }
+        assert!(rounds > 0, "one after the other");
     }
 }

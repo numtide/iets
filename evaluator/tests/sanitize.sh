@@ -19,14 +19,27 @@ export OUT=${OUT:-$root/.build} LIMIT=${LIMIT:-300}
 
 nightly() { nix develop "$FLAKE" -c bash -c 'PATH=$NIGHTLY/bin:$PATH; "$@"' - "$@"; }
 
+# On ARM, the runtime of ThreadSanitizer calls the atomic functions of `compiler_builtins` before it is ready. -Zbuild-std gives these
+# its checks, so the program would crash at its start. Those of gcc have no checks, and they come before the weak ones of Rust.
+plain_atomics() {
+  local library dir=$OUT/thread/atomics
+  library=$(nightly cc -print-libgcc-file-name)
+  rm -rf "$dir"; mkdir -p "$dir"
+  # shellcheck disable=SC2046
+  (cd "$dir" && nightly ar x "$library" $(nightly ar t "$library" | grep -E '^((cas|swp|ldadd|ldclr|ldeor|ldset)_|lse|cpuinfo)') && nightly ld -r -o all.o ./*.o)
+  echo "$dir/all.o"
+}
+
 build_for_threads() {
+  local flags='"-Zsanitizer=thread"'
   cd "$root" || exit
+  [ "$(uname -m)" != aarch64 ] || flags+=",\"-Clink-arg=$(plain_atomics)\""
   # The standard library has to be a part of it: its locks tell which thread waits for which.
   # Cargo adds the flag to those of .cargo/config.toml, so this is the code that we ship. $RUSTFLAGS would replace them, and
   # `build.rustflags` has no effect beside them.
   unset RUSTFLAGS
   CARGO_TARGET_DIR=$OUT/thread nightly cargo build -p nixeval --features sanitize --release -Zbuild-std --target $target \
-    --config "target.'cfg(target_arch = \"$(uname -m)\")'.rustflags=[\"-Zsanitizer=thread\"]" --config profile.release.lto=false --config profile.release.debug=1 \
+    --config "target.'cfg(target_arch = \"$(uname -m)\")'.rustflags=[$flags]" --config profile.release.lto=false --config profile.release.debug=1 \
     --config profile.release.strip=false >&2
   echo "$OUT/thread/$target/release/nixeval"
 }

@@ -329,8 +329,8 @@ static void shortMemory()
     memory.others = 3900 * MB;
     std::atomic<bool> isDone = false;
     std::thread other([&] {
-        while (!memory.questions && !isDone) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        // Not after some time: a fast computer makes more collections in it.
+        while (memory.questions < 10 && !isDone) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         memory.others = 0;
     });
     auto atStart = run("little at the start");

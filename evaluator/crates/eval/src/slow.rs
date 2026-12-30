@@ -1004,7 +1004,7 @@ impl Vm {
                 let set = match self.heap.settled(*place) {
                     Some(set) => set,
                     None if self.heap.done(*place).is_none() => return (Found::Unforced, *place),
-                    None => self.force(*place),
+                    None => self.force_early(*place),
                 };
                 if set == ERR {
                     return (Found::Nothing, ERR);

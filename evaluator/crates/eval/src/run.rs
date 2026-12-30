@@ -206,8 +206,9 @@ impl Vm {
         if self.is_helper() { self.known::<true>(cell, cs) } else { self.known::<false>(cell, cs) }
     }
 
+    /// As `force`, for a value that is not settled. If the cell is done, it runs nothing, so it needs only `Machine::cs`.
     #[inline(never)]
-    fn force_early(&mut self, cell: Word) -> Word {
+    pub(crate) fn force_early(&mut self, cell: Word) -> Word {
         // SAFETY: the address of a thunk, because the value is not settled.
         let (state, value) = unsafe { read_shared::<true>(at(cell)) };
         if state & 3 != state::DONE {
@@ -1104,9 +1105,7 @@ impl Vm {
                                 }
                                 op::WVAR => {
                                     let a = *pc >> 8;
-                                    if MANY {
-                                        self.machine.cs = cs;
-                                    }
+                                    self.machine.cs = cs;
                                     let (found, cell) = self.find_in_withs(pc, fp);
                                     match found {
                                         Found::Cell => {

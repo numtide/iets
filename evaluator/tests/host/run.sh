@@ -16,7 +16,7 @@ parts=(
   open processors again stop fork ends
   dead full-tables small
   questions
-  after-error abort missing-argument session ignored
+  after-error many-errors abort missing-argument session ignored
   memory unwritten changes pipes stored
   numbers answers collections away
   language workloads ahead
@@ -116,7 +116,43 @@ sessions() {
   mkdir "$folder/programs"
   local -x NIX_CONFIG="max-call-depth = 1000"
   NIX_REMOTE=dummy:// "$(python_path)" "$tests/host/programs.py" "$folder/programs" "${SEED:-1}" 2000 || return 2
-  BRIDGE_THREADS=8 mode session "$folder/programs"
+  BRIDGE_THREADS=8 mode session "$folder/programs" 30
+}
+
+# After 32 errors a session has one thread, but it has values of helpers that nobody has used yet.
+many_errors() {
+  local folder i
+  folder=$(scratch)
+  mkdir "$folder/programs"
+  cat >"$folder/shared.nix" <<'END'
+let
+  inherit (builtins) foldl' genList trace;
+  work = i: foldl' (a: b: a + b) i (genList (x: x * i) 2000);
+in {
+  sets = genList (i: if work i < 0 then { } else { value = i; other = work; }) 300;
+  loud = genList (i: trace "loud ${toString i}" (work i)) 300;
+  objects = genList (i: if work i < 0 then "" else derivation { name = "d${toString i}"; system = "s"; builder = "/b"; }) 100;
+}
+END
+  cd "$folder/programs" || return
+  for i in {10..49}; do
+    cat >"$i.nix" <<END
+let work = i: builtins.foldl' (a: b: a + b) i (builtins.genList (x: x * i) 1000); s = import ../shared.nix; in
+builtins.deepSeq ([ (builtins.foldl' (a: b: a + b) 0 (builtins.genList (x: x) 200000) + { }) ] ++ s.sets ++ s.loud ++ s.objects ++ builtins.genList work 300) $i
+END
+  done
+  cat >50.nix <<'END'
+let s = import ../shared.nix; use = set: let r = with set; value + 1; in r * 2; in builtins.foldl' (sum: set: sum + (use set)) 0 s.sets
+END
+  cat >51.nix <<'END'
+let
+  s = import ../shared.nix;
+  deep = n: if n == 0 then 0 else (with builtins.elemAt s.sets n; if value == n then 1 else throw "wrong") + deep (n - 1);
+in deep 299
+END
+  echo "builtins.foldl' (a: b: a + b) 0 (import ../shared.nix).loud" >52.nix
+  echo 'map (d: "${d}") (import ../shared.nix).objects' >53.nix
+  BRIDGE_THREADS=8 mode session "$folder/programs" 1000
 }
 
 # The search for "did you mean" is a large second pass. If it writes over what helpers made, about one of 7 runs gives another error.
@@ -142,6 +178,7 @@ for part; do
   case $part in
     missing-argument) missing_argument ;;
     session) sessions ;;
+    many-errors) many_errors ;;
     stored) stored ;;
     language) suites 650 lang-nix semantics ;;
     workloads) suites 11 workloads ;;

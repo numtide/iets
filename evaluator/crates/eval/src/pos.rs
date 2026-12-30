@@ -5,6 +5,7 @@ use std::ops::Range;
 use crate::error::Msg;
 use crate::host::HOST_FILE;
 use crate::lex::line_end;
+use crate::origin::Origins;
 use crate::parse::Rule;
 use crate::source::{BodySource, DYNAMIC_NAME, SELECTING, Within};
 use crate::vm::Vm;
@@ -39,6 +40,10 @@ impl Lines {
             }
             at += if text[at..].starts_with(b"\r\n") { 2 } else { 1 };
         }
+    }
+
+    pub(crate) fn of_file(origins: &Origins, path: &[u8], text: &[u8]) -> Lines {
+        if origins.is_below_link(path) { Lines(vec![0]) } else { Lines::new(text) }
     }
 
     /// Line and column of a byte, both from 1. The column counts bytes, as Nix does.
@@ -153,7 +158,8 @@ impl Vm {
 
     pub fn line_col(&self, p: Pos) -> (u32, u32) {
         let mut known = self.origins.lines.borrow_mut();
-        known.entry(p.file).or_insert_with(|| Lines::new(self.files.text(p.file))).line_col(p.byte)
+        let lines = || Lines::of_file(&self.origins, self.files.file(p.file).path, self.files.text(p.file));
+        known.entry(p.file).or_insert_with(lines).line_col(p.byte)
     }
 
     /// `FILE:LINE:COLUMN` as messages have it.

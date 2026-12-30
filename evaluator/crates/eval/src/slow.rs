@@ -235,6 +235,7 @@ impl Vm {
             let builtin = &BUILTINS[number as usize];
             self.machine.sp = args.add(builtin.arity as usize);
             self.machine.cs = regs.cs;
+            self.note_active(regs.cs);
             (*regs.cs).pc = Code::RETURN;
             regs.acc = (builtin.f)(self, args_at(args));
             if regs.acc == ERR {
@@ -601,6 +602,7 @@ impl Vm {
     unsafe fn unwind(&mut self, regs: &mut Regs) -> Next {
         unsafe {
             (self.machine.sp, self.machine.cs) = (regs.sp, regs.cs);
+            self.note_active(regs.cs);
             (*regs.cs).pc = Code::RETURN;
             self.complete_failure();
             let operator = self.depth.failed.take();
@@ -621,6 +623,7 @@ impl Vm {
                 }
                 regs.sp = top.stack();
                 (self.machine.sp, self.machine.cs) = (regs.sp, regs.cs);
+                self.note_active(regs.cs);
                 if top.kind & 0xFF != record::NATIVE {
                     (*regs.cs).pc = Code::RETURN;
                 }
@@ -1003,7 +1006,8 @@ impl Vm {
                 let place = place_of_local(&self.code, *pc.add(2 + i as usize), fp);
                 let set = match self.heap.settled(*place) {
                     Some(set) => set,
-                    None if self.heap.done(*place).is_none() => return (Found::Unforced, *place),
+                    // The loop of one thread has not saved its stacks, so `force` would start at an old place.
+                    None if !par::is_on() || self.heap.done(*place).is_none() => return (Found::Unforced, *place),
                     None => self.force(*place),
                 };
                 if set == ERR {

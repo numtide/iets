@@ -51,6 +51,11 @@ pub trait Guide {
     /// Whether a file is a part of the tree. The path starts with a slash that stands for the root of the tree.
     fn part(&mut self, path: &[u8], kind: FileKind) -> Result<Part, Failed>;
 
+    /// Whether Nix asks for the state of a file before `part`.
+    fn needs_state(&self) -> bool {
+        false
+    }
+
     /// Whether other threads can help. After a `true`, calls of `part` come before the files in front of them are read.
     fn start_sharing(&mut self) -> bool {
         false
@@ -307,6 +312,17 @@ impl Archive {
     }
 }
 
+/// The setting `use-case-hack`: on a file system that does not see the case of letters, Nix gives a file of an archive another name if
+/// it would replace one.
+const HAS_CASE_HACK: bool = cfg!(target_os = "macos");
+/// What Nix puts after such a name, with a number after it.
+const CASE_HACK: &[u8] = b"~nix~case~hack~";
+
+fn name_in_archive(name: &[u8]) -> &[u8] {
+    let mark = HAS_CASE_HACK.then(|| name.windows(CASE_HACK.len()).position(|part| part == CASE_HACK)).flatten();
+    &name[..mark.unwrap_or(name.len())]
+}
+
 struct Walk<'k> {
     archive: Archive,
     /// It gets the text if other threads help.
@@ -389,28 +405,49 @@ impl Walk<'_> {
         String::from_utf8_lossy(&self.path).into_owned()
     }
 
+    fn check_names(&self, entries: &[(Vec<u8>, FileKind)]) -> Result<(), NarError> {
+        let same = entries.windows(2).filter(|pair| name_in_archive(&pair[0].0) == name_in_archive(&pair[1].0));
+        let same = same.min_by_key(|pair| &pair[1].0);
+        same.map_or(Ok(()), |pair| {
+            let path = |i: usize| String::from_utf8_lossy(&[&self.path[..], b"/", &pair[i].0].concat()).into_owned();
+            Err(NarError::Msg(format!("file name collision between '{}' and '{}'", path(0), path(1))))
+        })
+    }
+
     fn entries(&mut self, depth: usize) -> Result<(), NarError> {
         if depth >= MAX_DEPTH {
             let path = self.shown_path();
             return Err(NarError::Msg(format!("path '{path}' exceeds maximum NAR directory depth of {MAX_DEPTH}")));
         }
         let mut entries = sys::read_dir(&self.path).map_err(self.io("opening directory"))?;
-        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        entries.sort_unstable_by(|(a, _), (b, _)| name_in_archive(a).cmp(name_in_archive(b)).then_with(|| a.cmp(b)));
+        if HAS_CASE_HACK {
+            self.check_names(&entries)?;
+        }
         let folder = self.path.len();
+        let mut needs_state = self.guide.needs_state();
         for (name, kind) in entries {
             if self.path != b"/" {
                 self.path.push(b'/');
             }
-            self.path.extend_from_slice(&name);
-            let known = match self.guide.part(&self.path[self.root..], kind).map_err(|Failed| NarError::Failed)? {
+            let (name, mark) = name.split_at(name_in_archive(&name).len());
+            self.path.extend_from_slice(name);
+            let mut shown = kind;
+            // One file is enough to see that a folder can be read, but not searched. Without its mark, a path is that of another file.
+            if needs_state || HAS_CASE_HACK && !mark.is_empty() && self.guide.needs_state() {
+                shown = sys::lstat(&self.path).map_err(self.io(STATUS))?;
+                needs_state = false;
+            }
+            let known = match self.guide.part(&self.path[self.root..], shown).map_err(|Failed| NarError::Failed)? {
                 Part::Out => {
                     self.path.truncate(folder);
                     continue;
                 }
-                Part::In => None,
-                Part::Known(file) => Some(file),
+                Part::Known(file) if mark.is_empty() => Some(file),
+                Part::In | Part::Known(_) => None,
             };
-            for word in [&b"entry"[..], b"(", b"name", &name, b"node"] {
+            self.path.extend_from_slice(mark);
+            for word in [&b"entry"[..], b"(", b"name", name, b"node"] {
                 self.word(word);
             }
             self.node(kind, known, depth)?;
@@ -433,10 +470,21 @@ impl Vm {
                 Failed
             }
             NarError::Msg(msg) => self.failed(Class::Io, msg),
-            NarError::Io(_, path, error) if is_missing(&error) => self.fail_no_path(&path),
-            NarError::Io(doing, path, error) => self.fail_io(doing, &path, error),
+            NarError::Io(doing, path, error) => {
+                // Nix copies the path without links in its folders.
+                let path = match self.resolved(&path, false) {
+                    Ok(path) => path,
+                    Err(failed) => return failed,
+                };
+                if is_missing(&error) { self.fail_no_path(&path) } else { self.fail_io(doing, &path, error) }
+            }
         }
     }
+}
+
+/// A name that is only the mark of the setting has no text in an archive. The filter then gets the path of the folder.
+pub fn file_for_filter(file: &[u8]) -> &[u8] {
+    if HAS_CASE_HACK { file.strip_suffix(b"/").unwrap_or(file) } else { file }
 }
 
 #[cfg(test)]
@@ -444,6 +492,35 @@ mod tests {
     use super::*;
     use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::PermissionsExt;
+
+    /// The hash is from `nix hash path` of Nix 2.36.0 on macOS.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn names_with_the_case_hack() {
+        let dir = std::env::temp_dir().join(format!("nixeval-case-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("a~nix~case~hack~1")).unwrap();
+        for (name, text) in [("A", "1"), ("b", "2"), ("a~nix~case~hack~1/X", "3"), ("B~nix~case~hack~1", "4")] {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        let path = dir.clone().into_os_string().into_vec();
+        let mut seen = Vec::new();
+        let mut see = |path: &[u8], _: FileKind| {
+            seen.push(String::from_utf8_lossy(path).into_owned());
+            Ok(Part::In)
+        };
+        let hash = nar_hash(&path, &mut Vec::new(), &mut see).unwrap().digest.base16();
+        assert_eq!(seen, ["/A", "/B", "/a", "/a~nix~case~hack~1/X", "/b"]);
+        assert_eq!(hash, "f62411ab5eade18c4998eb30b1aea246dd4655c7e03226879408fcacce67a49f");
+        // Nix goes through the names as they are in the folder, and stops at the first one that comes again.
+        for name in ["x", "xy", "xy~nix~case~hack~1", "x~nix~case~hack~1"] {
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+        let error = nar_hash(&path, &mut Vec::new(), &mut |_: &[u8], _: FileKind| Ok(Part::In)).unwrap_err();
+        let shown = dir.display();
+        let want = format!("file name collision between '{shown}/xy' and '{shown}/xy~nix~case~hack~1'");
+        assert!(matches!(error, NarError::Msg(text) if text == want));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// The hashes are from `nix hash path` of Nix 2.36.0.
     #[test]

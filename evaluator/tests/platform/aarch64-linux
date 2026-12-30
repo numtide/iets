@@ -1,0 +1,12 @@
+crates/eval/src/cases/numbers.txt > let i = 1.0e200 * 1.0e200; in i - i
+crates/eval/src/cases/numbers.txt > let i = 1.0e200 * 1.0e200; in toString (i - i)
+crates/eval/src/cases/regex.txt > builtins.match "[a-é]" "b"
+nixpkgs-hello
+semantics/float-inf
+tests/cli/results $ nix_eval --json 'path:./flake#set."a.b"'
+tests/cli/results $ nix_eval --json 'path:./flake#set."a.b".c'
+tests/cli/results $ nix_eval --json path:./flake
+tests/cli/results $ nix_eval --json path:./flake#absent
+tests/cli/results $ nix_eval --json path:./flake#default
+tests/cli/results $ nix_eval --json path:./flake#other
+tests/cli/results $ nix_eval --raw path:./flake#default.drvPath

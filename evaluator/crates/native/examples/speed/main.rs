@@ -105,8 +105,8 @@ fn heap(huge: bool, mib: usize) {
 fn fail(kind: &str) {
     fault::catch(3);
     vm::reserve(HEAP, HEAP_BYTES, 0).unwrap();
-    let end = HEAP + HEAP_BYTES - 4096;
-    unsafe { fault::guard(without_provenance_mut(end), 4096, "error: the heap is full (24 GiB)\n").unwrap() };
+    let end = HEAP + HEAP_BYTES - vm::PAGE;
+    unsafe { fault::guard(without_provenance_mut(end), vm::PAGE, "error: the heap is full (24 GiB)\n").unwrap() };
     unsafe { without_provenance_mut::<u8>(HEAP).write(1) };
     println!("before the fault");
     match kind {

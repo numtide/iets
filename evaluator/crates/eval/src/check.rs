@@ -419,7 +419,7 @@ impl Vm {
     /// `ExprCall::warnIfCursedOr` in N/nixexpr.cc.
     fn warn_of_old_or(&self, file: FileId, start: u32, end: u32) {
         let file = self.files.file(file);
-        let text = text_of_old_or(file.shown, &file.text, start, end);
+        let text = text_of_old_or(file.shown, &file.text, start, end, self.origins.is_below_link(file.path));
         let text = text.as_bytes().trim_ascii_end();
         if native::host::is_there() {
             self.say(Message::Warning(text, None));
@@ -429,14 +429,15 @@ impl Vm {
     }
 }
 
-fn text_of_old_or(shown: &[u8], text: &[u8], start: u32, end: u32) -> Msg {
-    let (line, column) = line_col(text, start);
+fn text_of_old_or(shown: &[u8], text: &[u8], start: u32, end: u32, is_below_link: bool) -> Msg {
+    let (line, column) = if is_below_link { (1, start + 1) } else { line_col(text, start) };
+    let part = with_line_feeds(&text[start as usize..end as usize]);
     Msg::new("at ")
         .bytes(shown)
         .text(&format!(":{line}:{column}: "))
         .text("This expression uses `or` as an identifier in a way that will change in a future Nix release.\n")
         .text("Wrap this entire expression in parentheses to preserve its current meaning:\n    (")
-        .bytes(&with_line_feeds(&text[start as usize..end as usize]))
+        .bytes(if is_below_link { b"could not read expression" } else { &part })
         .text(")\nGive feedback at https://github.com/NixOS/nix/pull/11121\n")
 }
 
@@ -580,7 +581,7 @@ mod tests {
     #[test]
     fn the_warning_has_the_text_of_the_call() {
         let text = b"# a\n[ (a)\r\n  or ]";
-        let printed = text_of_old_or(b"/f.nix", text, 6, 15);
+        let printed = text_of_old_or(b"/f.nix", text, 6, 15, false);
         let printed = str::from_utf8(printed.as_bytes()).unwrap();
         assert!(printed.starts_with("at /f.nix:2:3: This expression uses `or` as an identifier"), "{printed}");
         assert!(printed.contains("meaning:\n    ((a)\n  or)\nGive"), "{printed}");

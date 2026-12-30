@@ -105,15 +105,61 @@ need. LIBRARY is `target/release/libnixcore.a` (`cargo build --release -p embed`
 | `package/expected.py SEED COUNT PACKAGE` | commands that ask for many packages one after the other (`nix-env -qa`, `nix search`, `nix flake show` and `check`), where many of them fail: with 1 and 8 threads, and with a collection at many places |
 | `package/asked.py PACKAGE [kinds\|orders\|once\|files\|threads]` | each kind of error in each place that such a command looks at, values of Nix that fail inside of the evaluator, files of the store in read-only mode, and a system that gives few threads |
 | `package/outside.py PACKAGE` | no system call for a path that Nix does not allow, in restricted and in pure mode (with `strace`) |
+| `package/names.py PACKAGE` | names of files that a file system can change or find in another form, folders that can be read and not searched, and a source whose hash Nix has in its cache |
+| `package/starts.py PACKAGE` | a new start of the program with strange arguments, names and files, and an output that has no room |
 | `package/mixed.py SEED COUNT PACKAGE` | random programs with one half in Nix and one half in the evaluator, with a collection at each safe point |
 | `front/front.sh PROGRAM check SEED` | the parser and the checks against `nix-instantiate --parse`, and the parts of the front end with each other. `ends` is for the searches at the end of a text |
 | `fuzz/run.sh hunt SEED COUNT` | random programs in one process. See `fuzz/README.md` |
 | `images FOLDER SEED COUNT FILE..`, a program of `fuzz` | changed images of compiled code with a right hash: no access to a wrong address |
 | `sanitize.sh thread` | `quick.sh` with ThreadSanitizer and 8 threads: the races by place, in 5 minutes |
 | `sanitize.sh miri` | the unit tests in the file `miri` under Miri. `sanitize.sh miri-all` tries all of them |
+| `sanitize.sh order` | small tests of the protocols between threads under Miri, with 16 different orders of the memory accesses. Each needs 6 GB and about 35 s. Miri also sees a missing order as a data race, so this finds the faults `order-..` of `faults/faults_list.py` on each kind of computer |
+| `litmus/run.sh` | the hardest protocols as ARM instructions in `herd7`: all orders that the memory model of ARM allows, in some seconds. `litmus/run.sh real` runs them on an ARM processor |
+| `platform.sh` | all that a new kind of computer needs, without a path of another one. See its first lines |
 
 `random/items.py reduce SEED WAY BIN` makes the program of a difference small. AddressSanitizer uses the address of the heap for
 itself, so it needs a copy with another `BASE` in `word.rs`, and with a full address for each `pc` and `sp` of 32 bits.
+
+## Another kind of computer
+
+`platform.sh` asks the Nix of that computer for all recorded results again. `platform/SYSTEM` has the names of those that may differ from
+x86-64 Linux. On Linux for ARM, there are four reasons:
+
+- the name of the system;
+- a NaN from `inf - inf`: x86-64 gives it a sign, so Nix prints `-nan` there and `nan` on ARM;
+- a range of characters in a regular expression: a `char` of C++ has no sign there, so `[a-é]` is good, and an error on x86-64;
+- a full stack: Nix finds it only on x86-64. On ARM, a signal ends it. The evaluator alone always gives the error of x86-64. In the package, a
+  full stack of Nix ends the program as Nix does.
+
+Some parts still say BAD there, and no value is wrong:
+
+- two cases of `cli` with `path:./flake#set."a.b"`: the flake has this attribute only for x86-64. Nix then adds "Did you mean text?" to the
+  error, and `nixeval eval` does not. The package has the text of Nix;
+- on macOS, `ways/copies` and the way `copies` of `random/items.py` are "unused", because the evaluator makes no copies of the process there;
+- `errors-of-a-loop` of `garbage` needs more memory than its limit, and on macOS also `set-equal` and `text-trim`, and with 8 threads sometimes `loop-try` (75 to 80 MB, the limit is 76);
+- a computer where the user root has channels gives them in `builtins.nixPath`. `semantics/misc-names` and `nix/eval-okay-search-path` do
+  not expect them. Nix has the same result there.
+
+An emulator shows nothing about the order of memory accesses. Its programs need a stack of 64 MB (`ulimit -s 65532`) and `SLOWER=20`.
+
+What ran on real processors, 2026-12-30. All results are those of Nix, except the known differences above:
+
+| | x86-64 Linux, AMD Zen 4 | ARM Linux, Neoverse N1 | macOS, Apple M4 |
+|---|---|---|---|
+| size of a page | 4 KiB | 4 KiB | 16 KiB |
+| the tests of Nix, in the build of the package | 227 good, 7 skipped | 227 good, 7 skipped | 202 good, 32 skipped |
+| unit tests | 328 | 324 | 320 |
+| `quick.sh` with 1 thread, with 8, and with small tasks | 4,655 cases each | 4,655 cases each | 4,655 cases each |
+| nixpkgs | all names, 1 to 16 threads | 1 name of 20, `platform.sh system` | 1 name of 20, `platform.sh system` |
+| random programs: heap, threads | 3,000 and 20,000 | 300 and 1,200 | 300 and 1,200 |
+| all scripts in `package/` | yes | yes | yes |
+| order of memory accesses | ThreadSanitizer, Miri | ThreadSanitizer without `ways` and `garbage`, which need hours there, `litmus/run.sh real`, `cargo test real::` | `cargo test real::` |
+| `host/run.sh` | yes, also with one processor | yes, without `processors` and `ahead` | the same, without two loops of `stop` that need more than 6 GB there |
+| `gate.sh`: `old-processor` and `instructions` | yes | no | no |
+
+The Neoverse N1 also ran a Linux with pages of 16 KiB: the unit tests, all scripts in `package/`, and `platform.sh eight system random`. The
+results are the same. Six cases of `garbage` need more memory than their limit, which is for pages of 4 KiB. Nix needs more there, too.
+Linux with pages of 64 KiB never ran.
 
 ## With several threads
 
@@ -128,8 +174,9 @@ settings change that for each program that a script starts:
 a full one. A debug build compiles each unit of an image again, and compares. But `garbage` measures the memory of the first run too, and
 there the program itself writes the image. With Nix, a copy of the process does that.
 
-Before a change of `par*`, `team`, `offer`, `heap` or a shared table is ready, `gate.sh` has to be good. Its last part is `races`: only
-ThreadSanitizer finds a wrong order of memory, because the processors of the tests do not show it.
+Before a change of `par*`, `team`, `offer`, `heap` or a shared table is ready, `gate.sh` has to be good. Its part `races` uses
+ThreadSanitizer, because an x86-64 processor does not show most wrong orders of memory. `sanitize.sh order` finds them with Miri, and
+`cargo test real::` finds most of them on an ARM processor.
 
 After a change of `collect*`, or a new field that keeps a word, also write a program for `ways` that fails without the new code. Give it the
 line "# often", if a collection has to come between two calls: then it also runs with one at each safe point.
@@ -248,6 +295,8 @@ The random programs and the review found wrong values that no test had noticed. 
 - A trace inside a dynamic name is not always repeated as often as in Nix.
 - The order of names in `fromTOML` is that of Nix with the C++ library of GCC on 64 bits. With another library, such as on
   macOS, Nix itself has another order.
+- `nix flake check` goes through a set in the order in which its names came to Nix. In the package this can be another order than in Nix, if the
+  evaluation makes the names. So the lines "checking derivation" and the warnings between them can come in another order.
 - `-vv` has no lines "hashing" and "copying": in Nix they depend on a cache. `-vvv` writes no more than `-vv`.
 - With `NIX_REMOTE=dummy://`, Nix says "is not valid" for a path that it would add. This program reads the file.
 - Lines that `git` itself writes, and the warning "could not read HEAD ref" for a folder that is no repository.
@@ -310,7 +359,7 @@ some faults have no effect. `random/faults.py` changes any place: the first suit
 - A fault in a place that keeps words needs a program in `ways` whose garbage lies before a list or a set that lives. Without that, a
   collection does not move it.
 - Some faults need another order of threads. Their tests run up to 12 times.
-- A `publish` without `Release`: only `gate.sh races` finds it.
+- A `publish` without `Release`: only `gate.sh races`, `sanitize.sh order` and, on an ARM processor, `cargo test real::` find it.
 - Some faults in the collector are found only by the check of a debug build (`gate.sh checks`).
 
 ## Wide inputs

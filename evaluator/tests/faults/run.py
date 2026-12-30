@@ -67,6 +67,9 @@ def one_test(kind, rest, folder):
         command = ["nix", "develop", faults.FLAKE, "-c", "cargo", "test", "--profile", "quick", "-p", *rest]
         code, text = faults.run(command, folder, LIMIT, CARGO_TARGET_DIR=out)
         return {f"exit {code}"} if code != 0 else set()
+    if kind == "order":
+        code, text = faults.run([f"{folder}/tests/sanitize.sh", kind, *rest], folder, LIMIT, OUT=out, FLAKE=faults.FLAKE)
+        return {f"exit {code}"} if code != 0 else set()
     if kind == "random":
         code, text = faults.run([f"{TESTS}/random/{rest[0]}.py", "7", rest[1], binary], TESTS, LIMIT, **variables)
         return {f"exit {code}"} if code != 0 else set()

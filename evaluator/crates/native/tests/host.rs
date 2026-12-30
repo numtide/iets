@@ -266,6 +266,7 @@ fn a_host(core: *mut *const Core) -> &'static Host {
         recall: None,
         keep: None,
         aside: Some(aside),
+        known: None,
     }))
 }
 
@@ -443,12 +444,12 @@ fn asks_answers_stops_and_ends() {
 
     let address = the_host as *const Host as usize;
     std::thread::scope(|scope| {
-        for _ in 0..2 {
+        for _ in 0..4 {
             scope.spawn(move || {
                 // SAFETY: only one of the threads has the core.
                 let the_host = unsafe { &*(address as *const Host) };
                 let mut done = 0;
-                while done < 200 {
+                while done < 1000 {
                     let Ok(core) = host::open(the_host, &options(), start) else { continue };
                     assert_eq!(force(core, PLAIN), Ok(42));
                     (core.end)(null_mut());

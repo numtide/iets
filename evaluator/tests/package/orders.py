@@ -3,7 +3,7 @@
 
 answers  a second pass gets the answers of Nix from the first one. A wrong one gives another error, or a value in place of an error
 printed  a value without --strict: which parts have a value
-results  more output after a new start of the program, for commands with several results
+results  more output after a new start of the program, for commands with several results, and the objects in the store
 repeated empty sets in a printed value: the second one of the same set is «repeated», and another one is not
 reload   `nix repl`: a file with an error keeps this error until `:r`
 stack    the stack of Nix is full at each place of the change between the two evaluators
@@ -21,6 +21,7 @@ import contextlib
 import ctypes
 import math
 import os
+import platform
 import re
 import resource
 import shutil
@@ -61,6 +62,16 @@ FILES = {
       p = g { a = id 1; k = true; }; q = builtins.seq many (builtins.seq ready (builtins.seq p (builtins.seq (g { a = slow 1000000 m; k = false; }) (throw "right")))); }""",
     "many-calls.nix": """{ f, g, n }: let %s slow = k: builtins.foldl' (a: i: a + f (i + k)) 0 (builtins.genList (i: i) n); ready = slow 1; in rec {
       q = builtins.seq many (builtins.seq ready (builtins.seq (g { a = slow 2; }) (builtins.seq (g { a = slow 3; }) (throw "end")))); }""",
+    # The names in `c` read the sets that a helper has evaluated, after so many errors that one thread goes on alone.
+    "shared-sets.nix": """let %s named = letter: value: builtins.listToAttrs (builtins.genList (i: { name = "${letter}${toString i}"; value = value i; }) 50);
+      sets = named "c" (i: if work i > 0 then { n = i; } else { }); new = name: derivation { inherit name; system = "x"; builder = "/b"; };
+      deep = n: if n == 0 then builtins.stringLength (toString n) else 1 + deep (n - 1); look = s: i: if i == 0 then with s; n + 0 else 1 + look s (i - 1); in
+      { a = new "a-${toString (many + builtins.stringLength (builtins.toJSON (map (s: work s.n) (builtins.attrValues sets))))}"; }
+      // named "b" (i: throw "b${toString i}") // builtins.mapAttrs (_: s: new "c-${toString (deep 5 + look s 9)}") sets""",
+    # Only a helper evaluates these texts before so many errors that one thread goes on alone. The values do not name them.
+    "new-objects.nix": """let %s named = letter: value: builtins.listToAttrs (builtins.genList (i: { name = "${letter}${toString i}"; value = value i; }) 50);
+      size = i: builtins.stringLength (builtins.unsafeDiscardStringContext (builtins.toFile "text-${toString i}" "x")); texts = named "c" (i: work i + size i); in
+      { a = builtins.deepSeq [ (work 4 + many) (throw "a") (builtins.attrValues texts) ] 1; } // named "b" (i: throw "b${toString i}") // builtins.mapAttrs (_: n: n + 1) texts""",
     "names.nix": "n: let %s t = builtins.genList (i: { v = work i; }) n; f = x: x; b = f 5; a = b; in builtins.deepSeq t { inherit a; inherit (builtins.elemAt t 0) v; }",
     "early.nix": "n: let %s t = builtins.genList (i: { v = work i; u = i + 1; }) n; in builtins.deepSeq (map (p: p.v) t) t",
     "early-values.nix": "n: let %s t = builtins.genList (i: { v = work i; }) n; in builtins.deepSeq (map (p: p.v) t) t",
@@ -97,6 +108,8 @@ def answers():
     for name, function in (("other-error", HOLD), ("value-for-error", HOLD), ("other-text", HOLD), ("context", HOLD), ("same-list", HOLD), ("unneeded", WHEN), ("endless", WHEN)):
         yield [*STRICT, "-E", f"(import ./{name}.nix {function}).q"]
     yield from ([*STRICT, "-E", f"(import ./recursion.nix {OF_NIX}).{part}"] for part in "qrst")
+    items = "x = import ./shared-sets.nix; each = f: letter: builtins.genList (i: f x.${letter + toString i}) 50;"
+    yield [*STRICT, "-E", f"let {items} in [ x.a.name (each (v: (builtins.tryEval v).success) ''b'') (each (v: v.name) ''c'') ]"]
     yield [*LAZY, "-E", f"(import ./long-log.nix {{ n = 55000; m = 2000; f = x: x + 1; g = {WHEN}; }}).q"]
     yield from ([*STRICT, "--show-trace", "-E", f"(import ./place.nix {OF_NIX}).{part}"] for part in "rs")
     yield [*NEW, f"(import ./value-for-error.nix {HOLD}).q"]
@@ -133,6 +146,8 @@ def results():
         yield [*STRICT, *form, "results.nix", "-A", "long", "-A", "b", "-A", "long"]
     yield [*STRICT, "--xml", "-E", "let x = import ./loud.nix; in [ 1 2 (builtins.tryEval x.q).success 3 ]"]
     yield ["nix-instantiate", "--store", "STORE", "results.nix", "-A", "d", "-A", "e"]
+    items = "x = import ./new-objects.nix; each = f: letter: builtins.genList (i: f x.${letter + toString i}) 50; fails = v: (builtins.tryEval v).success;"
+    yield ["nix", "eval", "--impure", "--store", "STORE", "--expr", f"let {items} in [ (fails x.a) (each fails ''b'') (each (v: v) ''c'') ]"]
     # Calls through both evaluators, below and above the limit. Each side finds the last call in one of the two forms.
     yield from ([*STRICT, "--show-trace", "-E", f"import ./both.nix ({function}) {count}"] for function in ("f: n: f n", "f: n: 1 + f n") for count in (3000, 4900, 20000))
     # The text of a small value has the limit for nested values.
@@ -165,10 +180,10 @@ def environment(folder, threads, log):
 
 
 def run(program, command, folder, threads=None, number=0):
-    log = f"{folder}/log{number}-{threads}"
+    log, store = f"{folder}/log{number}-{threads}", f"{folder}/store{number}-{threads}"
     env = environment(folder, threads, log)
     try:
-        arguments = [f"{folder}/store{number}-{threads}" if part == "STORE" else part for part in command[1:]]
+        arguments = [store if part == "STORE" else part for part in command[1:]]
         result = subprocess.run([f"{program}/{command[0]}", *arguments], capture_output=True, cwd=folder, env=env, timeout=120, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         return ("no end",), ""
@@ -177,19 +192,19 @@ def run(program, command, folder, threads=None, number=0):
         with open(log) as file:
             text = file.read()
         os.remove(log)
-    return (result.returncode, result.stdout, result.stderr), text
+    objects = sorted(os.listdir(f"{store}/nix/store")) if "STORE" in command else []
+    return (result.returncode, result.stdout, result.stderr, objects), text
 
 
 def is_other_output_found(package, folder):
     """Starts the program as after a first run that wrote another output: with other bytes, or with more."""
     statuses = []
     for size, code in ((0, 0), (5, 1), (100000, 1)):
-        file = os.memfd_create("seen")
-        os.write(file, struct.pack("<QQ", size, 1))
-        os.lseek(file, 0, os.SEEK_SET)
-        env = environment(folder, "8", f"{folder}/log") | {"_NIX_EVAL_CORE_MODE": f"in-order {file}"}
-        result = subprocess.run([f"{package}/nix-instantiate", "--eval", "--strict", "-E", "import ./early.nix 3"], capture_output=True, cwd=folder, env=env, pass_fds=[file])
-        os.close(file)
+        with tempfile.TemporaryFile() as file:
+            file.write(struct.pack("<QQ", size, 1))
+            file.seek(0)
+            env = environment(folder, "8", f"{folder}/log") | {"_NIX_EVAL_CORE_MODE": f"in-order {file.fileno()}"}
+            result = subprocess.run([f"{package}/nix-instantiate", "--eval", "--strict", "-E", "import ./early.nix 3"], capture_output=True, cwd=folder, env=env, pass_fds=[file.fileno()])
         statuses.append(result.returncode == code and (b"not the same as before" in result.stderr) == bool(code) and bool(result.stdout) != bool(code))
     return all(statuses)
 
@@ -236,12 +251,20 @@ def count_of_wrong_ends(package, folder):
         system.personality(ADDR_NO_RANDOMIZE)
         resource.setrlimit(resource.RLIMIT_STACK, (1 << 20, resource.getrlimit(resource.RLIMIT_STACK)[1]))
 
+    # Python cannot set this limit on macOS.
+    is_linux = sys.platform == "linux"
+    if not is_linux:
+        command = ["/bin/sh", "-c", 'ulimit -s 1024; exec "$@"', "sh", *command]
+
     def is_good(longer):
         env = environment(folder, "1", f"{folder}/log-full-{longer}") | {"LONGER": "x" * longer}
         try:
-            result = subprocess.run(command, capture_output=True, cwd=folder, env=env, preexec_fn=prepare, timeout=30)
+            result = subprocess.run(command, capture_output=True, cwd=folder, env=env, preexec_fn=prepare if is_linux else None, timeout=30)
         except subprocess.TimeoutExpired:
             return False
+        # Nix finds the address of the stack only on x86-64.
+        if platform.machine() != "x86_64":
+            return result.returncode == -signal.SIGSEGV
         return result.returncode == 1 and b"stack overflow (possible infinite recursion)" in result.stderr
 
     with concurrent.futures.ThreadPoolExecutor(JOBS) as pool:
@@ -331,7 +354,9 @@ def main(arguments):
         wrong = count_without_end(package, folder)
         bad += wrong > 0
         print(f"{'BAD' if wrong else 'good'} Ctrl-C between two questions: {wrong} of 20 programs did not end")
-    if "busy" in parts:
+    if "busy" in parts and not hasattr(os, "sched_setaffinity"):
+        print("not run: this system cannot keep programs on some processors")
+    elif "busy" in parts:
         bad += not is_fast_enough(package, folder)
     if "reload" in parts:
         want, got = (has_error_until_reload(program, folder) for program in (NIX, package))

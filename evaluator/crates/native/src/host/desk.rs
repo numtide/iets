@@ -8,8 +8,8 @@
 use std::cell::{Cell, UnsafeCell};
 use std::ffi::c_void;
 use std::ptr::null_mut;
-use std::sync::atomic::Ordering::{Relaxed, SeqCst};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize};
+use std::sync::atomic::Ordering::{Acquire, Relaxed, SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, fence};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::thread::Thread;
 use std::time::Duration;
@@ -172,6 +172,8 @@ pub fn unwatch(thread: u32) {
 /// Whether the host wants the end of the question that runs now.
 #[inline]
 pub fn was_stopped() -> bool {
+    // A caller that has read the limit of `lower` sees the reason for it, too.
+    fence(Acquire);
     STOPPED.load(Relaxed)
 }
 
@@ -279,26 +281,34 @@ static ASKER: AtomicUsize = AtomicUsize::new(0);
 
 /// The asking thread can wait for this one, for example at a lock. So this wakes it, after a time in which it did nothing.
 fn wake_asker() {
-    let used = |clock| {
+    // The processor time of a thread that did not end.
+    #[cfg(target_os = "macos")]
+    let used = crate::macos::time_of;
+    #[cfg(not(target_os = "macos"))]
+    let used = |thread| {
+        let mut clock = 0;
         let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        // SAFETY: it only writes the time.
-        unsafe { libc::clock_gettime(clock, &mut time) };
-        (time.tv_sec, time.tv_nsec)
+        // SAFETY: both only write these places.
+        unsafe {
+            let is_there = libc::pthread_getcpuclockid(thread, &mut clock) == 0;
+            is_there.then(|| {
+                libc::clock_gettime(clock, &mut time);
+                (time.tv_sec, time.tv_nsec)
+            })
+        }
     };
-    let mut clock = 0;
     let mut before = None;
     // No question starts any more, but one can be on its way.
     let mut pauses = 5;
     while pauses > 0 {
         // SAFETY: it only waits.
         unsafe { libc::nanosleep(&libc::timespec { tv_sec: 0, tv_nsec: 200_000_000 }, null_mut()) };
+        // A thread does not end inside of a question.
         let asker = ASKER.load(SeqCst);
-        // SAFETY: a thread does not end inside of a question.
-        if asker == 0 || unsafe { libc::pthread_getcpuclockid(asker as libc::pthread_t, &mut clock) } != 0 {
+        let Some(now) = (asker != 0).then_some(asker as libc::pthread_t).and_then(used) else {
             pauses -= 1;
             continue;
-        }
-        let now = used(clock);
+        };
         if before.replace(now) == Some(now) {
             // SAFETY: see above. `fault::on_fault` knows this signal.
             unsafe { libc::pthread_kill(asker as libc::pthread_t, fault::WAKER) };
@@ -333,7 +343,11 @@ fn leave() -> ! {
     }
     // SAFETY: the call runs, because it puts the old place back at its end. What the frames of the evaluator own stays for ever, and
     // nobody uses it.
-    unsafe { way_out::leave(place) }
+    unsafe {
+        #[cfg(target_os = "macos")]
+        fault::leave_handler(place);
+        way_out::leave(place)
+    }
 }
 
 fn wait_for_ever() -> ! {
@@ -748,8 +762,9 @@ extern "C" fn close_core(_: *mut c_void) {
     if is_whole() {
         fault::uncatch();
         THE_HOST.store(null_mut(), SeqCst);
-        IS_ENDING.store(true, SeqCst);
         finish();
+        // Not before `finish`: another thread would find the end of the session before this one, and start a new one on its stack.
+        IS_ENDING.store(true, SeqCst);
     }
 }
 
@@ -831,5 +846,32 @@ fn refusal(host: &Host, options: &Options) -> Option<&'static str> {
         Some("the options have another version or size")
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// They are two places, so an ARM processor can show the new limit before the reason for it.
+    #[test]
+    fn who_sees_the_limit_sees_the_reason() {
+        const PLACE: usize = 63;
+        for _ in 0..if cfg!(miri) { 12 } else { 1000 } {
+            let limit = AtomicUsize::new(usize::MAX);
+            watch(PLACE as u32, limit.as_ptr());
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while limit.load(Relaxed) != STOPPED_LIMIT {
+                        std::hint::spin_loop();
+                    }
+                    assert!(was_stopped());
+                });
+                STOPPED.store(true, SeqCst);
+                lower(&LIMITS[PLACE]);
+            });
+            unwatch(PLACE as u32);
+            STOPPED.store(false, SeqCst);
+        }
     }
 }

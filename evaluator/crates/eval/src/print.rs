@@ -37,7 +37,9 @@ pub fn fixed_float(f: f64) -> String {
 }
 
 fn special_float(f: f64) -> String {
-    let sign = if f.is_sign_negative() { "-" } else { "" };
+    // The C library of macOS shows no sign for `nan`.
+    let has_sign = f.is_sign_negative() && !(cfg!(target_os = "macos") && f.is_nan());
+    let sign = if has_sign { "-" } else { "" };
     format!("{sign}{}", if f.is_nan() { "nan" } else { "inf" })
 }
 
@@ -394,7 +396,10 @@ mod tests {
             (0.0001, "0.0001", "0.000100"),
             (0.00001, "1e-05", "0.000010"),
             (f64::INFINITY, "inf", "inf"),
+            #[cfg(not(target_os = "macos"))]
             (-f64::NAN, "-nan", "-nan"),
+            #[cfg(target_os = "macos")]
+            (-f64::NAN, "nan", "nan"),
         ] {
             assert_eq!((&*short_float(f), &*fixed_float(f)), (short, fixed));
         }

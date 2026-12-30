@@ -233,6 +233,8 @@ struct Bridge
                     sleep(1);
                     abort();
                 }
+                // No thread of the evaluator may get this answer here, so it ends in its own code.
+                if (view(path).ends_with(getEnv("BRIDGE_IS_LATE").value_or("//"))) return EC_LATER;
                 if (!c.waits.empty() && view(path).ends_with(c.waits)) c.wait();
                 return c.guarded([&] {
                     CanonPath p(view(path));

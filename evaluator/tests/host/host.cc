@@ -10,6 +10,7 @@
 //   host collections         values that Nix has while the evaluator frees others
 //   host away                a helper that waits in a function of the host, perhaps for ever
 //   host abort PROGRAM FILE  a thread of the evaluator ends in a function of the host
+//   host late PROGRAM FILE   it ends after a wrong answer of the host
 //   host fork FILE           children of a process with an evaluator
 //   host questions           many small questions: how much memory each one keeps
 //   host memory              a flake that no disk has
@@ -34,6 +35,10 @@
 #include <iostream>
 #include <sys/wait.h>
 #include <thread>
+#ifdef __APPLE__
+#include <crt_externs.h>
+#include <mach/mach.h>
+#endif
 
 using namespace nix;
 using Clock = std::chrono::steady_clock;
@@ -46,14 +51,42 @@ static bool beginsAgain = false;
     if (!beginsAgain) throw e;
     setenv("HOST_CORE", e.why == EC_CAREFUL ? "order" : "off", 1);
     if (auto log = getEnv("_NIX_EVAL_CORE_LOG")) Bridge::append(*log, fmt("again (%s): %s\n", getenv("HOST_CORE"), e.what()));
+#ifdef __APPLE__
+    restoreProcessContext();
+    execv(getSelfExe()->c_str(), *_NSGetArgv());
+#else
     auto args = tokenizeString<std::vector<std::string>>(readFile("/proc/self/cmdline"), std::string("\0", 1));
     restoreProcessContext();
     execv("/proc/self/exe", stringsToCharPtrs({args.begin(), args.end()}).data());
+#endif
     throw SysError("starting again");
 }
 
 static double since(Clock::time_point start) { return std::chrono::duration<double, std::milli>(Clock::now() - start).count(); }
 
+#ifdef __APPLE__
+static long residentMB()
+{
+    mach_task_basic_info info;
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, reinterpret_cast<task_info_t>(&info), &count) != KERN_SUCCESS)
+        throw Error("no size of the memory");
+    return info.resident_size >> 20;
+}
+
+static size_t threads()
+{
+    thread_act_array_t all;
+    mach_msg_type_number_t count;
+    if (task_threads(mach_task_self(), &all, &count) != KERN_SUCCESS) throw Error("no number of threads");
+    for (size_t i = 0; i < count; i++) mach_port_deallocate(mach_task_self(), all[i]);
+    vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(all), count * sizeof(*all));
+    return count;
+}
+
+/// In bytes, and `ru_maxrss` of Linux is in KiB.
+static size_t mostMemory(const rusage & use) { return use.ru_maxrss; }
+#else
 static long residentMB()
 {
     auto words = tokenizeString<std::vector<std::string>>(readFile("/proc/self/statm"));
@@ -61,6 +94,9 @@ static long residentMB()
 }
 
 static size_t threads() { return std::distance(std::filesystem::directory_iterator("/proc/self/task"), {}); }
+
+static size_t mostMemory(const rusage & use) { return use.ru_maxrss * 1024ul; }
+#endif
 
 static int problems = 0;
 
@@ -266,7 +302,7 @@ static void dead(size_t limit, const std::string & program)
     rusage use;
     getrusage(RUSAGE_SELF, &use);
     auto most = limit / 4 * 5 + (250u << 20);
-    check(use.ru_maxrss * 1024ul < most, fmt("the limit is %d MB, and the process had %d MB", limit >> 20, use.ru_maxrss >> 10));
+    check(mostMemory(use) < most, fmt("the limit is %d MB, and the process had %d MB", limit >> 20, mostMemory(use) >> 20));
     Value v;
     session.state->eval(session.state->parseExprFromString("1 + 1", session.state->rootPath(CanonPath::root)), v);
     check(v.integer().value == 2, "Nix cannot go on");
@@ -280,7 +316,7 @@ static void dead(size_t limit, const std::string & program)
     auto start = Clock::now();
     session.bridge.reset();
     check(since(start) < 1000, "the end waits");
-    std::cout << what << fmt(" with %d MB\n", use.ru_maxrss >> 10);
+    std::cout << what << fmt(" with %d MB\n", mostMemory(use) >> 20);
 }
 
 static std::map<std::string, uint64_t> countsOf(Session & session)
@@ -558,9 +594,9 @@ static void away()
 }
 
 /// A thread of the evaluator ends in a function of the host.
-static void abortInside(const std::string & program, const std::string & file)
+static void abortInside(const char * how, const std::string & program, const std::string & file)
 {
-    setenv("BRIDGE_ABORTS", file.c_str(), 1);
+    setenv(how, file.c_str(), 1);
     Session session;
     uint32_t why = 0;
     try {
@@ -1285,7 +1321,8 @@ int main(int argc, char ** argv)
         else if (mode == "ends") ends(args.front());
         else if (mode == "questions") questions();
         else if (mode == "after-error") afterError();
-        else if (mode == "abort") abortInside(args.front(), args.back());
+        else if (mode == "abort") abortInside("BRIDGE_ABORTS", args.front(), args.back());
+        else if (mode == "late") abortInside("BRIDGE_IS_LATE", args.front(), args.back());
         else if (mode == "session") session(args.front());
         else if (mode == "ignored") ignored();
         else if (mode == "small") small(500000000);

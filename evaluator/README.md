@@ -8,7 +8,11 @@ It is a library with a C interface, `crates/embed/eval_core.h`. A Nix 2.36.0 wit
 
 ## Build
 
-Only rustc and the crate `libc`. The processor needs AVX2, BMI2 and FMA (x86-64-v3); `.cargo/config.toml` sets this.
+It works on `x86_64-linux`, `aarch64-linux` and `aarch64-darwin`. `docs/testing.md` says which tests ran on which computer. On other systems, a
+Nix with this library uses its own evaluator.
+
+Only rustc and the crate `libc`. An x86-64 processor needs AVX2, BMI2 and FMA (x86-64-v3); `.cargo/config.toml` sets this. An ARM
+processor needs nothing beyond ARMv8.0. On macOS, the build needs a C++ compiler with the library of Nix: see `docs/macos.md`.
 
     nix develop .. -c cargo build --release        target/release/{nixeval,libnixcore.a}
     target/release/nixeval --eval --strict -E '1 + 1'
@@ -34,6 +38,7 @@ after a change, and its program needs about 23 % more instructions.
 | `docs/heap.md` | words, objects, sets, addresses, the collector, the rules for `unsafe` |
 | `docs/threads.md` | why several threads give the result of one, and the rules for each line of code |
 | `docs/nix.md` | the evaluator inside of Nix |
+| `docs/macos.md` | what is different on macOS |
 | `docs/testing.md` | the suites, the known differences, the open points |
 | `docs/decisions.md` | what was decided and why, what was tried without a gain, numbers of the past |
 

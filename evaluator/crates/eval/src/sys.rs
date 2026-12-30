@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use native::files::{AFTER, Facts, FileReader};
+use native::files::{AFTER, Facts, FileReader, O_NONBLOCK};
 use native::host;
 use native::vm::PAGE;
 
@@ -23,9 +23,9 @@ use crate::par::MAX_THREADS;
 use crate::sym::MOST;
 use crate::word::{BASE, Sym};
 
-/// The tables of `code.rs` that the run loop reads, at addresses of 31 bits below all other areas. A program with a fixed place
-/// lies at `0x40_0000`, so the space below is for its data.
-const TABLES: usize = 0x1800_0000;
+/// The tables of `code.rs` that the run loop reads, below all other areas. On Linux, the first one is at `0x1800_0000`, so all of
+/// them have addresses of 31 bits. A program with a fixed place lies at `0x40_0000`, so the space below is for its data.
+const TABLES: usize = BASE - 0x4400_0000;
 /// The other tables of `code.rs`, after the thunks.
 const MORE_TABLES: usize = BASE + THUNK_START + THUNKS.bytes;
 const TABLE_STEP: usize = 1 << 28;
@@ -53,7 +53,7 @@ const TABLE_AREAS: [(usize, usize); TABLE_COUNT] = [
     (CODE_START + CODE_BYTES, CONSTANT_BYTES),
 ];
 const _: () = assert!(TABLE_AREAS[4].0 + TABLE_AREAS[4].1 <= BASE);
-const _: () = assert!(CODE_START < 1 << 31);
+const _: () = assert!(CODE_START % (1 << 32) < 1 << 31);
 
 /// The tables of the run loop start at different places of a page. At the same place, their first entries, which a program uses
 /// most, would be in the same few sets of the first cache.
@@ -103,7 +103,7 @@ const HUGE_FROM: usize = 4 << 20;
 /// If the system has no free area of 2 MiB more, each huge page costs a long search. A program for users must not depend on that, so
 /// with a host all pages are small. This costs about 5 % when there are free areas.
 fn huge_from() -> usize {
-    if native::host::is_there() { memory::SMALL_PAGES } else { HUGE_FROM }
+    if native::host::is_there() || cfg!(target_os = "macos") { memory::SMALL_PAGES } else { HUGE_FROM }
 }
 
 /// The end of what the main thread can use of its operand stack.
@@ -149,7 +149,7 @@ static MOST_PRIVATE: AtomicUsize = AtomicUsize::new(usize::MAX);
 pub fn limit_memory(bytes: usize) {
     MOST_BYTES.store(bytes, Ordering::Relaxed);
     let most = bytes / 100 * (OBJECTS.percent + THUNKS.percent);
-    MOST_PRIVATE.store(private_bytes().unwrap_or(0).saturating_add(most), Ordering::Relaxed);
+    MOST_PRIVATE.store(native::vm::private_bytes().unwrap_or(0).saturating_add(most), Ordering::Relaxed);
 }
 
 /// `bytes`, or so many percent of what objects and thunks can have, if that is less.
@@ -178,7 +178,8 @@ pub(crate) fn is_memory_nearly_full() -> bool {
 
 #[cold]
 fn has_more_than(limit: impl Fn(usize) -> usize) -> bool {
-    has_memory_limit() && private_bytes().is_some_and(|bytes| bytes > limit(MOST_PRIVATE.load(Ordering::Relaxed)))
+    has_memory_limit()
+        && native::vm::private_bytes().is_some_and(|bytes| bytes > limit(MOST_PRIVATE.load(Ordering::Relaxed)))
 }
 
 impl Room {
@@ -818,19 +819,7 @@ pub(crate) fn set_heap_goal(bytes: usize, threads: usize) {
 
 /// The memory of the process in bytes, if the system tells it.
 pub(crate) fn resident() -> Option<usize> {
-    Some(pages()?[0] * 4096)
-}
-
-/// Without the pages of files.
-fn private_bytes() -> Option<usize> {
-    let [all, of_files] = pages()?;
-    Some(all.saturating_sub(of_files) * 4096)
-}
-
-fn pages() -> Option<[usize; 2]> {
-    let text = std::fs::read_to_string("/proc/self/statm").ok()?;
-    let mut numbers = text.split(' ').skip(1).map_while(|number| number.parse().ok());
-    Some([numbers.next()?, numbers.next()?])
+    native::vm::resident()
 }
 
 /// A file with this bit in its mode is executable for Nix.
@@ -991,7 +980,7 @@ impl FileMap {
     /// Gives the memory back. A later read gets the bytes from the file again.
     pub fn let_go(self) {
         // SAFETY: only `Texts::read` makes this, of a map that nobody writes.
-        unsafe { memory::discard(self.0.as_ptr().addr(), self.0.len()) }.expect("madvise");
+        unsafe { native::vm::let_go(self.0.as_ptr(), self.0.len()) }.expect("madvise");
     }
 }
 
@@ -1208,7 +1197,6 @@ pub fn read_file(path: &[u8]) -> Result<Vec<u8>> {
     std::fs::read(path_of(&path))
 }
 
-const O_NONBLOCK: i32 = 0o4000;
 const EISDIR: i32 = 21;
 
 /// The size of a regular file, or 0 if only the host knows it. `None` if it is no file and no folder.

@@ -208,8 +208,9 @@ mod tests {
     #[test]
     fn a_pool_ends_when_all_work_is_done() {
         let crew = Crew { count: 4, near: None };
-        for _ in 0..if cfg!(miri) { 1 } else { 200 } {
-            let (pool, sum) = (Pool::new(vec![12u32]), AtomicU64::new(0));
+        let (rounds, first) = if cfg!(miri) { (1, 6) } else { (200, 12) };
+        for _ in 0..rounds {
+            let (pool, sum) = (Pool::new(vec![first]), AtomicU64::new(0));
             crew.together(|| {
                 if !pool.enter() {
                     return;
@@ -224,7 +225,7 @@ mod tests {
                     }
                 }
             });
-            assert_eq!(sum.load(Ordering::Relaxed), 1 << 12);
+            assert_eq!(sum.load(Ordering::Relaxed), 1 << first);
         }
     }
 
@@ -237,5 +238,74 @@ mod tests {
             done.end(job);
         });
         assert!(done.is_done(100));
+    }
+
+    /// Each of the two sees that the other one is ready, or both leave the last step to the other.
+    #[test]
+    fn jobs_that_end_together_are_done() {
+        for _ in 0..if cfg!(miri) { 12 } else { 2000 } {
+            let (done, started) = (Done::new(2), AtomicU64::new(0));
+            let end = |job| {
+                started.fetch_add(1, Ordering::Relaxed);
+                while started.load(Ordering::Relaxed) != 2 {
+                    std::hint::spin_loop();
+                }
+                done.end(job);
+            };
+            std::thread::scope(|scope| {
+                scope.spawn(|| end(1));
+                end(0);
+            });
+            assert!(done.is_done(2));
+        }
+    }
+}
+
+#[cfg(all(test, not(miri)))]
+mod real {
+    use super::*;
+    use crate::par::wait_until;
+    use std::sync::atomic::AtomicU32;
+
+    const ROUNDS: usize = 100_000;
+
+    struct Data(Vec<u32>);
+    // SAFETY: a job writes its place before its end, and others read it after that.
+    unsafe impl Sync for Data {}
+
+    /// Both jobs end at the same time, and a third thread reads what they wrote.
+    #[test]
+    fn jobs_that_end_together() {
+        let all: Vec<Done> = (0..ROUNDS).map(|_| Done::new(2)).collect();
+        let (data, turn, ready) = (Data(vec![0; ROUNDS * 64]), AtomicU32::new(0), AtomicU32::new(0));
+        let place = |round: usize, job: usize| (&raw const data.0[round * 64 + job * 32]).cast_mut();
+        let lost = AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            for job in 0..2 {
+                let (all, turn, ready, place) = (&all, &turn, &ready, &place);
+                scope.spawn(move || {
+                    for (round, done) in all.iter().enumerate() {
+                        wait_until(|| turn.load(Ordering::SeqCst) == round as u32 + 1);
+                        unsafe { place(round, job).write_volatile(1) };
+                        done.end(job);
+                        ready.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+            for (round, done) in all.iter().enumerate() {
+                turn.store(round as u32 + 1, Ordering::SeqCst);
+                while !done.is_done(2) {
+                    if ready.load(Ordering::SeqCst) == 2 * (round as u32 + 1) && !done.is_done(2) {
+                        lost.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
+                }
+                if done.is_done(2) {
+                    assert_eq!([0, 1].map(|job| unsafe { place(round, job).read_volatile() }), [1; 2]);
+                }
+                wait_until(|| ready.load(Ordering::SeqCst) == 2 * (round as u32 + 1));
+            }
+        });
+        assert_eq!(lost.into_inner(), 0, "a last step that nobody made");
     }
 }

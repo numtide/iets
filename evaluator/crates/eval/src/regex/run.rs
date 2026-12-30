@@ -74,6 +74,11 @@ enum Mode {
 }
 
 impl Matcher {
+    /// This matcher finishes each match.
+    pub fn failure(&self) -> Option<super::Error> {
+        None
+    }
+
     pub fn end(&self) -> usize {
         self.end
     }

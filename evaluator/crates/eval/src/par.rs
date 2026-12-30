@@ -79,12 +79,26 @@ impl<T> Global<T> {
 }
 
 /// It changes only while no helper runs.
-static ON: Global<bool> = Global::new(false);
+static MODE: Global<Mode> = Global::new(Mode::One);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    One,
+    Many,
+    /// One thread, on a heap with values of helpers.
+    OneAfterMany,
+}
 
 /// Whether more than one thread can run now.
 #[inline(always)]
 pub fn is_on() -> bool {
-    unsafe { *ON.at() }
+    unsafe { *MODE.at() == Mode::Many }
+}
+
+/// Whether a value can be `EARLY`.
+#[inline(always)]
+pub(crate) fn has_early() -> bool {
+    unsafe { *MODE.at() != Mode::One }
 }
 
 /// Whether a helper has a handle of a shared table. Before that, the main thread needs no lock.
@@ -110,7 +124,12 @@ pub fn has_helpers() -> bool {
 
 fn set_on(is_on: bool) {
     HAS_HELPERS.store(false, Ordering::Relaxed);
-    unsafe { *ON.at() = is_on }
+    let mode = match (is_on, had_helpers()) {
+        (true, _) => Mode::Many,
+        (false, true) => Mode::OneAfterMany,
+        (false, false) => Mode::One,
+    };
+    unsafe { *MODE.at() = mode }
 }
 
 /// While all helpers sleep, the main thread can write to shared tables without their locks. Returns what to give to the next

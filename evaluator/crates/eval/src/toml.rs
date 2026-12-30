@@ -1,5 +1,6 @@
 //! `builtins.fromTOML`
 
+#[cfg(not(target_os = "macos"))]
 mod cxx_map;
 mod parse;
 mod problem;

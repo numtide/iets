@@ -17,6 +17,7 @@ use crate::{host, vm};
 const STACK_TEXT: &str = "error: stack overflow (possible infinite recursion)\n";
 const FILE_TEXT: &str = "error: a file that the evaluator uses became shorter, or its disk has an error\n";
 const PANIC_TEXT: &str = "error: panic\n";
+const MEMORY_TEXT: &str = "error: the system gives no more memory\n";
 const NO_STACK_TEXT: &str = "error: no memory for the stack of a handler\n";
 
 /// How far from the end of its stack a function can fault.
@@ -37,8 +38,11 @@ thread_local! {
     static IS_OWN: Cell<bool> = const { Cell::new(false) };
 }
 
-/// A panic and `abort` end in the last two.
+/// A panic and `abort` end in the last ones.
+#[cfg(not(target_os = "macos"))]
 const FAULTS: [i32; 4] = [SIGSEGV, SIGBUS, SIGILL, SIGABRT];
+#[cfg(target_os = "macos")]
+const FAULTS: [i32; 5] = [SIGSEGV, SIGBUS, SIGILL, SIGABRT, libc::SIGTRAP];
 
 /// The handlers that were there before.
 struct Before(UnsafeCell<[MaybeUninit<libc::sigaction>; FAULTS.len()]>);
@@ -60,10 +64,13 @@ pub fn catch(code: i32) {
     use_signal_stack();
     install(SIGSEGV);
     install(SIGBUS);
+    install(SIGABRT);
 }
 
 /// The same in a process of another owner.
 pub(crate) fn catch_for_host() {
+    #[cfg(target_os = "macos")]
+    handler::note_thread();
     for (i, number) in FAULTS.into_iter().enumerate() {
         // SAFETY: only the old handler is read, and the place is there. Nobody uses it before `install`.
         unsafe { libc::sigaction(number, null(), BEFORE.0.get().cast::<libc::sigaction>().add(i)) };
@@ -105,6 +112,8 @@ fn install(number: i32) {
 /// for ever needs a stack of its own.
 pub fn use_signal_stack() {
     set_own(true);
+    #[cfg(target_os = "macos")]
+    handler::note_thread();
     if cfg!(miri) {
         // It has no signals.
         return;
@@ -122,6 +131,8 @@ pub fn use_signal_stack() {
 /// For a thread of the host that runs the evaluator, which can fill its stack: the handler needs another one there. Most hosts
 /// have one for each thread already.
 pub(crate) fn lend_signal_stack() {
+    #[cfg(target_os = "macos")]
+    handler::note_thread();
     struct Lent(*mut u8);
     impl Drop for Lent {
         fn drop(&mut self) {
@@ -225,6 +236,7 @@ pub unsafe fn guard(at: *const u8, bytes: usize, text: &'static str) -> std::io:
 /// A signal that `on_fault` gets, for a thread of this process.
 pub(crate) const WAKER: i32 = SIGBUS;
 /// `pthread_kill` gives this code.
+#[cfg(not(target_os = "macos"))]
 const SI_TKILL: i32 = -6;
 
 /// Ends the evaluator. Without a host, this ends the process.
@@ -235,6 +247,17 @@ pub fn end(text: &str) -> ! {
     write(text.as_bytes());
     // SAFETY: it does not return.
     unsafe { libc::_exit(EXIT_CODE.load(Relaxed)) }
+}
+
+static HAS_NO_MEMORY: AtomicBool = AtomicBool::new(false);
+
+/// For an allocator, with each new place. If it is null and the caller cannot go on, `std` calls `abort`. Then the end is that of a limit.
+#[inline(always)]
+pub fn note_memory(at: *mut u8) -> *mut u8 {
+    if at.is_null() {
+        HAS_NO_MEMORY.store(true, Relaxed);
+    }
+    at
 }
 
 /// The same for a fault of the evaluator, which is not a limit. The host works on without a word, so this writes a line.
@@ -261,10 +284,43 @@ fn write(text: &[u8]) {
     unsafe { libc::write(libc::STDERR_FILENO, text.as_ptr().cast(), text.len()) };
 }
 
-/// Whether another process has sent the signal. Then it says nothing about this thread, and it does not come again.
-fn is_from_outside(info: *const siginfo_t) -> bool {
-    // SAFETY: the system gives it to a handler with `SA_SIGINFO`, and a signal of a process has the process.
-    unsafe { (*info).si_code <= 0 && (*info).si_pid() != libc::getpid() }
+/// What the system gives to a handler with `SA_SIGINFO`.
+#[derive(Clone, Copy)]
+struct Signal {
+    number: i32,
+    info: *const siginfo_t,
+    context: *mut c_void,
+}
+
+impl Signal {
+    /// Whether another process has sent it. Then it says nothing about this thread, and it does not come again.
+    #[cfg(not(target_os = "macos"))]
+    fn is_from_outside(self) -> bool {
+        // SAFETY: a signal of a process has the process.
+        unsafe { (*self.info).si_code <= 0 && (*self.info).si_pid() != libc::getpid() }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn is_from_outside(self) -> bool {
+        match self.number {
+            // SAFETY: only for this signal, the system says who has sent it.
+            SIGABRT => unsafe { (*self.info).si_pid != libc::getpid() },
+            _ => self.is_sent(),
+        }
+    }
+
+    /// Whether it can be from `pthread_kill`.
+    #[cfg(not(target_os = "macos"))]
+    fn is_sent(self) -> bool {
+        // SAFETY: each signal has a code.
+        unsafe { (*self.info).si_code == SI_TKILL }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn is_sent(self) -> bool {
+        // SAFETY: the context of a handler that runs.
+        unsafe { crate::macos::is_sent(self.number, self.context.cast()) }
+    }
 }
 
 fn end_by_signal(number: i32) {
@@ -275,21 +331,102 @@ fn end_by_signal(number: i32) {
     }
 }
 
-/// Only what a handler of a signal can do: no allocator and no lock.
+#[cfg(not(target_os = "macos"))]
 extern "C" fn on_fault(number: i32, info: *const siginfo_t, context: *mut c_void) {
+    handle(Signal { number, info, context })
+}
+
+/// macOS uses the other stack only if no handler runs there, and for it, a handler ends only with its return. So `leave_handler` ends
+/// `handle`, and the thread goes to the way out after the return.
+#[cfg(target_os = "macos")]
+extern "C" fn on_fault(number: i32, info: *const siginfo_t, context: *mut c_void) {
+    extern "C" fn run(signal: *mut c_void) {
+        // SAFETY: the call below gives this signal.
+        handle(unsafe { *signal.cast::<Signal>() })
+    }
+    let mut signal = Signal { number, info, context };
+    if !handler::is_known_thread() {
+        return pass_on(signal);
+    }
+    let before = handler::PLACE.get();
+    // SAFETY: `run` takes this signal.
+    let is_done = unsafe { host::call(run, (&raw mut signal).cast(), handler::PLACE.with(Cell::as_ptr)) };
+    handler::PLACE.set(before);
+    if !is_done {
+        // SAFETY: `leave_handler` has written the place of a call that runs.
+        unsafe { crate::macos::go_on_at(context.cast(), host::leave_call, handler::WAY_OUT.get()) }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod handler {
+    use super::*;
+
+    thread_local! {
+        /// Where `on_fault` goes on, if it runs on this thread.
+        pub static PLACE: Cell<*mut c_void> = const { Cell::new(null_mut()) };
+        /// Where the thread goes on after it.
+        pub static WAY_OUT: Cell<*mut c_void> = const { Cell::new(null_mut()) };
+    }
+
+    fn key() -> libc::pthread_key_t {
+        static KEY: OnceLock<libc::pthread_key_t> = OnceLock::new();
+        *KEY.get_or_init(|| {
+            let mut key = 0;
+            // SAFETY: the call writes only this place.
+            assert!(unsafe { libc::pthread_key_create(&mut key, None) } == 0, "a key for each thread");
+            key
+        })
+    }
+
+    /// The first use of a `thread_local` can call the allocator, and a thread of the host can have a fault there.
+    pub fn is_known_thread() -> bool {
+        // SAFETY: `key` made it before the handlers were there.
+        !unsafe { libc::pthread_getspecific(key()) }.is_null()
+    }
+
+    pub fn note_thread() {
+        // SAFETY: only `is_known_thread` reads the pointer.
+        unsafe { libc::pthread_setspecific(key(), std::ptr::without_provenance(1)) };
+        PLACE.set(null_mut());
+    }
+}
+
+/// If a handler runs on this thread, it ends now, and after it the call that wrote `place`.
+///
+/// # Safety
+/// As for `way_out::leave`.
+#[cfg(target_os = "macos")]
+pub(crate) unsafe fn leave_handler(place: *mut c_void) {
+    let handler = handler::PLACE.get();
+    if !handler.is_null() {
+        handler::WAY_OUT.set(place);
+        // SAFETY: `on_fault` waits for the end of this call.
+        unsafe { host::leave_call(handler) }
+    }
+}
+
+/// Only what a handler of a signal can do: no allocator and no lock.
+fn handle(signal: Signal) {
+    let Signal { number, info, context } = signal;
     let has_host = HAS_HOST.load(SeqCst);
-    // SAFETY: the system gives it to a handler with `SA_SIGINFO`.
-    if has_host && number == WAKER && unsafe { (*info).si_code } == SI_TKILL && host::is_waker(is_own()) {
+    if has_host && number == WAKER && signal.is_sent() && host::is_waker(is_own()) {
         return;
     }
-    if has_host && (!is_own() || is_from_outside(info)) {
-        return pass_on(number, info, context);
+    if has_host && (!is_own() || signal.is_from_outside()) {
+        return pass_on(signal);
     }
-    if is_from_outside(info) {
+    if signal.is_from_outside() {
         return end_by_signal(number);
     }
-    if number == SIGILL || number == SIGABRT {
-        end_by_fault(PANIC_TEXT)
+    if number == SIGABRT && HAS_NO_MEMORY.load(Relaxed) {
+        end(MEMORY_TEXT)
+    }
+    if !matches!(number, SIGSEGV | SIGBUS) {
+        if has_host {
+            end_by_fault(PANIC_TEXT)
+        }
+        return end_by_signal(number);
     }
     // SAFETY: the system gives both to a handler with `SA_SIGINFO`.
     let (at, (stack, code)) = unsafe { ((*info).si_addr().addr(), registers(context.cast())) };
@@ -317,15 +454,16 @@ extern "C" fn on_fault(number: i32, info: *const siginfo_t, context: *mut c_void
 }
 
 /// Calls the handler of the host.
-fn pass_on(number: i32, info: *const siginfo_t, context: *mut c_void) {
+fn pass_on(signal: Signal) {
+    let Signal { number, info, context } = signal;
     let Some(i) = FAULTS.iter().position(|&fault| fault == number) else { return };
     // SAFETY: `catch_for_host` has filled the place, and the system has given these arguments. The type of the handler
     // depends on SA_SIGINFO.
     unsafe {
         let old = (*BEFORE.0.get())[i].assume_init_ref();
         match old.sa_sigaction {
-            libc::SIG_IGN if is_from_outside(info) => {}
-            libc::SIG_DFL if is_from_outside(info) => end_by_signal(number),
+            libc::SIG_IGN if signal.is_from_outside() => {}
+            libc::SIG_DFL if signal.is_from_outside() => end_by_signal(number),
             libc::SIG_DFL | libc::SIG_IGN => _ = libc::signal(number, libc::SIG_DFL),
             handler if old.sa_flags & libc::SA_SIGINFO != 0 => {
                 std::mem::transmute::<usize, Handler>(handler)(number, info, context)
@@ -347,7 +485,14 @@ unsafe fn registers(context: *const libc::ucontext_t) -> (usize, usize) {
 
 /// # Safety
 /// As above.
-#[cfg(target_arch = "aarch64")]
+#[cfg(target_os = "macos")]
+unsafe fn registers(context: *const libc::ucontext_t) -> (usize, usize) {
+    unsafe { crate::macos::registers(context) }
+}
+
+/// # Safety
+/// As above.
+#[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
 unsafe fn registers(context: *const libc::ucontext_t) -> (usize, usize) {
     let registers = unsafe { &(*context).uc_mcontext };
     (registers.sp as usize, registers.pc as usize)
@@ -365,7 +510,12 @@ mod tests {
             libc::sigaltstack(std::ptr::null(), &mut stack);
             stack.ss_sp.addr()
         };
-        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
-        assert!(maps.lines().any(|line| line.contains(&format!("-{stack:x} ---p"))), "{stack:x}\n{maps}");
+        #[cfg(target_os = "macos")]
+        assert!(crate::macos::is_guard(stack - 1) && !crate::macos::is_guard(stack));
+        #[cfg(not(target_os = "macos"))]
+        {
+            let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+            assert!(maps.lines().any(|line| line.contains(&format!("-{stack:x} ---p"))), "{stack:x}\n{maps}");
+        }
     }
 }

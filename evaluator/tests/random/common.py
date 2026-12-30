@@ -2,6 +2,8 @@
 
 import collections
 import concurrent.futures
+import contextlib
+import ctypes
 import os
 import random
 import re
@@ -16,7 +18,7 @@ import time
 NIX = os.environ.get("NIX_ORACLE", "/nix/store/2k0k60h2bzva1ic8smphmppq7d5fi5s3-nix-2.36.0/bin/nix-instantiate")
 JOBS = int(os.environ.get("JOBS", "5"))
 TESTS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-LIMIT = int(os.environ.get("LIMIT", "30"))
+LIMIT = int(os.environ.get("LIMIT", "0")) or 30 * int(os.environ.get("SLOWER", "1"))
 # In MB. A random program can need any amount, and several of them run at the same time.
 MEMORY = int(os.environ.get("MEMORY", "2000"))
 
@@ -86,23 +88,39 @@ def run(command, folder, variables=None, text=None):
 
 def kill(process):
     """Ends the program and all that it started."""
-    try:
+    # macOS does not permit it for a program that has ended.
+    with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
+
+
+def resident(pid):
+    """The memory of a program in bytes, or None after its end."""
+    if sys.platform == "darwin":
+        # `rusage_info_v0` of <sys/resource.h>: `ri_resident_size` comes after a name of 16 bytes and 6 numbers.
+        numbers = (ctypes.c_uint64 * 12)()
+        return numbers[8] if ctypes.CDLL(None).proc_pid_rusage(pid, 0, numbers) == 0 else None
+    try:
+        with open(f"/proc/{pid}/statm") as file:
+            return int(file.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+    except (OSError, IndexError):
+        return None
 
 
 def stop_at_limits(process):
     """Such a program ends with 137, as a crash."""
     end = time.monotonic() + LIMIT
     while process.poll() is None:
-        try:
-            pages = int(open(f"/proc/{process.pid}/statm").read().split()[1])
-        except (OSError, IndexError):
+        memory = resident(process.pid)
+        if memory is None:
             return
-        if pages * 4096 > MEMORY << 20 or time.monotonic() > end:
+        if memory > MEMORY << 20 or time.monotonic() > end:
             return kill(process)
         time.sleep(0.05)
+
+
+def peak(used):
+    """The most memory of a program in bytes, from what `wait4` gives."""
+    return used.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
 
 
 def read_counts(path):

@@ -5,11 +5,12 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use crate::files::parent;
 use crate::par::{self, Shared};
 use crate::pos::{Lines, Pos};
 use crate::source::WHOLE_SET;
 use crate::sym;
-use crate::sys::exit_full;
+use crate::sys::{self, exit_full};
 use crate::table::{Numbers, Table, pair};
 use crate::vm::Vm;
 use crate::word::*;
@@ -70,6 +71,8 @@ pub struct Origins {
     last_pairs: Box<[LastPair; LAST_PAIRS]>,
     /// By file.
     pub(crate) lines: RefCell<HashMap<FileId, Lines>>,
+    /// For each folder of a file with a position: whether it is a link or below one.
+    links: RefCell<HashMap<Vec<u8>, bool>>,
 }
 
 struct All {
@@ -102,8 +105,28 @@ impl Default for Origins {
 }
 
 impl Origins {
+    /// Whether a folder in the path of a file is a link. Nix cannot read such a file again, so its positions have only the byte, and
+    /// errors show no code.
+    pub(crate) fn is_below_link(&self, path: &[u8]) -> bool {
+        let folder = parent(path);
+        if folder == b"/" || !path.starts_with(b"/") {
+            return false;
+        }
+        if let Some(&known) = self.links.borrow().get(folder) {
+            return known;
+        }
+        let found = self.is_below_link(folder) || sys::read_link(folder).is_ok();
+        self.links.borrow_mut().insert(folder.to_vec(), found);
+        found
+    }
+
     fn with(all: Shared<All>) -> Origins {
-        Origins { all, last_pairs: Box::new([LastPair::default(); LAST_PAIRS]), lines: RefCell::default() }
+        Origins {
+            all,
+            last_pairs: Box::new([LastPair::default(); LAST_PAIRS]),
+            lines: RefCell::default(),
+            links: RefCell::default(),
+        }
     }
 
     /// The same origins for a helper thread.

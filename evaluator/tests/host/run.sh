@@ -74,6 +74,7 @@ table() {
 
 # The evaluator says no before it runs an instruction that is not there. OLD=yes: the library is a build for x86-64-v2.
 processors() {
+  [ "$(uname -m)" = x86_64 ] || { echo "only for x86-64"; return; }
   local qemu cpu want got code=0 good=(Haswell) old
   # Without BMI1 or LZCNT, the C library fails first.
   old=(Nehalem SandyBridge Haswell,-{avx2,bmi2,f16c,fma,movbe})
@@ -159,7 +160,13 @@ for part; do
       # One time on the main thread of the evaluator, and one time on a helper.
       echo 1 >"$HOST/one.nix"
       MOST=20 mode abort "import $HOST/one.nix" /one.nix &&
-        MOST=20 mode abort "builtins.deepSeq (builtins.genList (i: if i == 900 then builtins.readFile $HOST/one.nix else builtins.foldl' (a: b: a + b) i (builtins.genList (x: x) 1000)) 1000) 1" /one.nix ;;
+        MOST=20 mode abort "builtins.deepSeq (builtins.genList (i: if i == 900 then builtins.readFile $HOST/one.nix else builtins.foldl' (a: b: a + b) i (builtins.genList (x: x) 1000)) 1000) 1" /one.nix &&
+        MOST=20 mode late "import $HOST/one.nix" /one.nix &&
+        # A helper has a value that the main thread asked for.
+        MOST=20 mode late "let work = i: builtins.foldl' (a: b: a + b) i (builtins.genList (x: x) 1000);
+          many = builtins.length (builtins.filter (x: x > 5) (map work (builtins.genList (i: i) 2000)));
+          value = i: { name = \"a\${toString i}\"; value = if i == 30 then builtins.readFile $HOST/one.nix else work i; };
+          set = builtins.listToAttrs (builtins.genList value 40); in builtins.seq many (set == set // { z = 1; } || set // { z = 1; } == set // { z = 1; })" /one.nix ;;
     *) mode "$part" ;;
   esac >"$HOST/$part.txt"; code=$?
   [ $code = 0 ] || bad=1

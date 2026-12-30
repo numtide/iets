@@ -156,7 +156,7 @@ struct Turns {
     /// `None`: a thread starts this helper now, or the system refused it.
     helpers: Vec<Option<Helper>>,
     /// A bit for each helper that never goes on. See `Team::leave` and `Team::take_from_those_away`.
-    lost: u64,
+    lost: AtomicU64,
     /// Those of them whose part of the heap and whose thunks nobody has.
     left: u64,
     /// Those whose thunks the main thread has to take. See `Vm::take_thunks`.
@@ -411,7 +411,7 @@ impl Turns {
     }
 
     fn is_lost(&self, thread: u32) -> bool {
-        self.lost >> thread & 1 == 1
+        self.lost.load(Ordering::Relaxed) >> thread & 1 == 1
     }
 
     /// Whether the owner of a thunk waits for `me`, directly or not, or cannot go on.
@@ -475,7 +475,7 @@ impl Team {
             areas: Vec::new(),
             handed: [const { None }; MAX_THREADS],
             helpers: Vec::new(),
-            lost: 0,
+            lost: AtomicU64::new(0),
             left: 0,
             gone: 0,
             woken: 0,
@@ -851,7 +851,7 @@ impl Team {
         let _lock = self.turns.lock();
         let turns = &mut *self.turns;
         let number = turns.helpers.len() as u32 + 1;
-        let helpers = number - 1 - turns.lost.count_ones();
+        let helpers = number - 1 - turns.lost.load(Ordering::Relaxed).count_ones();
         let is_asking = self.signs.is_asking.load(Ordering::SeqCst);
         let has_nobody = turns.idle.is_empty() && turns.ready.is_empty();
         let has_tasks = self.signs.queued.load(Ordering::Relaxed) != 0;
@@ -1314,7 +1314,7 @@ impl Team {
     pub fn leave(&mut self) -> ! {
         let me = self.me;
         self.arrange(|turns, signs| {
-            turns.lost |= 1 << me;
+            turns.lost.fetch_or(1 << me, Ordering::Relaxed);
             turns.left |= 1 << me;
             // Those that wait for this thread look at its thunk again.
             turns.end_waits(|_| true);
@@ -1327,11 +1327,11 @@ impl Team {
     }
 
     pub fn lost(&self) -> u32 {
-        self.turns.lost.count_ones()
+        self.turns.lost.load(Ordering::Relaxed).count_ones()
     }
 
     pub fn has_lost(&self) -> bool {
-        self.turns.lost != 0
+        self.turns.lost.load(Ordering::Relaxed) != 0
     }
 
     /// Whether a helper has left in the middle of an operation.
@@ -1346,7 +1346,8 @@ impl Team {
         let away: Vec<(u32, *mut Vm)> = {
             let _lock = self.turns.lock();
             let turns = &*self.turns;
-            let helpers = (1..).zip(&turns.helpers).filter(|&(number, _)| only & !turns.lost & 1 << number != 0);
+            let only = only & !turns.lost.load(Ordering::Relaxed);
+            let helpers = (1..).zip(&turns.helpers).filter(|&(number, _)| only & 1 << number != 0);
             let away = helpers.filter_map(|(number, helper)| Some((number, helper.as_ref()?)));
             away.filter(|(_, helper)| helper.seat.take()).map(|(number, helper)| (number, helper.vm)).collect()
         };
@@ -1358,7 +1359,7 @@ impl Team {
             }
             self.signs.guesses.fetch_and(!(1 << number), Ordering::SeqCst);
             self.arrange(|turns, signs| {
-                turns.lost |= 1 << number;
+                turns.lost.fetch_or(1 << number, Ordering::Relaxed);
                 turns.gone |= 1 << number;
                 turns.release(signs, area);
             });
@@ -1559,6 +1560,9 @@ fn forget_question(thunk: Word) {
 }
 
 #[cfg(test)]
+mod order;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::testing::{many, vm_with};
@@ -1708,7 +1712,7 @@ mod tests {
         assert!(!turns.is_cycle(0, first));
         turns.waits[1] = second;
         assert!(!turns.is_cycle(0, first) && turns.is_cycle(2, first));
-        turns.lost = 1 << 3;
+        turns.lost = AtomicU64::new(1 << 3);
         turns.waits[2] = third;
         assert!(turns.is_cycle(0, first) && turns.is_cycle(0, third));
         (turns.waits[1], turns.waits[2]) = (0, 0);

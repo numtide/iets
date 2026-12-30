@@ -70,9 +70,10 @@ part_library() { in_nix library; }
 part_one-processor() { ONE_PROCESSOR=yes in_nix one-processor; }
 # The form of the program and of the library for processors without AVX2
 part_old-processor() {
+  [ "$(uname -m)" = x86_64 ] || not_run "only for x86-64"
   local folder=$GATE/old
   CARGO_TARGET_DIR=$folder in_shell cargo build --release -j "$THREADS" -p nixeval -p embed \
-    --config 'build.rustflags=["-Ctarget-cpu=x86-64-v2"]' || return 1
+    --config "target.'cfg(target_arch = \"x86_64\")'.rustflags=[\"-Ctarget-cpu=x86-64-v2\"]" || return 1
   HOST=$GATE/old-host OLD=yes "$tests/host/run.sh" "$folder/release/libnixcore.a" processors || return 1
   quick old-processor "$folder/release/nixeval"
 }
@@ -252,7 +253,7 @@ part_files() {
   in_shell cargo build -q -j "$THREADS" -p nixeval && python "$tests/random/files.py" "$SEED" 20000 "$CARGO_TARGET_DIR/debug/nixeval"
 }
 part_races() { "$tests/sanitize.sh" thread; }
-part_miri() { "$tests/sanitize.sh" miri; }
+part_miri() { "$tests/sanitize.sh" miri && "$tests/sanitize.sh" order; }
 # Whether the tests find faults on purpose
 part_faults() { python "$tests/faults/run.py"; }
 # What Nix with this evaluator can read and start. PACKAGE is the folder of that Nix.
@@ -277,6 +278,8 @@ part_package() {
   python "$tests/package/outside.py" "$PACKAGE" || code=1
   python "$tests/package/images.py" "$PACKAGE" || code=1
   python "$tests/package/settings.py" "$SEED" 1000 "$PACKAGE" || code=1
+  python "$tests/package/names.py" "$PACKAGE" || code=1
+  python "$tests/package/starts.py" "$PACKAGE" || code=1
   if [ -n "${CHECKED_PACKAGE:-}" ]; then
     python "$tests/package/mixed.py" "$SEED" 300 "$CHECKED_PACKAGE" || code=1
     python "$tests/package/orders.py" "$CHECKED_PACKAGE" answers printed results || code=1

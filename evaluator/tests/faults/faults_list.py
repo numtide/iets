@@ -10,6 +10,7 @@ A test is one of these. `ways*8` runs up to 8 times, for a fault that only some 
   random TOOL COUNT  a tool of ../random
   host PART..        parts of ../host/run.sh, with a collection and a look for dead numbers at each place where one is possible
   unit PACKAGE ..    unit tests: the arguments of `cargo test -p`
+  order PACKAGE TEST..   unit tests of ../sanitize.sh order, for a wrong order of memory accesses
   none               no test finds it. The comment has the reason
 A fault whose text is not in the source any more is BAD: write it again for the new source, or take it out with the code that it was in.
 """
@@ -274,8 +275,8 @@ fault("handlers-stay", "unit native",
       ("native/src/fault.rs", "if now.sa_sigaction == on_fault as Handler as usize {",
        "if true || now.sa_sigaction == on_fault as Handler as usize {"))
 fault("signal-inside", "unit native",
-      ("native/src/fault.rs", "unsafe { (*info).si_code <= 0 &&",
-       "unsafe { false && (*info).si_code <= 0 &&"))
+      ("native/src/fault.rs", "unsafe { (*self.info).si_code <= 0 &&",
+       "unsafe { false && (*self.info).si_code <= 0 &&"))
 fault("stack-unguarded", "unit native",
       ("native/src/fault.rs", "if area.is_null() || unsafe { vm::protect(area, vm::PAGE) }.is_err() {",
        "if area.is_null() {"))
@@ -405,3 +406,60 @@ fault("grown-loses-rest", "none",
        "self.par.team.put_back(Task { next: i + 1, stops: 0, is_result: false, ..task });"))
 fault("main-waits-for-a-lost-helper", "host abort",
       ("eval/src/par/schedule.rs", "            native::host::while_waiting();\n            let own = self.arrange(", "            let own = self.arrange("))
+fault("next-session-before-the-end", "unit*40 native --test host asks_answers",
+      ("native/src/host/desk.rs", "        finish();\n        // Not before", "        IS_ENDING.store(true, SeqCst);\n        finish();\n        // Not before"))
+fault("asker-waits-for-a-lost-helper", "host abort",
+      ("eval/src/par/schedule.rs", "sleep_for(Duration::from_millis(1));\n            native::host::while_waiting();\n", "sleep_for(Duration::from_millis(1));\n"))
+ORDER = "par::schedule::order::"
+fault("order-stopped", "order native host::desk::tests::who_sees_the_limit_sees_the_reason",
+      ("native/src/host/desk.rs", "    fence(Acquire);\n", "    let _ = fence;\n    let _ = Acquire;\n"))
+fault("order-queue", f"order nixeval {ORDER}a_new_task_wakes_a_helper",
+      ("eval/src/par/schedule.rs", "signs.room.store(if has_idle { free } else { 0 }, Ordering::SeqCst);",
+       "signs.room.store(if has_idle { free } else { 0 }, Ordering::Release);"))
+fault("order-key", f"order nixeval {ORDER}a_key_comes_with_its_value",
+      ("eval/src/table.rs", "par::publish(&raw mut (*entry).high, (key >> 32) as u32);",
+       "(*(&raw mut (*entry).high as *const std::sync::atomic::AtomicU32)).store((key >> 32) as u32, std::sync::atomic::Ordering::Relaxed);"))
+fault("order-number", f"order nixeval {ORDER}a_number_comes_with_its_thing",
+      ("eval/src/par.rs", "(*(p as *const AtomicU32)).load(Ordering::Acquire)",
+       "(*(p as *const AtomicU32)).load(Ordering::Relaxed)"))
+REAL = f"order nixeval {ORDER}real::"
+fault("order-publish", f"{REAL}a_published_word",
+      ("eval/src/par.rs", "(*(p as *const AtomicU32)).store(word, Ordering::Release)",
+       "(*(p as *const AtomicU32)).store(word, Ordering::Relaxed)"))
+fault("order-publish-both", f"{REAL}two_published_words",
+      ("eval/src/par.rs", "(*(p as *const AtomicU64)).store(words, Ordering::Release)",
+       "(*(p as *const AtomicU64)).store(words, Ordering::Relaxed)"))
+fault("order-publish-address", f"{REAL}a_published_address",
+      ("eval/src/par.rs", ".store(address, Ordering::Release)", ".store(address, Ordering::Relaxed)"))
+fault("order-swap", f"{REAL}the_end_of_a_thunk_of_the_main_thread",
+      ("eval/src/par.rs", ".swap(words, Ordering::SeqCst)", ".swap(words, Ordering::Acquire)"))
+fault("order-change", f"{REAL}the_end_of_a_thunk_of_a_helper",
+      ("eval/src/par.rs", "compare_exchange(old, new, Ordering::SeqCst, Ordering::SeqCst)",
+       "compare_exchange(old, new, Ordering::Acquire, Ordering::Acquire)"))
+fault("order-slot", f"{REAL}a_slot_that_gets_its_cell",
+      ("eval/src/par.rs", "place.compare_exchange(start, word, Ordering::SeqCst, Ordering::SeqCst)",
+       "place.compare_exchange(start, word, Ordering::Relaxed, Ordering::Relaxed)"))
+fault("order-read-both", f"{REAL}two_published_words",
+      ("eval/src/par.rs", "(*(p as *const AtomicU64)).load(Ordering::Acquire)",
+       "(*(p as *const AtomicU64)).load(Ordering::Relaxed)"))
+fault("order-unlock", f"{REAL}what_a_lock_protects",
+      ("eval/src/par.rs", "            self.owner.store(0, Ordering::Release);", "            self.owner.store(0, Ordering::Relaxed);"))
+fault("order-lock", f"{REAL}what_a_lock_protects",
+      ("eval/src/par.rs", "while self.owner.compare_exchange(0, me + 1, Ordering::SeqCst, Ordering::SeqCst).is_err()",
+       "while self.owner.compare_exchange(0, me + 1, Ordering::Relaxed, Ordering::Relaxed).is_err()"))
+fault("order-queued", f"order nixeval {ORDER}a_new_task_wakes_a_helper",
+      ("eval/src/par/schedule.rs", "if self.signs.room.load(Ordering::SeqCst) == 0 {",
+       "if self.signs.room.load(Ordering::Relaxed) == 0 {"))
+fault("question-over-the-end", "unit nixeval --lib a_question_or_the_end",
+      ("eval/src/par/schedule.rs", "if asked == state || place.compare_exchange(state, asked, Ordering::SeqCst, Ordering::SeqCst).is_ok() {",
+       "if asked == state || {\n            place.store(asked, Ordering::Relaxed);\n            true\n        } {"))
+fault("two-in-one-room", "unit nixeval --lib two_joins_want_the_same_room",
+      ("eval/src/heap/views.rs", "} else if !par::change_both(buffer.add(USED), both(start, end), used) {",
+       "} else if {\n            (buffer.add(USED) as *mut u64).write(used);\n            false\n        } {"))
+# The only reader outside of the lock is `all_units`, and `keep_image_if` ends all helpers before it. So another order changes nothing now.
+fault("order-units", "none",
+      ("eval/src/room.rs", "self.units.extend(units);\n        self.units_end.store(self.units.len(), Ordering::Release);",
+       "self.units.extend(units);\n        self.units_end.store(self.units.len(), Ordering::Relaxed);"))
+fault("order-jobs", "order nixeval collect::team::tests::jobs_that_end_together_are_done",
+      ("eval/src/collect/team.rs", "self.jobs[job].store(true, Ordering::SeqCst);",
+       "self.jobs[job].store(true, Ordering::Release);"))

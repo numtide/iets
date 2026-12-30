@@ -124,6 +124,16 @@ def write(path, text, mode=0o644):
     os.chmod(path, mode)
 
 
+def remove(path):
+    """The writer of the last command can still make a file there."""
+    for _ in range(200):
+        try:
+            return shutil.rmtree(path)
+        except OSError:
+            time.sleep(0.05)
+    raise TimeoutError(path)
+
+
 def private(package, folder):
     write(f"{folder}/code.nix", TEXT)
     write(f"{folder}/secret.nix", TEXT.replace("a text without an end", "the secret of a private file"), 0o600)
@@ -168,7 +178,7 @@ def wrong(package, folder):
             stays += os.path.exists(f"{place.cache}/{name}")
             result, log = place.value("code.nix")
             others += result.stdout != value or "again" in log
-        shutil.rmtree(place.path)
+        remove(place.path)
     yield f"{used} changed images were used and {ends} ended the evaluator, {stays} of them stayed, and {others} next commands were wrong", ends > 0 and stays + others == 0
     # The same bytes at the place of an evaluator with other settings.
     options = ("--extra-experimental-features", "pipe-operators")

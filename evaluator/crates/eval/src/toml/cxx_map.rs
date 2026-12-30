@@ -3,7 +3,7 @@
 //! hashtable_c++0x.cc and hash_bytes.cc of libstdc++.
 
 /// `std::hash<std::string>`, which is MurmurHash64A.
-pub fn hash(text: &[u8]) -> u64 {
+fn hash(text: &[u8]) -> u64 {
     const FACTOR: u64 = 0xc6a4_a793_5bd1_e995;
     let mixed = |state: u64| state ^ state >> 47;
     let mut state = 0xc70f_6907 ^ (text.len() as u64).wrapping_mul(FACTOR);
@@ -74,8 +74,13 @@ impl Map<'_> {
     }
 }
 
+/// The numbers of the names in the order of the map, which gets them one after the other.
+pub fn order_of_names(names: &[&[u8]]) -> Vec<u32> {
+    order(&names.iter().map(|name| hash(name)).collect::<Vec<_>>())
+}
+
 /// The keys in the order of the map. `hashes` has the keys in the order in which the map got them.
-pub fn order(hashes: &[u64]) -> Vec<u32> {
+fn order(hashes: &[u64]) -> Vec<u32> {
     let mut map = Map { hashes, next: vec![0; hashes.len() + 1], buckets: Vec::new() };
     let mut sizes = SIZES.iter();
     for key in 0..hashes.len() {

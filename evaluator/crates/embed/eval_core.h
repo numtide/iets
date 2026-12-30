@@ -31,7 +31,7 @@ extern "C" {
 
 /* It changes with each change of this file. Each side compares `version` and `size` of the tables of the other side for
  * equality. If one is different, there is no core. */
-#define EC_VERSION 9
+#define EC_VERSION 10
 
 typedef struct ec_text {
   const char *data;
@@ -372,6 +372,9 @@ typedef struct ec_host {
   /* The asking thread. It calls `run(state)` one time and then returns. `run` goes on with another stack, which has no value of
    * the host. So a collector of the host that runs in this time looks at the stack as it was here. NULL: `run` needs no help. */
   void (*aside)(void *self, void (*run)(void *state), void *state);
+  /* Any thread. Whether an earlier evaluation has written down the hash of this source, and the source cannot have changed. Then the
+   * core does not read it. kind: EC_TREE or EC_FLAT. `hash` gets 32 bytes. */
+  int (*known)(void *self, ec_text source, uint32_t kind, unsigned char *hash);
 } ec_host;
 
 /* ---- The start ----------------------------------------------------------------------------------------------------- */

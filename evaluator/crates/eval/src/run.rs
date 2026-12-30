@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::builtins::{BUILTINS, Last};
 use crate::code::{self, Body, Code, desc, op};
+use crate::depth::PULLED;
 use crate::error::Step;
 use crate::heap::{
     Ends, SLOTS, at, copy_arguments, copy_words, header, read_pair, read_shared, state, word_of, write_pair,
@@ -30,14 +31,14 @@ pub(crate) struct Record {
     pub kind: u32,
     pub pc: u32,
     pub fp: Word,
-    /// The address.
+    /// The low half of the address.
     pub sp: u32,
 }
 
 impl Record {
     #[inline(always)]
     pub fn stack(self) -> *mut u32 {
-        pointer(self.sp as usize) as *mut u32
+        pointer(whole_address(self.sp)) as *mut u32
     }
 }
 
@@ -146,6 +147,8 @@ pub(crate) struct Machine {
     pub control_limit: usize,
     /// Whether the next start of a function goes to `Next::Collect`. See `Vm::pull`.
     pub is_pulled: bool,
+    /// `cs` of the loop that runs now, in a debug build.
+    pub active: *mut Record,
 }
 
 /// A call has at most two native levels: one that compares or prints, and one that forces a part of it. Each one can use
@@ -167,6 +170,7 @@ pub(crate) const IN_BUILTIN: u32 = 1;
 impl Machine {
     pub fn new(stacks: Stacks) -> Machine {
         let records = pointer(stacks.control) as *mut Record;
+        assert!(cfg!(miri) || stacks.control > PULLED * size_of::<Record>(), "the place of the control stack");
         // `mmap` gives zeros, and the replacement for Miri does not.
         #[cfg(miri)]
         unsafe {
@@ -184,6 +188,7 @@ impl Machine {
             operand_limit: stacks.operands + stacks.operand_bytes / 4 * 3,
             control_limit: stacks.control + stacks.control_bytes / 4 * 3,
             is_pulled: false,
+            active: records,
         }
     }
 }
@@ -194,8 +199,8 @@ impl Vm {
     pub fn force(&mut self, cell: Word) -> Word {
         match self.heap.settled(cell) {
             Some(value) => value,
-            None if par::is_on() => self.force_early(cell),
-            None => unsafe { self.run::<false, false>(cell, 0, Next::Force) },
+            None if par::has_early() => self.force_early(cell),
+            None => unsafe { self.run::<false, false, false>(cell, 0, Next::Force) },
         }
     }
 
@@ -226,9 +231,11 @@ impl Vm {
     unsafe fn run_with_others(&mut self, acc: Word, count: u32, next: Next) -> Word {
         unsafe {
             if self.is_helper() {
-                self.run::<true, true>(acc, count, next)
+                self.run::<true, true, false>(acc, count, next)
+            } else if par::is_on() {
+                self.run::<true, false, false>(acc, count, next)
             } else {
-                self.run::<true, false>(acc, count, next)
+                self.run::<false, false, true>(acc, count, next)
             }
         }
     }
@@ -244,10 +251,10 @@ impl Vm {
             }
         }
         let count = args.len() as u32;
-        if par::is_on() {
+        if par::has_early() {
             unsafe { self.run_with_others(f, count, Next::Apply) }
         } else {
-            unsafe { self.run::<false, false>(f, count, Next::Apply) }
+            unsafe { self.run::<false, false, false>(f, count, Next::Apply) }
         }
     }
 
@@ -308,10 +315,18 @@ impl Vm {
     }
 
     #[inline(always)]
+    pub(crate) fn note_active(&mut self, cs: *mut Record) {
+        if cfg!(debug_assertions) {
+            self.machine.active = cs;
+        }
+    }
+
+    #[inline(always)]
     fn leave(&mut self, result: Word, sp: *mut u32, cs: *mut Record) -> Word {
         self.machine.native_depth = self.machine.native_depth.wrapping_sub(1);
         self.machine.sp = sp;
         self.machine.cs = cs;
+        self.note_active(cs);
         result
     }
 
@@ -410,9 +425,9 @@ impl Vm {
     }
 
     /// Runs until the record that it pushes gets a value. `count` words lie above `machine.sp`. `MANY` is for one of
-    /// several threads, and `HELPER` for a helper.
+    /// several threads, `HELPER` for a helper, and `AFTER` for the only thread if there were helpers before.
     #[inline(never)]
-    unsafe fn run<const MANY: bool, const HELPER: bool>(
+    unsafe fn run<const MANY: bool, const HELPER: bool, const AFTER: bool>(
         &mut self,
         mut acc: Word,
         mut count: u32,
@@ -425,6 +440,7 @@ impl Vm {
             return self.stop();
         }
         self.machine.native_depth += 1;
+        debug_assert!(self.machine.cs == self.machine.active, "the loop outside of this one has not saved its stacks");
         unsafe {
             let mut pc = code::at(Code::RETURN);
             let mut fp = at(self.heap.root_frame);
@@ -539,7 +555,7 @@ impl Vm {
                         let runs_again = state & state::BUSY_APPLY != 0 && (!MANY || self.is_own(state));
                         if state & 3 == state::DONE {
                             acc = second;
-                            if !self.may_use::<MANY, HELPER>(thunk, state, cs) {
+                            if (MANY || AFTER) && !self.may_use::<HELPER>(thunk, state, cs) {
                                 pc = code::at(Code::RETURN);
                                 next = Next::Fail;
                             }
@@ -649,6 +665,7 @@ impl Vm {
                     }
                 }
                 if next != Next::Run {
+                    self.note_active(cs);
                     let regs = self.transfer(Regs { pc, fp, sp, cs, acc, count, next });
                     if regs.pc.is_null() {
                         return self.leave(regs.acc, regs.sp, regs.cs);
@@ -715,7 +732,7 @@ impl Vm {
                     // Before the use of the value of a thunk.
                     macro_rules! check_use {
                         ($thunk:expr, $state:expr) => {
-                            if !self.may_use::<MANY, HELPER>($thunk, $state, cs) {
+                            if (MANY || AFTER) && !self.may_use::<HELPER>($thunk, $state, cs) {
                                 pc = code::at(Code::RETURN);
                                 leave_to!(Next::Fail);
                             }
@@ -792,6 +809,7 @@ impl Vm {
                     crate::count!(
                         *self.heap.counts.operations.entry(self.code.operations_at(pc.addr() as u32)).or_default()
                     );
+                    self.note_active(cs);
                     'returns: {
                         // For an operation that often is the last one of its body.
                         macro_rules! return_or_continue {
@@ -1345,11 +1363,12 @@ impl Vm {
                         if *then != op::RET {
                             pc = then;
                             fp = at((*top).fp);
-                            sp = pointer((*top).sp as usize) as *mut u32;
+                            sp = pointer(whole_address((*top).sp)) as *mut u32;
                             break false;
                         }
                     };
                     cs = top;
+                    self.note_active(cs);
                     if !is_unusual {
                         continue 'code;
                     }

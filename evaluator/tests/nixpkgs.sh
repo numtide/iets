@@ -9,6 +9,7 @@
 # A part of nixpkgs that fails is cut in halves until one name is left, so an error of one package hides no other.
 # STATES=FILE gets a line "ok|value nixpkgs/NAME" for each name, or one line for `all`.
 # LOOSE=1 leaves out the hash of each path: use it while the store paths are not real.
+# SYSTEM=aarch64-linux evaluates the packages for another system. EVERY=20 takes one of 20 chunks, and CHUNK=32 names are in one.
 set -u
 . "$(dirname "$0")/lib.sh"
 clean_env
@@ -17,6 +18,11 @@ needs NIXPKGS REFS
 export STATES=${STATES:-$SCRATCH/states}
 CHUNK=${CHUNK:-128}
 sample=$tests/nixpkgs/sample
+chunk=$tests/nixpkgs/chunk.nix
+if [ -n "${SYSTEM:-}" ]; then
+  chunk=$SCRATCH/chunk.nix
+  sed "s/x86_64-linux/$SYSTEM/" "$tests/nixpkgs/chunk.nix" >"$chunk"
+fi
 
 # range BIN SET FROM COUNT    lines NAME <tab> RESULT
 range() {
@@ -37,7 +43,7 @@ range() {
 part() {
   ulimit -c 0
   nice -n 15 timeout -k 2 $((300 * SLOWER)) "$1" --eval --readonly-mode --strict --json \
-    -E "import $tests/nixpkgs/chunk.nix { nixpkgs = $NIXPKGS; set = \"$2\"; $3 }" 2>"$4"
+    -E "import $chunk { nixpkgs = $NIXPKGS; set = \"$2\"; $3 }" 2>"$4"
 }
 
 # failure CODE ERRORS
@@ -50,8 +56,8 @@ all() {
   local bin=$1 set=$2 total
   total=$(wc -l <"$names")
   export -f range part failure
-  export tests NIXPKGS work names
-  seq 0 "$CHUNK" $((total - 1)) | xargs -P "$JOBS" -I{} bash -c 'range "$1" "$2" {} "$3" >"$work/part.{}"' - "$bin" "$set" "$CHUNK"
+  export chunk NIXPKGS work names
+  seq 0 $((CHUNK * ${EVERY:-1})) $((total - 1)) | xargs -P "$JOBS" -I{} bash -c 'range "$1" "$2" {} "$3" >"$work/part.{}"' - "$bin" "$set" "$CHUNK"
   cat "$work"/part.* | LC_ALL=C sort
   rm "$work"/part.*
 }
@@ -75,7 +81,7 @@ work=$(scratch)
 names=$work/names
 reference() {
   local set=$1 file
-  file=$REFS/$(basename "$NIXPKGS")${set:+-$set}.tsv
+  file=$REFS/$(basename "$NIXPKGS")${set:+-$set}${SYSTEM:+-$SYSTEM}${EVERY:+-$CHUNK-$EVERY}.tsv
   if [ ! -s "$file" ]; then
     mkdir -p "$REFS"
     names_of "$NIX_ORACLE" "$set" >"$names"

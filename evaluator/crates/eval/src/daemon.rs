@@ -206,7 +206,9 @@ mod tests {
         };
         let none = daemon.references(b"/nix/store/00000000000000000000000000000000-none", &mut Vec::new());
         assert!(matches!(none, Ok(None)));
-        let own = std::fs::canonicalize("/run/current-system").unwrap();
+        // The first is there on NixOS, and the second on each other system.
+        let places = ["/run/current-system", "/nix/var/nix/profiles/default"];
+        let own = places.iter().find_map(|place| std::fs::canonicalize(place).ok()).unwrap();
         let references = daemon.references(own.as_os_str().as_encoded_bytes(), &mut Vec::new());
         let references = references.ok().flatten().unwrap();
         assert!(references.len() > 1 && references.iter().all(|path| path.starts_with(b"/nix/store/")));

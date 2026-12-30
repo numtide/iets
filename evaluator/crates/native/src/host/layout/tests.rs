@@ -41,7 +41,7 @@ fn structs() -> Vec<String> {
         }),
         same!(Trace = "ec_trace" {text = "text", pos = "pos", always = "always", zero = "zero"}),
         same!(Failure = "ec_error" {
-            class = "error_class", status = "status", is_from_expression = "is_from_expression", zero = "zero",
+            class = "error_class", status = "status", is_from_expression = "is_from_expression", cause = "cause",
             origin = "origin", text = "text", pos = "pos", trace_count = "trace_count", traces = "traces",
             suggestion_count = "suggestion_count", suggestions = "suggestions", distances = "distances",
         }),

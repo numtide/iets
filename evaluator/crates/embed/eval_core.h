@@ -197,7 +197,8 @@ typedef struct ec_error {
   uint32_t error_class;
   uint32_t status;       /* exit status, 1 if nobody set it */
   uint32_t is_from_expression;
-  uint32_t zero;
+  uint32_t cause;        /* only of the core. A failed value gives its error again and again, each time with other traces. All of them
+                          * have this number */
   /* Not 0: the receiver made this error, and this is its number. Then only `traces` and `pos` have a meaning. */
   ec_failure origin;
   ec_text text;          /* without "error: " and without colors of its own, except those that Nix puts into it */

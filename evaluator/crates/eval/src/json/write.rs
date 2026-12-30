@@ -264,11 +264,11 @@ impl Vm {
         }
         let Some(problem) = writer.problem else { return Ok(()) };
         writer.out.truncate(problem.end);
-        Err(self.failed(Class::Eval, Msg::new("JSON serialization error: ").shown(problem.message)))
+        Err(self.failed(Class::Other, Msg::new("JSON serialization error: ").shown(problem.message)))
     }
 
     pub(crate) fn fail_json_library(&mut self, text: &[u8]) -> Failed {
-        self.failed(Class::Eval, Msg::new("JSON serialization error: ").bytes(text))
+        self.failed(Class::Other, Msg::new("JSON serialization error: ").bytes(text))
     }
 
     /// `at` is the attribute that has the value.

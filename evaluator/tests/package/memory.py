@@ -4,7 +4,7 @@
 First another process has most of the memory for one second, or pages of a file fill it. Nix goes on, so the evaluator has to do so, too: no
 new start without it, and no job without its result. `again`: the evaluator needs more memory than there is, so the program begins again
 before the system ends it. `names`: a job with very many names of attributes, in the memory that Nix needs for it. `full`: the evaluator
-really cannot go on. Then nix-eval-jobs may not look successful. `shared`: two jobs with the same failed value. All need systemd-run, and those
+really cannot go on. Then nix-eval-jobs may not look successful. `shared`: jobs with the same failed value. All need systemd-run, and those
 with jobs need NIX_EVAL_JOBS, a nix-eval-jobs with the libraries of PACKAGE."""
 
 import json
@@ -45,9 +45,14 @@ in
   shared =
     let
       drv = name: x: derivation { inherit name x; system = "x86_64-linux"; builder = "/bin/sh"; };
-      input = drv "input" (builtins.fetchurl "https://example.invalid/a");
+      pair = name: x: { a = drv "${name}-a" (drv "${name}-input" x); b = drv "${name}-b" (drv "${name}-other" x); };
     in
-    { a = drv "job-a" input; b = drv "job-b" input; };
+    {
+      forbidden = pair "forbidden" (builtins.fetchurl "https://example.invalid/a");
+      json = pair "json" (builtins.fromJSON "{ bad");
+      hash = pair "hash" (builtins.convertHash { hash = "zz"; hashAlgo = "sha256"; toHashFormat = "sri"; });
+      thrown = pair "thrown" (throw "for each job");
+    };
   # All of it lives until the end, and no collection is possible before it.
   nested =
     let
@@ -215,12 +220,15 @@ def full(program, file):
 
 
 def shared(program, file):
-    """The second job has the text of the first one: Nix keeps the text of an error that is not from the evaluation itself."""
-    code, out, err, _ = run("nothing", [program, "--workers", "1", "--option", "restrict-eval", "true", "-I", os.path.dirname(file),
-                                        "--expr", f"(import {file}).shared"])
-    texts = [json.loads(line).get("error", "") for line in out.splitlines()]
-    is_good = code == 0 and len(texts) == 2 and texts[0] == texts[1] and "job-a" in texts[0] and "restricted mode" in texts[0]
-    report("jobs with the same failed value", [] if is_good else [f"status {code}, {texts} {err[-300:]}"])
+    """The second job has the text of the first one if the error is not from the evaluation itself: then Nix keeps the text."""
+    code, out, err, _ = run("nothing", [program, "--workers", "1", "--force-recurse", "--option", "restrict-eval", "true", "-I",
+                                        os.path.dirname(file), "--expr", f"(import {file}).shared"])
+    texts = {line["attr"]: line.get("error", "") for line in map(json.loads, out.splitlines())}
+    for name, part in [("forbidden", "restricted mode"), ("json", "json.exception"), ("hash", "wrong length"), ("thrown", "for each job")]:
+        first, second = texts.get(f"{name}.a", ""), texts.get(f"{name}.b", "")
+        is_same = name != "thrown"
+        is_good = code == 0 and f"{name}-a" in first and part in first and part in second and (first == second) == is_same
+        report(f"jobs with the same failed value, {name}", [] if is_good else [f"status {code}, {first!r} {second!r} {err[-300:]}"])
 
 
 def main():

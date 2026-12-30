@@ -138,6 +138,28 @@ END
   [ $bad = 0 ] && [ "$(grep -c ' core-crossed [1-9]' "$HOST/log")" = 40 ]
 }
 
+numbers() {
+  local stress
+  for stress in 1 3; do _NIX_EVAL_CORE_STRESS=$stress BRIDGE_THREADS=1 mode numbers || return; done
+}
+
+# A thread of the evaluator ends: the main thread, then a helper
+aborts() {
+  local i work="work = i: builtins.foldl' (a: b: a + b) i (builtins.genList (x: x) 1000)"
+  local MOST=20 file=$HOST/one.nix
+  local list="let $work; in builtins.deepSeq (builtins.genList (i: if i == 900 then builtins.readFile $file else work i) 1000) 1"
+  echo 1 >"$file"
+  mode abort "import $file" /one.nix && mode abort "$list" /one.nix || return
+  # The main thread waits for the helper only if no collection takes its value away, and not in each run.
+  for i in {1..5}; do _NIX_EVAL_CORE_STRESS=0 BRIDGE_THREADS=8 mode abort "$list" /one.nix || return; done
+  mode late "import $file" /one.nix || return
+  # A helper has a value that the main thread asked for.
+  mode late "let $work;
+    many = builtins.length (builtins.filter (x: x > 5) (map work (builtins.genList (i: i) 2000)));
+    value = i: { name = \"a\${toString i}\"; value = if i == 30 then builtins.readFile $file else work i; };
+    set = builtins.listToAttrs (builtins.genList value 40); in builtins.seq many (set == set // { z = 1; } || set // { z = 1; } == set // { z = 1; })" /one.nix
+}
+
 bad=0
 for part; do
   case $part in
@@ -151,22 +173,12 @@ for part; do
     again | fork | ends) mode "$part" "$HOST/file.nix" ;;
     after-error) BRIDGE_THREADS=4 mode "$part" ;;
     answers) _NIX_EVAL_CORE_STRESS=1 BRIDGE_THREADS=4 mode "$part" ;;
-    numbers) for stress in 1 3; do _NIX_EVAL_CORE_STRESS=$stress BRIDGE_THREADS=1 mode "$part" || return; done ;;
+    numbers) numbers ;;
     away) BRIDGE_THREADS=8 mode "$part" ;;
     # A collection at each place would change what these two look at.
     ignored) _NIX_EVAL_CORE_STRESS=0 BRIDGE_THREADS=8 mode "$part" ;;
     small) _NIX_EVAL_CORE_STRESS=0 BRIDGE_THREADS=1 mode "$part" ;;
-    abort)
-      # One time on the main thread of the evaluator, and one time on a helper.
-      echo 1 >"$HOST/one.nix"
-      MOST=20 mode abort "import $HOST/one.nix" /one.nix &&
-        MOST=20 mode abort "builtins.deepSeq (builtins.genList (i: if i == 900 then builtins.readFile $HOST/one.nix else builtins.foldl' (a: b: a + b) i (builtins.genList (x: x) 1000)) 1000) 1" /one.nix &&
-        MOST=20 mode late "import $HOST/one.nix" /one.nix &&
-        # A helper has a value that the main thread asked for.
-        MOST=20 mode late "let work = i: builtins.foldl' (a: b: a + b) i (builtins.genList (x: x) 1000);
-          many = builtins.length (builtins.filter (x: x > 5) (map work (builtins.genList (i: i) 2000)));
-          value = i: { name = \"a\${toString i}\"; value = if i == 30 then builtins.readFile $HOST/one.nix else work i; };
-          set = builtins.listToAttrs (builtins.genList value 40); in builtins.seq many (set == set // { z = 1; } || set // { z = 1; } == set // { z = 1; })" /one.nix ;;
+    abort) aborts ;;
     *) mode "$part" ;;
   esac >"$HOST/$part.txt"; code=$?
   [ $code = 0 ] || bad=1

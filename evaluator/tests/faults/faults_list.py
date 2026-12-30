@@ -138,8 +138,8 @@ fault("try-unmarked", "ways caught-after-garbage",
       ("eval/src/collect.rs", "record::TRY | record::CONTEXT | record::FUNCTOR => {",
        "record::TRY => false,\n                record::CONTEXT | record::FUNCTOR => {"))
 fault("handles-free", "stress builtins",
-      ("eval/src/collect.rs", ".chain(collector.handles.words())",
-       ""))
+      ("eval/src/collect.rs", "collector.handles.words().chain(host.words())",
+       "host.words()"))
 fault("origin-unkept", "ways origin-of-a-shown-set origin-of-a-text",
       ("eval/src/collect.rs", "            collector.origins.iter().for_each(|&origin| {\n                marker.origin(origin);\n            });\n",
        ""))
@@ -293,11 +293,11 @@ fault("decided-ignored", "ways waits-for-an-open-cell-of-equal",
       ("eval/src/ahead.rs", "if asked.is_decided && decided.is_none() {",
        "if false && asked.is_decided && decided.is_none() {"))
 fault("open-ignored", "ways waits-for-an-open-cell",
-      ("eval/src/ahead.rs", "(is_blocked || !is_sure || asked.open > 0)",
-       "(is_blocked || !is_sure)"))
+      ("eval/src/ahead.rs", "is_blocked || !is_sure || asked.open > 0",
+       "is_blocked || !is_sure"))
 fault("guess-ignored", "ways*4 waits-for-a-guess",
-      ("eval/src/ahead.rs", "(is_blocked || !is_sure || asked.open > 0)",
-       "(is_blocked || asked.open > 0)"))
+      ("eval/src/ahead.rs", "is_blocked || !is_sure || asked.open > 0",
+       "is_blocked || asked.open > 0"))
 fault("rest-ignored", "ways waits-for-one-that-rests",
       ("eval/src/par/schedule.rs", "(is_late && threads_in(asked).any(rests) || threads_in(asked).all(rests))",
        "(!is_late && threads_in(asked).all(rests))"))
@@ -322,8 +322,8 @@ fault("names-full", "unit nixeval --lib a_full_table_says_so",
 fault("grammar-asks-nothing", "ahead calls import-large-set",
       ("eval/src/lex.rs", "if self.next >= self.ask as usize {", "if false && self.next >= self.ask as usize {"))
 fault("host-numbers-no-root", "host numbers",
-      ("eval/src/host.rs", "self.own.words().chain(kept)",
-       "self.own.words().take(0).chain(kept)"))
+      ("eval/src/host.rs", "            .words()\n            .chain(kept)",
+       "            .words()\n            .take(0)\n            .chain(kept)"))
 fault("host-cells-old", "host numbers",
       ("eval/src/host.rs", "new.map(|new| *word = new).or_else(",
        "new.map(|_| ()).or_else("))
@@ -410,12 +410,18 @@ fault("next-session-before-the-end", "unit*40 native --test host asks_answers",
       ("native/src/host/desk.rs", "        finish();\n        // Not before", "        IS_ENDING.store(true, SeqCst);\n        finish();\n        // Not before"))
 fault("asker-waits-for-a-lost-helper", "host abort",
       ("eval/src/par/schedule.rs", "sleep_for(Duration::from_millis(1));\n            native::host::while_waiting();\n", "sleep_for(Duration::from_millis(1));\n"))
+fault("failures-run-again", "host after-error",
+      ("eval/src/host.rs", "        self.keep_failures();\n", ""),
+      ("eval/src/team.rs", "    pub(crate) fn keep_failures(", "    pub(crate) fn _keep_failures("))
+fault("caught-runs-again", "unit nixeval --lib what_a_try_caught_does_not_run_again",
+      ("eval/src/host.rs", "        self.fail_caught_again(&mut second);\n", ""),
+      ("eval/src/team.rs", "    pub(crate) fn fail_caught_again(", "    pub(crate) fn _fail_caught_again("))
 ORDER = "par::schedule::order::"
 fault("order-stopped", "order native host::desk::tests::who_sees_the_limit_sees_the_reason",
       ("native/src/host/desk.rs", "    fence(Acquire);\n", "    let _ = fence;\n    let _ = Acquire;\n"))
 fault("order-queue", f"order nixeval {ORDER}a_new_task_wakes_a_helper",
-      ("eval/src/par/schedule.rs", "signs.room.store(if has_idle { free } else { 0 }, Ordering::SeqCst);",
-       "signs.room.store(if has_idle { free } else { 0 }, Ordering::Release);"))
+      ("eval/src/par/schedule.rs", "signs.room.store(if has_room { free } else { 0 }, Ordering::SeqCst);",
+       "signs.room.store(if has_room { free } else { 0 }, Ordering::Release);"))
 fault("order-key", f"order nixeval {ORDER}a_key_comes_with_its_value",
       ("eval/src/table.rs", "par::publish(&raw mut (*entry).high, (key >> 32) as u32);",
        "(*(&raw mut (*entry).high as *const std::sync::atomic::AtomicU32)).store((key >> 32) as u32, std::sync::atomic::Ordering::Relaxed);"))

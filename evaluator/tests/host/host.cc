@@ -632,8 +632,15 @@ static void afterError()
     std::cout << "2000 errors, and 32 comparisons\n";
 }
 
+struct Lines : Logger
+{
+    std::vector<std::string> all;
+    void log(Verbosity, std::string_view line) noexcept override { all.emplace_back(line); }
+    void logEI(const ErrorInfo &) noexcept override {}
+};
+
 /// The files of a folder in one session, each one as the only file in Nix. Some end in an error, and the session goes on. After so many
-/// files, or if the evaluator gives its work back, a new session comes.
+/// files, or if the evaluator gives its work back, a new session comes. The order of messages does not count.
 static void session(const std::string & folder, int most)
 {
     settings.readOnlyMode = true;
@@ -642,15 +649,23 @@ static void session(const std::string & folder, int most)
     // The earlier files decide the order of the names, and so which one of two undefined variables an error names.
     std::shared_ptr<EvalState> nix;
     auto answer = [](auto && value) {
+        Lines lines;
+        auto usual = std::exchange(logger, &lines);
+        Finally goBack([&] { logger = usual; });
+        auto withLines = [&](std::string text) {
+            std::sort(lines.all.begin(), lines.all.end());
+            for (auto & line : lines.all) text += "\n" + line;
+            return text;
+        };
         try {
-            return value();
+            return withLines(value());
         } catch (Error & e) {
             // Programs ask for the class: `nix search` ignores each EvalError.
-            return fmt("error: %d %s", Bridge::classOf(e), e.info().msg.str());
+            return withLines(fmt("error: %d %s", Bridge::classOf(e), e.info().msg.str()));
         } catch (CoreStopped &) {
             throw;
         } catch (std::exception & e) {
-            return fmt("error: none %s", e.what());
+            return withLines(fmt("error: none %s", e.what()));
         }
     };
     std::vector<std::filesystem::path> paths;
@@ -824,13 +839,6 @@ static std::pair<std::vector<uint64_t>, std::vector<ec_soon>> soonOf(const ec_va
     }
     return {ids, next};
 }
-
-struct Lines : Logger
-{
-    std::vector<std::string> all;
-    void log(Verbosity, std::string_view line) noexcept override { all.emplace_back(line); }
-    void logEI(const ErrorInfo &) noexcept override {}
-};
 
 /// Nix tells which values come next (`soon`), and ignores the errors of `throw` and `assert` (EC_TRY). Another error ends the command.
 /// Each answer has to be that of one thread that knows neither.

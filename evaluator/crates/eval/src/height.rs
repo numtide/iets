@@ -153,8 +153,9 @@ impl Vm {
     }
 
     /// Before the use of the value of a thunk that is done, at the place `cs`. False if this can be too deep for Nix.
+    /// After many errors a session has one thread, and values of its helpers are left.
     #[inline(always)]
-    pub(crate) fn may_use<const MANY: bool, const HELPER: bool>(
+    pub(crate) fn may_use<const HELPER: bool>(
         &mut self,
         thunk: *mut u32,
         state: u32,
@@ -164,7 +165,7 @@ impl Vm {
             self.note_height(state, cs);
             return true;
         }
-        !MANY || state & state::EARLY == 0 || self.use_early(thunk, state, cs)
+        state & state::EARLY == 0 || self.use_early(thunk, state, cs)
     }
 
     /// The value of a cell, if it is there and may be used at the place `cs`.

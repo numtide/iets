@@ -323,6 +323,8 @@ fault("names-full", "unit nixeval --lib a_full_table_says_so",
        "            self.is_full = true;\n"))
 fault("grammar-asks-nothing", "ahead calls import-large-set",
       ("eval/src/lex.rs", "if self.next >= self.ask as usize {", "if false && self.next >= self.ask as usize {"))
+fault("host-early-after-errors", "host many-errors",
+      ("eval/src/run.rs", "if MANY { 3 } else { 3 | state::EARLY }", "3"))
 fault("host-with-at-an-old-place", "host many-errors",
       ("eval/src/run.rs", "self.machine.cs = cs;\n                                    let (found, cell)", "let (found, cell)"),
       ("eval/src/slow.rs", "None => self.force_early(*place),", "None => self.force(*place),"))

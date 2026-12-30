@@ -11,8 +11,10 @@ effects of their work.
 3. **An error needs a second pass.** The first pass ends with an error, but not surely with that of Nix. `Vm::go_alone` stops the helpers and
    gives the thunks that failed their recipes back. Then one thread evaluates the same cells again. All other values stay.
    The form of `run` for one thread does not look at the end of a part of the heap, so the parts are joined before it starts.
+   An evaluation with one thread needs no second pass, and has given the messages of the text of the error already. So the first helper does not
+   start for such a text (`Vm::stay_alone`).
    A host can catch the error and go on. Then `Vm::go_together` starts a new team, but only 32 times: each team takes new room in the heap
-   and in the tables of the code. For an error that the host ignores (`EC_TRY`), there is no second pass: only the class counts.
+   and in the tables of the code. After that, the form of `run` for one thread has values of helpers that nobody has used yet, so it looks at `EARLY`, too. For an error that the host ignores (`EC_TRY`), there is no second pass: only the class counts.
 4. **An effect of a helper comes when the main thread uses the value.** Nix writes an object, says a message, reads a file and gives a number to a
    new name when it evaluates an expression. A helper only notes this in its log. See "Effects" below.
 5. **Very few results need the order of one thread.** Such code calls `vm.need_order(why)?`, and the program starts again with one thread and a

@@ -540,7 +540,7 @@ impl Vm {
                         let runs_again = state & state::BUSY_APPLY != 0 && (!MANY || self.is_own(state));
                         if state & 3 == state::DONE {
                             acc = second;
-                            if !self.may_use::<MANY, HELPER>(thunk, state, cs) {
+                            if !self.may_use::<HELPER>(thunk, state, cs) {
                                 pc = code::at(Code::RETURN);
                                 next = Next::Fail;
                             }
@@ -713,10 +713,12 @@ impl Vm {
                             continue 'code;
                         }};
                     }
+                    // With one thread, `Next::Force` looks at the values that helpers have left.
+                    let usable = if MANY { 3 } else { 3 | state::EARLY };
                     // Before the use of the value of a thunk.
                     macro_rules! check_use {
                         ($thunk:expr, $state:expr) => {
-                            if !self.may_use::<MANY, HELPER>($thunk, $state, cs) {
+                            if MANY && !self.may_use::<HELPER>($thunk, $state, cs) {
                                 pc = code::at(Code::RETURN);
                                 leave_to!(Next::Fail);
                             }
@@ -728,7 +730,7 @@ impl Vm {
                             if is_thunk(acc) {
                                 let thunk = at(acc);
                                 let (state, second) = read_shared::<MANY>(thunk);
-                                if state & 3 == state::DONE {
+                                if state & usable == state::DONE {
                                     acc = second;
                                     check_use!(thunk, state);
                                 } else if state & 3 == state::CODE {
@@ -751,7 +753,7 @@ impl Vm {
                                 if !MANY && state == state::DONE {
                                     acc = second;
                                     *$place = second;
-                                } else if state & 3 == state::DONE {
+                                } else if state & usable == state::DONE {
                                     acc = second;
                                     check_use!(thunk, state);
                                 } else if state & 3 == state::CODE {

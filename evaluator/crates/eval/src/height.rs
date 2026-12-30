@@ -28,6 +28,13 @@ const MOST: u32 = (FIRST_OBJECT - HIGH) / UNIT - 1;
 const SPAN: u32 = FIRST_IMMEDIATE;
 const _: () = assert!(SPAN.is_multiple_of(UNIT));
 
+/// Not less than a height. Thunks with the same effects can share a span if their heights are similar.
+fn rounded(height: u32) -> u32 {
+    const STEP: u32 = 32 * UNIT;
+    let most = if height < HIGH { HIGH - UNIT } else { HIGH + MOST * UNIT };
+    height.next_multiple_of(STEP).min(most)
+}
+
 /// The fields of `Vm` for this module, in a helper. Both are for the thunk that runs now.
 #[derive(Default)]
 pub(crate) struct Heights {
@@ -49,12 +56,12 @@ impl Vm {
     pub(crate) unsafe fn open_height(&mut self, record: *mut Record, sp: *mut u32) -> *mut u32 {
         let own = Heights { top: self.level(record), calls: 0 };
         let outer = std::mem::replace(&mut self.heights, own);
-        self.early.last = self.early.size;
+        let start = std::mem::replace(&mut self.early.start, self.early.size);
         // SAFETY: a free place of the operand stack. The evaluation of the thunk starts above it.
         unsafe {
             *sp = outer.top;
             *sp.add(1) = outer.calls;
-            *sp.add(2) = self.early.size;
+            *sp.add(2) = start;
             sp.add(3)
         }
     }
@@ -77,10 +84,11 @@ impl Vm {
     #[inline(always)]
     unsafe fn end_height(&mut self, record: *mut Record) -> (u32, u32) {
         // SAFETY: `open_height` wrote it.
-        let (outer, start) = unsafe {
+        let (outer, outer_start) = unsafe {
             let saved = (*record).stack();
             (Heights { top: *saved, calls: *saved.add(1) }, *saved.add(2))
         };
+        let start = std::mem::replace(&mut self.early.start, outer_start);
         let Heights { top, calls } = std::mem::replace(&mut self.heights, outer);
         let mut height = top - self.level(record);
         if height < HIGH && calls == 0 {
@@ -94,8 +102,7 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn close_span(&mut self, start: u32, height: u32) -> u32 {
-        self.early.last = self.early.size;
-        match self.end_span(start, height).and_then(|number| number.checked_mul(UNIT)?.checked_add(SPAN)) {
+        match self.end_span(start, rounded(height)).and_then(|number| number.checked_mul(UNIT)?.checked_add(SPAN)) {
             Some(number) => number,
             None => {
                 self.stop();
@@ -197,17 +204,6 @@ impl Vm {
         let is_low = height < HIGH && cs.wrapping_add((height / UNIT) as usize) < self.machine.limit.get();
         // After a stop, the limit is wrong, and the next call ends the evaluation.
         is_low || self.has_calls_for(cs, height) || native::host::was_stopped() || self.need_order().is_ok()
-    }
-
-    /// Whether the evaluation of a thunk that is done has surely not too many calls here.
-    pub(crate) fn fits_here(&mut self, cell: Word) -> bool {
-        if !is_thunk(cell) {
-            return true;
-        }
-        // SAFETY: the address of a thunk.
-        let height = unsafe { par::read(at(cell)) } & !(UNIT - 1);
-        let height = if height < SPAN { height } else { self.early_height((height - SPAN) / UNIT) };
-        height == 0 || self.has_calls_for(self.machine.cs, height)
     }
 
     /// Whether an evaluation with this height has surely not too many calls at the place `cs`.

@@ -31,6 +31,8 @@ enum Effect {
     /// The host keeps this object.
     Object(Sym),
     Span(u32),
+    /// The end of the span with this number, which began in the same log.
+    End(u32),
     Name(Sym),
     File(FileId),
     /// The number of a `Rare`.
@@ -78,6 +80,9 @@ struct Span {
     height: u32,
 }
 
+/// The height of a span has this bit if the main thread has used all of it. Then nobody has to note another use.
+const IS_USED: u32 = 1;
+
 struct Table {
     logs: Vec<Mutex<Log>>,
     chunks: Vec<AtomicPtr<Span>>,
@@ -86,7 +91,7 @@ struct Table {
     memory: Mutex<Vec<Vec<Span>>>,
 }
 
-// SAFETY: a span is written before anybody gets its number, and it never changes.
+// SAFETY: a span is written before anybody gets its number. After this, only `IS_USED` changes.
 unsafe impl Send for Table {}
 unsafe impl Sync for Table {}
 
@@ -98,7 +103,20 @@ impl Table {
     fn span(&self, number: u32) -> Span {
         let (chunk, place) = (number as usize / CHUNK, number as usize % CHUNK);
         // SAFETY: the number is that of a span, so its chunk is there.
-        unsafe { *self.chunks[chunk].load(Ordering::Acquire).add(place) }
+        unsafe {
+            let span = self.chunks[chunk].load(Ordering::Acquire).add(place);
+            let height = AtomicU32::from_ptr(&raw mut (*span).height).load(Ordering::Relaxed);
+            Span { helper: (*span).helper, start: (*span).start, end: (*span).end, height }
+        }
+    }
+
+    fn note_used(&self, number: u32) {
+        let (chunk, place) = (number as usize / CHUNK, number as usize % CHUNK);
+        // SAFETY: as in `span`.
+        unsafe {
+            let span = self.chunks[chunk].load(Ordering::Acquire).add(place);
+            AtomicU32::from_ptr(&raw mut (*span).height).fetch_or(IS_USED, Ordering::Relaxed);
+        }
     }
 }
 
@@ -107,8 +125,12 @@ pub(crate) struct Early {
     table: Arc<Table>,
     /// The length of the own log.
     pub(crate) size: u32,
-    /// The length at the last start or end of a thunk.
-    pub(crate) last: u32,
+    /// The length when the thunk that runs now started.
+    pub(crate) start: u32,
+    /// The effects before this place perhaps do not count for what runs now.
+    last: u32,
+    /// The last own span with its number.
+    last_span: Option<(u32, Span)>,
     /// The number of the next own span, and the end of its chunk.
     next: u32,
     end: u32,
@@ -140,7 +162,9 @@ impl Early {
         Early {
             table,
             size: 0,
+            start: 0,
             last: 0,
+            last_span: None,
             next: 0,
             end: 0,
             known: vec![(0, 0); KNOWN],
@@ -170,6 +194,7 @@ impl Early {
     /// A helper begins with another cell.
     pub(crate) fn start_task(&mut self) {
         self.messages.clear();
+        (self.start, self.last) = (self.size, self.size);
     }
 
     fn drop_messages(&mut self, start: u32) -> bool {
@@ -339,34 +364,51 @@ impl Vm {
     /// A helper ends a thunk that has effects. The result is the number of its span, or `None` if there is no room.
     pub(crate) fn end_span(&mut self, start: u32, height: u32) -> Option<u32> {
         self.early.drop_messages(start);
-        self.early.new_span(Span { helper: self.par.me, start, end: self.early.size, height })
+        let end = self.early.size;
+        if let Some((number, last)) = self.early.last_span
+            && (last.start, last.end) == (start, end)
+            && last.height >= height
+        {
+            return Some(number);
+        }
+        if end == start + 1 {
+            let only = self.early.table.log(self.par.me).effects[start as usize];
+            if let Effect::Span(number) = only
+                && self.early.table.span(number).height >= height
+            {
+                return Some(number);
+            }
+        }
+        let number = self.early.new_span(Span { helper: self.par.me, start, end, height })?;
+        self.note_effect(Effect::End(number));
+        self.early.last_span = Some((number, Span { helper: self.par.me, start, end: end + 1, height }));
+        Some(number)
     }
 
     /// A thunk of this helper failed. If it gave a message, no `tryEval` may catch the error: the thunk runs again if somebody
     /// needs it, and gives the message again.
     pub(crate) fn lose_span(&mut self, start: u32) {
-        self.early.last = self.early.size;
         self.par.has_skipped |= self.early.drop_messages(start);
-    }
-
-    /// The height of a span that nobody uses now.
-    pub(crate) fn early_height(&self, number: u32) -> u32 {
-        self.early.table.span(number).height
     }
 
     /// The use of a value whose evaluation had this span. The result is the height.
     pub(crate) fn use_span(&mut self, number: u32) -> u32 {
         let span = self.early.table.span(number);
+        let height = span.height & !IS_USED;
+        if span.height != height {
+            return height;
+        }
         if !self.is_helper() {
             self.need_span(span);
-            return span.height;
+            self.early.table.note_used(number);
+            return height;
         }
         let known = &mut self.early.known[number as usize % KNOWN];
-        if known.0 != number + 1 || known.1 < self.early.last {
+        if known.0 != number + 1 || known.1 < self.early.last.max(self.early.start) {
             *known = (number + 1, self.early.size);
             self.note_effect(Effect::Span(number));
         }
-        span.height
+        height
     }
 
     fn need_span(&mut self, Span { helper, start, end, .. }: Span) {
@@ -392,9 +434,13 @@ impl Vm {
                 Effect::Name(name) => _ = self.note_name(name),
                 Effect::File(file) => self.note_file(file),
                 Effect::Span(number) => {
-                    let Span { helper, start, end, .. } = self.early.table.span(number);
-                    self.early.waiting.push((helper, start, end));
+                    let Span { helper, start, end, height } = self.early.table.span(number);
+                    if height & IS_USED == 0 {
+                        // With its end.
+                        self.early.waiting.push((helper, start, end + 1));
+                    }
                 }
+                Effect::End(number) => self.early.table.note_used(number),
                 Effect::Rare(_) | Effect::Used(_) => {}
             }
             match rare {

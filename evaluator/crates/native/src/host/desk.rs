@@ -756,8 +756,9 @@ extern "C" fn close_core(_: *mut c_void) {
     if is_whole() {
         fault::uncatch();
         THE_HOST.store(null_mut(), SeqCst);
-        IS_ENDING.store(true, SeqCst);
         finish();
+        // Not before `finish`: another thread would find the end of the session before this one, and start a new one on its stack.
+        IS_ENDING.store(true, SeqCst);
     }
 }
 

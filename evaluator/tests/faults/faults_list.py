@@ -356,6 +356,8 @@ fault("host-limit-pulled", "host collections",
        "        self.machine.limit.set(self.machine.first_record.wrapping_add(self.depth.limit));\n"))
 fault("host-argument-early", "host numbers",
       ("eval/src/host.rs", " && !self.host.arguments.contains(number)", ""))
+fault("next-session-before-the-end", "unit*40 native --test host asks_answers",
+      ("native/src/host/desk.rs", "        finish();\n        // Not before", "        IS_ENDING.store(true, SeqCst);\n        finish();\n        // Not before"))
 fault("asker-waits-for-a-lost-helper", "host abort",
       ("eval/src/par/schedule.rs", "sleep_for(Duration::from_millis(1));\n            native::host::while_waiting();\n", "sleep_for(Duration::from_millis(1));\n"))
 ORDER = "par::schedule::order::"

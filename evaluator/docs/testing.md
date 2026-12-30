@@ -132,7 +132,7 @@ Some parts still say BAD there, and no value is wrong:
 - two cases of `cli` with `path:./flake#set."a.b"`: the flake has this attribute only for x86-64. Nix then adds "Did you mean text?" to the
   error, and `nixeval eval` does not. The package has the text of Nix;
 - on macOS, `ways/copies` and the way `copies` of `random/items.py` are "unused", because the evaluator makes no copies of the process there;
-- `errors-of-a-loop` of `garbage` needs more memory than its limit, and on macOS also `set-equal` and `text-trim`;
+- `errors-of-a-loop` of `garbage` needs more memory than its limit, and on macOS also `set-equal` and `text-trim`, and with 8 threads sometimes `loop-try` (75 to 80 MB, the limit is 76);
 - a computer where the user root has channels gives them in `builtins.nixPath`. `semantics/misc-names` and `nix/eval-okay-search-path` do
   not expect them. Nix has the same result there.
 

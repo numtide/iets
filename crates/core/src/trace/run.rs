@@ -580,7 +580,7 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
-    use super::super::{file_obs, sha256};
+    use super::super::{digest, file_obs};
     use super::*;
     #[cfg(unix)]
     use crate::sys::path_to_internal;
@@ -597,7 +597,7 @@ mod tests {
         let path = dir.path().join("module.nix");
         fs::write(&path, b"42").unwrap();
         let name = path_to_internal(&path);
-        let bytes = file_obs(&name, &path.metadata().unwrap(), sha256(b"42"));
+        let bytes = file_obs(&name, &path.metadata().unwrap(), digest(b"42"));
         let stat = |kind| Obs::Stat {
             path: name.clone(),
             follow: false,
@@ -619,7 +619,7 @@ mod tests {
             Some(mixed)
         );
         fs::write(&path, b"77").unwrap();
-        let other = file_obs(&name, &path.metadata().unwrap(), sha256(b"77"));
+        let other = file_obs(&name, &path.metadata().unwrap(), digest(b"77"));
         let mut conflict = combine_regular_files(vec![stat(Kind::Regular), bytes.clone(), other]);
         assert!(validate::validate(&mut conflict, 1).is_err());
         fs::rename(&path, dir.path().join("previous")).unwrap();

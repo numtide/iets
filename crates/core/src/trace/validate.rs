@@ -12,14 +12,15 @@ use std::{fs, thread};
 
 use super::{
     Digest32, DirBuf, Kind, Obs, UNTRUSTED_MTIME, UNTRUSTED_TREE, cmd_hash, dir_hash, env_hash,
-    hash_to_digest, link_target, mtime_ns, run_query, stable_before, stamped_file_obs,
-    stat_metadata, tree_fingerprint_with, tree_rehash_with,
+    link_target, mtime_ns, run_query, stable_before, stamped_file_obs, stat_metadata,
+    tree_fingerprint_with, tree_rehash_with,
 };
 #[cfg(test)]
-use super::{dir_listing_hash, read_dir_kinds};
+use super::{dir_listing_hash, hash_to_digest, read_dir_kinds};
 use crate::cachefs;
 use crate::source::{revs, scm};
-use crate::store::hash::{HashAlgo, Hasher};
+#[cfg(test)]
+use crate::store::hash::HashAlgo;
 use crate::{session, treestore};
 
 #[derive(Debug, Default)]
@@ -85,7 +86,7 @@ fn open_for_rehash(path: &Path, follow: bool) -> io::Result<fs::File> {
 /// be replaced between the initial stat and open.
 fn rehash_file(
     path: &[u8],
-    mut file: &fs::File,
+    file: &fs::File,
     size: u64,
     expected: Digest32,
     follow: bool,
@@ -96,8 +97,9 @@ fn rehash_file(
         return Ok(None);
     }
     let stamp = sys::fs::opened_stamp(file, &meta)?;
-    let mut h = Hasher::new(HashAlgo::Sha256);
-    if io::copy(&mut file, &mut h)? != size || hash_to_digest(&h.finish()) != expected {
+    let mut h = blake3::Hasher::new();
+    h.update_reader(file)?;
+    if h.count() != size || *h.finalize().as_bytes() != expected {
         return Ok(None);
     }
     Ok(Some(stamped_file_obs(
@@ -419,7 +421,7 @@ fn validate_with_cutoff(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Filtered, Trace, TreeFp, file_obs, sha256, tree_fingerprint, tree_rehash};
+    use super::super::{Filtered, Trace, TreeFp, digest, file_obs, tree_fingerprint, tree_rehash};
     use super::*;
     use crate::store::nar;
     #[cfg(unix)]
@@ -612,7 +614,7 @@ mod tests {
         open_rw(&f).set_modified(earlier).unwrap();
         let m = fs::metadata(&f).unwrap();
         let p = f.as_os_str().as_bytes().to_vec();
-        let mut obs = vec![file_obs(&p, &m, sha256(b"1"))];
+        let mut obs = vec![file_obs(&p, &m, digest(b"1"))];
         // A later validation rehashes the previously untrusted observation
         // and promotes it only after both timestamps are old.
         let r = validate_with_cutoff(&mut obs, 2, i64::MAX).unwrap();
@@ -644,10 +646,10 @@ mod tests {
         fs::write(&p, b"B").unwrap();
         open_rw(&p).set_modified(mtime).unwrap();
         let path = p.as_os_str().as_bytes();
-        let supplied = file_obs(path, &p.metadata().unwrap(), sha256(b"A"));
+        let supplied = file_obs(path, &p.metadata().unwrap(), digest(b"A"));
         assert!(validate(&mut [supplied], 1).is_err());
 
-        let refreshed = rehash_file(path, &opened, 1, sha256(b"A"), true, i64::MAX)
+        let refreshed = rehash_file(path, &opened, 1, digest(b"A"), true, i64::MAX)
             .unwrap()
             .unwrap();
         assert!(validate(&mut [refreshed], 1).is_err());

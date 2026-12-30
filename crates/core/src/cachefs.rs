@@ -29,10 +29,10 @@ use std::{fs, io, thread};
 
 use crate::compile::cache::IrCache;
 use crate::session::Session;
-use crate::store::hash::is_nix32_char;
+use crate::store::hash::{HashAlgo, Hasher, is_nix32_char};
 use crate::store::path::{StorePath, store_dir};
 use crate::sys;
-use crate::trace::{self, store};
+use crate::trace::store;
 use crate::treestore::{self, pack};
 
 /// The store layout. A mismatch wipes the store; bump it when an entry
@@ -122,18 +122,15 @@ pub fn roots(override_dir: Option<&str>) -> Option<PathBuf> {
 
 /// The link in the roots store that `parts` name — what the root is for, then
 /// whatever tells two of them apart. They are length-prefixed into one 64-hex
-/// key, so no part can spell another one's boundary.
+/// key, so no part can spell another one's boundary. It stays SHA-256: under
+/// another hash, a root made earlier would be left behind and not replaced.
 pub fn root_link(override_dir: Option<&str>, parts: &[&[u8]]) -> Option<PathBuf> {
-    let mut bytes = Vec::new();
+    let mut h = Hasher::new(HashAlgo::Sha256);
     for p in parts {
-        bytes.extend_from_slice(&(p.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(p);
+        h.update(&(p.len() as u64).to_le_bytes());
+        h.update(p);
     }
-    let name: String = trace::sha256(&bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    Some(roots(override_dir)?.join(name))
+    Some(roots(override_dir)?.join(h.finish().to_base16()))
 }
 
 /// Whether a cache entry may send a run to `program`: it has to be a file

@@ -1,4 +1,4 @@
-//! Small cache files named by the sha256 of their key. `revs`, `refs` and
+//! Small cache files named by the BLAKE3 of their key. `revs`, `refs` and
 //! `valid_paths` each keep one directory of them.
 
 use std::fs::{File, Metadata};
@@ -6,18 +6,15 @@ use std::io::Read;
 use std::path::Path;
 
 use crate::cachefs;
-use crate::store::hash::base16_encode_into;
-use crate::trace::{Digest32, sha256};
+use crate::trace::{Digest32, digest};
 
 /// The file name for `key`.
 pub fn file_name(key: &str) -> String {
-    name(&sha256(key.as_bytes()))
+    name(&digest(key.as_bytes()))
 }
 
 pub fn name(key: &Digest32) -> String {
-    let mut s = String::with_capacity(64);
-    base16_encode_into(&mut s, key);
-    s
+    blake3::Hash::from(*key).to_hex().to_string()
 }
 
 /// The whole file, or `None` when it is missing or longer than `limit`.

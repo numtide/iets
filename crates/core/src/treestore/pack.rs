@@ -40,7 +40,7 @@ pub const STREAM: u64 = 64 << 20;
 
 pub fn id_of_reader(r: &mut dyn Read) -> io::Result<Id> {
     let mut h = blake3::Hasher::new();
-    io::copy(r, &mut h)?;
+    h.update_reader(r)?;
     Ok(*h.finalize().as_bytes())
 }
 
@@ -502,11 +502,8 @@ impl PackWriter {
         // a reader checks the index, not the objects, so the bytes go
         // down before the name
         sysfs::sync_ordered(self.file.get_ref())?;
-        let name: String = digest.as_bytes()[..16]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let path = self.dir.join(format!("{name}.pack"));
+        let hex = digest.to_hex();
+        let path = self.dir.join(format!("{}.pack", &hex[..32]));
         fs::rename(&self.tmp, &path)?;
         Ok(Some(path))
     }

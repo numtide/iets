@@ -1,6 +1,6 @@
 //! The `narHash` and `lastModified` of archives fetched by `rev` alone, so
 //! each is downloaded once. One file per archive under `<cache root>/revs/`,
-//! named by the sha256 of its URL.
+//! named by the BLAKE3 of its URL.
 //!
 //! Entries are not verified: anyone who can write the cache directory can
 //! change which tree a revision maps to. Nix's fetcher cache is the same.
@@ -11,14 +11,14 @@ use std::path::{Path, PathBuf};
 use super::{keyed, parse_nar_hash};
 use crate::cachefs;
 use crate::store::hash::Hash;
-use crate::trace::{Digest32, Obs, Trace, sha256};
+use crate::trace::{Digest32, Obs, Trace, digest};
 
 pub fn dir(cache_dir: Option<&str>) -> Option<PathBuf> {
     Some(cachefs::root(cache_dir)?.join("revs"))
 }
 
 pub fn get(dir: &Path, key: &str, trace: &Trace) -> Option<(Hash, u64)> {
-    let id = sha256(key.as_bytes());
+    let id = digest(key.as_bytes());
     let (f, md, bytes) = keyed::read(dir, &keyed::name(&id), cachefs::MAX_ENTRY)?;
     let (hash, last_modified) = keyed::checked(key, &bytes)?.split_once(' ')?;
     let found = (parse_nar_hash(hash).ok()?, last_modified.parse().ok()?);
@@ -26,7 +26,7 @@ pub fn get(dir: &Path, key: &str, trace: &Trace) -> Option<(Hash, u64)> {
         trace.record(Obs::RevMapping {
             key: id,
             size: md.len(),
-            hash: sha256(&bytes),
+            hash: digest(&bytes),
         });
     }
     cachefs::touch_open(&f, md.modified().ok());
@@ -41,7 +41,7 @@ pub fn matching(
     hash: &Digest32,
 ) -> Option<(File, Metadata)> {
     let (f, md, bytes) = keyed::read(dir, &keyed::name(key), size)?;
-    (md.len() == size && sha256(&bytes) == *hash).then_some((f, md))
+    (md.len() == size && digest(&bytes) == *hash).then_some((f, md))
 }
 
 /// Errors are ignored: a missing entry only means another download.

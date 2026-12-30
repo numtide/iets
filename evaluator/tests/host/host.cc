@@ -856,6 +856,24 @@ static std::pair<std::vector<uint64_t>, std::vector<ec_soon>> soonOf(const ec_va
     return {ids, next};
 }
 
+/// Nix evaluates `x` one time. A second pass for another error does not change this, also if `u` has a value later.
+static void sameError()
+{
+    Session session;
+    auto [ids, next] = soonOf(valueOf(session, R"(let work = i: builtins.foldl' (a: b: a + b) i (builtins.genList (x: x) 200);
+        u = { w = 1; }; x = "${{ v = u; }}"; bad = text: builtins.deepSeq (builtins.genList work 2000) (throw text);
+        in [ x (bad "one") u (bad "two") x ])"));
+    auto core = session.bridge->core;
+    std::vector<std::string> errors;
+    for (auto id : ids) {
+        ec_value out;
+        auto failure = core->values.force(core->self, id, 0, 1, &out);
+        errors.push_back(failure ? errorOf(session, failure) : "");
+    }
+    check(countsOf(session)["passes"] >= ids.size() + 2, "no second pass");
+    check(errors[0].contains("«thunk»") && errors[4] == errors[0], fmt("the error is another one later: %s, %s", errors[0], errors[4]));
+}
+
 /// Nix tells which values come next (`soon`), and ignores the errors of `throw` and `assert` (EC_TRY). Another error ends the command.
 /// Each answer has to be that of one thread that knows neither.
 static void ignored()
@@ -1320,7 +1338,7 @@ int main(int argc, char ** argv)
         else if (mode == "fork") children(args.front());
         else if (mode == "ends") ends(args.front());
         else if (mode == "questions") questions();
-        else if (mode == "after-error") afterError();
+        else if (mode == "after-error") afterError(), sameError();
         else if (mode == "abort") abortInside("BRIDGE_ABORTS", args.front(), args.back());
         else if (mode == "late") abortInside("BRIDGE_IS_LATE", args.front(), args.back());
         else if (mode == "session") session(args.front());

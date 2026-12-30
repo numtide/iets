@@ -12,6 +12,9 @@ runs, `team.rs` has claims and passes, `offer.rs` gives cells to the helpers, an
    The form of `run` for one thread does not look at the end of a part of the heap, so the parts are joined before it starts.
    A host can catch the error and go on. Then `Vm::go_together` starts a new team, but only 32 times: each team takes new room in the heap
    and in the tables of the code. For an error that the host ignores (`EC_TRY`), there is no second pass: only the class counts.
+   Nix evaluates a thunk that failed only one time, so it must not run again for a later question of the host. An error from before the first helper
+   is that of Nix and stays (`Vm::keep_failures`). A caught error after that is not complete. It stays too (`Vm::fail_caught_again`), and
+   to show it takes a new start.
 4. **Some results need the order of one thread**: which names a set got first, or a text that a helper would print. Such code calls
    `vm.need_order()?`, and the program starts again with one thread and a new heap. It costs the time of the whole evaluation.
 

@@ -16,7 +16,7 @@ use native::near::Processors;
 
 use crate::error::{Class, Failed};
 use crate::r#gen::Parser;
-use crate::heap::{Area, at, both, read_shared, state, write_pair};
+use crate::heap::{Area, at, both, read_pair, read_shared, state, write_pair};
 use crate::par::{self, Settings, Team, Waited};
 use crate::run::Record;
 use crate::set::SetState;
@@ -46,6 +46,8 @@ pub struct Par {
     pub(crate) is_caught_context: bool,
     caught: u32,
     pub(crate) failed: Vec<Failure>,
+    /// In a second pass: the thunks of `failed` whose errors a `tryEval` caught, with the numbers of these errors.
+    pub(crate) caught_before: Vec<(Word, u32)>,
     /// How many walks through a set are active whose order is not that of Nix.
     unordered: u32,
     /// A helper did not evaluate the text of an `addErrorContext`, which can print something.
@@ -108,9 +110,9 @@ impl Par {
     }
 
     /// For the evaluation that has the second pass inside.
-    pub(crate) fn go_on_after(&mut self, second: Par) {
+    pub(crate) fn go_on_after(&mut self, second: &mut Par) {
         // The outer second pass needs the recipes of these, too.
-        self.failed = second.failed;
+        self.failed = std::mem::take(&mut second.failed);
         self.order = second.order;
         self.has_mixed = second.has_mixed;
         self.has_new_texts = second.has_new_texts;
@@ -134,6 +136,7 @@ impl Par {
             is_caught_context: false,
             caught: 0,
             failed: Vec::new(),
+            caught_before: Vec::new(),
             unordered: 0,
             has_skipped: false,
             has_forgotten: false,
@@ -598,6 +601,10 @@ impl Vm {
         }
         for Failure { thunk, state, second } in std::mem::take(&mut self.par.failed).into_iter().rev() {
             // SAFETY: the address of a thunk, and there is one thread now.
+            let (now, number) = unsafe { read_pair(at(thunk)) };
+            if now == state::FAILED && self.par.team.was_caught(thunk) {
+                self.par.caught_before.push((thunk, number));
+            }
             unsafe { write_pair(at(thunk), state, second) };
         }
         // `run` for one thread does not look at the end of a part.
@@ -609,6 +616,30 @@ impl Vm {
         self.par.is_second = true;
         self.look_later();
         true
+    }
+
+    /// After a second pass, for the next question. What `tryEval` caught in the first pass has failed for Nix, and its texts are out. So
+    /// it must not run again, if the second pass did not need it. Its error is not that of Nix: see `look_for_first_failure`.
+    pub(crate) fn fail_caught_again(&mut self, second: &mut Par) {
+        for (thunk, number) in std::mem::take(&mut second.caught_before) {
+            // SAFETY: as in `go_alone`.
+            unsafe {
+                let (state, word) = read_pair(at(thunk));
+                if matches!(state & 3, state::CODE | state::APPLY) {
+                    write_pair(at(thunk), state::FAILED, number);
+                    self.par.failed.push(Failure { thunk, state, second: word });
+                }
+            }
+        }
+        self.par.team.take_caught(&mut second.team);
+    }
+
+    /// At the end of a question. Without helpers, the errors until now are those of Nix, so no second pass has to find them.
+    pub(crate) fn keep_failures(&mut self) {
+        if self.knows_order() {
+            self.par.failed.clear();
+            self.par.team.forget_caught();
+        }
     }
 }
 
@@ -761,6 +792,27 @@ mod tests {
         assert_eq!(eval_and_count(options(), &again, true), ("error: x".into(), true));
         let other = format!("{start} [ many (if try.success then 1 else throw \"y\") ]");
         assert_eq!(eval_and_count(options(), &other, true), ("error: y".into(), false));
+    }
+
+    #[test]
+    fn what_a_try_caught_does_not_run_again() {
+        let (_lock, mut vm) = vm_with(Options { threads: many(4), ..Options::default() });
+        let list = vm.eval_text(
+            b"let many = builtins.deepSeq (builtins.genList (i: i + 1) 9) 1; x = throw \"x\"; in
+              [ (builtins.seq many (builtins.tryEval x).success) (builtins.seq many (throw \"y\")) x ]",
+            b"/",
+        );
+        let list = vm.forced(list).expect("a list");
+        let [caught, other, x] = [0, 1, 2].map(|i| vm.heap.item(list, i));
+        let state = |x| unsafe { read_pair(at(x)) }.0;
+        assert!(vm.forced(caught).is_ok() && vm.forced(other).is_err());
+        assert!(vm.go_alone() && vm.forced(other).is_err());
+        assert_ne!(state(x), state::FAILED);
+        vm.go_together(many(4));
+        assert_eq!(state(x), state::FAILED);
+        // Its error is not complete, so only a new start can show it.
+        assert!(vm.forced(x).is_err() && vm.has_second_pass() && vm.go_alone());
+        assert!(vm.forced(x).is_err() && vm.needs_order());
     }
 
     #[test]

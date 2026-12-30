@@ -1066,6 +1066,21 @@ impl Team {
         }
     }
 
+    /// After the end of the other team.
+    pub fn take_caught(&mut self, other: &mut Team) {
+        let caught = {
+            let _lock = other.caught.lock();
+            std::mem::take(&mut *other.caught)
+        };
+        let _lock = self.caught.lock();
+        *self.caught = caught;
+    }
+
+    pub fn forget_caught(&mut self) {
+        let _lock = self.caught.lock();
+        self.caught.clear();
+    }
+
     /// During a pause. `renew` gives the new word of what is live. Nobody needs a task for a dead value.
     pub fn move_words(&mut self, renew: &dyn Fn(Word) -> Option<Word>) {
         self.walked.clear();

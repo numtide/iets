@@ -691,6 +691,8 @@ impl Vm {
             let failed =
                 par.failed.iter().filter(|failure| failure.state == state::FAILED && ground.is_live(failure.thunk));
             failed.for_each(|failure| ground.note_failure(failure.second));
+            let caught = par.caught_before.iter().filter(|(thunk, _)| ground.is_live(*thunk));
+            caught.for_each(|&(_, number)| ground.note_failure(number));
             host.raised().for_each(|number| ground.note_failure(number));
             let roots = marker.roots.sorted();
             seen = ground.seen();

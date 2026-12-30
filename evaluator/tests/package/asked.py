@@ -7,6 +7,7 @@ expected.py has random sets for this, and here each kind of error is there for s
 kinds   `nix-env` and `nix search` with one package that fails in some way, beside others that throw
 orders  the same with two errors, or with something that is printed before an error
 once    a value of Nix that the evaluator gets back in a value that fails: Nix evaluates and prints it one time
+again   a value that failed before, after another error. Nix does not evaluate it again: no text comes twice, and its error stays the same
 files   `toFile`, `findFile` and errors of `--eval`, with and without `--readonly-mode`, and with a store that has the files
 threads many long texts, and the system gives only a few threads. macOS has no such limit for one program
 
@@ -105,10 +106,26 @@ READ = {
     "endless": "builtins.genList (i: if i == 12 then (let x = x; in x) else { inherit i; n = import ./work.nix i; }) 30",
 }
 
+# `h` gives work to the helpers. The names of a set come in their order, so `a` is first and `z` is last.
+AGAIN_WITH = """with builtins; let work = import ./work.nix; h = i: deepSeq (genList (k: work (i + k)) 40);
+  many = f: listToAttrs (genList (i: { name = "m${toString i}"; value = f i; }) 40); in """
+AGAIN = {
+    "caught": 'rec { x = trace "T" (throw "x"); a = h 1 (tryEval x).success; b = h 2 (throw "b"); z = [ x ]; }',
+    "warned": 'rec { x = warn "T" (throw "x"); a = h 1 (tryEval x).success; b = h 2 (throw "b"); z = [ x ]; }',
+    "not-caught": 'rec { s = { v = u; }; u = { w = 1; }; x = trace "T" "${s}"; a = x; b = h 2 (throw "b"); c = h 3 (throw "c"); z = [ x ]; }',
+    "caught-first": 'rec { x = trace "T" (throw "x"); a = (tryEval x).success; b = h 2 (throw "b"); c = h 3 (throw "c"); z = [ x ]; }',
+    "only-caught": 'rec { x = trace "T" (throw "x"); a = h 1 (tryEval x).success; b = h 2 (throw "b"); c = h 3 (throw "c"); w = (tryEval x).success; }',
+    "in-a-list": 'rec { xs = map (i: trace "T${toString i}" (throw "x")) [ 1 2 3 ]; a = h 1 (map (x: (tryEval x).success) xs); b = h 2 (throw "b"); z = [ (elemAt xs 0) (elemAt xs 2) ]; }',
+    "many": 'rec { x = trace "T" (throw "x"); a = h 1 (tryEval x).success; z = [ x ]; } // many (i: throw "m")',
+    "many-caught": 'let xs = many (i: trace "T${toString i}" (throw "x")); in mapAttrs (n: x: h 1 (tryEval x).success) xs // { n = h 2 (throw "n"); y = attrValues xs; z = h 3 (throw "z"); }',
+    "in-a-derivation": 'rec { p = work: derivation { name = "p"; system = "s"; builder = "b"; dep = trace "T" "${s}"; }; s = { v = u; }; u = { w = 1; }; a = q; q = p 1; b = h 2 (throw "b"); c = h 3 (throw "c"); z = derivation { name = "z"; system = "s"; builder = "b"; dep = q; }; }',
+    "in-a-derivation-caught": 'rec { q = derivation { name = "q"; system = "s"; builder = "b"; dep = trace "T" (throw "x"); }; a = h 1 (tryEval q.drvPath).success; b = h 2 (throw "b"); z = derivation { name = "z"; system = "s"; builder = "b"; dep = q; }; }',
+}
+
 
 def commands(files):
     """Adds the programs to `files`. A command is its words. A number before them limits its threads."""
-    parts = {"kinds": [], "orders": [], "once": [], "files": []}
+    parts = {"kinds": [], "orders": [], "once": [], "again": [], "files": []}
     for kind, text in KINDS.items():
         for place, whole in PLACES.items():
             file = f"kind-{kind}-{place}.nix"
@@ -130,6 +147,9 @@ def commands(files):
         ]
         parts["once"].append(["nix", "search", "--impure", "--expr", f"let x = {text}; in {values}", "", "^"])
         parts["once"].append(["nix", "eval", "--impure", "--expr", f"let x = {text}; in [ (builtins.tryEval x).success x ]"])
+    for name, text in AGAIN.items():
+        files[f"again-{name}.nix"] = AGAIN_WITH + text
+        parts["again"] += [["nix", "eval", *flags, "--impure", "-f", f"./again-{name}.nix"] for flags in ([], ["--show-trace"])]
     for name, text in READ.items():
         files[f"read-{name}.nix"] = text
         parts["files"] += [

@@ -163,7 +163,7 @@ impl Vm {
         unsafe { (*cs).pc = Code::RETURN };
         let top = self.records().len() - 1;
         let top = self.kind_at(top);
-        if state == state::FAILED && self.is_second_pass() {
+        if state == state::FAILED && (self.is_second_pass() || !par::is_on()) {
             self.look_for_first_failure(thunk);
         }
         // Nix gives only this error the place where it needs the value again.

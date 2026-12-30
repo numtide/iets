@@ -407,6 +407,7 @@ impl Vm {
         let given = self.par.team.given();
         let result = self.answer(question);
         let has_failed = result.is_err();
+        self.keep_failures();
         if std::mem::take(&mut self.host.is_tried)
             && has_failed
             && self.error.current.class.is_caught()
@@ -553,17 +554,18 @@ impl Vm {
     }
 
     /// From now on, helpers can run again. The thunks that failed keep their errors.
-    fn go_together(&mut self, mut settings: Settings) {
+    pub(crate) fn go_together(&mut self, mut settings: Settings) {
         // Each error costs parts of the heap, and each new helper has its own rooms in the tables of the code.
         const MOST: u32 = 32;
         self.host.second += 1;
         if self.host.second > MOST {
             settings = Settings::with_threads(1);
         }
-        let second = std::mem::replace(&mut self.par, Par::new(settings));
+        let mut second = std::mem::replace(&mut self.par, Par::new(settings));
         if self.host.nested != 0 {
-            self.par.go_on_after(second);
+            self.par.go_on_after(&mut second);
         }
+        self.fail_caught_again(&mut second);
         if self.par.team.settings.most > 1 {
             self.heap.share();
         }

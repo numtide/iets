@@ -25,7 +25,7 @@
 //! | Plans of `//`, removals, unions            | `Shapes::free_unused` forgets all of them                           |
 //! | Plans of patterns                          | `SlowState::forget_plans`                                           |
 //! | `Ranks`                                    | its shapes are roots                                                |
-//! | `par.failed`                               | an entry goes away with its thunk; it is no root                    |
+//! | `par.failed`, `par.caught_before`          | an entry goes away with its thunk; it is no root                    |
 //! | A helper                                   | `forget_before_pause`: its own errors, and what it knows about plans |
 
 use super::*;
@@ -77,6 +77,7 @@ impl Vm {
         aliases.move_words(renew);
         par.team.move_words(renew);
         par.failed.retain_mut(|failure| renew(failure.thunk).map(|thunk| failure.thunk = thunk).is_some());
+        par.caught_before.retain_mut(|(thunk, _)| renew(*thunk).map(|new| *thunk = new).is_some());
         error.move_words(renew);
     }
 

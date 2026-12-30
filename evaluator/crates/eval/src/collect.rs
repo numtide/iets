@@ -458,13 +458,14 @@ impl Vm {
         self.collector.borders.push(border);
         let (first, fence, births) = self.fence();
         let native = bytes_before(fence);
-        self.collector.goal.bytes = self.collector.goal.at(native);
+        let level = self.goal_level(native);
+        self.collector.goal.bytes = self.collector.goal.at(level);
         let wants_all = self.collector.wants_all;
         let is_program = matches!(active, Active::Native { caller: None, .. });
         let fence = if wants_all { fence } else { self.fence_after_survivors(fence, all, is_program) };
         let old = bytes_before(fence);
         let is_full = sys::is_memory_full();
-        let is_due = is_full || wants_all || self.is_due(native);
+        let is_due = is_full || wants_all || self.is_due(level);
         let (is_test, is_test_due) = self.look_in_test(all, old);
         if is_test && !is_due && !is_test_due {
             return self.look_later();

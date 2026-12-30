@@ -163,6 +163,11 @@ impl Vm {
         if is_later && is_good { settled } else { fence }
     }
 
+    /// The level of a fence: 0 if native code can hold no more than what was live at the last collection of the whole heap.
+    pub(super) fn goal_level(&self, native: usize) -> usize {
+        if native <= self.collector.goal.whole.max(self.least_old()) { 0 } else { native }
+    }
+
     /// What can lie before a fence at the start of the program.
     fn least_old(&self) -> usize {
         self.unused_room().max(MIB)
@@ -171,7 +176,7 @@ impl Vm {
     /// After a collection that saw this much after the fence. `native` is what native code can hold. `old` is more after
     /// `fence_after_survivors`. `settled` is the end of the collection before it. For `is_inside`, see `Goal`.
     pub(super) fn set_goal_after(&mut self, seen: Weight, native: usize, old: usize, settled: usize, is_inside: bool) {
-        let is_whole = native == old;
+        let (level, is_whole) = (self.goal_level(native), native == old);
         let live = bytes_before(self.heap.end_words());
         // What came between this fence and the collection before it counts as garbage, because nobody knows what is live there. If
         // that is wrong, `least_after` keeps the next collection away.
@@ -185,7 +190,7 @@ impl Vm {
         self.collector.goal.is_poor = most < live * POOR && live > FIRST_GOAL / 4;
         self.collector.goal.is_inside = is_inside;
         let most = if is_inside { most.min(par::room_to_end()) } else { most };
-        self.set_goal(native, most.max(old + Goal::least_after(live - old)));
+        self.set_goal(level, most.max(old + Goal::least_after(live - old)));
     }
 
     /// About the memory of what a collection can free outside of the heap. Nix needs little for a program that catches many errors,

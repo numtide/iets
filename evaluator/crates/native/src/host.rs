@@ -15,7 +15,7 @@ use std::io::{Error, ErrorKind, Result};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 
-pub use crate::fault::{end, end_by_fault};
+pub use crate::fault::{end, end_by_fault, end_for};
 pub use desk::{STOPPED_LIMIT, Seat, Work, open, serve, set_wishes, there, unwatch, was_stopped, watch, while_waiting};
 pub(crate) use desk::{is_waker, on_end, on_fault};
 use layout::{Host, Object, Text};

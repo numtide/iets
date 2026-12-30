@@ -193,7 +193,7 @@ impl Vm {
         }
         let is_low = height < HIGH && cs.wrapping_add((height / UNIT) as usize) < self.machine.limit.get();
         // After a stop, the limit is wrong, and the next call ends the evaluation.
-        is_low || self.has_calls_for(cs, height) || native::host::was_stopped() || self.need_order().is_ok()
+        is_low || self.has_calls_for(cs, height) || native::host::was_stopped() || self.need_order("perhaps too many calls").is_ok()
     }
 
     /// Whether an evaluation with this height has surely not too many calls at the place `cs`.

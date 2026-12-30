@@ -181,7 +181,7 @@ enum ec_class {
   EC_INTERRUPTED,
   EC_USAGE,              /* Nix adds "Try 'nix --help' for more information." */
   /* The core cannot go on. No other question of this session has an answer.
-   * EC_CAREFUL: a new session with EC_IN_ORDER will work. EC_DEAD: only Nix can do it. */
+   * EC_CAREFUL: a new session with EC_IN_ORDER can do it, or needs less memory. EC_DEAD: only Nix can do it. */
   EC_CAREFUL = 100,
   EC_DEAD,
 };

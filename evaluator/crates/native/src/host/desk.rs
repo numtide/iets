@@ -18,6 +18,7 @@ use super::layout::{
     Attribute, AttributeOf, Core, EC_VERSION, Failure, Functions, Host, Json, JsonFor, Options, Put, PutNumber,
     Question, Ref, Released, Soon, SoonFor, Text, Value, Values,
 };
+use super::Other;
 use super::layout::{class, items, state, what};
 use super::{context, way_out};
 use crate::{fault, futex};
@@ -247,21 +248,21 @@ fn is_back(seat: Option<&Seat>) -> bool {
 }
 
 /// Ends the evaluator. Any thread of it calls this, also in a handler of a signal.
-pub(crate) fn on_end(text: &str) -> ! {
-    end(text, |_| {})
+pub(crate) fn on_end(other: Other, text: &str) -> ! {
+    end(other, text, |_| {})
 }
 
 /// The same with a line for the user.
 pub(crate) fn on_fault(text: &str) -> ! {
-    end(text, fault::report)
+    end(Other::Host, text, fault::report)
 }
 
-fn end(text: &str, report: fn(&str)) -> ! {
+fn end(other: Other, text: &str, report: fn(&str)) -> ! {
     static HAS_ENDED: AtomicBool = AtomicBool::new(false);
     if !HAS_ENDED.swap(true, SeqCst) {
         report(text);
         set_why(text);
-        DEAD.store(class::DEAD, SeqCst);
+        DEAD.store(other as u32, SeqCst);
         IS_BROKEN.store(true, SeqCst);
         STOPPED.store(true, SeqCst);
         lower_limits();

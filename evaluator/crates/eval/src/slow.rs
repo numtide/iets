@@ -694,7 +694,7 @@ impl Vm {
     /// now, or none.
     fn look_for_first_failure(&mut self, thunk: Word) {
         if !self.is_caught() && self.par.team.was_caught(thunk) {
-            self.note_order();
+            self.note_order("a value that failed in a tryEval before");
         }
     }
 

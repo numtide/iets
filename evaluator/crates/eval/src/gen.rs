@@ -296,7 +296,7 @@ impl Vm {
     /// With several threads, the state of a busy thunk has no room for the numbers of very many bodies. Then the error says
     /// nothing, because the program starts again with one thread.
     fn has_room_for_unit(&mut self) -> std::result::Result<(), SyntaxError> {
-        if self.code.bodies.len() < par::MAX_BODIES - MOST_IN_UNIT || self.need_order().is_ok() {
+        if self.code.bodies.len() < par::MAX_BODIES - MOST_IN_UNIT || self.need_order("too many functions for several threads").is_ok() {
             return Ok(());
         }
         Err(SyntaxError::nothing())
@@ -349,30 +349,29 @@ impl Vm {
         }
     }
 
-    /// The value of a cell, if Nix has made it at this time. A late value such as a long string is not a thunk for Nix.
+    /// The value of a cell, if Nix has made it at this time. A late value such as a long string is not a thunk for Nix. The caller
+    /// has the cell from `shared_cell`.
     pub(crate) fn known_value(&mut self, cell: Word) -> Option<Word> {
-        if self.is_early(cell) {
-            self.note_order();
-        }
-        if let Some(value) = self.heap.done(cell) {
-            return Some(value);
-        }
         self.evaluate_compared();
-        if let Some(value) = self.heap.done(cell) {
+        if let Some(value) = self.heap.settled(cell) {
             return Some(value);
         }
-        let body = self.heap.waiting_body(cell)?;
+        // A helper can run it now.
+        let body = self.heap.waiting_body(cell).or_else(|| self.heap.busy_body(cell))?;
         let late = self.code.late_of(body)?;
         if self.code.word(self.code.body(body).pc) & 0xFF == op::LATE {
             self.compile_late(late).ok()?;
         }
+        self.constant_of(body)
+    }
+
+    /// The value of a late body that is a literal, after its compile.
+    #[inline(never)]
+    pub(crate) fn constant_of(&self, body: BodyId) -> Option<Word> {
+        self.code.late_of(body)?;
         let pc = self.code.body(body).pc;
         let is_constant = self.code.word(pc) & 0xFF == op::K && self.code.word(pc + 8) & 0xFF == op::RET;
-        if is_constant {
-            Some(self.code.word(pc + 4)).filter(|&value| value != EMPTY_SET && !is_thunk(value))
-        } else {
-            None
-        }
+        is_constant.then(|| self.code.word(pc + 4)).filter(|&value| value != EMPTY_SET && !is_thunk(value))
     }
 
     fn generate(

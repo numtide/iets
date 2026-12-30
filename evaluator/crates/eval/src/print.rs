@@ -91,7 +91,7 @@ impl Vm {
     fn print_new(&mut self, cell: Word, seen: &mut HashSet<Word>, out: &mut Vec<u8>) -> Result<(), Failed> {
         let cell = self.shared_cell(cell);
         let Some(v) = self.known_value(cell) else {
-            let is_busy = self.heap.pending(cell) == Pending::Busy;
+            let is_busy = self.runs(cell) && self.heap.pending(cell) == Pending::Busy;
             out.extend_from_slice(if is_busy { CYCLE } else { "<CODE>" }.as_bytes());
             return Ok(());
         };
@@ -290,9 +290,9 @@ impl Show {
         let used = if depth == 0 { vm.heap.done(cell) } else { None };
         let Some(v) = used.or_else(|| vm.known_value(cell)).or_else(|| vm.value_that_host_has(cell)) else {
             if vm.has_forgotten() {
-                vm.note_order();
+                vm.note_order("a copy of the process has perhaps evaluated a part of a printed value");
             }
-            let is_busy = vm.heap.pending(cell) == Pending::Busy && !vm.needed_itself(cell);
+            let is_busy = vm.runs(cell) && vm.heap.pending(cell) == Pending::Busy && !vm.needed_itself(cell);
             let (color, text) = if is_busy { (RED, CYCLE) } else { (MAGENTA, "«thunk»") };
             return self.colored_text(color, text);
         };

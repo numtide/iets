@@ -18,7 +18,7 @@ use native::near::Processors;
 
 use crate::error::{Class, Failed};
 use crate::r#gen::Parser;
-use crate::heap::{Area, at, both, read_shared, state, write_pair};
+use crate::heap::{Area, at, both, is_constant, read_shared, state, write_pair};
 use crate::par::{self, Settings, Team, Waited};
 use crate::run::Record;
 use crate::set::SetState;
@@ -37,11 +37,9 @@ pub struct Par {
     pub(crate) me: u32,
     /// This thread gives up what it does. No `tryEval` catches it.
     pub(crate) stopped: bool,
-    /// The first place that asked for a new start with one thread.
-    order: Option<&'static Location<'static>>,
+    /// The first place that asked for a new start with one thread, and why.
+    order: Option<(&'static Location<'static>, String)>,
     is_second: bool,
-    /// See `Vm::note_mixed`.
-    has_mixed: bool,
     /// The text of an `addErrorContext` runs whose error a `tryEval` catches. So an error in it has no second pass.
     pub(crate) is_caught_context: bool,
     caught: u32,
@@ -110,7 +108,6 @@ impl Par {
         // The outer second pass needs the recipes of these, too.
         self.failed = second.failed;
         self.order = second.order;
-        self.has_mixed = second.has_mixed;
         self.is_caught_context = second.is_caught_context;
     }
 
@@ -125,7 +122,6 @@ impl Par {
             stopped: false,
             order: None,
             is_second: false,
-            has_mixed: false,
             is_caught_context: false,
             caught: 0,
             failed: Vec::new(),
@@ -217,7 +213,7 @@ impl Vm {
         let cell = unsafe { (*record).kind };
         if HELPER {
             let height = unsafe { self.close_height(record) };
-            let done = done | state::EARLY | height;
+            let done = if self.is_no_thunk(cell, value) { done } else { done | state::EARLY | height };
             return unsafe { self.finish_as_helper(cell, done, value) };
         }
         let before = unsafe { par::swap_both(at(cell), both(done, value)) } as u32;
@@ -225,6 +221,12 @@ impl Vm {
             self.wake_waiters(cell);
         }
         true
+    }
+
+    /// Whether this value of a thunk that runs is a literal. Nix has the value there from the start.
+    #[inline(always)]
+    fn is_no_thunk(&self, cell: Word, value: Word) -> bool {
+        is_constant(value) && self.heap.busy_body(cell).is_some_and(|body| self.constant_of(body) == Some(value))
     }
 
     /// The main thread can have taken the thunk.
@@ -295,7 +297,7 @@ impl Vm {
             }
         } else if state != state::FAILED && !self.is_sequential() {
             // An application ran a second time inside of itself and has written its value over the function.
-            self.note_order();
+            self.note_order("a call of a function has a value and an error");
         }
     }
 
@@ -414,30 +416,35 @@ impl Vm {
         self.par.order.is_some()
     }
 
-    /// Why, for a log: the line of the evaluator that asked first.
+    /// Why, for a log: the line of the evaluator that asked first, its reason, and the error at that time.
     pub fn reason_for_order(&self) -> String {
-        let name = |path: &'static str| path.rsplit_once("src/").map_or(path, |(_, name)| name);
-        self.par.order.map_or_else(String::new, |at| format!("{}:{}", name(at.file()), at.line()))
+        let Some((at, why)) = &self.par.order else { return String::new() };
+        let name = at.file().rsplit_once("src/").map_or(at.file(), |(_, name)| name);
+        format!("{name}:{}: {why}", at.line())
     }
 
-    /// For something that only a sequential evaluation does right. `Err` ends this evaluation.
+    /// For something that only a sequential evaluation does right. `Err` ends this evaluation. `why` is for the log.
     #[cold]
     #[track_caller]
-    pub fn need_order(&mut self) -> Result<(), Failed> {
+    pub fn need_order(&mut self, why: &str) -> Result<(), Failed> {
         if self.is_sequential() && !self.needs_order() {
             return Ok(());
         }
-        self.note_order();
+        self.note_order(why);
         self.stop();
         Err(Failed)
     }
 
     /// As `need_order`, at the end of the evaluation.
     #[track_caller]
-    pub(crate) fn note_order(&mut self) {
+    pub(crate) fn note_order(&mut self, why: &str) {
         // Nobody sees the errors of a helper.
-        if !self.is_helper() {
-            self.par.order.get_or_insert(Location::caller());
+        if !self.is_helper() && self.par.order.is_none() {
+            const MOST: usize = 200;
+            let error = String::from_utf8_lossy(self.error.current.msg.as_bytes());
+            let error: String = error.lines().next().unwrap_or("").chars().take(MOST).collect();
+            let error = if error.is_empty() { error } else { format!(", with the error '{error}'") };
+            self.par.order = Some((Location::caller(), format!("{why}{error}")));
         }
     }
 
@@ -446,7 +453,7 @@ impl Vm {
     #[track_caller]
     pub(crate) fn note_deep_error(&mut self) {
         if !self.is_sequential() {
-            self.note_order();
+            self.note_order("the place of an error about too many calls");
         }
     }
 
@@ -462,7 +469,7 @@ impl Vm {
 
     /// Whether a cell has a value that Nix perhaps does not have now. This is for the end of an evaluation, or its error.
     pub(crate) fn is_early(&self, cell: Word) -> bool {
-        self.heap.is_early(cell) || self.par.has_mixed && self.has_run(cell)
+        self.heap.is_early(cell)
     }
 
     /// As `is_early`, for the start of an evaluation that can fail. In the second pass, the first one has done a part of it.
@@ -479,7 +486,7 @@ impl Vm {
         par::wait_idle(self);
         // The thunks of a helper that has left are still busy.
         if self.par.team.has_left() {
-            self.note_order();
+            self.note_order("a helper that never came back from the host");
         }
     }
 

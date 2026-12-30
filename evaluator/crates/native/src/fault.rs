@@ -229,8 +229,13 @@ const SI_TKILL: i32 = -6;
 
 /// Ends the evaluator. Without a host, this ends the process.
 pub fn end(text: &str) -> ! {
+    end_for(host::Other::Host, text)
+}
+
+/// The same if somebody else can do the work.
+pub fn end_for(other: host::Other, text: &str) -> ! {
     if HAS_HOST.load(SeqCst) {
-        host::on_end(text)
+        host::on_end(other, text)
     }
     write(text.as_bytes());
     // SAFETY: it does not return.

@@ -1,5 +1,6 @@
 //! The logs and the spans of `early.rs`. Only one helper writes at the end of a log, and all threads read it without a lock.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
@@ -104,14 +105,26 @@ pub(crate) struct Span {
 /// The spans of one helper.
 struct SpanChunk {
     helper: u32,
-    /// The start, the end and the height.
-    spans: [[u32; 3]; CHUNK],
+    /// The start, and `packed`.
+    spans: [[u32; 2]; CHUNK],
+}
+
+/// The bits of a height in `packed`. The length of the span has the others.
+const HEIGHT: u32 = 16;
+/// Such a span is in `Table::large`.
+const LARGE: u32 = u32::MAX;
+
+/// The length and the height in one word. There are very many spans, and most are short and low.
+fn packed(length: u32, height: u32) -> u32 {
+    let fits = length < 1 << (32 - HEIGHT) && height < 1 << HEIGHT;
+    if fits { length << HEIGHT | height } else { LARGE }
 }
 
 pub(crate) struct Table {
     logs: Vec<Log>,
     spans: Chunks<SpanChunk>,
     span_chunks: AtomicU32,
+    large: Mutex<HashMap<u32, Span>>,
 }
 
 fn chunks<T>(of: &Chunks<T>, count: usize) -> &[AtomicPtr<T>] {
@@ -147,6 +160,7 @@ impl Table {
             logs: (0..MAX_THREADS).map(|_| Log::default()).collect(),
             spans: OnceLock::new(),
             span_chunks: AtomicU32::new(0),
+            large: Mutex::default(),
         }
     }
 
@@ -208,16 +222,23 @@ impl Table {
     }
 
     /// Before anybody else gets the number.
-    pub(crate) fn set_span(&self, number: u32, Span { start, end, height, .. }: Span) {
+    pub(crate) fn set_span(&self, number: u32, span: Span) {
+        let packed = packed(span.end - span.start, span.height);
+        if packed == LARGE {
+            self.large.lock().unwrap_or_else(PoisonError::into_inner).insert(number, span);
+        }
         // SAFETY: a place in a chunk of this thread that nobody else knows.
-        unsafe { (&raw mut (*self.span_chunk(number)).spans[number as usize % CHUNK]).write([start, end, height]) };
+        unsafe { (&raw mut (*self.span_chunk(number)).spans[number as usize % CHUNK]).write([span.start, packed]) };
     }
 
     pub(crate) fn span(&self, number: u32) -> Span {
         let chunk = self.span_chunk(number);
         // SAFETY: the number is that of a span, so its chunk is there, and nobody writes to it.
-        let (helper, [start, end, height]) = unsafe { ((*chunk).helper, (*chunk).spans[number as usize % CHUNK]) };
-        Span { helper, start, end, height }
+        let (helper, [start, packed]) = unsafe { ((*chunk).helper, (*chunk).spans[number as usize % CHUNK]) };
+        if packed == LARGE {
+            return self.large.lock().unwrap_or_else(PoisonError::into_inner)[&number];
+        }
+        Span { helper, start, end: start + (packed >> HEIGHT), height: packed % (1 << HEIGHT) }
     }
 
     /// Whether the main thread has used a part of a log.
@@ -274,5 +295,17 @@ mod tests {
         let span = Span { helper: 1, start: 2, end: 3, height: 4 };
         table.set_span(last, span);
         assert_eq!((table.span(last), table.new_spans(1)), (span, None));
+    }
+
+    #[test]
+    fn a_span_can_be_long_or_high() {
+        let table = Table::new();
+        let numbers = table.new_spans(1).expect("a chunk");
+        let spans = [(0xFFFF, 0xFFFF), (0xFFFF, 0xFFF0), (0x10000, 0), (1, 0x10000), (MOST, u32::MAX)];
+        for (number, (length, height)) in numbers.zip(spans) {
+            let span = Span { helper: 1, start: 5, end: 5 + length, height };
+            table.set_span(number, span);
+            assert_eq!(table.span(number), span);
+        }
     }
 }

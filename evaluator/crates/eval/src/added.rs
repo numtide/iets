@@ -216,7 +216,7 @@ impl Guide for Files<'_> {
         }
         // Nix fails here, before it asks the filter about another file.
         if self.is_ahead && self.filter != NONE && !sys::is_readable(&[self.source, file].concat(), kind) {
-            self.vm.need_order()?;
+            self.vm.need_order("a file that nobody can read, before the next question to a filter")?;
         }
         if let Some(kept) = &mut self.kept {
             kept.insert(file.to_vec());
@@ -939,7 +939,7 @@ impl Vm {
             return self.fail_host_file(number);
         }
         // Only the first question gets the first error.
-        if self.need_order().is_err() {
+        if self.need_order("the first question to the store that failed").is_err() {
             return Failed;
         }
         match trouble {

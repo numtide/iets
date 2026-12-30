@@ -237,7 +237,7 @@ struct Lines {
 fn position_of(vm: &mut Vm, at: Place) -> Option<Pos> {
     match at {
         Place::Early => {
-            vm.note_order();
+            vm.note_order("the place of a function that has a value now");
             None
         }
         Place::Unknown | Place::Nowhere | Place::Caller | Place::PlacedCaller | Place::Operand => None,

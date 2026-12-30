@@ -80,7 +80,7 @@ fn trace(vm: &mut Vm, a: Args) -> Answer {
         let text = if vm.heap.is_string(value) { vm.text_of(value).to_vec() } else { vm.show_all(cell) };
         if vm.needs_order() {
             // The text can have a wrong name or position.
-            vm.need_order()?;
+            vm.need_order("a trace with a value whose text is not known")?;
         }
         vm.say(Message::Trace(&text));
     }

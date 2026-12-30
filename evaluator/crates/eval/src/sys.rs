@@ -757,11 +757,13 @@ pub(crate) fn opaque(number: u32) -> u32 {
     number
 }
 
-/// Ends the process, because a table with a fixed size is full. No `tryEval` can catch this. A helper only ends itself.
+/// Ends the evaluator, because the memory or a table is full. No `tryEval` can catch this. A helper only ends itself. One thread alone
+/// needs less, so a host tries that before it goes on without this evaluator.
 #[cold]
 pub fn exit_full(what: &str) -> ! {
     crate::ahead::leave_if_helper();
-    host::end(&format!("error: evaluator {what} is full\n"))
+    let other = if crate::par::had_helpers() { host::Other::InOrder } else { host::Other::Host };
+    host::end_for(other, &format!("error: evaluator {what} is full\n"))
 }
 
 /// Takes the memory for all pages of this part at once.

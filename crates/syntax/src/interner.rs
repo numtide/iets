@@ -7,7 +7,7 @@ use std::hash::{Hash, Hasher};
 use std::ptr;
 use std::str::from_utf8;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::symbol::{FileSymbols, FxHasher, Sym};
 use crate::sys::heap::Heap;
@@ -55,6 +55,7 @@ struct Inner {
     /// by name compares integers in one dense table.
     prefixes: *mut AtomicU64,
     next: AtomicU32,
+    ir_publishers: Arc<Mutex<()>>,
     /// The session memory the names live in: a `Sym`'s name outlives this
     /// table and lives as long as the session's values.
     heap: Arc<Heap>,
@@ -87,6 +88,13 @@ pub struct CacheEntry {
     hash: u64,
     name: &'static [u8],
     sym: Sym,
+}
+
+/// A checked spelling and the hash that selected its interner shard.
+#[derive(Clone, Copy)]
+pub struct Spelling<'a> {
+    pub name: &'a [u8],
+    hash: u64,
 }
 
 pub struct Interner {
@@ -169,6 +177,7 @@ impl Interner {
                 names,
                 prefixes: per_sym(),
                 next: AtomicU32::new(0),
+                ir_publishers: Arc::default(),
                 heap,
             }),
             cache: empty_cache(),
@@ -202,29 +211,50 @@ impl Interner {
     }
 
     fn intern_cached(&mut self, name: &[u8]) -> Sym {
+        let (known, spelling) = self.prepare(name);
+        known.unwrap_or_else(|| self.publish(spelling))
+    }
+
+    /// Resolve a spelling without adding a symbol or recording a request.
+    /// The caller may publish it later, using the very same shard.
+    #[inline]
+    pub fn prepare<'a>(&mut self, name: &'a [u8]) -> (Option<Sym>, Spelling<'a>) {
         let hash = hash_bytes(name);
+        let spelling = Spelling { name, hash };
         let slot = (hash as usize) & (CACHE - 1);
         let e = &self.cache[slot];
         if e.hash == hash && e.name == name {
-            return e.sym;
+            return (Some(e.sym), spelling);
         }
-        let (leaked, sym) = self.intern_shared(name, hash);
-        self.cache[slot] = CacheEntry {
-            hash,
-            name: leaked,
-            sym,
-        };
+        let sym = {
+            let shard = self.shard(hash).read().unwrap();
+            shard.find(table_hash(name), |&(k, _)| k == name).copied()
+        }
+        .map(|(name, sym)| {
+            self.cache[slot] = CacheEntry { hash, name, sym };
+            sym
+        });
+        (sym, spelling)
+    }
+
+    pub fn ir_publishers(&self) -> Arc<Mutex<()>> {
+        self.shared.ir_publishers.clone()
+    }
+
+    pub fn publish(&mut self, spelling: Spelling<'_>) -> Sym {
+        let Spelling { name, hash } = spelling;
+        let (name, sym) = self.intern_missing(name, hash);
+        self.cache[(hash as usize) & (CACHE - 1)] = CacheEntry { hash, name, sym };
         sym
     }
 
-    fn intern_shared(&self, name: &[u8], hash: u64) -> (&'static [u8], Sym) {
-        let shard = self.shard(hash);
-        let bucket = table_hash(name);
-        if let Some(&pair) = shard.read().unwrap().find(bucket, |&(k, _)| k == name) {
-            return pair;
-        }
-        let mut w = shard.write().unwrap();
-        let slot = match w.entry(bucket, |&(k, _)| k == name, |&(k, _)| table_hash(k)) {
+    fn intern_missing(&self, name: &[u8], hash: u64) -> (&'static [u8], Sym) {
+        let mut w = self.shard(hash).write().unwrap();
+        let slot = match w.entry(
+            table_hash(name),
+            |&(k, _)| k == name,
+            |&(k, _)| table_hash(k),
+        ) {
             Entry::Occupied(slot) => return *slot.get(),
             Entry::Vacant(slot) => slot,
         };

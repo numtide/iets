@@ -32,8 +32,9 @@ use super::line::{ErrorLine, Job, Line};
 use super::lower::{
     BATCH_TARGET_BYTES, ByteSlab, EVENT_OVERHEAD, FilterHint, Filters, HandleMaps,
     INLINE_MAX_BYTES, MAX_FRAME_BYTES, SourceWriter, encode_build_node, encode_error_bounded,
-    encode_nar, encode_outputs, encode_source_node, encode_target, frame_size, modulo_bytes,
-    offered_outputs, shared_bytes, store_path_digest, store_path_with_digest,
+    encode_nar, encode_observation, encode_outputs, encode_source_node, encode_target, frame_size,
+    is_portable_obs, modulo_bytes, offered_outputs, shared_bytes, store_path_digest,
+    store_path_with_digest,
 };
 use super::proto;
 use super::proto::__buffa::view::oneof::submit_response::Message as RespMsgView;
@@ -58,6 +59,7 @@ use crate::store::source::{SourceKind, SourceOrigin, Src, SrcPath};
 use crate::syntax::symbol::{FxHashMap, FxHashSet};
 use crate::sys::path_to_internal;
 use crate::trace::run::LazyTables;
+use crate::trace::{Kind as TraceKind, Obs, dedupe_obs};
 
 const PRODUCER: &str = concat!("iets/", env!("CARGO_PKG_VERSION"));
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -712,9 +714,33 @@ pub struct SubmitStats {
     pub errors: u64,
 }
 
+/// Read set passed to [`Submitter::read_set`] before closing a stream.
+pub enum ReadSet {
+    Complete(Vec<Obs>),
+    Incomplete,
+}
+
+impl ReadSet {
+    /// Captures the evaluator's recorded read set. When `keep_trace` is true,
+    /// leaves the observations in place for a later tracing-cache write.
+    pub fn capture(ev: &Evaluator, keep_trace: bool) -> Self {
+        let trace = ev.trace();
+        if !trace.is_cacheable() {
+            return Self::Incomplete;
+        }
+        let obs = if keep_trace {
+            trace.snapshot()
+        } else {
+            trace.take()
+        };
+        Self::Complete(obs)
+    }
+}
+
 enum Msg {
     Line(Line),
     Fatal(String),
+    ReadSet(ReadSet),
 }
 
 /// Background ConnectRPC submission handle. Owns its own OS thread and Tokio
@@ -795,6 +821,8 @@ impl Submitter {
                     slab: ByteSlab::default(),
                     stats: SubmitStats::default(),
                     had_fatal: false,
+                    had_unsent: false,
+                    read_set: None,
                 };
                 session.run(rx)
             }))
@@ -808,6 +836,10 @@ impl Submitter {
 
     pub fn fatal(&self, message: String) {
         let _ = self.tx.blocking_send(Msg::Fatal(message));
+    }
+
+    pub fn read_set(&self, read_set: ReadSet) {
+        let _ = self.tx.blocking_send(Msg::ReadSet(read_set));
     }
 
     pub fn finish(self) -> Result<SubmitStats> {
@@ -824,6 +856,8 @@ pub fn submit_run_end(
     run_id: RunId,
     complete: bool,
     fatal_error: Option<String>,
+    read_set: bool,
+    expected_part_count: u64,
 ) -> Result<()> {
     let mut wire = Wire::open(endpoint)?;
     wire.push_event(header_event(Some(run_id)))?;
@@ -838,6 +872,13 @@ pub fn submit_run_end(
     } else {
         proto::RunStatus::RUN_STATUS_FAILED
     };
+    let read_set_status = read_set.then(|| {
+        if status == proto::RunStatus::RUN_STATUS_COMPLETE {
+            proto::ReadSetStatus::READ_SET_STATUS_COMPLETE.into()
+        } else {
+            proto::ReadSetStatus::READ_SET_STATUS_INCOMPLETE.into()
+        }
+    });
     wire.close_and_verify(proto::EvalSummary {
         status: Some(status.into()),
         source_count: Some(0),
@@ -845,6 +886,8 @@ pub fn submit_run_end(
         pruned_count: Some(0),
         target_count: Some(0),
         error_count: Some(error_count),
+        read_set_status,
+        expected_part_count: Some(expected_part_count),
     })
 }
 
@@ -919,6 +962,9 @@ struct SubmitSession {
     slab: ByteSlab,
     stats: SubmitStats,
     had_fatal: bool,
+    /// A job that evaluated could not be sent, which no observation explains.
+    had_unsent: bool,
+    read_set: Option<ReadSet>,
 }
 
 impl SubmitSession {
@@ -949,6 +995,9 @@ impl SubmitSession {
                     Msg::Fatal(message) => {
                         self.submit_jobs(&mut jobs)?;
                         self.emit_error(Vec::new(), message, true)?;
+                    }
+                    Msg::ReadSet(rs) => {
+                        self.read_set = Some(rs);
                     }
                 }
             }
@@ -1172,6 +1221,7 @@ impl SubmitSession {
                 stats,
             }));
         }
+        self.had_unsent = true;
         self.emit_error(attr_path, error, false)
     }
 
@@ -1871,7 +1921,54 @@ impl SubmitSession {
         self.wire.push_event_sized(ev, size)
     }
 
-    fn finish(self) -> Result<SubmitStats> {
+    fn emit_read_set(&mut self, read_set: ReadSet) -> Result<proto::ReadSetStatus> {
+        const OBS_OVERHEAD: usize = 16;
+        let ReadSet::Complete(obs) = read_set else {
+            return Ok(proto::ReadSetStatus::READ_SET_STATUS_INCOMPLETE);
+        };
+        if self.had_fatal || self.had_unsent || !obs.iter().all(is_portable_obs) {
+            return Ok(proto::ReadSetStatus::READ_SET_STATUS_INCOMPLETE);
+        }
+        let obs = compact_regular_file_stats(obs);
+        let mut batch = Vec::new();
+        let mut batch_bytes = 0usize;
+        for item in &obs {
+            let Some(encoded) = encode_observation(item, &mut self.slab) else {
+                continue;
+            };
+            let size = frame_size(&encoded, OBS_OVERHEAD);
+            if size.saturating_add(EVENT_OVERHEAD) > MAX_FRAME_BYTES {
+                return Ok(proto::ReadSetStatus::READ_SET_STATUS_INCOMPLETE);
+            }
+            if !batch.is_empty() && batch_bytes.saturating_add(size) > BATCH_TARGET_BYTES {
+                self.push_read_set_batch(mem::take(&mut batch))?;
+                batch_bytes = 0;
+            }
+            batch_bytes += size;
+            batch.push(encoded);
+        }
+        if !batch.is_empty() {
+            self.push_read_set_batch(batch)?;
+        }
+        Ok(proto::ReadSetStatus::READ_SET_STATUS_COMPLETE)
+    }
+
+    fn push_read_set_batch(&mut self, observations: Vec<proto::Observation>) -> Result<()> {
+        let ev = proto::EvalEvent {
+            event: Some(Event::ReadSet(Box::new(proto::ReadSetBatch {
+                observations,
+            }))),
+        };
+        self.wire.push_event(ev)
+    }
+
+    fn finish(mut self) -> Result<SubmitStats> {
+        let read_set_status = self
+            .read_set
+            .take()
+            .map(|rs| self.emit_read_set(rs))
+            .transpose()?
+            .map(Into::into);
         let status = if self.is_worker {
             proto::RunStatus::RUN_STATUS_PARTIAL
         } else if self.had_fatal {
@@ -1887,6 +1984,8 @@ impl SubmitSession {
             pruned_count: Some(stats.pruned),
             target_count: Some(stats.targets),
             error_count: Some(stats.errors),
+            read_set_status,
+            expected_part_count: None,
         };
         self.wire.close_and_verify(summary)?;
         Ok(stats)
@@ -1919,6 +2018,58 @@ fn parse_digest_set<'a>(
         }
     }
     Ok(out)
+}
+
+/// Drops non-following regular-file `Stat` entries covered by a `File` read of
+/// the same path, setting `follow = false` so a symlink replacement still
+/// invalidates. `ReadSetBatch` is an unordered set, so folding non-adjacent
+/// pairs removes worker-interleaving jitter and matches cached replay.
+fn compact_regular_file_stats(mut obs: Vec<Obs>) -> Vec<Obs> {
+    if !cfg!(unix) {
+        return obs;
+    }
+    let mut regular_stats = FxHashSet::default();
+    let mut files = FxHashSet::default();
+    let mut had_nofollow_file = false;
+    for item in &obs {
+        match item {
+            Obs::Stat {
+                path,
+                follow: false,
+                kind: TraceKind::Regular,
+            } => {
+                regular_stats.insert(path.clone());
+            }
+            Obs::File { path, follow, .. } => {
+                had_nofollow_file |= !follow;
+                files.insert(path.clone());
+            }
+            _ => {}
+        }
+    }
+    if regular_stats.is_empty() || files.is_empty() {
+        return obs;
+    }
+    let mut tightened = false;
+    obs.retain_mut(|item| match item {
+        Obs::Stat {
+            path,
+            follow: false,
+            kind: TraceKind::Regular,
+        } => !files.contains(path),
+        Obs::File { path, follow, .. } => {
+            if *follow && regular_stats.contains(path) {
+                *follow = false;
+                tightened = true;
+            }
+            true
+        }
+        _ => true,
+    });
+    if tightened && had_nofollow_file {
+        return dedupe_obs(obs);
+    }
+    obs
 }
 
 #[cfg(test)]
@@ -1984,5 +2135,48 @@ mod tests {
         assert_eq!(RunId::parse_hex(&hex).unwrap(), id);
         assert!(RunId::parse_hex("abcd").is_err());
         assert!(RunId::parse_hex(&"zz".repeat(16)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compact_regular_file_stats_folds_non_adjacent_and_keeps_conflicts() {
+        let file = |path: &[u8], follow: bool| Obs::File {
+            path: path.to_vec(),
+            follow,
+            size: 2,
+            mtime_ns: 0,
+            ctime_ns: 0,
+            dev: 1,
+            ino: 2,
+            hash: [7; 32],
+        };
+        let stat = |path: &[u8], follow: bool, kind: TraceKind| Obs::Stat {
+            path: path.to_vec(),
+            follow,
+            kind,
+        };
+        let input = vec![
+            stat(b"/a", false, TraceKind::Regular),
+            stat(b"/only", false, TraceKind::Regular),
+            stat(b"/missing", false, TraceKind::Missing),
+            file(b"/a", true),
+            stat(b"/a", false, TraceKind::Symlink),
+            stat(b"/a", true, TraceKind::Regular),
+            file(b"/b", false),
+            stat(b"/b", false, TraceKind::Regular),
+            file(b"/b", true),
+        ];
+        let got = compact_regular_file_stats(input);
+        assert_eq!(
+            got,
+            vec![
+                stat(b"/only", false, TraceKind::Regular),
+                stat(b"/missing", false, TraceKind::Missing),
+                file(b"/a", false),
+                stat(b"/a", false, TraceKind::Symlink),
+                stat(b"/a", true, TraceKind::Regular),
+                file(b"/b", false),
+            ]
+        );
     }
 }

@@ -5,6 +5,7 @@ use std::fmt;
 use super::Line;
 use crate::error::{Error, Result};
 use crate::eval::Evaluator;
+use crate::trace::Obs;
 use crate::trace::run::LazyTables;
 
 pub type SettledFn = Box<dyn FnMut(Line) + Send>;
@@ -50,6 +51,17 @@ pub struct SubmitStats {
     pub errors: u64,
 }
 
+pub enum ReadSet {
+    Complete(Vec<Obs>),
+    Incomplete,
+}
+
+impl ReadSet {
+    pub fn capture(_ev: &Evaluator, _keep_trace: bool) -> Self {
+        Self::Incomplete
+    }
+}
+
 pub struct Submitter;
 
 impl Submitter {
@@ -75,6 +87,8 @@ impl Submitter {
 
     pub fn fatal(&self, _message: String) {}
 
+    pub fn read_set(&self, _read_set: ReadSet) {}
+
     pub fn finish(self) -> Result<SubmitStats> {
         Err(unsupported())
     }
@@ -85,6 +99,8 @@ pub fn submit_run_end(
     _run_id: RunId,
     _complete: bool,
     _fatal_error: Option<String>,
+    _read_set: bool,
+    _expected_part_count: u64,
 ) -> Result<()> {
     Err(unsupported())
 }

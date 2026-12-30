@@ -135,6 +135,22 @@ impl Error {
     pub fn is_catchable(&self) -> bool {
         matches!(self.kind, ErrorKind::Throw | ErrorKind::Assert)
     }
+
+    /// Whether the read set decides this error. The other kinds include a
+    /// missing file, a failed fetch and a failed build, which record nothing.
+    pub fn is_reproducible(&self) -> bool {
+        matches!(
+            self.kind,
+            ErrorKind::Type
+                | ErrorKind::Throw
+                | ErrorKind::Assert
+                | ErrorKind::Abort
+                | ErrorKind::UndefinedVar
+                | ErrorKind::InfiniteRecursion
+                | ErrorKind::Parse
+                | ErrorKind::MissingAttr
+        )
+    }
 }
 
 pub type EvalResult<T> = Result<T, Box<Error>>;

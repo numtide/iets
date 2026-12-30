@@ -30,9 +30,10 @@ use std::{env, fs, thread};
 
 use super::instantiate::Instantiator;
 use super::line::{Line, json_str, json_str_list, split_object, stats_json};
-use super::submit::Submitter;
+use super::submit::{ReadSet, Submitter};
 use super::{
-    FNV_BASIS, Node, attr_join, error_line, find_along_attr_path, fnv_step, node, validate_names,
+    FNV_BASIS, Node, attr_join, error_line, find_along_attr_path, fnv_step, node, note_error,
+    validate_names,
 };
 use crate::argv;
 use crate::error::{Error, Result};
@@ -83,11 +84,24 @@ fn read_peak_rss_mb(status: &mut String) -> u64 {
         .map_or(0, |kb| kb / 1024)
 }
 
+/// Whether a `--submit` worker exports its recorded read set before closing.
+#[derive(Clone, Copy)]
+pub enum ReadSetMode {
+    Off,
+    /// Drain the evaluator's trace.
+    Take,
+    /// Clone the evaluator's trace so the local tracing cache can still read it.
+    Snapshot,
+}
+
 /// Where a worker sends evaluated jobs before reporting them to the collector.
 pub enum WorkerOutput {
     Direct,
     Instantiate(Instantiator),
-    Submit(Submitter),
+    Submit {
+        submitter: Submitter,
+        read_set: ReadSetMode,
+    },
 }
 
 /// Reports a job whose submission ended after its `do` was answered.
@@ -112,7 +126,25 @@ pub fn run_worker(
     let flushed = match output {
         WorkerOutput::Direct => Ok(()),
         WorkerOutput::Instantiate(inst) => inst.finish().map(|_| ()),
-        WorkerOutput::Submit(sub) => sub.finish().map(|_| ()),
+        WorkerOutput::Submit {
+            submitter,
+            read_set,
+        } => {
+            let keep_trace = match read_set {
+                ReadSetMode::Off => None,
+                ReadSetMode::Take => Some(false),
+                ReadSetMode::Snapshot => Some(true),
+            };
+            if let Some(keep_trace) = keep_trace {
+                let rs = if restart.is_ok() {
+                    ReadSet::capture(ev, keep_trace)
+                } else {
+                    ReadSet::Incomplete
+                };
+                submitter.read_set(rs);
+            }
+            submitter.finish().map(|_| ())
+        }
     };
     if let Err(e) = flushed {
         if restart.is_ok() {
@@ -161,7 +193,9 @@ fn serve_commands(
             MSG_OK.into()
         } else {
             let (t, alloc) = (Instant::now(), ev.arena.bytes_allocated);
-            let r = find_along_attr_path(ev, root, &path).and_then(|v| node(ev, v, &path, hash));
+            let r = find_along_attr_path(ev, root, &path)
+                .and_then(|v| node(ev, v, &path, hash))
+                .inspect_err(|e| note_error(ev, e));
             let stats = stats_json(
                 t.elapsed().as_millis() as u64,
                 ev.arena.bytes_allocated.saturating_sub(alloc) as u64,
@@ -173,7 +207,7 @@ fn serve_commands(
                     match output {
                         WorkerOutput::Direct => write_out(out, &line.render()),
                         WorkerOutput::Instantiate(i) => i.push(line),
-                        WorkerOutput::Submit(s) => s.push(line),
+                        WorkerOutput::Submit { submitter: s, .. } => s.push(line),
                     }
                     MSG_OK.into()
                 }
@@ -209,7 +243,7 @@ fn serve_commands(
                     let mut line = error_line(ev, &path, &e);
                     line.stats = Some(stats);
                     let rendered = line.render();
-                    if let WorkerOutput::Submit(s) = output {
+                    if let WorkerOutput::Submit { submitter: s, .. } = output {
                         s.push(Line::Error(line));
                     }
                     rendered

@@ -207,7 +207,7 @@ fn walk(
     if depth == opts.chunk_depth && !opts.admit(hash, depth, false) {
         return Ok(());
     }
-    match node(ev, w, path, hash) {
+    match node(ev, w, path, hash).inspect_err(|e| note_error(ev, e)) {
         Ok(Node::Job(job)) => sink(Line::Job(job)),
         Ok(Node::Recurse(attrs)) => {
             validate_names(ev, attrs.attrs())?;
@@ -241,6 +241,14 @@ fn walk(
         Err(e) => sink(Line::Error(error_line(ev, path, &e))),
     }
     Ok(())
+}
+
+/// The run goes on after a job's error, also after one that another chunk
+/// reports, so its read set has to account for it.
+pub fn note_error(ev: &Evaluator, e: &Error) {
+    if !e.is_reproducible() {
+        ev.trace().mark_uncacheable();
+    }
 }
 
 /// The error line for `path`, also printed to stderr as nix-eval-jobs does.

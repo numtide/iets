@@ -882,7 +882,7 @@ impl EvalConfig {
     /// `trace` for a run that has an entry in `store`. The store also
     /// keeps what follows from a revision (`source::scm::rev_count`).
     pub fn trace_in(mut self, store: Option<&store::Store>) -> EvalConfig {
-        self.trace = store.is_some();
+        self.trace |= store.is_some();
         self.trace_store = store.cloned();
         self
     }

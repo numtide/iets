@@ -691,6 +691,7 @@ lines have no `stats`.
 | `--no-instantiate` | identical | `system` from the `system` attribute (`unknown` without one), no `requiredSystemFeatures`, no `inputDrvs`, no roots. Refused with `--show-input-drvs`, `--check-cache-status` or `--constituents`, with the same message. |
 | `--dump-drvs DIR` | iets only | Writes each derivation the evaluation creates to `DIR/<drv basename>`, but not the aggregates that `--constituents` rewrites afterwards. Needs no daemon with `--no-instantiate`. Also served from the tracing cache. |
 | `--submit URL` | iets only | Streams the jobs, their store derivation graph, and missing sources to a ConnectRPC endpoint instead of printing JSON lines. See **ConnectRPC submission** below. |
+| `--submit-read-set` | iets only | With `--submit`, streams recorded file system observations as `ReadSetBatch` events and sets `EvalSummary.read_set_status`. |
 | `--eval-store URL` | supported | `daemon`, `unix:///path`, `ssh-ng://host`. Cache status and constituents read the `.drv`s back from `/nix/store`, so they need the local daemon, as nix-eval-jobs needs a local store. |
 | `--gc-roots-dir DIR` | identical | A `DIR/<drv basename>` link, registered as a GC root, for every job and every rewritten aggregate. Skipped when the link exists. Nothing with `--no-instantiate`. iets creates `DIR`; nix-eval-jobs gives an error per job when it is missing. |
 | `--check-cache-status` | identical | `isCached`, `cacheStatus`, `neededBuilds`, `neededSubstitutes`. See **Cache status** below. |
@@ -796,6 +797,18 @@ A store path that only this result names is not sent. A
 tracing-cache hit replays the cached jobs and derivation/source tables in one
 `Submit` stream (no `run_id`, no workers) and negotiates `OfferNodes` against
 the target endpoint.
+
+Pass `--submit-read-set` with `--submit` to stream the recorded file system
+observations as `ReadSetBatch` events before `EvalSummary`, and set
+`EvalSummary.read_set_status`. Tracing stays on even when `--no-tracing-cache`
+or `--no-cache` disables the local cache directory. Non-portable inputs such as
+environment variables, current time, SCM queries, and impure fetches are never
+sent and mark the stream `READ_SET_STATUS_INCOMPLETE`. So does a job that fails
+on a missing file, a fetch or a build, because the read set does not cover it. A
+`throw`, a failed `assert` or a type error leaves the stream complete. In a
+multi-stream run,
+the merged read set is complete only when all `expected_part_count` worker
+streams and the closing stream arrive and report `READ_SET_STATUS_COMPLETE`.
 
 ### Instantiation
 

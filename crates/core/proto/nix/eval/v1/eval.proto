@@ -141,7 +141,8 @@ message SubmissionReceipt {
 //    handles reference. If loading a job's derivation or source fails partway
 //    through, earlier completed dependency nodes remain valid for later
 //    events, and the failing job emits `error` instead of `target`.
-// 3. One `summary`, which closes the stream.
+// 3. Zero or more `read_set` batches when the evaluator exports its read set.
+// 4. One `summary`, which closes the stream.
 message EvalEvent {
   oneof event {
     StreamHeader header = 1;
@@ -151,6 +152,7 @@ message EvalEvent {
     TargetBinding target = 5;
     TargetError error = 6;
     EvalSummary summary = 7;
+    ReadSetBatch read_set = 8;
   }
 }
 
@@ -512,6 +514,130 @@ enum RunStatus {
   RUN_STATUS_FAILED = 3;
 }
 
+// Kind of an observed file system object, plus absence for negative lookups.
+enum FileType {
+  FILE_TYPE_UNSPECIFIED = 0;
+  // No entry existed at the path, or an ancestor was not a directory.
+  FILE_TYPE_MISSING = 1;
+  FILE_TYPE_REGULAR = 2;
+  FILE_TYPE_DIRECTORY = 3;
+  FILE_TYPE_SYMLINK = 4;
+  // FIFO, socket, or device node.
+  FILE_TYPE_OTHER = 5;
+}
+
+// A batch of file system observations recorded during evaluation.
+//
+// Paths are raw bytes in the evaluator's path namespace and need not be UTF-8.
+// Entries are deduplicated within a stream. For a multi-stream run sharing
+// `StreamHeader.run_id`, take the union across streams.
+message ReadSetBatch {
+  repeated Observation observations = 1;
+}
+
+// One portable file system observation recorded during evaluation.
+message Observation {
+  oneof kind {
+    FileRead file = 1;
+    DirRead dir = 2;
+    Stat stat = 3;
+    ReadLink read_link = 4;
+    CanonicalPath canonical_path = 5;
+    TreeRead tree = 6;
+  }
+}
+
+// Contents of a regular file read during evaluation.
+message FileRead {
+  bytes path = 1;
+  // True when a trailing symlink at `path` was followed.
+  bool follow_symlinks = 2;
+  uint64 size_bytes = 3;
+  // Digest of the file's raw bytes.
+  Digest digest = 4;
+}
+
+// Direct listing of a directory. Covers entry names and kinds only.
+message DirRead {
+  bytes path = 1;
+  // Digest over direct entries sorted by raw byte `(name, kind)`, excluding
+  // `.` and `..`, with no prefix or entry count. Each entry is encoded as
+  // `u64_le(len(name)) || name || kind_byte` where `kind_byte` is 1 for
+  // regular, 2 for directory, 3 for symlink, and 4 for other, resolved
+  // without following symlinks.
+  Digest digest = 2;
+}
+
+// Existence and kind check on a path, such as `builtins.pathExists` or
+// `builtins.readFileType`.
+message Stat {
+  bytes path = 1;
+  // True when a trailing symlink at `path` was followed.
+  bool follow_symlinks = 2;
+  FileType file_type = 3;
+}
+
+// A `readlink` check on one path component.
+message ReadLink {
+  bytes path = 1;
+  // Raw symlink target bytes. Unset when `path` was not a symlink or did not
+  // exist.
+  bytes target = 2;
+}
+
+// Full symlink resolution of a path.
+message CanonicalPath {
+  bytes path = 1;
+  // Resolved path bytes. Unset when resolution failed.
+  bytes target = 2;
+}
+
+// Filter result for a filtered `TreeRead`, such as `builtins.filterSource`,
+// `builtins.path` with `filter`, or a tracked VCS tree.
+message TreeFilter {
+  // Accepted paths relative to `TreeRead.root`.
+  PathFilter accepted = 1;
+  // Digest of every entry offered to the filter in canonical NAR pre-order,
+  // with children sorted by raw byte name, no descent into rejected
+  // directories, and `root` itself excluded. Each entry is encoded with no
+  // prefix or entry count as `u64_le(len(rel)) || rel || kind_byte`, where
+  // `rel` starts with `/` (such as `/sub/file`) and `kind_byte` is 1 for
+  // regular, 2 for directory, 3 for symlink, and 4 for other, resolved
+  // without following symlinks. Unset when the accepted set came from outside
+  // the tree, such as a VCS index, so entries outside `accepted` cannot
+  // change the result.
+  Digest seen_digest = 2;
+}
+
+// A file system tree ingested as a store object, such as a path literal copied
+// to the store or `builtins.path`.
+message TreeRead {
+  bytes root = 1;
+  // Digest of the ingested tree's Nix Archive (NAR) serialization.
+  Digest nar_digest = 2;
+  // Set when a filter selected a subset of `root`. Unset for an unfiltered
+  // copy.
+  TreeFilter filter = 3;
+  // Newest `lstat` modification time in Unix seconds when evaluation read it,
+  // such as a `path:` flake input's `lastModified`. Unset otherwise.
+  int64 newest_mtime_secs = 4;
+}
+
+// Whether the `ReadSetBatch` events on a stream cover every external input.
+enum ReadSetStatus {
+  // Read-set export was not enabled or is not supported by the evaluator.
+  READ_SET_STATUS_UNSPECIFIED = 0;
+  // Every external input observed on this stream is in its `ReadSetBatch`
+  // events, which may be empty.
+  READ_SET_STATUS_COMPLETE = 1;
+  // The stream observed a non-portable input, failed, or could not fit an
+  // observation in one frame. Non-portable inputs include environment
+  // variables, current time, SCM queries, and impure fetches. The same holds
+  // when a target failed for a reason that no observation covers, such as a
+  // missing file. Do not cache from this stream's read set.
+  READ_SET_STATUS_INCOMPLETE = 2;
+}
+
 // Final event closing a stream. Counts cover this stream only.
 message EvalSummary {
   RunStatus status = 1;
@@ -521,4 +647,13 @@ message EvalSummary {
   uint64 pruned_count = 4;
   uint64 target_count = 5;
   uint64 error_count = 6;
+  // Completeness of this stream's `ReadSetBatch` events. For a multi-stream
+  // run sharing `StreamHeader.run_id`, the merged read set is complete only
+  // when all `expected_part_count` worker streams and the closing stream
+  // arrived and reported `READ_SET_STATUS_COMPLETE`.
+  ReadSetStatus read_set_status = 7;
+  // Number of `RUN_STATUS_PARTIAL` worker streams in a multi-stream run
+  // sharing `StreamHeader.run_id`. Set on the closing stream only. Unset on
+  // single-stream runs and worker streams.
+  uint64 expected_part_count = 8;
 }

@@ -10,11 +10,12 @@ use crate::error::{self, Error as CrateError};
 use crate::eval::{Error, ErrorKind, Evaluator, Pos};
 use crate::jobs::cache::Resolver;
 use crate::jobs::collector::{
-    MSG_NIX_CONFIG, Out, Sink, WorkerOutput, run_collector, run_worker, write_out, write_settled,
+    MSG_NIX_CONFIG, Out, ReadSetMode, Sink, WorkerOutput, run_collector, run_worker, write_out,
+    write_settled,
 };
 use crate::jobs::emit::Emitter;
 use crate::jobs::instantiate::{self, Instantiator, Store};
-use crate::jobs::submit::{RunId, SubmitEndpoint, Submitter, submit_run_end};
+use crate::jobs::submit::{ReadSet, RunId, SubmitEndpoint, Submitter, submit_run_end};
 use crate::jobs::trace_handoff::{
     self, CachedJobs, CachedSubmit, Handoff, KeyFields, SharedTables, capture,
 };
@@ -62,6 +63,8 @@ struct JobsArgs {
     tables: bool,
     /// `--submit URL`: stream the job set and derivation graph over ConnectRPC.
     submit: Option<String>,
+    /// `--submit-read-set`: include `ReadSetBatch` events on `--submit` streams.
+    submit_read_set: bool,
     /// Shared 16-byte run id (hex) passed from the collector to `--submit` workers.
     submit_run_id: Option<String>,
     flake: bool,
@@ -148,6 +151,7 @@ fn parse_jobs_args(argv: &[String]) -> (JobsArgs, EvalArgs) {
         trace_dir: None,
         tables: false,
         submit: None,
+        submit_read_set: false,
         submit_run_id: None,
         flake: false,
         max_jobs: None,
@@ -180,6 +184,7 @@ fn parse_jobs_args(argv: &[String]) -> (JobsArgs, EvalArgs) {
             "--chunk-depth" => j.opts.chunk_depth = num(next()) as u32,
             "--max-memory-size" => j.max_memory = num(next()),
             "--submit" => j.submit = Some(next()),
+            "--submit-read-set" => j.submit_read_set = true,
             "--apply" => j.apply = Some(next()),
             "--select" => j.select = Some(next()),
             "--gc-roots-dir" => j.gc_roots_dir = Some(abs_pathbuf(&next(), &cwd())),
@@ -229,6 +234,8 @@ fn parse_jobs_args(argv: &[String]) -> (JobsArgs, EvalArgs) {
         j.opts.no_instantiate = true;
         // Every `BuildNode` already carries `input_builds`, so keep one cache key.
         j.opts.show_input_drvs = false;
+    } else if j.submit_read_set {
+        arg_error("--submit-read-set requires --submit");
     }
     Config::load_native(&overrides).unwrap_or_else(|e| exit(e.report()));
     (j, a)
@@ -438,7 +445,8 @@ pub fn cmd_eval_jobs(argv: &[String]) -> i32 {
         run.cfg = run
             .cfg
             .keep_aterm(keep_aterm(run.cache.is_some()))
-            .keep_drv(j.submit.is_some());
+            .keep_drv(j.submit.is_some())
+            .trace(j.submit_read_set);
         let run = run.workers(1);
         return cli::run_parallel(run, move |ev, cache| {
             jobs_worker(
@@ -455,14 +463,23 @@ pub fn cmd_eval_jobs(argv: &[String]) -> i32 {
     run.cfg = run
         .cfg
         .keep_aterm(keep_aterm(run.cache.is_some()))
-        .keep_drv(j.submit.is_some());
+        .keep_drv(j.submit.is_some())
+        .trace(j.submit_read_set);
     let j = Arc::new(j);
     if has_worker_stats {
         // what the workers evaluate on, so the reservation a hit checks
         run = run.workers(1);
     }
+    let want_read_set = j.submit_read_set;
     if let Some(endpoint) = submit_endpoint.as_ref()
-        && let Some(cached) = run.hit(trace_handoff::cached_submit)
+        && let Some((cached, read_set)) = run.hit(|c| {
+            let jobs = trace_handoff::cached_submit(c)?;
+            let rs = want_read_set.then(|| {
+                c.read_readset()
+                    .map_or(ReadSet::Incomplete, ReadSet::Complete)
+            });
+            Some((jobs, rs))
+        })
     {
         if !has_worker_stats {
             run.cfg.prefetch_search_path();
@@ -473,8 +490,8 @@ pub fn cmd_eval_jobs(argv: &[String]) -> i32 {
             &j,
             dump_drvs.as_deref(),
             endpoint.clone(),
-            run.cfg.is_pure(),
-            run.cfg.is_restrict_eval(),
+            (run.cfg.is_pure(), run.cfg.is_restrict_eval()),
+            read_set,
             t0,
         );
     }
@@ -582,8 +599,8 @@ fn replay_cached_submit(
     j: &JobsArgs,
     dump_drvs: Option<&Path>,
     endpoint: SubmitEndpoint,
-    pure: bool,
-    restrict_eval: bool,
+    (pure, restrict_eval): (bool, bool),
+    read_set: Option<ReadSet>,
     t0: Instant,
 ) -> i32 {
     let CachedSubmit { lines, tables } = cached;
@@ -602,6 +619,9 @@ fn replay_cached_submit(
             code = 1;
         }
         submitter.push(line);
+    }
+    if let Some(rs) = read_set {
+        submitter.read_set(rs);
     }
     let submitted = match submitter.finish() {
         Ok(s) => s,
@@ -886,6 +906,14 @@ fn jobs_submit(
         code = report(ev, &e);
         submitter.fatal(e.msg.to_string());
     }
+    if j.submit_read_set {
+        let rs = if code == 0 {
+            ReadSet::capture(ev, capture_out)
+        } else {
+            ReadSet::Incomplete
+        };
+        submitter.read_set(rs);
+    }
     let submitted = match submitter.finish() {
         Ok(s) => s,
         Err(e) => return (Finished::failed(e.report()), None),
@@ -954,7 +982,15 @@ fn jobs_submit_collector(
             (false, Some(msg), e.report())
         }
     };
-    if let Err(e) = submit_run_end(endpoint, run_id, complete, fatal_msg) {
+    let spawned = Session::current().jobs.spawned.load(Ordering::Relaxed) as u64;
+    if let Err(e) = submit_run_end(
+        endpoint,
+        run_id,
+        complete,
+        fatal_msg,
+        j.submit_read_set,
+        spawned,
+    ) {
         let end_code = e.report();
         if code == 0 {
             code = end_code;
@@ -1012,7 +1048,14 @@ fn jobs_worker(
             run_id,
             Some(Box::new(move |line| write_settled(&o, &line))),
         ) {
-            Ok(sub) => WorkerOutput::Submit(sub),
+            Ok(submitter) => WorkerOutput::Submit {
+                submitter,
+                read_set: match (j.submit_read_set, j.trace_dir.is_some()) {
+                    (false, _) => ReadSetMode::Off,
+                    (true, false) => ReadSetMode::Take,
+                    (true, true) => ReadSetMode::Snapshot,
+                },
+            },
             Err(e) => return worker_error(&out, e.to_report()),
         }
     } else if j.opts.no_instantiate {

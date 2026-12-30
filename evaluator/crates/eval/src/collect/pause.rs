@@ -66,6 +66,7 @@ impl Vm {
     pub(crate) fn forget_before_pause(&mut self) {
         if self.par.team.is_other_pause(&mut self.collector.last_pause) {
             // Its caches went away with its area.
+            self.heap.forget_pieces();
             self.error = Errors::new();
             self.shapes.forget_plans();
             self.slow.forget_plans();

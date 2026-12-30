@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use crate::builtins::internal_builtin;
 use crate::error::Failed;
 use crate::heap::{Heap, at, state};
-use crate::par::{self, How, LARGE, Progress, Task, Team};
+use crate::par::{self, How, LARGE, MAX_THREADS, Progress, Task, Team};
 use crate::sys::{self, Part};
 use crate::vm::Vm;
 use crate::word::*;
@@ -35,6 +35,7 @@ const CELL_AHEAD: usize = 32 << 20;
 /// The same for all tasks together, and twice what the main thread has used. For the same work, Nix needs two to three times the
 /// memory. With these limits, no helper rests in a NixOS system, in 16 systems or in all of nixpkgs, with up to 16 threads.
 const ALL_AHEAD: usize = 64 << 20;
+/// All work ahead together never needs more than this.
 const MOST_AHEAD: usize = 1 << 30;
 /// A helper makes no larger text, list or buffer. The main thread does that.
 pub(crate) const MOST_AT_ONCE: usize = 4 << 20;
@@ -57,19 +58,44 @@ static USED: AtomicUsize = AtomicUsize::new(0);
 static FREED: AtomicUsize = AtomicUsize::new(0);
 
 /// A cell that the main thread gave away, with all tasks that its evaluation gives away. The main thread has used the parts of all of
-/// them when it has used the cell. So each task has the number of its root. Number 0 is for all that has no root.
+/// them when it has used the cell. Each helper has one at a time, and a task of an older one has no root any more.
+#[repr(align(64))]
 struct Root {
-    made: AtomicUsize,
-    /// See `Task::is_far`.
-    is_far: AtomicBool,
+    /// The thread, and `MAX_THREADS` for each start and each end. 0 is for all that has no root.
+    number: AtomicU32,
     /// See `Task::order`.
     order: AtomicU32,
+    /// See `Task::is_far`.
+    is_far: AtomicBool,
+    made: AtomicUsize,
 }
 
-const MOST_ROOTS: usize = 4096;
-/// The main thread has used a cell with less at once, so that thousands of them do not fill the table.
-const SMALL_ROOT: usize = 256 << 10;
-static ROOTS: [Root; MOST_ROOTS] = [const { Root { made: AtomicUsize::new(0), is_far: AtomicBool::new(false), order: AtomicU32::new(0) } }; MOST_ROOTS];
+static ROOTS: [Root; MAX_THREADS] = [const {
+    Root { number: AtomicU32::new(0), order: AtomicU32::new(0), is_far: AtomicBool::new(false), made: AtomicUsize::new(0) }
+}; MAX_THREADS];
+
+/// A part of the heap that one thread filled for one root: words of objects or of thunks.
+pub(crate) type Piece = (Word, Word);
+
+/// Many small cells count together, with the last one of them.
+pub(crate) const SMALL_ROOT: usize = 128 << 10;
+
+/// A root with a value that the main thread has perhaps not used.
+struct Ended {
+    cell: Word,
+    order: u32,
+    is_far: bool,
+    bytes: usize,
+    pieces: Vec<Piece>,
+}
+
+struct Table {
+    ended: Vec<Ended>,
+    /// What other helpers did for the root of each thread.
+    pieces: [Vec<Piece>; MAX_THREADS],
+}
+
+static TABLE: Mutex<Table> = Mutex::new(Table { ended: Vec::new(), pieces: [const { Vec::new() }; MAX_THREADS] });
 
 /// Since the last collection: what the helpers made for roots without a value, and for those that the main thread has used.
 static LOST: AtomicUsize = AtomicUsize::new(0);
@@ -80,16 +106,6 @@ pub(crate) fn take_lost() -> (usize, usize) {
     (LOST.swap(0, Ordering::Relaxed), HELPED.swap(0, Ordering::Relaxed))
 }
 
-struct Ended {
-    /// Roots with a value that the main thread has perhaps not used.
-    cells: Vec<(Word, u32)>,
-    free: Vec<u32>,
-    /// Nobody had this number yet, nor a larger one.
-    next: u32,
-}
-
-static ENDED: Mutex<Ended> = Mutex::new(Ended { cells: Vec::new(), free: Vec::new(), next: 1 });
-
 /// A table with a fixed size is half full. The other half is for the main thread.
 static IS_SHORT: AtomicBool = AtomicBool::new(false);
 
@@ -98,52 +114,65 @@ thread_local! {
     static HELPER: Cell<Option<*mut Team>> = const { Cell::new(None) };
 }
 
-fn ended() -> MutexGuard<'static, Ended> {
-    ENDED.lock().unwrap_or_else(PoisonError::into_inner)
+fn table() -> MutexGuard<'static, Table> {
+    TABLE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A helper starts with a cell that the main thread gave away.
-pub(crate) fn start_root(order: u32, is_far: bool) -> u32 {
-    let mut ended = ended();
-    let number = match ended.free.pop() {
-        Some(number) => number,
-        None if (ended.next as usize) < MOST_ROOTS => {
-            ended.next += 1;
-            ended.next - 1
-        }
-        None => return 0,
-    };
-    let root = &ROOTS[number as usize];
+/// The root of a task, if its thread still has it.
+fn root_of(number: u32) -> Option<&'static Root> {
+    let root = &ROOTS[number as usize % MAX_THREADS];
+    (number != 0 && root.number.load(Ordering::Relaxed) == number).then_some(root)
+}
+
+/// The helper `me` starts with a cell that the main thread gave away.
+pub(crate) fn start_root(me: u32, order: u32, is_far: bool) -> u32 {
+    let root = &ROOTS[me as usize];
+    let number = (root.number.load(Ordering::Relaxed) & !(MAX_THREADS as u32 - 1) | me).wrapping_add(MAX_THREADS as u32);
     root.is_far.store(is_far, Ordering::Relaxed);
     root.order.store(order, Ordering::Relaxed);
+    root.number.store(number, Ordering::Relaxed);
     number
 }
 
-/// `cell` has a value. `None`: it has none, so another thread makes the same garbage again.
-pub(crate) fn end_root(number: u32, cell: Option<Word>) {
-    if number == 0 {
-        return;
-    }
-    let mut ended = ended();
-    match cell {
-        Some(cell) if made_for(number) >= SMALL_ROOT => ended.cells.push((cell, number)),
-        Some(_) => use_root(number, &mut ended.free),
-        None => {
-            LOST.fetch_add(made_for(number), Ordering::Relaxed);
-            use_root(number, &mut ended.free);
+/// `cell` has a value, and the root has these pieces if they are enough. If `is_done` is false, another thread makes the same garbage
+/// again.
+pub(crate) fn end_root(number: u32, is_done: bool, cell: Word, pieces: Option<Vec<Piece>>) {
+    let root = &ROOTS[number as usize % MAX_THREADS];
+    let (order, is_far) = (root.order.load(Ordering::Relaxed), root.is_far.load(Ordering::Relaxed));
+    root.number.fetch_add(MAX_THREADS as u32, Ordering::Relaxed);
+    if !is_done || !is_thunk(cell) {
+        let bytes = root.made.swap(0, Ordering::Relaxed);
+        if !is_done {
+            LOST.fetch_add(bytes, Ordering::Relaxed);
         }
+        return use_made(is_far, bytes);
+    }
+    if let Some(mut pieces) = pieces {
+        let bytes = root.made.swap(0, Ordering::Relaxed);
+        let mut table = table();
+        pieces.append(&mut table.pieces[number as usize % MAX_THREADS]);
+        table.ended.push(Ended { cell, order, is_far, bytes, pieces });
     }
 }
 
-fn use_root(number: u32, free: &mut Vec<u32>) {
-    use_made(is_far(number), ROOTS[number as usize].made.swap(0, Ordering::Relaxed));
-    free.push(number);
+/// Another helper has ended a cell for this root.
+pub(crate) fn end_part(number: u32, pieces: Vec<Piece>) {
+    if root_of(number).is_some() {
+        table().pieces[number as usize % MAX_THREADS].extend(pieces);
+    }
+}
+
+/// Whether the root of this thread has a part of the heap that no cell of `Table::ended` has.
+pub(crate) fn has_parts(number: u32) -> bool {
+    root_of(number).is_some_and(|root| root.made.load(Ordering::Relaxed) != 0)
 }
 
 /// From now on, all that this root has made counts for `MADE_FAR`.
 fn make_far(number: u32) {
-    if number != 0 && !ROOTS[number as usize].is_far.swap(true, Ordering::Relaxed) {
-        let bytes = made_for(number);
+    if let Some(root) = root_of(number)
+        && !root.is_far.swap(true, Ordering::Relaxed)
+    {
+        let bytes = root.made.load(Ordering::Relaxed);
         // A pause can come between the two.
         let _ = MADE.try_update(Ordering::Relaxed, Ordering::Relaxed, |made| Some(made.saturating_sub(bytes)));
         MADE_FAR.fetch_add(bytes, Ordering::Relaxed);
@@ -151,11 +180,7 @@ fn make_far(number: u32) {
 }
 
 pub(crate) fn is_far(root: u32) -> bool {
-    ROOTS[root as usize].is_far.load(Ordering::Relaxed)
-}
-
-fn made_for(root: u32) -> usize {
-    ROOTS[root as usize].made.load(Ordering::Relaxed)
+    root_of(root).is_some_and(|root| root.is_far.load(Ordering::Relaxed))
 }
 
 /// For a new evaluator.
@@ -183,17 +208,23 @@ pub(crate) fn far_bytes() -> usize {
     MADE_FAR.load(Ordering::Relaxed)
 }
 
-/// The words of the cells are wrong now, and the garbage is away. No helper has a root.
-pub(crate) fn forget() {
-    let mut ended = ended();
-    ended.cells.clear();
-    ended.free.clear();
-    for root in &ROOTS[..std::mem::replace(&mut ended.next, 1) as usize] {
-        root.made.store(0, Ordering::Relaxed);
-        root.is_far.store(false, Ordering::Relaxed);
-    }
+/// No helper has a root.
+fn forget() {
+    let mut table = table();
+    table.pieces.iter_mut().for_each(Vec::clear);
+    ROOTS.iter().for_each(|root| root.made.store(0, Ordering::Relaxed));
+    forget_made(&mut table);
+}
+
+fn forget_made(table: &mut Table) {
+    table.ended.clear();
     MADE.store(0, Ordering::Relaxed);
     MADE_FAR.store(0, Ordering::Relaxed);
+}
+
+/// All that the helpers have ended until now counts as used. They can have roots, and go on with them.
+pub(crate) fn use_all() {
+    forget_made(&mut table());
 }
 
 /// At the start of a pause. The main thread gives back so many bytes of its parts, because nothing is in them.
@@ -203,14 +234,39 @@ pub(crate) fn start_pause(rest: usize) {
     FREED.fetch_add(heap_bytes(), Ordering::Relaxed);
 }
 
-/// At its end. What the main thread did not use and what is still there is work ahead, also if it is garbage.
+/// In a collection: `renew` gives the new word of a cell, and `place` that of the end of a piece. What is live in the pieces is work
+/// ahead, also if something else has it, too. The main thread needs no cell that is garbage.
+pub(crate) fn move_pieces(renew: impl Fn(Word) -> Option<Word>, place: impl Fn(Word) -> Word) {
+    table().ended.retain_mut(|ended| {
+        for (start, end) in &mut ended.pieces {
+            (*start, *end) = (place(*start), place(*end));
+        }
+        ended.pieces.retain(|&(start, end)| start < end);
+        ended.bytes = bytes_of(&ended.pieces);
+        renew(ended.cell).map(|cell| ended.cell = cell).is_some()
+    });
+}
+
+pub(crate) fn bytes_of(pieces: &[Piece]) -> usize {
+    pieces.iter().map(|&(start, end)| (end - start) as usize * 8).sum()
+}
+
+/// At its end. The main thread has used all that is there but the cells that wait for it.
 pub(crate) fn end_pause() {
+    let ended = std::mem::take(&mut table().ended);
     forget();
+    for ended in &ended {
+        made(ended.is_far).fetch_add(ended.bytes, Ordering::Relaxed);
+    }
+    table().ended = ended;
     let all = heap_bytes();
     FREED.store(FREED.load(Ordering::Relaxed).saturating_sub(all), Ordering::Relaxed);
-    let used = USED.load(Ordering::Relaxed).min(all);
-    USED.store(used, Ordering::Relaxed);
-    MADE.store(all - used, Ordering::Relaxed);
+    USED.store(all.saturating_sub(ahead_bytes()), Ordering::Relaxed);
+}
+
+/// All work ahead.
+fn ahead_bytes() -> usize {
+    MADE.load(Ordering::Relaxed) + MADE_FAR.load(Ordering::Relaxed)
 }
 
 /// The main thread took a part of the heap.
@@ -219,8 +275,8 @@ pub(crate) fn note_used(bytes: usize) {
 }
 
 pub(crate) fn note_made(bytes: usize, root: u32) {
-    if root != 0 {
-        ROOTS[root as usize].made.fetch_add(bytes, Ordering::Relaxed);
+    if let Some(root) = root_of(root) {
+        root.made.fetch_add(bytes, Ordering::Relaxed);
     }
     made(is_far(root)).fetch_add(bytes, Ordering::Relaxed);
 }
@@ -244,15 +300,13 @@ fn use_made(is_far: bool, used: usize) {
 
 /// Takes what the main thread has used away from what the helpers made.
 fn count_used() {
-    let mut ended = ended();
-    let Ended { cells, free, .. } = &mut *ended;
-    cells.retain(|&(cell, number)| {
-        // SAFETY: the address of a thunk. After a pause, the list is empty.
-        let now = unsafe { par::read(at(cell)) };
+    table().ended.retain(|ended| {
+        // SAFETY: the address of a thunk. A collection gives it its new word.
+        let now = unsafe { par::read(at(ended.cell)) };
         let is_ahead = now & 3 != state::DONE || now & state::EARLY != 0;
         if !is_ahead {
-            HELPED.fetch_add(made_for(number), Ordering::Relaxed);
-            use_root(number, free);
+            HELPED.fetch_add(ended.bytes, Ordering::Relaxed);
+            use_made(ended.is_far, ended.bytes);
         }
         is_ahead
     });
@@ -260,30 +314,34 @@ fn count_used() {
 
 /// For the tasks that this root gives away. Something without a root is for a question of the main thread, which waits.
 pub(crate) fn order_of(root: u32) -> u32 {
-    if root == 0 { u32::MAX } else { ROOTS[root as usize].order.load(Ordering::Relaxed) }
+    root_of(root).map_or(u32::MAX, |root| root.order.load(Ordering::Relaxed))
 }
 
 /// What the helpers made for this root and for those that the main thread needs before it.
 fn made_until(root: u32) -> usize {
-    let (first, next) = (order_of(root), ended().next as usize);
-    let is_before = |other: &&Root| other.order.load(Ordering::Relaxed) >= first && !other.is_far.load(Ordering::Relaxed);
-    ROOTS[1..next].iter().filter(is_before).map(|other| other.made.load(Ordering::Relaxed)).sum()
+    let first = order_of(root);
+    let is_before = |root: &&Root| root.order.load(Ordering::Relaxed) >= first && !root.is_far.load(Ordering::Relaxed);
+    let now: usize = ROOTS.iter().filter(is_before).map(|root| root.made.load(Ordering::Relaxed)).sum();
+    let table = table();
+    let ended = table.ended.iter().filter(|ended| ended.order >= first && !ended.is_far);
+    now + ended.map(|ended| ended.bytes).sum::<usize>()
 }
 
 /// Whether a helper can take more for this root, if its cell has needed so many bytes. The work for cells that the main thread needs
-/// later does not stop it. A result needs as much as the one before it, which a
-/// collection has freed. So for a far task, all counts that the main thread has ever used. If the heap is larger than its goal, the
-/// main thread is at a place where it cannot make a collection. Then the helpers go on, but less far ahead of it.
+/// later only stops it if all work ahead together is too much. A result needs as much as the one before it, which a collection has
+/// freed. So for a far task, all counts that the main thread has ever used. If the heap is larger than its goal, the main thread is
+/// at a place where it cannot make a collection. Then the helpers go on, but less far ahead of it.
 fn has_share(cell: usize, more: usize, root: u32) -> bool {
     let is_far = is_far(root);
     let is_fine = |is_exact: bool| {
-        let mut ahead = [&MADE, &MADE_FAR].map(|made| made.load(Ordering::Relaxed));
-        let used = if is_far { all_bytes().saturating_sub(ahead[0] + ahead[1]) } else { USED.load(Ordering::Relaxed) };
-        if is_exact && root != 0 && !is_far {
-            ahead[0] = made_until(root);
-        }
+        let all = ahead_bytes();
+        let used = if is_far { all_bytes().saturating_sub(all) } else { USED.load(Ordering::Relaxed) };
+        let ahead = match is_exact && root != 0 && !is_far {
+            true => made_until(root),
+            false => made(is_far).load(Ordering::Relaxed),
+        };
         let most = ALL_AHEAD + if sys::is_over_goal(heap_bytes()) { used / 2 } else { 2 * used };
-        cell + more <= CELL_AHEAD + used && ahead[is_far as usize] + more <= most.min(MOST_AHEAD)
+        cell + more <= CELL_AHEAD + used && ahead + more <= most && all + more <= MOST_AHEAD
     };
     is_fine(false) || {
         count_used();
@@ -724,13 +782,12 @@ mod tests {
     fn a_far_task_has_a_part_of_all_that_was_ever_used() {
         let (_lock, _vm) = vm();
         forget();
-        let far = start_root(0, true);
+        let far = start_root(1, 0, true);
         FREED.store(MOST_AHEAD, Ordering::Relaxed);
         MADE_FAR.store(MOST_AHEAD - 1, Ordering::Relaxed);
         assert!(!has_share(0, ALL_AHEAD + 1, 0) && has_share(0, 1, far) && !has_share(0, 2, far));
-        FREED.store(0, Ordering::Relaxed);
-        MADE_FAR.store(all_bytes().max(ALL_AHEAD), Ordering::Relaxed);
-        assert!(!has_share(0, 1, far) && has_share(0, 1, 0));
+        MADE_FAR.store(MOST_AHEAD, Ordering::Relaxed);
+        assert!(!has_share(0, 1, far) && !has_share(0, 1, 0), "all work ahead together");
         note_next_result(4);
         assert_eq!(MADE_FAR.load(Ordering::Relaxed), 4);
         forget();
@@ -738,15 +795,53 @@ mod tests {
 
     #[test]
     fn work_that_the_main_thread_needs_later_does_not_stop_a_helper() {
-        let (_lock, _vm) = vm();
+        let (_lock, mut vm) = vm();
         forget();
-        let [late, soon] = [1, 2].map(|order| start_root(order, false));
+        let [late, soon] = [1, 2].map(|order| start_root(order, order, false));
         note_made(ALL_AHEAD, late);
         assert!(!has_share(0, 1, late) && has_share(0, CELL_AHEAD, soon));
         note_made(ALL_AHEAD, soon);
         assert!(!has_share(0, 1, soon));
-        end_root(soon, None);
+        end_root(soon, false, 0, None);
         assert_eq!((made_until(late), USED.load(Ordering::Relaxed)), (ALL_AHEAD, ALL_AHEAD));
+        let cell = vm.heap.app(TRUE, &[TRUE]);
+        end_root(late, true, cell, Some(Vec::new()));
+        assert_eq!(root_of(late).map(|root| root.number.load(Ordering::Relaxed)), None);
+        let next = start_root(1, 1, false);
+        assert_eq!((order_of(late), made_until(next)), (u32::MAX, ALL_AHEAD), "nobody has used it");
+        forget();
+    }
+
+    #[test]
+    fn all_work_ahead_together_has_a_limit() {
+        let (_lock, mut vm) = vm();
+        forget();
+        USED.store(MOST_AHEAD, Ordering::Relaxed);
+        for order in 1..=8 {
+            let root = start_root(order, order, false);
+            assert!(has_share(0, MOST_AHEAD / 8, root));
+            note_made(MOST_AHEAD / 8, root);
+            end_root(root, true, vm.heap.app(TRUE, &[TRUE]), Some(Vec::new()));
+        }
+        assert!(!has_share(0, 1, start_root(9, 9, false)), "also not for the newest one");
+        assert!(!has_share(0, 1, start_root(9, 9, true)));
+        forget();
+    }
+
+    #[test]
+    fn a_collection_counts_what_is_live_of_the_work_ahead() {
+        let (_lock, _vm) = vm();
+        forget();
+        for (order, cell) in [(1, 100), (2, 200)] {
+            let root = start_root(1, order, false);
+            note_made(16 << 20, root);
+            end_root(root, true, FIRST_THUNK + cell, Some(vec![(cell, cell + 50), (FIRST_THUNK + cell, FIRST_THUNK + cell + 50)]));
+        }
+        move_pieces(|cell| (cell != FIRST_THUNK + 200).then_some(cell - 60), |place| if (place & 0xFFFF) % 100 == 0 { place - 60 } else { place - 90 });
+        end_pause();
+        assert_eq!(ahead_bytes(), 2 * 20 * 8);
+        assert_eq!(USED.load(Ordering::Relaxed), heap_bytes().saturating_sub(320));
+        assert_eq!(table().ended[0].cell, FIRST_THUNK + 40);
         forget();
     }
 }

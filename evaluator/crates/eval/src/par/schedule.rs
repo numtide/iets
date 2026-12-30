@@ -245,8 +245,10 @@ impl Queue {
     fn add(&mut self, task: Task) {
         let place = self.tasks.partition_point(|other| other.is_asked || other.order >= task.order);
         self.tasks.insert(place, task);
-        if self.tasks.len() > MOST_TASKS as usize {
-            self.tasks.pop_back_if(|last| last.how != How::Work && !last.is_kept);
+        if self.tasks.len() > MOST_TASKS as usize
+            && let Some(last) = self.tasks.iter().rposition(|last| last.how != How::Work && !last.is_kept)
+        {
+            self.tasks.remove(last);
         }
     }
 
@@ -920,7 +922,12 @@ impl Team {
             return;
         }
         let giver = Giver { thread: self.me, number: self.given };
-        let order = if self.me == 0 { self.given } else { task.order };
+        let order = match task.how {
+            // It is short, and others come before it for ever.
+            How::Work => u32::MAX,
+            _ if self.me == 0 => self.given,
+            _ => task.order,
+        };
         self.given += 1;
         self.queue_task(Task { giver, order, ..task }, Queue::add);
     }
@@ -1626,6 +1633,18 @@ mod tests {
         }
         let tasks: Vec<_> = std::iter::from_fn(|| team.take()).map(|task| task.source).collect();
         assert_eq!(tasks, (2..MOST_TASKS + 2).rev().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_full_queue_keeps_only_what_nobody_can_make_again() {
+        let (_lock, mut vm) = vm_with(Options { threads: many(2), ..Options::default() });
+        let team = &mut vm.par.team;
+        team.push_first(Task { is_kept: true, ..Task::new(How::Value, 7, 0..1) });
+        team.push_work(Box::new(|| true));
+        (0..4 * MOST_TASKS).for_each(|source| team.push(Task::new(How::Value, source, 0..1)));
+        assert_eq!(team.queue.tasks.len(), MOST_TASKS as usize);
+        assert!(team.queue.tasks.iter().any(|task| task.is_kept));
+        assert!(team.take().is_some_and(|task| task.how == How::Work), "it does not wait without an end");
     }
 
     #[test]

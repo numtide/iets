@@ -724,6 +724,8 @@ impl Vm {
             self.slow.forget_plans();
         }
         self.move_tables(&|word| slide.new_word(word));
+        let ends = self.collector.settled;
+        crate::ahead::move_pieces(|word| slide.new_word(word), |word| slide.new_place(word, ends));
         self.swap_failed();
         match active {
             Active::Value(_) => {}

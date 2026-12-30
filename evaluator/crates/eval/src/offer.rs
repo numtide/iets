@@ -443,17 +443,20 @@ impl Vm {
             self.par.start_task();
             self.par.has_small_result = task.is_result && !task.is_far;
             let is_root = task.giver.is_main();
-            self.heap.root = if is_root { ahead::start_root(task.order, task.is_far) } else { task.root };
+            self.heap.root = if is_root { ahead::start_root(self.par.me, task.order, task.is_far) } else { task.root };
             let cell = self.cell_of(&task, i);
             let code = self.heap.code_of(cell);
             let is_done = self.is_running(cell) || self.help_with(cell, task.how, 0).is_ok();
-            let is_far = ahead::is_far(self.heap.root);
-            let has_grown = task.is_result && !task.is_far && is_far;
-            task.is_far |= is_far;
+            let has_grown = task.is_result && !task.is_far && !self.par.has_small_result;
+            task.is_far |= has_grown || ahead::is_far(self.heap.root);
+            let has_new_value = is_done && is_thunk(cell);
+            let pieces = self.heap.end_pieces(has_new_value, is_root && ahead::has_parts(self.heap.root));
             if is_root {
-                ahead::end_root(self.heap.root, Some(cell).filter(|&cell| is_done && is_thunk(cell)));
-                self.heap.root = 0;
+                ahead::end_root(self.heap.root, is_done, cell, pieces);
+            } else if let Some(pieces) = pieces {
+                ahead::end_part(self.heap.root, pieces);
             }
+            self.heap.root = 0;
             if is_done && let Some(code) = code {
                 let now = Instant::now();
                 costs::note_cost(code, now - start);

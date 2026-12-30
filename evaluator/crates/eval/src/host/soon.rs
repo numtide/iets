@@ -136,7 +136,7 @@ impl Vm {
     pub(super) fn look_at_small(&mut self) {
         self.host.soon.has_small = self.host.soon.has_small && !self.par.team.is_idle();
         if !self.host.soon.has_small {
-            ahead::forget();
+            ahead::use_all();
         }
     }
 

@@ -28,7 +28,7 @@
 //!
 //! A debug build knows where each object and each thunk starts, and checks each word that these functions get.
 
-use crate::ahead;
+use crate::ahead::{self, Piece};
 use crate::by_word::ByWord;
 use crate::par::{self, Team};
 use crate::sym::Syms;
@@ -424,6 +424,10 @@ pub struct Heap {
     earlier_bytes: usize,
     /// See `Task::root`.
     pub(crate) root: u32,
+    /// What this helper filled, where the last pieces of objects and of thunks start, and how many belong to earlier cells.
+    pieces: Vec<Piece>,
+    piece: EndWords,
+    earlier_pieces: usize,
     /// The bytes of the area for objects and of the one for thunks that have their memory, at the last collection.
     touched: [usize; 2],
     /// The frame of a file: no slots, no outer frame.
@@ -489,6 +493,9 @@ impl Heap {
             cell_bytes: 0,
             earlier_bytes: 0,
             root: 0,
+            pieces: Vec::new(),
+            piece: EndWords::default(),
+            earlier_pieces: 0,
             touched: [0; 2],
             root_frame: 0,
             counts: Counts::default(),
@@ -574,6 +581,7 @@ impl Heap {
 
     /// Gives the parts away. After this, the thread can make nothing before `set_area`.
     pub(crate) fn take_area(&mut self) -> Area {
+        self.end_piece();
         let area = Area {
             objects: Space { next: self.ends.objects.addr(), limit: self.own_object_limit(), end: self.object_end },
             thunks: Space { next: self.ends.thunks.addr(), limit: self.thunk_limit, end: self.thunk_end },
@@ -586,6 +594,36 @@ impl Heap {
     pub(crate) fn set_area(&mut self, area: Area) {
         self.set_objects(area.objects);
         self.set_thunks(area.thunks);
+        self.piece = self.own_ends();
+    }
+
+    /// Before this helper goes on at another place.
+    fn end_piece(&mut self) {
+        if self.team.is_some() {
+            let (start, end) = (self.piece, self.own_ends());
+            self.piece = end;
+            let pieces = [(start.objects, end.objects), (start.thunks, end.thunks)];
+            self.pieces.extend(pieces.into_iter().filter(|&(start, end)| start < end));
+        }
+    }
+
+    /// After a cell of a task. The pieces of small ones stay for the next one.
+    pub(crate) fn end_pieces(&mut self, has_value: bool, has_parts: bool) -> Option<Vec<Piece>> {
+        self.end_piece();
+        if !has_value {
+            self.pieces.truncate(self.earlier_pieces);
+        } else if has_parts || ahead::bytes_of(&self.pieces) >= ahead::SMALL_ROOT {
+            self.earlier_pieces = 0;
+            return Some(std::mem::take(&mut self.pieces));
+        }
+        self.earlier_pieces = self.pieces.len();
+        None
+    }
+
+    /// A collection has moved all.
+    pub(crate) fn forget_pieces(&mut self) {
+        self.pieces.clear();
+        self.earlier_pieces = 0;
     }
 
     /// Without the sign of `note_part`.
@@ -691,12 +729,14 @@ impl Heap {
             let more = old.more(Part::Objects, least, self.rooms.0, self.can_grow_from(self.object_end));
             let (space, part) = more.unwrap_or_else(|| sys::exit_full("heap"));
             if space.next != old.next {
+                self.end_piece();
                 Heap::close(old);
             }
             if is_first {
                 sys::start_small(part.0);
             }
             self.set_objects(space);
+            self.piece.objects = word_of(self.ends.objects);
             self.note_part(part);
             if self.watches {
                 // `is_past_limit` until the next look.
@@ -729,7 +769,11 @@ impl Heap {
             if is_first {
                 sys::start_small(part.0);
             }
+            if space.next != old.next {
+                self.end_piece();
+            }
             self.set_thunks(space);
+            self.piece.thunks = word_of(self.ends.thunks);
             self.note_part(part);
         }
     }

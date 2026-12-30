@@ -4,29 +4,21 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::fs;
 use std::io;
 use std::mem;
-use std::path::{Path, PathBuf};
 use std::result;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use buffa::MessageField;
 use buffa::bytes::Bytes;
-use connectrpc::client::{BidiRecvHalf, ClientConfig, Http2Connection, SharedHttp2Connection};
-use connectrpc::{CompressionRegistry, ConnectError, Protocol, StreamMessage, ZstdProvider};
-use http::Uri;
-use http::header::{AUTHORIZATION, HeaderValue};
+use connectrpc::client::BidiRecvHalf;
+use connectrpc::{ConnectError, StreamMessage};
 use hyper::body::Incoming;
-use hyper_util::rt::TokioIo;
-use percent_encoding::percent_decode_str;
-use tokio::net::TcpStream;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
-use tower::service_fn;
 
 use super::line::{ErrorLine, Job, Line};
 use super::lower::{
@@ -45,9 +37,9 @@ use crate::builtins::derivation::DrvState;
 use crate::builtins::store_hooks;
 use crate::error::{Error, Result};
 use crate::eval::{Evaluator, Known};
-use crate::fetch::http::{Url, netrc_authorization, tls_config};
 use crate::parallel::shared::SharedMap;
 use crate::remote::plan::load_drv;
+use crate::remote::rpc::transport::{Endpoint, connect_h2, io_runtime};
 use crate::session;
 use crate::store::drv::{
     Derivation, DrvError, DrvHash, hash_derivation_modulo, load_derivation_from_store,
@@ -59,7 +51,6 @@ use crate::syntax::symbol::{FxHashMap, FxHashSet};
 use crate::sys::path_to_internal;
 
 const PRODUCER: &str = concat!("iets/", env!("CARGO_PKG_VERSION"));
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(120);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
 const QUEUE_CAPACITY: usize = 256;
@@ -72,8 +63,6 @@ const MAX_JOB_BATCH: usize = 64;
 /// chunked waves, keeping warm runs to 1-4 RTTs and deep cold DAGs bounded.
 const TOP_DOWN_LEVELS: usize = 4;
 const MAX_OFFER_ITEMS: usize = 1024;
-const H2_MAX_SEND_BUF_BYTES: usize = 2 * 1024 * 1024;
-const ZSTD_LEVEL: i32 = 1;
 
 /// Callback invoked on the submit thread when a queued `Line::Job` settles as
 /// either a submitted `Line::Job` or a non-fatal `Line::Error`.
@@ -113,38 +102,22 @@ impl RunId {
     }
 }
 
-#[derive(Clone)]
-enum Target {
-    Tcp {
-        host: String,
-        port: u16,
-        tls: bool,
-    },
-    #[cfg(unix)]
-    Unix(PathBuf),
-}
-
-/// Validated `--submit` endpoint with credentials stripped from `base_uri` and
+/// Validated `--submit` endpoint with credentials stripped from its URI and
 /// redacted from `Display` and `Debug`.
 #[derive(Clone)]
-pub struct SubmitEndpoint {
-    target: Target,
-    base_uri: Uri,
-    display: String,
-    authorization: Option<HeaderValue>,
-}
+pub struct SubmitEndpoint(Endpoint);
 
 impl fmt::Display for SubmitEndpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.display)
+        fmt::Display::fmt(&self.0, f)
     }
 }
 
 impl fmt::Debug for SubmitEndpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SubmitEndpoint")
-            .field("endpoint", &self.display)
-            .field("authenticated", &self.authorization.is_some())
+            .field("endpoint", &self.0.display())
+            .field("authenticated", &self.0.is_authenticated())
             .finish()
     }
 }
@@ -156,245 +129,12 @@ impl SubmitEndpoint {
     /// `user:password` and `netrc-file` on `https://`. Rejects credentials on
     /// cleartext `http://`.
     pub fn parse(raw: &str) -> Result<Self> {
-        if let Some(rest) = raw.strip_prefix("unix://") {
-            return Self::parse_unix(rest);
-        }
-        let mut parsed =
-            url::Url::parse(raw).map_err(|e| Error::Usage(format!("invalid --submit URL: {e}")))?;
-        if parsed.fragment().is_some() {
-            return Err(Error::Usage(
-                "--submit URL must not contain a fragment".into(),
-            ));
-        }
-        let is_https = match parsed.scheme() {
-            "http" => false,
-            "https" => true,
-            other => {
-                return Err(Error::Usage(format!(
-                    "--submit URL scheme '{other}' is not supported; use http://, https://, or unix://"
-                )));
-            }
-        };
-        let host = parsed
-            .host_str()
-            .filter(|h| !h.is_empty())
-            .ok_or_else(|| Error::Usage("--submit URL is missing a host".into()))?
-            .trim_matches(['[', ']'])
-            .to_string();
-        let port = parsed
-            .port_or_known_default()
-            .ok_or_else(|| Error::Usage("--submit URL is missing a port".into()))?;
-        let token_file = parse_query(parsed.query())?;
-        let has_userinfo = !parsed.username().is_empty() || parsed.password().is_some();
-        if !is_https && (token_file.is_some() || has_userinfo) {
-            return Err(Error::Usage(
-                "--submit refuses credentials over cleartext http://; use https:// or unix://"
-                    .into(),
-            ));
-        }
-        if token_file.is_some() && has_userinfo {
-            return Err(Error::Usage(
-                "--submit URL cannot combine userinfo with token-file".into(),
-            ));
-        }
-        let _ = parsed.set_username("");
-        let _ = parsed.set_password(None);
-        parsed.set_query(None);
-        let display = parsed.as_str().trim_end_matches('/').to_string();
-        let base_uri: Uri = display
-            .parse()
-            .map_err(|e| Error::Usage(format!("invalid --submit URI '{display}': {e}")))?;
-
-        let auth_str = if let Some(path) = token_file {
-            Some(read_bearer_token(&path)?)
-        } else if is_https {
-            let u =
-                Url::parse(raw).map_err(|e| Error::Usage(format!("invalid --submit URL: {e}")))?;
-            u.basic()
-                .or_else(|| netrc_authorization(raw, &[]))
-                .map(|(_, v)| v)
-        } else {
-            None
-        };
-        let authorization = auth_str.map(|v| sensitive_header(&v)).transpose()?;
-        let target = Target::Tcp {
-            host,
-            port,
-            tls: is_https,
-        };
-        Ok(Self {
-            target,
-            base_uri,
-            display,
-            authorization,
-        })
-    }
-
-    #[cfg(unix)]
-    fn parse_unix(rest: &str) -> Result<Self> {
-        if rest.contains('#') {
-            return Err(Error::Usage(
-                "--submit URL must not contain a fragment".into(),
-            ));
-        }
-        let (path_part, query) = match rest.split_once('?') {
-            Some((p, q)) => (p, Some(q)),
-            None => (rest, None),
-        };
-        let decoded = percent_decode_str(path_part).decode_utf8().map_err(|e| {
-            Error::Usage(format!(
-                "invalid percent-encoding in --submit unix:// path: {e}"
-            ))
-        })?;
-        if decoded.is_empty() {
-            return Err(Error::Usage(
-                "--submit unix:// URL is missing a socket path".into(),
-            ));
-        }
-        let path = PathBuf::from(decoded.as_ref());
-        let token_file = parse_query(query)?;
-        let authorization = token_file
-            .map(|p| read_bearer_token(&p).and_then(|v| sensitive_header(&v)))
-            .transpose()?;
-        let display = format!("unix://{}", path.display());
-        Ok(Self {
-            target: Target::Unix(path),
-            base_uri: Uri::from_static("http://localhost"),
-            display,
-            authorization,
-        })
-    }
-
-    #[cfg(not(unix))]
-    fn parse_unix(_rest: &str) -> Result<Self> {
-        Err(Error::Unsupported(
-            "--submit unix:// is only supported on Unix platforms".into(),
-        ))
+        Endpoint::parse(raw, "--submit").map(Self)
     }
 
     pub fn is_unix(&self) -> bool {
-        #[cfg(unix)]
-        {
-            matches!(self.target, Target::Unix(_))
-        }
-        #[cfg(not(unix))]
-        {
-            false
-        }
+        self.0.is_unix()
     }
-}
-
-fn parse_query(query: Option<&str>) -> Result<Option<PathBuf>> {
-    let Some(query) = query.filter(|q| !q.is_empty()) else {
-        return Ok(None);
-    };
-    let mut token_file = None;
-    for pair in query.split('&') {
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        if k != "token-file" {
-            return Err(Error::Usage(format!(
-                "unknown --submit query parameter '{k}'"
-            )));
-        }
-        if token_file.is_some() {
-            return Err(Error::Usage(
-                "duplicate --submit query parameter 'token-file'".into(),
-            ));
-        }
-        let decoded = percent_decode_str(v)
-            .decode_utf8()
-            .map_err(|e| Error::Usage(format!("invalid percent-encoding in token-file: {e}")))?;
-        if decoded.is_empty() {
-            return Err(Error::Usage("--submit token-file must not be empty".into()));
-        }
-        token_file = Some(PathBuf::from(decoded.as_ref()));
-    }
-    Ok(token_file)
-}
-
-fn read_bearer_token(path: &Path) -> Result<String> {
-    let raw = fs::read(path)
-        .map_err(|e| Error::io(format!("cannot read token file '{}'", path.display()), e))?;
-    let token = String::from_utf8(raw).map_err(|_| {
-        Error::Usage(format!(
-            "token file '{}' is not valid UTF-8",
-            path.display()
-        ))
-    })?;
-    let token = token.trim();
-    if token.is_empty() || token.contains(['\r', '\n']) {
-        return Err(Error::Usage(format!(
-            "token file '{}' is empty or multi-line",
-            path.display()
-        )));
-    }
-    Ok(format!("Bearer {token}"))
-}
-
-fn sensitive_header(value: &str) -> Result<HeaderValue> {
-    let mut hv = HeaderValue::from_str(value).map_err(|_| {
-        Error::Usage("--submit authorization value contains invalid header bytes".into())
-    })?;
-    hv.set_sensitive(true);
-    Ok(hv)
-}
-
-fn tls_h2() -> Result<Arc<rustls::ClientConfig>> {
-    static TLS: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-    tls_config(&TLS, b"h2")
-}
-
-async fn connect_h2(endpoint: &SubmitEndpoint) -> Result<SharedHttp2Connection> {
-    let builder = Http2Connection::builder()
-        .establishment_timeout(CONNECT_TIMEOUT)
-        .adaptive_window(true)
-        .keep_alive_interval(Duration::from_secs(30))
-        .keep_alive_timeout(Duration::from_secs(10))
-        .keep_alive_while_idle(true)
-        .h2_settings(|b| {
-            b.max_send_buf_size(H2_MAX_SEND_BUF_BYTES);
-        });
-    let conn = match &endpoint.target {
-        Target::Tcp { tls: false, .. } => {
-            builder.connect_plaintext(endpoint.base_uri.clone()).await
-        }
-        Target::Tcp {
-            host,
-            port,
-            tls: true,
-        } => {
-            // Dial TLS with iets's existing rustls/ring config instead of
-            // enabling `connectrpc/client-tls`, which pulls in `aws-lc-rs`.
-            let server_name = rustls::pki_types::ServerName::try_from(host.clone())
-                .map_err(|e| Error::Usage(format!("invalid TLS host '{host}': {e}")))?;
-            let tls = tokio_rustls::TlsConnector::from(tls_h2()?);
-            let host = host.clone();
-            let port = *port;
-            let connector = service_fn(move |_: Uri| {
-                let tls = tls.clone();
-                let server_name = server_name.clone();
-                let host = host.clone();
-                async move {
-                    let tcp = TcpStream::connect((host.as_str(), port)).await?;
-                    let _ = tcp.set_nodelay(true);
-                    let stream = tls.connect(server_name, tcp).await?;
-                    if stream.get_ref().1.alpn_protocol() != Some(b"h2") {
-                        return Err(io::Error::other(
-                            "server did not negotiate HTTP/2 (ALPN h2)",
-                        ));
-                    }
-                    Ok(TokioIo::new(stream))
-                }
-            });
-            builder
-                .connect_with_connector(connector, endpoint.base_uri.clone())
-                .await
-        }
-        #[cfg(unix)]
-        Target::Unix(path) => builder.connect_unix(path, endpoint.base_uri.clone()).await,
-    }
-    .map_err(|e| rpc_err(&endpoint.display, &e))?;
-    Ok(conn.shared(1))
 }
 
 type RecvHalf = BidiRecvHalf<Incoming, proto::SubmitResponseView<'static>>;
@@ -433,34 +173,14 @@ impl Wire {
         // One dedicated I/O worker drives HTTP/2 flow control and PINGs;
         // outbound encoding and zstd compression run on a blocking thread via
         // `spawn_blocking` so they never stall the I/O worker.
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .thread_name("eval-submit-io")
-            .enable_all()
-            .build()
-            .map_err(|e| Error::io("starting submission runtime", e))?;
-        let transport = rt.block_on(connect_h2(endpoint))?;
-        let mut cfg = ClientConfig::new(endpoint.base_uri.clone())
-            .with_protocol(Protocol::Connect)
-            .proto()
-            .with_default_max_message_size(MAX_FRAME_BYTES)
-            .with_default_element_memory_limit(MAX_FRAME_BYTES);
-        // Skip request compression on same-host Unix sockets, where copying is
-        // far cheaper than zstd; use fast level 1 over TCP.
-        if !endpoint.is_unix() {
-            cfg = cfg
-                .with_compression(
-                    CompressionRegistry::new().register(ZstdProvider::with_level(ZSTD_LEVEL)),
-                )
-                .compress_requests("zstd");
-        }
-        if let Some(auth) = &endpoint.authorization {
-            cfg = cfg.with_default_header(AUTHORIZATION, auth.clone());
-        }
+        let rt = io_runtime("eval-submit-io", "starting submission runtime")?;
+        let display = endpoint.0.display().to_string();
+        let transport = rt.block_on(connect_h2(&endpoint.0, 1, |e| rpc_err(&display, e)))?;
+        let cfg = endpoint.0.client_config(MAX_FRAME_BYTES);
         let client = SubmissionServiceClient::new(transport, cfg);
         let stream = rt
             .block_on(client.submit())
-            .map_err(|e| rpc_err(&endpoint.display, &e))?;
+            .map_err(|e| rpc_err(&display, &e))?;
         let (mut send, recv) = stream.into_split();
         let (send_tx, mut send_rx) = mpsc::channel::<proto::SubmitRequest>(SEND_QUEUE_CAPACITY);
         let handle = rt.handle().clone();
@@ -480,7 +200,7 @@ impl Wire {
             Ok(())
         });
         Ok(Self {
-            endpoint: endpoint.display.clone(),
+            endpoint: display,
             sender: Some(Sender {
                 tx: send_tx,
                 task: send_task,
@@ -1839,6 +1559,8 @@ fn parse_digest_set<'a>(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]
@@ -1846,12 +1568,12 @@ mod tests {
         let http = SubmitEndpoint::parse("http://127.0.0.1:8080/prefix/").unwrap();
         assert_eq!(http.to_string(), "http://127.0.0.1:8080/prefix");
         assert!(!http.is_unix());
-        assert!(http.authorization.is_none());
+        assert!(http.0.authorization().is_none());
 
         let https = SubmitEndpoint::parse("https://alice:s3cret@example.com:8443").unwrap();
         assert_eq!(https.to_string(), "https://example.com:8443");
         assert!(!format!("{https:?}").contains("s3cret"));
-        assert!(https.authorization.as_ref().unwrap().is_sensitive());
+        assert!(https.0.authorization().unwrap().is_sensitive());
 
         assert!(SubmitEndpoint::parse("http://alice:s3cret@127.0.0.1:8080").is_err());
         assert!(SubmitEndpoint::parse("http://127.0.0.1:8080?token-file=/no").is_err());
@@ -1867,7 +1589,7 @@ mod tests {
                 .unwrap();
         assert_eq!(with_tok.to_string(), "https://example.com");
         assert_eq!(
-            with_tok.authorization.as_ref().unwrap().to_str().unwrap(),
+            with_tok.0.authorization().unwrap().to_str().unwrap(),
             "Bearer my-token"
         );
         assert!(
@@ -1887,7 +1609,7 @@ mod tests {
             .unwrap();
             assert!(u.is_unix());
             assert_eq!(u.to_string(), "unix:///run/eval.sock");
-            assert!(u.authorization.as_ref().unwrap().is_sensitive());
+            assert!(u.0.authorization().unwrap().is_sensitive());
             assert!(SubmitEndpoint::parse("unix://").is_err());
         }
     }

@@ -31,7 +31,7 @@ extern "C" {
 
 /* It changes with each change of this file. Each side compares `version` and `size` of the tables of the other side for
  * equality. If one is different, there is no core. */
-#define EC_VERSION 9
+#define EC_VERSION 10
 
 typedef struct ec_text {
   const char *data;
@@ -265,6 +265,11 @@ enum ec_object_kind {
   EC_FLAT,               /* source, by the hash of its bytes */
 };
 
+enum ec_masked_kind {      /* what `masked` is. 0: there is none */
+  EC_MASKED_DERIVATION = 1, /* the hash of the text with a hash in place of each input derivation */
+  EC_MASKED_OUTPUT,         /* of a derivation with a fixed output: the hash that stands for this output */
+};
+
 /* A store object that the core computed. */
 typedef struct ec_object {
   uint32_t kind;
@@ -277,9 +282,10 @@ typedef struct ec_object {
   size_t kept_count;     /* if is_filtered: what stays of the tree, as "/a" and "/a/b" */
   const ec_text *kept;
   uint32_t is_early;     /* the core works ahead, and perhaps nothing needs this object. The host writes it after `need` */
-  uint32_t zero;
+  uint32_t masked_kind;  /* ec_masked_kind */
   uint64_t source_size;  /* of a source that the core has read: the bytes of its archive or of the file */
   ec_text source_hash;   /* and their SHA-256, 32 bytes. Empty: the core did not read the source */
+  ec_text masked;        /* of a derivation: what stands for it in the hashes of others, 32 bytes. The host then need not read it */
 } ec_object;
 
 enum ec_read_kind {

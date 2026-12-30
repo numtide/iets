@@ -239,11 +239,19 @@ pub fn references(path: &[u8]) -> Result<Option<Valid>> {
 
 /// What a new store object is.
 pub enum Source<'s> {
-    Derivation(&'s [u8]),
+    Derivation(&'s [u8], Masked),
     Text(&'s [u8]),
     /// A path, and the files that a filter kept.
     Tree(&'s [u8], Option<&'s [&'s [u8]]>, Sum),
     Flat(&'s [u8], Sum),
+}
+
+/// What stands for a derivation in the hashes of others, so that the host need not read it for them.
+#[derive(Clone, Copy)]
+pub enum Masked {
+    Unknown,
+    Derivation([u8; 32]),
+    Output([u8; 32]),
 }
 
 /// The SHA-256 of a source and the number of bytes that went into it. `None`: nobody read it.
@@ -260,8 +268,13 @@ pub enum Given {
 /// Gives a new store object to the host. With `is_early`, the evaluation perhaps does not need it: see `need`.
 pub fn add(path: &[u8], references: &[&[u8]], source: Source, is_early: bool) -> Given {
     let texts = |texts: &[&[u8]]| -> Vec<Text> { texts.iter().map(|text| Text::new(text)).collect() };
+    let (masked_kind, masked) = match &source {
+        Source::Derivation(_, Masked::Derivation(hash)) => (1, &hash[..]),
+        Source::Derivation(_, Masked::Output(hash)) => (2, &hash[..]),
+        _ => (0, &b""[..]),
+    };
     let (kind, text, source, kept, sum) = match source {
-        Source::Derivation(text) => (1, text, &b""[..], None, None),
+        Source::Derivation(text, _) => (1, text, &b""[..], None, None),
         Source::Text(text) => (2, text, &b""[..], None, None),
         Source::Tree(source, kept, sum) => (3, &b""[..], source, kept, sum),
         Source::Flat(source, sum) => (4, &b""[..], source, None, sum),
@@ -278,9 +291,10 @@ pub fn add(path: &[u8], references: &[&[u8]], source: Source, is_early: bool) ->
         kept_count: names.len(),
         kept: names.as_ptr(),
         is_early: is_early as u32,
-        zero: 0,
+        masked_kind,
         source_size: sum.map_or(0, |(_, size)| size),
         source_hash: Text::new(sum.as_ref().map_or(&[], |(hash, _)| hash)),
+        masked: Text::new(masked),
     };
     let mut answers: Vec<Vec<u8>> = Vec::new();
     now(desk::any(|host| (host.add)(host.own, &object, address(&mut answers), put_text)));

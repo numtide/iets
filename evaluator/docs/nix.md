@@ -182,8 +182,9 @@ it can begin again, too (`package/starts.py`). In a repl, or after a question to
 - A repl keeps the text and the code of each version of a file. A file with the same text after `:r` needs no more memory.
 - If the evaluator gives the whole evaluation back to Nix, Nix opens a named pipe a second time. A new start also runs a builtin of a plugin again.
 - A derivation gives the same warning two times, if one of its attributes prints a trace and one of its inputs uses an experimental feature.
-- A printer shows a list again if a set with `rec` or a `let` has it under two names: `rec { a = [ 1 ]; b = a; }`. Nix shows `«repeated»` for `b`, because
-  both names have one cell. The evaluator knows this (`Vm::shared_cell`), but the printer of Nix gets two values.
+- The printer of Nix shows a list again if it has a second name in the same `rec` set or `let`: `rec { a = [ 1 ]; b = a; }`. Nix shows `«repeated»` for `b`,
+  because both names have one cell. The evaluator knows this (`Vm::shared_cell`), and its own printer for `nix-instantiate --eval --strict FILE` is right.
+  But the printer of Nix gets two values, in `nix eval`, `nix repl` and with `-E 'import FILE'`.
 - An error in a flake in a Git repository shows the store path of a file, and Nix shows its place in the repository (`tests/access/known`).
 - After `fork`, the child cannot use a value that the parent imported.
 

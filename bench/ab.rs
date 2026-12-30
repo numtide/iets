@@ -141,6 +141,12 @@ mod ab {
                 "eval --impure --strict --workers 1 -I nixpkgs={ck} {wl}/nixos-server.nix",
             ),
             (
+                "rerun/git-rev",
+                false,
+                Cache::Warm,
+                "eval --impure --strict --no-tracing-cache --workers 1 {work}/fetch-git.nix",
+            ),
+            (
                 "jobset/initial-ramdisk",
                 false,
                 Cache::Cold,
@@ -823,6 +829,25 @@ mod ab {
         w("bench.nix", &server.replace("<nixpkgs>", "./."))
     }
 
+    /// Commits nixpkgs to a bare repository, and writes the workload that
+    /// fetches it by rev. iets clones a bare repository like a remote one.
+    fn make_git_workload(np: &str, work: &Path) -> Result<(), String> {
+        let script = r#"
+            export GIT_DIR="$1/nixpkgs.git" GIT_CONFIG_GLOBAL=/dev/null
+            git init -q --bare
+            git --work-tree=. add --all --force
+            git --work-tree=. -c user.name=ab -c user.email=ab commit -q -m nixpkgs
+            rev=$(git rev-parse HEAD)
+            echo "(builtins.fetchGit { url = \"file://$GIT_DIR\"; rev = \"$rev\"; }).narHash" > "$1/fetch-git.nix"
+        "#;
+        let mut sh = Command::new("sh");
+        sh.args(["-euc", script, "sh"]).arg(work).current_dir(np);
+        match sh.status().is_ok_and(|s| s.success()) {
+            true => Ok(()),
+            false => Err(format!("cannot commit {np}")),
+        }
+    }
+
     struct Row {
         id: &'static str,
         runs: [Vec<Run>; 2],
@@ -1025,6 +1050,12 @@ mod ab {
         }
         if todo.iter().any(|s| s.checkout)
             && let Err(e) = make_checkout(&c.np, &c.checkout, &c.workloads)
+        {
+            eprintln!("ab: {e}");
+            return ExitCode::from(2);
+        }
+        if todo.iter().any(|s| s.id == "rerun/git-rev")
+            && let Err(e) = make_git_workload(&c.np, &c.work)
         {
             eprintln!("ab: {e}");
             return ExitCode::from(2);

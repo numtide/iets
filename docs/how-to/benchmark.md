@@ -7,7 +7,7 @@ nix run .#bench-ab -- /absolute/path/to/before /absolute/path/to/after --json ab
 ```
 
 The runner alternates the binaries and checks output parity on NixOS server,
-Plasma, cache and release-initial-ramdisk evaluations. It also runs native
+Plasma, cache, `fetchGit` and release-initial-ramdisk evaluations. It also runs native
 `eval-jobs` with one and four workers on the same hash-selected slice of the
 locked host-system Nixpkgs outpaths jobset (chunk 0 of 4096, no worker memory
 limit). Each comparison checks all output records independent of worker order. Use `--only SUBSTR`

@@ -9,6 +9,7 @@
   runCommand,
   writeShellApplication,
   coreutils,
+  gitMinimal,
   nix,
   valgrind,
   perf,
@@ -116,6 +117,7 @@ let
     name = "iets-bench-ab";
     runtimeInputs = [
       coreutils
+      gitMinimal
       nix
     ];
     text = ''

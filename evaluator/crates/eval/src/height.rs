@@ -95,12 +95,9 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn close_span(&mut self, start: u32, height: u32) -> u32 {
-        match self.end_span(start, height).and_then(|number| number.checked_mul(UNIT)?.checked_add(SPAN)) {
-            Some(number) => number,
-            None => {
-                self.stop();
-                height
-            }
+        match self.end_span(start, height) {
+            Ok(Some(number)) => SPAN + number * UNIT,
+            _ => height,
         }
     }
 

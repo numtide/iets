@@ -1460,10 +1460,14 @@ impl Team {
 
     pub fn has_room(&self) -> bool {
         let most = self.signs.heap.load(Ordering::Relaxed);
-        let is_asked = || self.signs.asked.load(Ordering::Relaxed) >> self.me & 1 == 1;
         ahead::heap_bytes() <= most
             || most != 0 && self.waits_for_result()
-            || is_asked() && self.signs.has_room_for_asked()
+            || self.is_asked() && self.signs.has_room_for_asked()
+    }
+
+    /// Whether this helper has a cell of `ask`.
+    pub fn is_asked(&self) -> bool {
+        self.signs.asked.load(Ordering::Relaxed) >> self.me & 1 == 1
     }
 
     /// The end of a pause. Each helper forgets the words that it has: see `is_other_pause`.

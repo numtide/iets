@@ -18,7 +18,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 pub use crate::fault::{end, end_by_fault};
 pub use desk::{STOPPED_LIMIT, Seat, Work, open, serve, set_wishes, there, unwatch, was_stopped, watch, while_waiting};
 pub(crate) use desk::{is_waker, on_end, on_fault};
-use layout::{Host, Object, Text};
+use layout::{Host, Memory, Object, Text};
 
 static HAS_HOST: AtomicBool = AtomicBool::new(false);
 
@@ -302,6 +302,14 @@ pub(crate) fn recall(key: &[u8; 32], offset: u64, to: &mut [u8]) -> usize {
     let ask = |host: &Host| host.recall.map_or(0, |recall| recall(host.own, key.as_ptr(), offset, room, size));
     let count = if desk::is_copy() { desk::asking(ask) } else { desk::any(ask) };
     count.min(size)
+}
+
+/// What the system can still give to this process. `None`: nobody knows it.
+pub fn memory() -> Option<Memory> {
+    let mut memory = Memory::default();
+    let ask = |host: &Host| host.memory.map(|ask| ask(host.own, &mut memory));
+    desk::at_once(ask).filter(|()| memory.free != u64::MAX)?;
+    Some(memory)
 }
 
 /// Says that the evaluation needs an object that was early.

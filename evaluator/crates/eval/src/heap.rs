@@ -34,7 +34,7 @@ use crate::ahead;
 use crate::by_word::ByWord;
 use crate::par::{self, Team};
 use crate::sym::Syms;
-use crate::sys::{self, LARGE_WORDS, OBJECT_START, Part, Region};
+use crate::sys::{self, Full, LARGE_WORDS, OBJECT_START, Part, Region};
 use crate::team::Caches;
 use crate::word::*;
 
@@ -662,15 +662,15 @@ impl Heap {
         }
     }
 
-    /// Takes new parts if those of this thread are nearly full. False: there is no part for a helper. The last ones are for the main
-    /// thread, and for what a helper makes before its next question.
+    /// Takes new parts if those of this thread are nearly full. False: there is no part for a helper, because the room or the memory
+    /// is so full. The last ones are for the main thread, and for what a helper makes before its next question.
     #[cold]
     #[inline(never)]
-    pub(crate) fn take_parts(&mut self, is_helper: bool) -> bool {
+    pub(crate) fn take_parts(&mut self, for_helper: Option<Full>) -> bool {
         const KEPT: usize = 16;
         let is_short = |part: Part, room: usize| part.taken() + KEPT * part.step() > room;
         let is_near_end = || is_short(Part::Objects, self.rooms.0) || is_short(Part::Thunks, self.rooms.1);
-        if is_helper && (is_near_end() || sys::is_memory_full()) {
+        if for_helper.is_some_and(|full| is_near_end() || sys::is_memory(full)) {
             return false;
         }
         self.object_limit = self.own_object_limit();
@@ -702,7 +702,7 @@ impl Heap {
             let old = Space { next: self.ends.objects.addr(), limit: 0, end: self.object_end };
             let is_first = self.team.is_some() && self.object_end == 0;
             let least = least.max(Part::Objects.usual_step(is_first));
-            if sys::is_memory_lost() {
+            if sys::has_to_end() {
                 sys::exit_full("heap");
             }
             let more = old.more(Part::Objects, least, self.rooms.0, self.can_grow_from(self.object_end));
@@ -738,7 +738,7 @@ impl Heap {
             let old = Space { next: self.ends.thunks.addr(), limit: 0, end: self.thunk_end };
             let is_first = self.team.is_some() && self.thunk_end == 0;
             let least = least.max(Part::Thunks.usual_step(is_first));
-            if sys::is_memory_lost() {
+            if sys::has_to_end() {
                 sys::exit_full("heap");
             }
             let more = old.more(Part::Thunks, least, self.rooms.1, self.can_grow_from(self.thunk_end));

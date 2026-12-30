@@ -461,9 +461,9 @@ impl Vm {
         let native = fence;
         let wants_all = self.collector.wants_all;
         let is_program = matches!(active, Active::Native { caller: None, .. });
-        let fence = if wants_all { fence } else { self.fence_after_survivors(fence, all, is_program) };
+        let is_full = self.is_memory_full(bytes_before(fence));
+        let fence = if wants_all || is_full { fence } else { self.fence_after_survivors(fence, all, is_program) };
         let old = bytes_before(fence);
-        let is_full = sys::is_memory_full();
         let is_due = is_full || wants_all || self.is_due(is_outside);
         let (is_test, is_test_due) = self.look_in_test(all, old);
         if is_test && !is_due && !is_test_due {
@@ -483,7 +483,7 @@ impl Vm {
         }
         if is_good || is_test_due {
             let Some(seen) = self.alone(|vm| unsafe { vm.collect(first, fence, births, active) }) else { return };
-            self.collector.goal.rest_helpers(all - settled, self.heap.take_paused_bytes());
+            self.collector.goal.rest_helpers(all - settled, self.heap.take_paused_bytes(), is_full);
             if is_good {
                 let is_inside = !is_program && self.par.team.are_results_large();
                 self.set_goal_after(seen, old, settled, is_outside, fence == native, is_inside);

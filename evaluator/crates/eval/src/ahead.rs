@@ -26,7 +26,7 @@ use crate::builtins::internal_builtin;
 use crate::error::Failed;
 use crate::heap::{Heap, at, state};
 use crate::par::{self, How, LARGE, Progress, Task, Team};
-use crate::sys::{self, Part};
+use crate::sys::{self, Full, Part};
 use crate::vm::Vm;
 use crate::word::*;
 
@@ -421,7 +421,9 @@ impl Vm {
         if self.par.has_small_result && self.heap.task_bytes() >= LARGE && !self.grow_result() {
             return false;
         }
-        self.waits_for_share(0) && self.heap.take_parts(true)
+        // The main thread cannot go on without the cells of `ask`.
+        let full = if self.par.team.is_asked() { Full::Yes } else { Full::ForHelpers };
+        self.waits_for_share(0) && self.heap.take_parts(Some(full))
     }
 
     /// The small result that this helper evaluates is a large one. False if too many have started: this one has to wait.

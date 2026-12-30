@@ -188,7 +188,7 @@ impl Vm {
         if !self.heap.needs_parts() {
             return true;
         }
-        if HELPER { self.take_parts_ahead() } else { self.heap.take_parts(false) }
+        if HELPER { self.take_parts_ahead() } else { self.heap.take_parts(None) }
     }
 
     /// Marks a thunk with the state `busy`. `state` and `second` are what it had.

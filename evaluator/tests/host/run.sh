@@ -14,7 +14,7 @@ mkdir -p "$HOST"
 HOST=$(readlink -f "$HOST")
 parts=(
   open processors again stop fork ends
-  dead full-tables small
+  dead full-tables small short-memory
   questions
   after-error abort missing-argument session ignored
   memory unwritten changes pipes stored
@@ -150,11 +150,12 @@ for part; do
     again | fork | ends) mode "$part" "$HOST/file.nix" ;;
     after-error) BRIDGE_THREADS=4 mode "$part" ;;
     answers) _NIX_EVAL_CORE_STRESS=1 BRIDGE_THREADS=4 mode "$part" ;;
-    numbers) for stress in 1 3; do _NIX_EVAL_CORE_STRESS=$stress BRIDGE_THREADS=1 mode "$part" || return; done ;;
+    numbers) (for stress in 1 3; do _NIX_EVAL_CORE_STRESS=$stress BRIDGE_THREADS=1 mode "$part" || exit; done) ;;
     away) BRIDGE_THREADS=8 mode "$part" ;;
     # A collection at each place would change what these two look at.
     ignored) _NIX_EVAL_CORE_STRESS=0 BRIDGE_THREADS=8 mode "$part" ;;
-    small) _NIX_EVAL_CORE_STRESS=0 BRIDGE_THREADS=1 mode "$part" ;;
+    small | short-memory)
+      (for threads in 1 8; do _NIX_EVAL_CORE_STRESS=0 BRIDGE_THREADS=$threads mode "$part" || exit; done) ;;
     abort)
       # One time on the main thread of the evaluator, and one time on a helper.
       echo 1 >"$HOST/one.nix"

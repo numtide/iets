@@ -279,6 +279,7 @@ pub fn serve(options: Options, home: Vec<u8>) {
 #[inline(never)]
 fn answer_all(options: Options, home: Vec<u8>) -> Result<Box<Vm>, String> {
     host::start(&options.store_dir, home);
+    crate::sys::ask_memory();
     let mut vm = Box::new(Vm::new(options).map_err(|error| error.to_string())?);
     vm.watch_limit();
     MAIN.store(&mut *vm, Ordering::Release);

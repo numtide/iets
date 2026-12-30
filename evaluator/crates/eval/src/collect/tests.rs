@@ -119,12 +119,18 @@ fn a_derivation_comes_again_after_its_attributes_went_away() {
 fn helpers_rest_when_they_lose_most_of_their_work() {
     let mut goal = Goal::default();
     let mut rests = |lost: usize| {
-        goal.rest_helpers(100, lost);
+        goal.rest_helpers(100, lost, false);
         goal.rest
     };
     assert_eq!([50, 51, 0].map(&mut rests), [0, 1, 0]);
     assert_eq!([90, 0, 0].map(&mut rests), [2, 1, 0], "the first rest did not help");
     assert_eq!([10, 90].map(&mut rests), [0, 1]);
+    let mut goal = Goal::default();
+    let mut rests = |is_full: bool| {
+        goal.rest_helpers(100, 0, is_full);
+        goal.rest
+    };
+    assert_eq!([true, true, false, false, false].map(&mut rests), [1, 2, 1, 0, 0], "with a full memory");
 }
 
 #[test]
@@ -242,7 +248,7 @@ fn an_old_view_keeps_a_new_owner() {
     let fence = vm.heap.new_border();
     let lower = vm.heap.take_area();
     vm.heap.set_area(crate::heap::Area::default());
-    assert!(vm.heap.take_parts(false));
+    assert!(vm.heap.take_parts(None));
     let bytes: Vec<u8> = (0..4000).map(|i| b'a' + (i % 23) as u8).collect();
     let numbers: Vec<Word> = (0..200).filter_map(small_int_word).collect();
     vm.heap.string(&[b'-'; 5000], 0);

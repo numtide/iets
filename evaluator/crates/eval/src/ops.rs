@@ -378,11 +378,15 @@ impl Vm {
         if left == right {
             return self.slots_eq(sides, left);
         }
+        let before = self.early.size;
         if self.set_size(a) != self.set_size(b)
-            || self.is_known_to_differ(a, b, KNOWN_LEVELS) && self.ops.evaluated.is_empty()
+            || self.is_known_to_differ(a, b, KNOWN_LEVELS)
+                && self.ops.evaluated.is_empty()
+                && self.early.size == before
         {
             return Ok(false);
         }
+        self.forget_effects(before);
         self.restore_literals();
         if !self.knows_order() {
             let size = self.set_size(a);
@@ -431,6 +435,7 @@ impl Vm {
         let Sides { a, b, .. } = sides;
         // The slots that do not surely have equal values, and those that have equal literals.
         let (mut slots, mut literals, mut are_open) = (Vec::new(), Vec::new(), false);
+        let effects = self.early.size;
         let (left, right) = (self.cells(a), self.cells(b));
         for i in 0..self.shapes.size(shape) {
             let (x, y) = (left.at(i), right.at(i));
@@ -452,12 +457,15 @@ impl Vm {
                 literals.push(i);
             }
         }
-        if !are_open && (slots.is_empty() || self.ops.evaluated.is_empty()) {
+        if !are_open && (slots.is_empty() || self.ops.evaluated.is_empty()) && self.early.size == effects {
             self.ops.evaluated.clear();
             return Ok(slots.is_empty());
         }
         self.restore_literals();
         if !self.knows_order() {
+            if self.forget_effects(effects) {
+                slots = (0..self.shapes.size(shape)).collect();
+            }
             let names: Vec<Sym> = slots.iter().map(|&i| self.shapes.names(shape)[i as usize]).collect();
             let mut is_equal = true;
             self.walk_ahead(&names, |vm, i| {

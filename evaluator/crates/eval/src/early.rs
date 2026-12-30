@@ -265,7 +265,7 @@ impl Vm {
     ) -> Result<(), Failed> {
         let first = self.early.size;
         // The place for the walk.
-        self.note_effect(Effect::Used(0));
+        self.note_effect(Effect::Used(first + 1));
         let mut steps = Vec::new();
         let result = self.guess(|vm| vm.do_steps(names, step, &mut steps));
         if self.par.stopped {
@@ -322,6 +322,18 @@ impl Vm {
                 Err(Failed)
             }
         }
+    }
+
+    /// This helper has looked at values that Nix perhaps does not use here. So these uses since `start` do not count. The result is
+    /// whether there were any.
+    pub(crate) fn forget_effects(&mut self, start: u32) -> bool {
+        let end = self.early.size;
+        if start == end {
+            return false;
+        }
+        self.early.table.log(self.par.me).effects[start as usize] = Effect::Used(end);
+        self.early.last = end;
+        true
     }
 
     /// A helper ends a thunk that has effects. The result is the number of its span, or `None` if there is no room.

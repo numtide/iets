@@ -661,7 +661,8 @@ impl Vm {
             Located::Nothing if adding.method != Method::Nar => return Err(self.fail_absent(path)),
             Located::Nothing => return Err(self.fail_no_path(path)),
         };
-        if adding.filter == NONE
+        if native::host::is_there()
+            && adding.filter == NONE
             && adding.references == 0
             && self.kept_below(path).0.is_none()
             && let Some(hash) = native::host::known_hash(path, adding.method == Method::Nar)

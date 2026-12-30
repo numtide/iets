@@ -630,3 +630,54 @@ mod tests {
         assert_eq!(eval_with_threads(8, program), eval(program));
     }
 }
+
+#[cfg(all(test, not(miri)))]
+mod real {
+    use super::*;
+    use crate::testing::{many, vm_with};
+    use crate::vm::Options;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    struct Sent(Heap);
+    // SAFETY: as the evaluator of a helper.
+    unsafe impl Send for Sent {}
+    impl Sent {
+        fn get(&mut self) -> &mut Heap {
+            &mut self.0
+        }
+    }
+
+    /// Two threads make the same text longer, again and again. Each byte of the room is for one of them.
+    #[test]
+    fn two_joins_want_the_same_room() {
+        const ROOM: u32 = 1 << 20;
+        let (_lock, mut vm) = vm_with(Options { threads: many(2), ..Options::default() });
+        let mut helper = Sent(vm.heap.again(vm.par.team.again(1)));
+        let sizes = Sizes { len: ROOM as usize, longest: 0, size: ROOM as usize, before: 0 };
+        for _ in 0..8 {
+            let buffer = vm.heap.new_buffer::<Byte>(&sizes).owner;
+            unsafe { *(at(buffer).add(USED) as *mut u64) = 0 };
+            let started = AtomicU32::new(0);
+            let claim = |heap: &mut Heap| {
+                started.fetch_add(1, Ordering::SeqCst);
+                crate::par::wait_until(|| started.load(Ordering::SeqCst) == 2);
+                let mut count = 0u32;
+                loop {
+                    let (_, end) = unsafe { read_shared::<true>(at(buffer).add(USED)) };
+                    if end >= ROOM {
+                        return count;
+                    }
+                    let sizes = Sizes { len: end as usize + 1, longest: 0, size: end as usize, before: 0 };
+                    let view = View { owner: buffer, first: Byte::FIRST, len: end as usize };
+                    count += u32::from(matches!(heap.growth_of_view::<Byte>(view, &sizes), Growth::Stay(_)));
+                }
+            };
+            let (own, other) = std::thread::scope(|scope| {
+                let other = scope.spawn(|| claim(helper.get()));
+                (claim(&mut vm.heap), other.join().unwrap())
+            });
+            assert!(own != ROOM && other != ROOM, "one after the other");
+            assert_eq!(own + other, ROOM);
+        }
+    }
+}

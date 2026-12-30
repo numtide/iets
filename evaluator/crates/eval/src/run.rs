@@ -170,7 +170,7 @@ pub(crate) const IN_BUILTIN: u32 = 1;
 impl Machine {
     pub fn new(stacks: Stacks) -> Machine {
         let records = pointer(stacks.control) as *mut Record;
-        assert!(stacks.control > PULLED * size_of::<Record>(), "the place of the control stack");
+        assert!(cfg!(miri) || stacks.control > PULLED * size_of::<Record>(), "the place of the control stack");
         // `mmap` gives zeros, and the replacement for Miri does not.
         #[cfg(miri)]
         unsafe {

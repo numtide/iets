@@ -38,10 +38,16 @@ different words have no order at all, also if an `if` lies between them.
 | What a thread reads | Pair | Why this is enough |
 |---|---|---|
 | state and second word of a thunk | `swap_both`, `change_both` → `read_both`, one access of 64 bits | who sees the state sees the value, and all that it points to |
+| the same state after the main thread takes `EARLY` and the height away (`use_early`), or puts `EARLY` in (`make_early`) | `publish` of 32 bits → `read_both` of 64 bits | the two words lie in one line of the processor. The manual of ARM does not promise it for two sizes, so `real::half_of_a_thunk_that_is_done` looks at it on each processor |
 | the bit `WAITED` | CAS of the 32 bits of the state ↔ the swap of 64 bits at the end | both change the same word, so the owner sees the bit or the CAS fails. The thread sleeps only after that |
 | slots of mapped sets, caches in the code, late code | `fill`, `replace`, `publish` → `read` | who sees the word sees the object or the code behind it |
 | `NumberMap`, `Numbers`, their address | `publish` of the last word → `read` | who sees `high` or the number sees the rest of the entry |
 | entries of tables (`Table`), such as shapes, symbols, contexts, bodies | plain | the number of an entry comes to a thread only through one of the pairs above. The start of a table never moves |
+| the room that a growing text or list has left (`USED`) | `change_both` ↔ `change_both`, after `read_both` | both threads change the same two words, so only one gets the room. A view says itself how long it is, so nobody reads the bytes of the other one |
+| shape and `BOUND` of an overlay | `publish` → `read`, one after the other | who sees the shape also finds its entry. `BOUND` is an upper limit, and an old one is only larger |
+| parts of the table in `early.rs` | the address: `Release` → `Acquire` | the number of an entry comes only with the state of its thunk |
+| what a `Lock` protects | CAS `SeqCst` ↔ store `Release` | the next owner sees all that the last one wrote |
+| `units_end` | `Release` → `Acquire` | who reads it (`all_units`) has ended all helpers before |
 | `Signs::queued` and `Signs::room` | all `SeqCst` | each side writes its own word and then reads that of the other one. An acquire and a release are not enough: both can see the old value, and nobody wakes the helper |
 | `asked`, `needed`, `guesses`, `Turns`, tasks | the lock of the turns or of the queue | outside of it, `ready`, `open`, `stops`, `is_over` and `heap` are hints. The thread looks again with the lock, or asks again in the next step |
 | all of another thread in a pause of the collector | the lock of the turns, `Seat` | each helper writes that it rests, and only then the main thread reads |
@@ -49,7 +55,8 @@ different words have no order at all, also if an `if` lies between them.
 | `INSIDE` and `IS_BROKEN` of `desk.rs` | all `SeqCst` | as `queued` and `room` |
 | the limit of the depth, then `was_stopped` | `Relaxed`, then a fence | the hot path compares only the limit. The fence is on the path of the error |
 
-`tests/litmus` has the hard ones with their ARM instructions, and `par/schedule/order.rs` has them for Miri.
+`tests/litmus` has the hard ones with their ARM instructions. `par/schedule/order.rs` has them for Miri, which finds a missing order on each
+computer, and for the processor itself. On an ARM computer, `cargo test real::` shows most missing orders in some runs.
 
 **Locks**
 

@@ -13,6 +13,8 @@ All numbers are from an Apple M4 with 4 fast and 6 slow processors and 32 GB.
 - A page has 16 KiB. There are no huge pages. New pages in the place of the old ones are the only way to give memory back and to have zeros.
 - `mremap` does not exist: a large area of `malloc` grows by a copy.
 - An access to a guard gives SIGBUS, one to a place without memory SIGSEGV. The handler has to return, so it changes the registers.
+- A signal does not say whether another process has sent it. `macos::is_sent` compares the address of the last exception with the instruction, and
+  asks the system if the thread can use it. If both do not fit, the signal is from outside, and Nix gets it.
 
 ## Threads
 
@@ -32,10 +34,17 @@ Nix has these differences, too. `tests/platform/aarch64-darwin` has the names of
   This needs about 6 % of the time of a NixOS system. A run cannot stop, so a helper leaves long texts to the main thread.
 - The order of the names in the result of `fromTOML` is that of `std::unordered_map`. A number that is too small is an error.
 - `nan` has no sign.
-- A name in a folder can have a suffix because of upper and lower case (`~nix~case~hack~1`). An archive has the name without it.
+- A name in a folder can have a suffix because of upper and lower case (`~nix~case~hack~1`). An archive has the name without it. A filter gets
+  the kind of the file that has the name without the suffix, as in Nix: that can be another file, or none.
+- The file system finds a file also by another form of its name: `A` for `a`, or `é` as one or as two characters. So a source and its copy in
+  the store do not have the same names. The evaluator reads the copy there, as Nix, and not the source as on Linux. A helper that needs a copy
+  which the store does not have yet leaves this work to the main thread. `tests/package/names.py` tests it.
 - In a folder that is closed, the error names the folder.
 
 ## Limits
 
-- Nobody ends the process if it has too much memory: the system writes pages to the disk, and that is slow.
+- Nobody ends the process if it has too much memory: the system writes pages to the disk, and that is slow. `ulimit -v` and `ulimit -d` have no
+  effect there. So a small program that makes a large list can take more than 10 GB, as it can with Nix alone. The limits of the evaluator are
+  16 GiB for objects and 8 GiB for thunks.
+- If a disk has no room for a text, the system writes nothing of it. So the output of Nix goes there in parts of 4,096 bytes.
 - The number of processors counts all processes. There are no groups with a smaller part.

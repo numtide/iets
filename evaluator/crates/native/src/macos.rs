@@ -457,9 +457,7 @@ mod tests {
                 let thread = std::thread::spawn(move || {
                     let at = std::ptr::with_exposed_provenance_mut::<u8>(area);
                     // SAFETY: the area is new.
-                    unsafe {
-                        if right == PROT_READ { _ = at.read_volatile() } else { at.write_volatile(1) }
-                    }
+                    unsafe { if right == PROT_READ { _ = at.read_volatile() } else { at.write_volatile(1) } }
                     IS_READY.store(1, SeqCst);
                     while ANSWERS[0].load(SeqCst) == 0 {
                         std::hint::spin_loop();
@@ -481,7 +479,9 @@ mod tests {
             &|| unsafe { std::arch::asm!("ldrb wzr, [{0}]", in(reg) area) },
             // The program can read this page and not write it.
             &|| unsafe { std::arch::asm!("strb wzr, [{0}]", in(reg) code) },
-            &|| unsafe { std::arch::asm!("ldr {1:w}, [{0}, {1:w}, uxtw #2]", in(reg) area.wrapping_sub(4 << 20), inout(reg) 1u32 << 20 => _) },
+            &|| unsafe {
+                std::arch::asm!("ldr {1:w}, [{0}, {1:w}, uxtw #2]", in(reg) area.wrapping_sub(4 << 20), inout(reg) 1u32 << 20 => _)
+            },
             &|| unsafe { std::arch::asm!("ldr {0}, [{0}]", inout(reg) 0u64 => _) },
             &|| unsafe { std::arch::asm!("udf #0") },
             &|| unsafe { std::arch::asm!("brk #1") },

@@ -260,3 +260,52 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, not(miri)))]
+mod real {
+    use super::*;
+    use crate::par::wait_until;
+    use std::sync::atomic::AtomicU32;
+
+    const ROUNDS: usize = 100_000;
+
+    struct Data(Vec<u32>);
+    // SAFETY: a job writes its place before its end, and others read it after that.
+    unsafe impl Sync for Data {}
+
+    /// Both jobs end at the same time, and a third thread reads what they wrote.
+    #[test]
+    fn jobs_that_end_together() {
+        let all: Vec<Done> = (0..ROUNDS).map(|_| Done::new(2)).collect();
+        let (data, turn, ready) = (Data(vec![0; ROUNDS * 64]), AtomicU32::new(0), AtomicU32::new(0));
+        let place = |round: usize, job: usize| (&raw const data.0[round * 64 + job * 32]).cast_mut();
+        let lost = AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            for job in 0..2 {
+                let (all, turn, ready, place) = (&all, &turn, &ready, &place);
+                scope.spawn(move || {
+                    for (round, done) in all.iter().enumerate() {
+                        wait_until(|| turn.load(Ordering::SeqCst) == round as u32 + 1);
+                        unsafe { place(round, job).write_volatile(1) };
+                        done.end(job);
+                        ready.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+            for (round, done) in all.iter().enumerate() {
+                turn.store(round as u32 + 1, Ordering::SeqCst);
+                while !done.is_done(2) {
+                    if ready.load(Ordering::SeqCst) == 2 * (round as u32 + 1) && !done.is_done(2) {
+                        lost.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
+                }
+                if done.is_done(2) {
+                    assert_eq!([0, 1].map(|job| unsafe { place(round, job).read_volatile() }), [1; 2]);
+                }
+                wait_until(|| ready.load(Ordering::SeqCst) == 2 * (round as u32 + 1));
+            }
+        });
+        assert_eq!(lost.into_inner(), 0, "a last step that nobody made");
+    }
+}

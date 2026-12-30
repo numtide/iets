@@ -101,13 +101,14 @@ need. LIBRARY is `target/release/libnixcore.a` (`cargo build --release -p embed`
 | `package/orders.py PACKAGE [answers\|printed\|repeated\|results\|reload\|stack\|stop\|busy\|limits]` | what depends on the order of the evaluation, with 1, 2 and 8 threads: answers of Nix in a second pass, which parts of a printed value have a value, empty sets that are the same one, a file with an error until `:r`, a full stack at each place between the two evaluators, Ctrl-C between two questions, more output after a new start, many questions while other programs use the processors, and work that must not grow with the square of the number of values |
 | `package/images.py PACKAGE [private\|wrong\|again]` | the cache of compiled code: no text of a private file, changed images with right hashes, and no write that changes nothing |
 | `package/settings.py SEED COUNT PACKAGE` | one cache for commands with many different settings |
+| `package/names.py PACKAGE` | names of files that a file system can change or find in another form, folders that can be read and not searched, and a source whose hash Nix has in its cache |
 | `package/mixed.py SEED COUNT PACKAGE` | random programs with one half in Nix and one half in the evaluator, with a collection at each safe point |
 | `front/front.sh PROGRAM check SEED` | the parser and the checks against `nix-instantiate --parse`, and the parts of the front end with each other. `ends` is for the searches at the end of a text |
 | `fuzz/run.sh hunt SEED COUNT` | random programs in one process. See `fuzz/README.md` |
 | `images FOLDER SEED COUNT FILE..`, a program of `fuzz` | changed images of compiled code with a right hash: no access to a wrong address |
 | `sanitize.sh thread` | `quick.sh` with ThreadSanitizer and 8 threads: the races by place, in 5 minutes |
 | `sanitize.sh miri` | the unit tests in the file `miri` under Miri. `sanitize.sh miri-all` tries all of them |
-| `sanitize.sh order` | small tests of the protocols between threads under Miri, with 16 different orders of the memory accesses, in 4 minutes |
+| `sanitize.sh order` | small tests of the protocols between threads under Miri, with 16 different orders of the memory accesses. Each needs 6 GB and about 35 s. Miri also sees a missing order as a data race, so this finds the faults `order-..` of `faults/faults_list.py` on each kind of computer |
 | `litmus/run.sh` | the hardest protocols as ARM instructions in `herd7`: all orders that the memory model of ARM allows, in some seconds. `litmus/run.sh real` runs them on an ARM processor |
 | `platform.sh` | all that a new kind of computer needs, without a path of another one. See its first lines |
 
@@ -269,6 +270,8 @@ The random programs and the review found wrong values that no test had noticed. 
 - A trace inside a dynamic name is not always repeated as often as in Nix.
 - The order of names in `fromTOML` is that of Nix with the C++ library of GCC on 64 bits. With another library, such as on
   macOS, Nix itself has another order.
+- `nix flake check` goes through a set in the order in which its names came to Nix. In the package this can be another order than in Nix, if the
+  evaluation makes the names. So the lines "checking derivation" and the warnings between them can come in another order.
 - `-vv` has no lines "hashing" and "copying": in Nix they depend on a cache. `-vvv` writes no more than `-vv`.
 - With `NIX_REMOTE=dummy://`, Nix says "is not valid" for a path that it would add. This program reads the file.
 - Lines that `git` itself writes, and the warning "could not read HEAD ref" for a folder that is no repository.

@@ -87,7 +87,9 @@ run_miri() {
 
 order_tests="par::schedule::order::a_new_task_wakes_a_helper par::schedule::order::a_key_comes_with_its_value
   par::schedule::order::a_number_comes_with_its_thing collect::team::tests::a_pool_ends_when_all_work_is_done
-  collect::team::tests::jobs_wait_for_those_before_them collect::team::tests::jobs_that_end_together_are_done"
+  collect::team::tests::jobs_wait_for_those_before_them collect::team::tests::jobs_that_end_together_are_done
+  $(printf 'par::schedule::order::real::%s ' a_published_word two_published_words a_published_address the_end_of_a_thunk_of_the_main_thread \
+    the_end_of_a_thunk_of_a_helper a_slot_that_gets_its_cell what_a_lock_protects)"
 
 # run_orders PACKAGE TEST..
 run_orders() {

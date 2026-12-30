@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::builtins::{BUILTINS, Last};
 use crate::code::{self, Body, Code, desc, op};
+use crate::collect::Caller;
 use crate::error::Step;
 use crate::heap::{
     Ends, SLOTS, at, copy_arguments, copy_words, header, read_pair, read_shared, state, word_of, write_pair,
@@ -1017,7 +1018,11 @@ impl Vm {
                                     let a = *pc >> 8;
                                     if !self.heap.is_string(acc) {
                                         save!();
-                                        try_acc!(self.string_part(acc, a));
+                                        (*cs).fp = word_of(fp);
+                                        let caller = Caller::Operation(args_at(sp.sub(1)));
+                                        let part = self.string_part(acc, a, caller);
+                                        fp = at((*cs).fp);
+                                        try_acc!(part);
                                     }
                                     *sp = acc;
                                     sp = sp.add(1);
@@ -1168,7 +1173,10 @@ impl Vm {
                                         acc = self.heap.int(small_int(left) + small_int(acc));
                                     } else {
                                         save!();
-                                        try_acc!(self.add(left, acc));
+                                        (*cs).fp = word_of(fp);
+                                        let sum = self.add(left, acc);
+                                        fp = at((*cs).fp);
+                                        try_acc!(sum);
                                     }
                                     pc = pc.add(1);
                                 }

@@ -97,6 +97,8 @@ pub enum Arith {
 #[derive(Clone, Copy)]
 pub struct Peeled {
     pub value: Word,
+    /// It is the value of an attribute.
+    pub is_inner: bool,
     /// `__toString` was called.
     pub called: bool,
     /// The attribute that gave the value.
@@ -115,12 +117,17 @@ pub(crate) struct Line {
 }
 
 impl Line {
-    /// The line for what `peeled` found in `set`.
-    fn of(self, set: Word, found: Peeled) -> Line {
-        let cell = match found.called {
-            true => 0,
-            false if found.value == set => self.cell,
-            false => found.value,
+    /// For a value of a caller that has only words that the safe points know.
+    pub fn of_value(caller: Caller, text: &'static str) -> Line {
+        Line { text, at: Place::Unknown, cell: 0, caller }
+    }
+
+    /// The line for what `peeled` found.
+    fn of(self, found: Peeled) -> Line {
+        let cell = match (found.called, found.is_inner) {
+            (true, _) => 0,
+            (false, false) => self.cell,
+            (false, true) => found.value,
         };
         Line { cell, ..self }
     }
@@ -275,6 +282,17 @@ impl Vm {
         }
     }
 
+    /// As `called`. For `caller` and `held`, see `ready`.
+    pub(crate) fn called_by(
+        &mut self,
+        caller: Caller,
+        f: Word,
+        args: &[Word],
+        held: &mut [&mut dyn Held],
+    ) -> Result<Word, Failed> {
+        self.opened_by(caller, held, |vm| vm.called(f, args))
+    }
+
     /// `called`, with the place of the call.
     pub fn called_at(&mut self, f: Word, args: &[Word], at: Place) -> Result<Word, Failed> {
         self.called(f, args).inspect_err(|_| self.error.set_step(Step::Applied(at)))
@@ -325,8 +343,10 @@ impl Vm {
     pub(crate) fn cell_eq_for(&mut self, x: Word, y: Word, caller: Caller) -> Result<bool, Failed> {
         self.nested(|vm| {
             vm.go_on_ahead()?;
-            let a = vm.forced(x)?;
-            let b = vm.forced(y)?;
+            let mut y = y;
+            let mut x = vm.ready(caller, x, &mut [&mut y])?;
+            y = vm.ready(caller, y, &mut [&mut x])?;
+            let (a, b) = (vm.forced(x)?, vm.forced(y)?);
             if x == y {
                 return Ok(true);
             }
@@ -919,21 +939,30 @@ impl Vm {
         self.arith(Arith::Div, a, b)
     }
 
-    /// `left + right`. `left` comes from `string_part`, so it is a number, a path or a string.
+    /// Both operands of `+`, the right one as a string. The left one can have another word after it.
+    #[inline(always)]
+    fn with_right_part(&mut self, left: Word, right: Word, flags: u32) -> (Word, Word) {
+        if self.heap.is_string(right) {
+            return (left, right);
+        }
+        self.with_operands(left, right, |vm, operands| {
+            let part = vm.string_part(right, flags, Caller::Operation(operands));
+            (vm.arg(operands, 0), part)
+        })
+    }
+
+    /// `left + right`. `left` comes from `string_part`, so it is a number, a path or a string. The frame is wrong after it, as in
+    /// `operands_eq`.
     #[inline(never)]
     pub(crate) fn add(&mut self, left: Word, right: Word) -> Word {
         if self.heap.is_string(left) {
             let copy = if self.heap.is_from_set(left) { 0 } else { part::COPY };
-            return match self.string_part(right, copy) {
-                ERR => ERR,
-                right => self.join_strings(&[left, right]),
-            };
+            let (left, right) = self.with_right_part(left, right, copy);
+            return if right == ERR { ERR } else { self.join_strings(&[left, right]) };
         }
         if self.heap.as_path(left).is_some() {
-            return match self.string_part(right, 0) {
-                ERR => ERR,
-                right => self.join_path(&[left, right]),
-            };
+            let (left, right) = self.with_right_part(left, right, 0);
+            return if right == ERR { ERR } else { self.join_path(&[left, right]) };
         }
         if self.heap.as_number(right).is_none() {
             let msg = Msg::new("cannot add ").bytes(&self.type_text(right));
@@ -958,7 +987,7 @@ impl Vm {
 
     /// For `PUSHS`: a string that is a part of a larger one. `flags` is from `code::part`.
     #[inline(never)]
-    pub(crate) fn string_part(&mut self, v: Word, flags: u32) -> Word {
+    pub(crate) fn string_part(&mut self, v: Word, flags: u32, caller: Caller) -> Word {
         if self.heap.is_string(v) {
             return v;
         }
@@ -967,7 +996,7 @@ impl Vm {
             return v;
         }
         let how = if flags & part::COPY != 0 { Coerce::COPY } else { Coerce::PLAIN };
-        let line = Line { text: "while evaluating a path segment", at: Place::Caller, cell: 0, caller: Caller::Any };
+        let line = Line { text: "while evaluating a path segment", at: Place::Caller, cell: 0, caller };
         match self.coerced_with(v, how, line) {
             Ok(text) if first => {
                 let context = self.heap.context(text);
@@ -1023,30 +1052,34 @@ impl Vm {
     /// `then` gets a line for each set. `v` is a value, and `at` is where Nix says that it is. It has no words after `then`.
     pub fn peeled<T>(
         &mut self,
+        caller: Caller,
         v: Word,
         at: Place,
         then: &mut dyn FnMut(&mut Vm, Peeled) -> Result<T, Failed>,
     ) -> Result<T, Failed> {
-        self.peeled_more(Peeled { value: v, called: false, at }, then)
+        self.peeled_more(caller, Peeled { value: v, is_inner: false, called: false, at }, then)
     }
 
     fn peeled_more<T>(
         &mut self,
+        caller: Caller,
         from: Peeled,
         then: &mut dyn FnMut(&mut Vm, Peeled) -> Result<T, Failed>,
     ) -> Result<T, Failed> {
-        let v = from.value;
+        let mut v = from.value;
         if !self.is_set(v) {
             return then(self, from);
         }
         let origin = self.origin_of(v);
         if let Some(f) = self.get_known(v, sym::TO_STRING) {
-            let Ok(value) = self.called(f, &[v]) else {
+            let set = v;
+            let Ok(value) = self.called_by(caller, f, &[set], &mut [&mut v]) else {
                 self.place_call(v, sym::TO_STRING);
                 return Err(self.trace_part(v, sym::TO_STRING, "while calling the `__toString` attribute"));
             };
-            let inner = Peeled { value, called: true, at: Place::Attribute(origin, sym::TO_STRING) };
-            let result = self.keeping(origin, |vm| vm.nested_at(from.at, |vm| vm.peeled_more(inner, then)));
+            let at = Place::Attribute(origin, sym::TO_STRING);
+            let inner = Peeled { value, is_inner: true, called: true, at };
+            let result = self.keeping(at, |vm| vm.nested_at(from.at, |vm| vm.peeled_more(caller, inner, then)));
             return result.map_err(|_| {
                 self.trace_origin(
                     origin,
@@ -1056,12 +1089,13 @@ impl Vm {
             });
         }
         if let Some(cell) = self.get_known(v, sym::OUT_PATH) {
-            let Ok(value) = self.forced(cell) else {
+            let Ok(value) = self.ready(caller, cell, &mut [&mut v]).and_then(|cell| self.forced(cell)) else {
                 self.place_call(v, sym::OUT_PATH);
                 return Err(self.trace_part(v, sym::OUT_PATH, while_using("evaluating", "the `outPath` attribute")));
             };
-            let inner = Peeled { value, at: Place::Attribute(origin, sym::OUT_PATH), ..from };
-            let result = self.keeping(origin, |vm| vm.nested_at(from.at, |vm| vm.peeled_more(inner, then)));
+            let at = Place::Attribute(origin, sym::OUT_PATH);
+            let inner = Peeled { value, is_inner: true, at, ..from };
+            let result = self.keeping(at, |vm| vm.nested_at(from.at, |vm| vm.peeled_more(caller, inner, then)));
             return result.map_err(|_| {
                 self.trace_origin(origin, sym::OUT_PATH, while_using("using", "the `outPath` attribute"))
             });
@@ -1131,23 +1165,24 @@ impl Vm {
         how: Coerce,
         what: &'static str,
     ) -> Result<Word, Failed> {
-        self.coerced_with(v, how, Line { text: what, at: Place::Unknown, cell: 0, caller })
+        self.coerced_with(v, how, Line::of_value(caller, what))
     }
 
     fn coerced_with(&mut self, v: Word, how: Coerce, line: Line) -> Result<Word, Failed> {
         let is_copy = line.at == Place::Caller;
-        let cell = if is_copy { 0 } else { v };
         if let Some(v) = self.heap.settled(v).filter(|&v| self.heap.is_string(v)) {
             return Ok(v);
         }
         self.nested(|vm| {
-            let v = vm.forced(v)?;
+            let cell = vm.ready(line.caller, v, &mut [])?;
+            let v = vm.forced(cell)?;
             if vm.heap.is_string(v) {
                 return Ok(v);
             }
-            vm.peeled(v, line.at, &mut |vm, peeled| {
+            let (cell, is_set) = (if is_copy { 0 } else { cell }, vm.is_set(v));
+            vm.peeled(line.caller, v, line.at, &mut |vm, peeled| {
                 let inner = peeled.value;
-                let line = Line { cell, ..line }.of(v, peeled);
+                let line = Line { cell, ..line }.of(peeled);
                 let coerced = |vm: &mut Vm| {
                     if vm.heap.is_string(inner) {
                         return Ok(inner);
@@ -1156,7 +1191,7 @@ impl Vm {
                     vm.coerce_value(inner, how, line, &mut text, &mut contexts)?;
                     Ok(vm.heap.string(&text, vm.ctxs.union(&contexts)))
                 };
-                if !vm.is_set(v) || vm.is_set(inner) { coerced(vm) } else { vm.nested_at(line.at, coerced) }
+                if !is_set || vm.is_set(inner) { coerced(vm) } else { vm.nested_at(line.at, coerced) }
             })
         })
     }
@@ -1175,7 +1210,7 @@ impl Vm {
         out: &mut Vec<u8>,
         c: &mut Union,
     ) -> Result<(), Failed> {
-        self.coerce_with(v, how, Line { text: what, at: Place::Unknown, cell: 0, caller: Caller::Any }, out, c)
+        self.coerce_with(v, how, Line::of_value(Caller::Any, what), out, c)
     }
 
     pub(crate) fn coerce_with(
@@ -1193,12 +1228,13 @@ impl Vm {
             c.add(context);
             return Ok(());
         }
-        let line = Line { cell: v, ..line };
         self.nested(|vm| {
-            let v = vm.forced(v)?;
-            vm.peeled(v, line.at, &mut |vm, inner| {
-                let line = line.of(v, inner);
-                if !vm.is_set(v) || vm.is_set(inner.value) {
+            let cell = vm.ready(line.caller, v, &mut [])?;
+            let v = vm.forced(cell)?;
+            let (line, is_set) = (Line { cell, ..line }, vm.is_set(v));
+            vm.peeled(line.caller, v, line.at, &mut |vm, inner| {
+                let line = line.of(inner);
+                if !is_set || vm.is_set(inner.value) {
                     return vm.coerce_value(inner.value, how, line, out, c);
                 }
                 vm.nested_at(line.at, |vm| vm.coerce_value(inner.value, how, line, out, c))
@@ -1270,7 +1306,7 @@ impl Vm {
 
     fn coerce_items(
         &mut self,
-        mut list: Word,
+        list: Word,
         how: Coerce,
         line: Line,
         out: &mut Vec<u8>,
@@ -1278,22 +1314,24 @@ impl Vm {
     ) -> Result<(), Failed> {
         let (n, mut pace) = (self.length(list), Pace::default());
         self.offer_items(list, How::Text);
-        for i in 0..n {
-            safe_point!(self, line.caller, [list], []);
+        let list = self.keep(list);
+        let result = (0..n).try_for_each(|i| {
+            safe_point!(self, line.caller, [], []);
             self.go_at(&mut pace, 20, out.len())?;
-            let item = self.heap.item(list, i);
-            let of_item = Line { text: "while evaluating one element of the list", caller: Caller::Any, ..line };
-            let result = self.coerce_with(item, how, of_item, out, c);
+            let of_item = Line { text: "while evaluating one element of the list", ..line };
+            let result = self.coerce_with(self.heap.item(self.kept(list), i), how, of_item, out, c);
             if result.is_err() {
                 self.trace_at(line.text, line.at);
                 return result;
             }
             // Nix puts no space after an empty list.
-            if i + 1 < n && self.heap.done(item) != Some(EMPTY_LIST) {
+            if i + 1 < n && self.heap.done(self.heap.item(self.kept(list), i)) != Some(EMPTY_LIST) {
                 out.push(b' ');
             }
-        }
-        Ok(())
+            Ok(())
+        });
+        self.forget(list);
+        result
     }
 
     #[cold]
@@ -1358,7 +1396,8 @@ impl Vm {
     fn deep_new(&mut self, cell: Word, deep: &mut Deep) -> Result<(), Failed> {
         let at = self.place_of_call(cell);
         self.nested_at(at, |vm| {
-            let v = vm.forced_call(cell)?;
+            let ready = vm.keeping(at, |vm| vm.ready(deep.caller, cell, &mut [&mut deep.open, &mut deep.seen]));
+            let v = ready.and_then(|cell| vm.forced(cell)).inspect_err(|_| vm.error.set_step(Step::Applied(at)))?;
             let is_set = vm.is_set(v);
             if !is_set && !vm.heap.is_list(v) || !deep.seen.insert(v) {
                 return Ok(());

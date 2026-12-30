@@ -55,6 +55,13 @@ pub(super) struct Copy {
     usual_cost: Option<usize>,
 }
 
+impl Results {
+    /// For a loop whose results are small: it makes no copies.
+    pub fn small() -> Results {
+        Results { misses: MAX_MISSES, ..Results::default() }
+    }
+}
+
 impl Copy {
     fn bytes(&self) -> usize {
         bytes_before(self.ends)
@@ -80,12 +87,12 @@ impl Copy {
 }
 
 impl Vm {
-    /// The loop has its next result, and it holds only the sets and lists in `open`. This is a safe point.
+    /// The loop has its next result, and it holds only words from `Vm::keep`. This is a safe point.
     #[inline(always)]
-    pub fn between_results(&mut self, caller: Caller, results: &mut Results, open: &mut Vec<Word>) {
+    pub fn between_results(&mut self, caller: Caller, results: &mut Results) {
         results.count += 1;
         if self.heap.is_past_outer_limit() && caller.is_known() {
-            self.between_results_now(caller, results, open);
+            self.between_results_now(caller, results);
         }
     }
 
@@ -111,7 +118,7 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    fn between_results_now(&mut self, caller: Caller, results: &mut Results, open: &mut Vec<Word>) {
+    fn between_results_now(&mut self, caller: Caller, results: &mut Results) {
         if self.collector.is_off {
             return;
         }
@@ -129,7 +136,7 @@ impl Vm {
             let cost = (bytes - copy.bytes()) / (results.count - copy.count).max(1);
             let is_usual = cost / MAX_COST <= *copy.usual_cost.get_or_insert(cost);
             let is_good = if stress { !results.count.is_multiple_of(TEST_PERIOD) } else { is_usual };
-            if is_good && self.can_go_back(&copy, open) {
+            if is_good && self.can_go_back(&copy) {
                 copy.count = results.count;
                 unsafe { self.go_back(&copy) };
                 self.collector.copy = Some(copy);
@@ -139,7 +146,7 @@ impl Vm {
             copy.free();
         }
         let count = self.collector.count;
-        self.safe_point_now(caller, [], &mut [open]);
+        self.safe_point_now(caller, [], &mut []);
         let is_useful = stress || self.collector.goal.is_poor && results.misses < MAX_MISSES;
         let is_possible = self.collector.copy.is_none() && !self.heap.is_shared();
         let may_copy = is_possible && self.options.heap_step != usize::MAX;
@@ -173,13 +180,16 @@ impl Vm {
         self.collector.copies
     }
 
-    fn can_go_back(&mut self, copy: &Copy, open: &[Word]) -> bool {
+    fn can_go_back(&mut self, copy: &Copy) -> bool {
         let floor = self.collector.floor;
         (self.records().len(), self.machine.sp) == copy.below
             && messages::count() == copy.messages
             && (floor.objects <= copy.ends.objects && floor.thunks <= copy.ends.thunks)
-            && self.collector.origins.iter().all(|&origin| self.origins.is_all(origin, &|list| copy.has(list)))
-            && open.iter().chain(self.collector.handles.words().map(|word| &*word)).all(|&word| copy.has(word))
+            && self.collector.places.iter().all(|&place| match place {
+                Place::Attribute(origin, _) | Place::Set(origin, _) => self.origins.is_all(origin, &|w| copy.has(w)),
+                _ => true,
+            })
+            && self.collector.handles.words().map(|word| *word).chain(self.collector.kept.iter().copied()).all(|w| copy.has(w))
     }
 
     /// The caller has checked `can_go_back`.

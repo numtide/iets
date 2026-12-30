@@ -134,7 +134,7 @@ fn helpers_rest_when_they_lose_most_of_their_work() {
 fn the_goal_is_near_the_memory_of_nix() {
     let (_lock, mut vm) = vm_with(Options::default());
     assert!(!vm.is_due(0));
-    vm.set_goal_after(Weight(2000 * MIB), 0, 0, 0, false);
+    vm.set_goal_after(Weight(2000 * MIB), 0, 0, 0, true, false);
     let goal = vm.collector.goal.bytes;
     assert!((3000 * MIB..3700 * MIB).contains(&goal), "{goal}");
 }
@@ -171,7 +171,7 @@ fn a_collection_inside_of_a_large_result_does_not_make_the_heap_large() {
     let fence = vm.heap.end_words();
     vm.collector.settled = EndWords { objects: fence.objects + 1000, thunks: fence.thunks + 1000 };
     for (is_inside, is_program, stays) in [(false, true, true), (true, false, true), (true, true, false)] {
-        vm.set_goal_after(Weight(900 * MIB), 0, 0, 0, is_inside);
+        vm.set_goal_after(Weight(900 * MIB), 0, 0, 0, true, is_inside);
         assert_eq!(vm.collector.goal.bytes <= par::room_to_end(), is_inside);
         let next = vm.fence_after_survivors(fence, 1 << 30, is_program);
         assert_eq!(next.objects > fence.objects, stays, "{is_inside} {is_program}");
@@ -205,7 +205,7 @@ fn handles_stay_between_questions() {
             let list = vm.forced(list).expect("a list");
             let last = vm.forced(vm.heap.item(list, 99)).expect("a number");
             assert_eq!(vm.heap.as_int(last), Some(expected));
-            vm.between_results(Caller::Program, &mut results, &mut Vec::new());
+            vm.between_results(Caller::Program, &mut results);
         }
     }
     vm.end_results(&mut results);

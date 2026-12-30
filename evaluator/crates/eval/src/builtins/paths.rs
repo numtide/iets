@@ -47,7 +47,7 @@ impl Vm {
             self.place_call_at(why.at);
             return Err(Failed);
         };
-        self.peeled(value, why.at, &mut |vm, peeled| vm.path_of_value(peeled.value, why))
+        self.peeled(Caller::Any, value, why.at, &mut |vm, peeled| vm.path_of_value(peeled.value, why))
     }
 
     fn path_of_value(&mut self, value: Word, why: Line) -> Result<(Vec<u8>, CtxId), Failed> {

@@ -72,12 +72,12 @@ fn length(vm: &mut Vm, a: Args) -> Answer {
 }
 
 fn map(vm: &mut Vm, a: Args) -> Answer {
-    let list = vm.list_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.map")?;
+    let mut list = vm.list_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.map")?;
     if list == EMPTY_LIST {
         return Ok(list);
     }
-    let f = vm.need_function(vm.arg(a, 0));
-    let f = vm.explain(f, "while evaluating the first argument passed to builtins.map")?;
+    let why = "while evaluating the first argument passed to builtins.map";
+    let f = vm.need_arg(a, 0, &mut [&mut list], Vm::need_function, why)?;
     vm.list_of(vm.length(list), |heap, i| heap.app(f, &[heap.item(list, i)]))
 }
 
@@ -86,8 +86,8 @@ fn gen_list(vm: &mut Vm, a: Args) -> Answer {
     let Ok(n) = usize::try_from(n) else {
         return Err(vm.failed(Class::Eval, Msg::new("cannot create list of size ").shown(n)));
     };
-    let f =
-        vm.need(Vm::need_function, vm.arg(a, 0), "while evaluating the first argument passed to builtins.genList")?;
+    let why = "while evaluating the first argument passed to builtins.genList";
+    let f = vm.need_arg(a, 0, &mut [], Vm::need_function, why)?;
     vm.list_of(n, |heap, i| {
         let index = heap.int(i as i64);
         heap.app(f, &[index])
@@ -95,12 +95,12 @@ fn gen_list(vm: &mut Vm, a: Args) -> Answer {
 }
 
 fn filter(vm: &mut Vm, a: Args) -> Answer {
-    let list = vm.list_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.filter")?;
+    let mut list = vm.list_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.filter")?;
     if list == EMPTY_LIST {
         return Ok(list);
     }
-    let f =
-        vm.need(Vm::need_function, vm.arg(a, 0), "while evaluating the first argument passed to builtins.filter")?;
+    let why = "while evaluating the first argument passed to builtins.filter";
+    let f = vm.need_arg(a, 0, &mut [&mut list], Vm::need_function, why)?;
     let n = vm.length(list);
     let mut kept = vm.ops.words.take();
     let mut calls = vm.calls(a, f, list);
@@ -133,7 +133,9 @@ fn elem(vm: &mut Vm, a: Args) -> Answer {
     let mut i = 0;
     while i < count {
         if !is_known {
+            vm.nested(|vm| vm.ready(Caller::Builtin(a), vm.arg(a, 0), &mut []))?;
             word = word_of_equal(vm, vm.arg(a, 0))?;
+            list = vm.arg(a, 1);
         }
         if let Some(word) = word {
             // A helper asks at the safe point.
@@ -195,7 +197,8 @@ fn concat_lists(vm: &mut Vm, a: Args) -> Answer {
     for i in 0..count {
         safe_point!(vm, Caller::Builtin(a), [], [lists]);
         let why = "while evaluating a value of the list passed to builtins.concatLists";
-        lists.push(vm.list_for(vm.heap.item(vm.arg(a, 0), i), why)?);
+        let item = vm.ready(Caller::Builtin(a), vm.heap.item(vm.arg(a, 0), i), &mut [&mut lists])?;
+        lists.push(vm.list_for(item, why)?);
     }
     joined(vm, lists)
 }
@@ -243,9 +246,10 @@ fn concat_map(vm: &mut Vm, a: Args) -> Answer {
 }
 
 fn foldl_strict(vm: &mut Vm, a: Args) -> Answer {
-    let f =
-        vm.need(Vm::need_function, vm.arg(a, 0), "while evaluating the first argument passed to builtins.foldlStrict")?;
-    let list = vm.list_for(vm.arg(a, 2), "while evaluating the third argument passed to builtins.foldlStrict")?;
+    let why = "while evaluating the first argument passed to builtins.foldlStrict";
+    let mut f = vm.need_arg(a, 0, &mut [], Vm::need_function, why)?;
+    let why = "while evaluating the third argument passed to builtins.foldlStrict";
+    let list = vm.list_arg(a, 2, &mut [&mut f], why)?;
     vm.set_arg(a, 0, f);
     vm.set_arg(a, 2, list);
     for i in 0..vm.length(list) {
@@ -296,9 +300,9 @@ const CONCAT_MAP: Reasons = Reasons {
 
 #[inline(always)]
 fn function_and_list(vm: &mut Vm, a: Args, why: &Reasons) -> Result<(Word, Word), Failed> {
-    let f = vm.need_function(vm.arg(a, 0));
-    let f = vm.explain(f, why.function)?;
-    Ok((f, vm.list_for(vm.arg(a, 1), why.list)?))
+    let mut f = vm.need_arg(a, 0, &mut [], Vm::need_function, why.function)?;
+    let list = vm.list_arg(a, 1, &mut [&mut f], why.list)?;
+    Ok((f, list))
 }
 
 fn any_or_all(vm: &mut Vm, a: Args, any: bool, why: &Reasons) -> Answer {
@@ -316,18 +320,19 @@ fn any_or_all(vm: &mut Vm, a: Args, any: bool, why: &Reasons) -> Answer {
 }
 
 fn sort(vm: &mut Vm, a: Args) -> Answer {
-    let list = vm.list_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.sort")?;
+    let mut list = vm.list_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.sort")?;
     if list == EMPTY_LIST {
         return Ok(list);
     }
-    let f = vm.need(Vm::need_function, vm.arg(a, 0), "while evaluating the first argument passed to builtins.sort")?;
+    let why = "while evaluating the first argument passed to builtins.sort";
+    let f = vm.need_arg(a, 0, &mut [&mut list], Vm::need_function, why)?;
     vm.set_arg(a, 0, f);
     vm.set_arg(a, 1, list);
     vm.offer_items(list, How::Value);
     let count = vm.length(list);
     for i in 0..count {
         safe_point!(vm, Caller::Builtin(a), [], []);
-        vm.forced(vm.heap.item(vm.arg(a, 1), i))?;
+        vm.ready(Caller::Builtin(a), vm.heap.item(vm.arg(a, 1), i), &mut [])?;
     }
     let mut places: Vec<u32> = (0..count as u32).collect();
     if is_builtin(f) && BUILTINS[(f - FIRST_BUILTIN) as usize].name == "__lessThan" {

@@ -39,7 +39,7 @@ builtins! {
 }
 
 fn derivation_strict(vm: &mut Vm, a: Args) -> Answer {
-    super::strings::result(vm.derivation_strict(vm.arg(a, 0)))
+    super::strings::result(vm.derivation_strict(a))
 }
 
 fn placeholder(vm: &mut Vm, a: Args) -> Answer {
@@ -50,7 +50,7 @@ fn placeholder(vm: &mut Vm, a: Args) -> Answer {
 
 fn hash_string(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the first argument passed to builtins.hashString";
-    let algo = vm.need(Vm::need_plain_text, vm.arg(a, 0), why)?;
+    let algo = vm.need_arg(a, 0, &mut [], Vm::need_plain_text, why)?;
     let algo = vm.need_algo(&algo)?;
     let why = "while evaluating the second argument passed to builtins.hashString";
     let text = vm.need(Vm::need_string, vm.arg(a, 1), why)?;

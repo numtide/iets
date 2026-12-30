@@ -20,10 +20,10 @@ mod stores;
 mod strings;
 mod width;
 
-use crate::ctx::Union;
 use crate::error::{Class, Failed, Msg};
 use crate::host::HostBuiltin;
 use crate::internal;
+use crate::collect::{Caller, Held};
 use crate::ops::Coerce;
 pub use crate::run::Args;
 use crate::sym;
@@ -239,6 +239,34 @@ impl Vm {
         self.explain(result, why)
     }
 
+    /// As `need`, for an argument of a builtin that has no words but those in `held`. They can change.
+    #[inline(always)]
+    pub fn need_arg<T>(
+        &mut self,
+        a: Args,
+        i: u32,
+        held: &mut [&mut dyn Held],
+        how: impl Fn(&mut Vm, Word) -> Result<T, Failed>,
+        why: &str,
+    ) -> Result<T, Failed> {
+        let result = self.ready(Caller::Builtin(a), self.arg(a, i), held).and_then(|cell| how(self, cell));
+        self.explain(result, why)
+    }
+
+    /// As `list_for`, for an argument, as in `need_arg`.
+    #[inline(always)]
+    pub fn list_arg(&mut self, a: Args, i: u32, held: &mut [&mut dyn Held], why: &str) -> Result<Word, Failed> {
+        let list = self.ready(Caller::Builtin(a), self.arg(a, i), held)?;
+        self.list_for(list, why)
+    }
+
+    /// As `set_for`, for an argument, as in `need_arg`.
+    #[inline(always)]
+    pub fn set_from_arg(&mut self, a: Args, i: u32, held: &mut [&mut dyn Held], why: &str) -> Result<Word, Failed> {
+        let set = self.ready(Caller::Builtin(a), self.arg(a, i), held)?;
+        self.set_for(set, why)
+    }
+
     /// Nix gives the reason only for a value that is no list, and not for a failure to get the value.
     #[inline(always)]
     pub fn list_for(&mut self, cell: Word, why: &str) -> Result<Word, Failed> {
@@ -269,22 +297,9 @@ impl Vm {
         Ok(set)
     }
 
-    /// The string for a value. Nix gives the reason only for a value that has no text.
-    pub fn text_for(&mut self, cell: Word, how: Coerce, why: &'static str) -> Result<Word, Failed> {
-        self.coerced_for(cell, how, why)
-    }
-
-    /// As `text_for`. It adds the text to `out` and its context to `c`.
-    #[inline(always)]
-    pub fn add_text_for(
-        &mut self,
-        cell: Word,
-        how: Coerce,
-        why: &'static str,
-        out: &mut Vec<u8>,
-        c: &mut Union,
-    ) -> Result<(), Failed> {
-        self.coerce_for(cell, how, why, out, c)
+    /// The string for an argument of a builtin that has no words. Nix gives the reason only for a value that has no text.
+    pub fn text_arg(&mut self, a: Args, i: u32, how: Coerce, why: &'static str) -> Result<Word, Failed> {
+        self.coerced_by(Caller::Builtin(a), self.arg(a, i), how, why)
     }
 
     /// The cell of a name that must exist.

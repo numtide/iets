@@ -2,6 +2,7 @@
 
 use std::collections::{HashSet, VecDeque};
 
+use crate::error::Failed;
 use crate::heap::at;
 use crate::run::Args;
 use crate::vm::Vm;
@@ -92,7 +93,10 @@ impl Held for Seen {
 pub(super) struct Opened {
     /// Where the `run` that it calls has its `NATIVE` record.
     pub place: usize,
+    /// The end of the operands of the code around it.
     pub args: *mut Word,
+    /// Null, or the place of the cell that it waits for.
+    pub cell: *mut Word,
     held: *mut [&'static mut dyn Held],
 }
 
@@ -112,12 +116,83 @@ impl Vm {
     /// around it made.
     #[inline(always)]
     pub(crate) fn opened<T>(&mut self, args: Args, held: &mut [&mut dyn Held], f: impl FnOnce(&mut Vm) -> T) -> T {
+        self.opened_at(at(0).wrapping_add(args.0 as usize), std::ptr::null_mut(), held, f)
+    }
+
+    #[inline(always)]
+    fn opened_at<T>(
+        &mut self,
+        args: *mut Word,
+        cell: *mut Word,
+        held: &mut [&mut dyn Held],
+        f: impl FnOnce(&mut Vm) -> T,
+    ) -> T {
         let held = std::ptr::from_mut(held) as *mut [&'static mut dyn Held];
         let place = self.records().len();
-        self.collector.opened.push(Opened { place, args: at(0).wrapping_add(args.0 as usize), held });
+        self.collector.opened.push(Opened { place, args, cell, held });
         let result = f(self);
         self.collector.opened.pop();
         result
+    }
+
+    /// As `opened`, if the caller is known. Then the caller has only the words in `held`.
+    #[inline(always)]
+    pub(crate) fn opened_by<T>(
+        &mut self,
+        caller: Caller,
+        held: &mut [&mut dyn Held],
+        f: impl FnOnce(&mut Vm) -> T,
+    ) -> T {
+        match caller.operands() {
+            Some(args) => self.opened_at(args, std::ptr::null_mut(), held, f),
+            None => f(self),
+        }
+    }
+
+    /// Forces a cell and returns it. After that it can have another word, as all words of the caller but those in `held`. A caller
+    /// that is known has no others, as at a `safe_point`. The next use of the cell gets its value at once.
+    #[inline(always)]
+    pub(crate) fn ready(&mut self, caller: Caller, cell: Word, held: &mut [&mut dyn Held]) -> Result<Word, Failed> {
+        if self.heap.settled(cell).is_some() {
+            return Ok(cell);
+        }
+        self.ready_later(caller, cell, held)
+    }
+
+    #[inline(never)]
+    fn ready_later(&mut self, caller: Caller, mut cell: Word, held: &mut [&mut dyn Held]) -> Result<Word, Failed> {
+        let Some(args) = caller.operands() else {
+            self.forced(cell)?;
+            return Ok(cell);
+        };
+        let place = &raw mut cell;
+        // SAFETY: a collection writes the word only while `forced` runs.
+        unsafe {
+            self.opened_at(args, place, held, |vm| vm.forced(place.read()))?;
+            Ok(place.read())
+        }
+    }
+
+    /// Puts a word on the stack of words that all safe points know, and returns its number. For native code that calls something
+    /// with its own `Caller`. `forget` removes it, and all after it.
+    #[inline(always)]
+    pub(crate) fn keep(&mut self, word: Word) -> usize {
+        self.collector.kept.push(word);
+        self.collector.kept.len() - 1
+    }
+
+    #[inline(always)]
+    pub(crate) fn kept(&self, number: usize) -> Word {
+        self.collector.kept[number]
+    }
+
+    pub(crate) fn keep_other(&mut self, number: usize, word: Word) {
+        self.collector.kept[number] = word;
+    }
+
+    #[inline(always)]
+    pub(crate) fn forget(&mut self, number: usize) {
+        self.collector.kept.truncate(number);
     }
 }
 
@@ -138,6 +213,17 @@ impl Caller {
     #[inline(always)]
     pub(crate) fn is_known(self) -> bool {
         !matches!(self, Caller::Any)
+    }
+
+    /// The end of the operands of the code around the caller. `None` if a call from here cannot be in `Vm::opened`.
+    #[inline(always)]
+    pub(super) fn operands(self) -> Option<*mut Word> {
+        match self {
+            Caller::Any | Caller::Program => None,
+            Caller::Builtin(args) => Some(at(0).wrapping_add(args.0 as usize)),
+            // For the code, the last operand is not on the stack. The other one can be missing, also at the start of the stack.
+            Caller::Operation(operands) => Some(at(0).wrapping_add(operands.0.wrapping_add(1) as usize)),
+        }
     }
 }
 

@@ -366,11 +366,13 @@ mod inner {
         };
         let meta_json = extra("meta");
         let position = extra("pos").and_then(|p| position(&p));
+        let extra_value_json = extra("extraValue");
         proto::TargetBinding {
             attr_path,
             handle: Some(handle),
             meta_json,
             position: position.into(),
+            extra_value_json,
         }
     }
 

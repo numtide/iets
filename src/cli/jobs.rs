@@ -229,9 +229,6 @@ fn parse_jobs_args(argv: &[String]) -> (JobsArgs, EvalArgs) {
         j.opts.no_instantiate = true;
         // Every `BuildNode` already carries `input_builds`, so keep one cache key.
         j.opts.show_input_drvs = false;
-        if j.apply.is_some() {
-            arg_error("--submit has no place for the result of --apply");
-        }
     }
     Config::load_native(&overrides).unwrap_or_else(|e| exit(e.report()));
     (j, a)

@@ -152,6 +152,7 @@ pub(crate) fn locked_unchecked(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> E
 /// A forge input with a `rev` and no `narHash`: the archive is downloaded and
 /// its tree named by its own hash. `revs` keeps the hash for the next run.
 fn by_rev(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<Tree> {
+    ev.require_writable_store_demand()?;
     let name = to_url(attrs);
     let fail = |e: String| {
         Error::boxed(
@@ -196,6 +197,7 @@ fn by_rev(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<Tree> {
 /// differ. When the server names an immutable URL (the lockable tarball
 /// protocol), the tree is the input of that URL.
 fn unlocked_tarball(ev: &mut Evaluator, attrs: &Attrs, pos: Pos) -> EvalResult<Tree> {
+    ev.require_writable_store_demand()?;
     let name = to_url(attrs);
     let fail = |e: String| {
         Error::boxed(
@@ -292,6 +294,7 @@ pub fn fetch_tarball_unhashed(
     name: &str,
     pos: Pos,
 ) -> EvalResult<StorePath> {
+    ev.require_writable_store_demand()?;
     let local = check_fetch_url(ev, url, pos)?;
     ev.trace().mark_uncacheable();
     fetchable(url, pos)?;
@@ -563,6 +566,7 @@ pub fn ensure_readable(
     attrs: &Attrs,
     pos: Pos,
 ) -> EvalResult<()> {
+    ev.require_writable_store_demand()?;
     check_local(ev, attrs, pos)?;
     ev.known.lock().entry(sp.clone()).or_default();
     let full = sp.to_full_string();
@@ -659,6 +663,7 @@ pub fn store_commit(
     commit: Commit,
     pos: Pos,
 ) -> EvalResult<(StorePath, Hash)> {
+    ev.require_writable_store_demand()?;
     let fail = |e: String| Error::boxed(ErrorKind::Io, e, pos);
     let mut file = spool::scratch().map_err(|e| fail(e.to_string()))?;
     let mut offset = 0;
@@ -735,6 +740,7 @@ pub fn fetch_file(
     expected: Option<Hash>,
     pos: Pos,
 ) -> EvalResult<StorePath> {
+    ev.require_writable_store_demand()?;
     let fail = |e: String| Error::boxed(ErrorKind::Eval, e, pos);
     // before any cache answers, so that what is allowed does not depend on one
     let local = check_fetch_url(ev, url, pos)?;

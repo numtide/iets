@@ -23,6 +23,7 @@ const JOBS: usize = 8;
 
 pub fn fetch_closure(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
     ev.demand_during_dump()?;
+    ev.require_writable_store_demand()?;
     let attrs = ev.force_attrs(
         args[0],
         pos,

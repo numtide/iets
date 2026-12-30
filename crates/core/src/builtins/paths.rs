@@ -900,6 +900,7 @@ fn add_path_inner(
     in_store: Option<StorePath>,
 ) -> EvalResult<StorePath> {
     ev.demand_during_dump()?;
+    ev.require_writable_store_demand()?;
     let name = utf8(name, pos)?;
     let refs = references(ev, in_store);
     coerce::store_path_recopy(ev, path, pos)?;
@@ -1226,6 +1227,7 @@ fn ctx_internal(c: &Ctx) -> String {
 }
 
 fn to_file(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
+    ev.require_writable_store_demand()?;
     let name = ev.force_string_no_ctx(
         args[0],
         pos,

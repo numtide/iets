@@ -126,6 +126,7 @@ const TEMP_ROOT_PIPELINED: usize = 64;
 #[derive(Clone, Copy)]
 #[repr(u64)]
 enum Op {
+    EnsurePath = 10,
     SetOptions = 19,
     QueryPathInfo = 26,
     QueryValidPaths = 31,
@@ -987,6 +988,15 @@ impl Connection {
             msg.push_str(&hint);
         }
         Ok(Error::Protocol(msg))
+    }
+
+    /// `RemoteStore::ensurePath`: make one path available or return its store error.
+    pub fn ensure_path(&mut self, path: &str, on_event: &mut dyn FnMut(Event)) -> Result<()> {
+        self.op(Op::EnsurePath)?;
+        write_str(self.w(), path.as_bytes())?;
+        self.process_stderr(on_event)?;
+        wire::read_num(self.r(), u32::MAX.into()).map_err(conn)?;
+        Ok(())
     }
 
     /// `QueryValidPaths` with substitution off; returns the valid subset.

@@ -8,7 +8,7 @@
 #
 # BIN=PROGRAM       test this program, without a build and without unit tests. LIBRARY=libnixcore.a is the same for the library
 # CHECKED=PROGRAM   a debug build for the part `checks`
-# PACKAGE=FOLDER    a Nix with this evaluator, for the parts `access` and `package`
+# PACKAGE=FOLDER    a Nix with this evaluator, for the parts `access` and `package`. NIX_EVAL_JOBS is for `package`, with the same libraries
 # CHECKED_PACKAGE=FOLDER   the same with a debug build of the library: `package` looks with it for a wrong assertion
 # BEFORE=PROGRAM    the program without the change: `instructions` compares with it, too. MORE=0.5 is the limit in %
 # SEED=N            the first random program. Without it, each commit has its own. PROGRAMS=20000 is for the part `threads`
@@ -277,6 +277,7 @@ part_package() {
   python "$tests/package/outside.py" "$PACKAGE" || code=1
   python "$tests/package/images.py" "$PACKAGE" || code=1
   python "$tests/package/settings.py" "$SEED" 1000 "$PACKAGE" || code=1
+  python "$tests/package/memory.py" "$PACKAGE" || code=1
   if [ -n "${CHECKED_PACKAGE:-}" ]; then
     python "$tests/package/mixed.py" "$SEED" 300 "$CHECKED_PACKAGE" || code=1
     python "$tests/package/orders.py" "$CHECKED_PACKAGE" answers printed results || code=1

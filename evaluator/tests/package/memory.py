@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""memory.py PACKAGE [programs|jobs|full|shared]    little free memory, in a control group of 700 MB, against Nix 2.36.0
+"""memory.py PACKAGE [programs|jobs|full|shared]    little free memory, in a small control group, against Nix 2.36.0
 
 First another process has most of the memory for one second, or pages of a file fill it. Nix goes on, so the evaluator has to do so, too: no
 new start without it, and no job without its result. `full`: the evaluator really cannot go on. Then nix-eval-jobs may not look successful.
@@ -17,7 +17,7 @@ import time
 
 NIX = os.path.dirname(os.environ.get("NIX_ORACLE", "/nix/store/2k0k60h2bzva1ic8smphmppq7d5fi5s3-nix-2.36.0/bin/nix-instantiate"))
 MB = 1 << 20
-ROOM = 700 * MB
+ROOM = {"other": 700 * MB, "file": 450 * MB, "nothing": 6 << 30}
 SECONDS = 1.0
 JOBS = 300
 
@@ -56,36 +56,35 @@ def inside(before, folder, command):
     group = "/sys/fs/cgroup" + open("/proc/self/cgroup").read().split("::")[1].strip()
     count = lambda name: int(open(f"{group}/{name}").read())
     if before == "other" and os.fork() == 0:
-        held = bytearray(ROOM - count("memory.current") - 40 * MB)
+        held = bytearray(ROOM[before] - count("memory.current") - 40 * MB)
         for at in range(0, len(held), 4096):
             held[at] = 1
         open(f"{folder}/ready", "w").close()
         time.sleep(SECONDS)
         os._exit(0)
     if before == "file":
+        # The file has no blocks, but each page that somebody reads needs memory.
         with open(f"{folder}/large", "wb") as file:
-            file.truncate(2 * ROOM)
-        for _ in range(5):
-            with open(f"{folder}/large", "rb", buffering=0) as file:
-                while file.read(4 * MB):
-                    pass
-            if count("memory.current") >= ROOM - 100 * MB:
-                break
+            file.truncate(ROOM[before] - count("memory.current") - 40 * MB)
+        with open(f"{folder}/large", "rb", buffering=0) as file:
+            while file.read(4 * MB):
+                pass
         open(f"{folder}/ready", "w").close()
     while before != "nothing" and not os.path.exists(f"{folder}/ready"):
         time.sleep(0.01)
-    if before != "nothing" and count("memory.current") < ROOM - 150 * MB:
+    # A group above this one can take pages of files back.
+    if before != "nothing" and count("memory.current") < ROOM[before] * 0.55:
         sys.exit("the memory is not full. Is TMPDIR in memory?")
     os.execv(command[0], command)
 
 
-def run(before, command, room=ROOM, **more):
+def run(before, command, **more):
     """@return the exit status, stdout, stderr and the log of the evaluator"""
     with tempfile.TemporaryDirectory() as folder:
         env = {name: value for name, value in os.environ.items() if not name.startswith(("NIX_", "_NIX_"))}
         env |= dict(HOME=folder, XDG_CACHE_HOME=f"{folder}/cache", NIX_REMOTE=f"{folder}/root", NIX_CONF_DIR="/var/empty",
                     NIX_USER_CONF_FILES="/dev/null", _NIX_EVAL_CORE_LOG=f"{folder}/log", NO_COLOR="1") | more
-        scope = ["systemd-run", "--user", "--scope", "-q", "--expand-environment=no", "-p", f"MemoryMax={room}", "-p", "MemorySwapMax=0",
+        scope = ["systemd-run", "--user", "--scope", "-q", "--expand-environment=no", "-p", f"MemoryMax={ROOM[before]}", "-p", "MemorySwapMax=0",
                  "-p", "OOMPolicy=continue"]
         itself = [sys.executable, os.path.abspath(__file__), "--inside", before, folder]
         try:
@@ -107,7 +106,7 @@ def report(name, problems, note=""):
 
 def programs(package, file):
     command = ["nix-instantiate", "--eval", "--strict", "-E", f"(import {file}).value"]
-    want = run("nothing", [f"{NIX}/{command[0]}", *command[1:]], room=6 << 30)
+    want = run("nothing", [f"{NIX}/{command[0]}", *command[1:]])
     for before in ("other", "file"):
         for threads in ("1", "8"):
             got = run(before, [f"{package}/bin/{command[0]}", *command[1:]], _NIX_EVAL_CORE_THREADS=threads)
@@ -140,7 +139,7 @@ def jobs(program, file):
 
 
 def full(program, file):
-    code, out, err, log = run("nothing", [program, "--workers", "1", "--expr", f"(import {file}).full"], room=6 << 30,
+    code, out, err, log = run("nothing", [program, "--workers", "1", "--expr", f"(import {file}).full"],
                               _NIX_EVAL_CORE_BYTES=str(300 * MB))
     problems = []
     if not log.startswith("on\n") or "heap is full" not in log:

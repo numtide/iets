@@ -153,8 +153,10 @@ impl RpcBackend {
                 let (drv, hash) = load_one(&p)?;
                 let outs = prunable_outputs(&drv)?;
                 if expand_all {
+                    // a dry run has no inputs of a derivation whose outputs are
+                    // present, and `stream_graph` reports any other gap
                     for dep in drv.input_drvs.keys() {
-                        if !parsed.contains_key(dep) {
+                        if by_path.contains_key(dep) && !parsed.contains_key(dep) {
                             stack.push(dep.clone());
                         }
                     }
@@ -261,6 +263,10 @@ impl RpcBackend {
 }
 
 impl Backend for RpcBackend {
+    fn prunes_by_output(&self) -> bool {
+        true
+    }
+
     fn query_valid(
         &mut self,
         paths: &[&StorePath],

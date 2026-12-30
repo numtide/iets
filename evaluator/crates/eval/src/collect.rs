@@ -484,6 +484,7 @@ impl Vm {
         }
         if is_good || is_test_due {
             let Some(seen) = self.alone(|vm| unsafe { vm.collect(first, fence, births, active) }) else { return };
+            self.collector.goal.rest_helpers(all - settled, crate::ahead::take_lost());
             if is_good {
                 let is_inside = !is_program && self.par.team.are_results_large();
                 self.set_goal_after(seen, native, old, settled, is_inside);

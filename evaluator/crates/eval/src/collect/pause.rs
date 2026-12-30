@@ -47,8 +47,9 @@ impl Vm {
     /// The helpers may work until the heap has so many bytes, and some more: the main thread needs time to come to a safe point
     /// where a collection is of use.
     pub(super) fn let_helpers_use(&mut self, bytes: usize) {
+        let is_resting = self.collector.goal.rest > 0;
         let most = bytes.saturating_add(bytes / 16);
-        self.par.team.set_room(most);
+        self.par.team.set_room(if is_resting { 0 } else { most });
         crate::sys::set_heap_goal(bytes.max(self.par.team.room_for_results()), self.par.team.width().max(1) as usize);
     }
 

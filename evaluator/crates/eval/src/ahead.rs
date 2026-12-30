@@ -71,6 +71,15 @@ const MOST_ROOTS: usize = 4096;
 const SMALL_ROOT: usize = 256 << 10;
 static ROOTS: [Root; MOST_ROOTS] = [const { Root { made: AtomicUsize::new(0), is_far: AtomicBool::new(false), order: AtomicU32::new(0) } }; MOST_ROOTS];
 
+/// Since the last collection: what the helpers made for roots without a value, and for those that the main thread has used.
+static LOST: AtomicUsize = AtomicUsize::new(0);
+static HELPED: AtomicUsize = AtomicUsize::new(0);
+
+/// `LOST` and `HELPED`, for `Goal::rest_helpers`.
+pub(crate) fn take_lost() -> (usize, usize) {
+    (LOST.swap(0, Ordering::Relaxed), HELPED.swap(0, Ordering::Relaxed))
+}
+
 struct Ended {
     /// Roots with a value that the main thread has perhaps not used.
     cells: Vec<(Word, u32)>,
@@ -118,7 +127,11 @@ pub(crate) fn end_root(number: u32, cell: Option<Word>) {
     let mut ended = ended();
     match cell {
         Some(cell) if made_for(number) >= SMALL_ROOT => ended.cells.push((cell, number)),
-        _ => use_root(number, &mut ended.free),
+        Some(_) => use_root(number, &mut ended.free),
+        None => {
+            LOST.fetch_add(made_for(number), Ordering::Relaxed);
+            use_root(number, &mut ended.free);
+        }
     }
 }
 
@@ -148,6 +161,7 @@ fn made_for(root: u32) -> usize {
 /// For a new evaluator.
 pub(crate) fn start() {
     IS_SHORT.store(false, Ordering::Relaxed);
+    take_lost();
     par::costs::forget();
     forget();
     USED.store(0, Ordering::Relaxed);
@@ -237,6 +251,7 @@ fn count_used() {
         let now = unsafe { par::read(at(cell)) };
         let is_ahead = now & 3 != state::DONE || now & state::EARLY != 0;
         if !is_ahead {
+            HELPED.fetch_add(made_for(number), Ordering::Relaxed);
             use_root(number, free);
         }
         is_ahead

@@ -116,6 +116,21 @@ fn a_derivation_comes_again_after_its_attributes_went_away() {
 }
 
 #[test]
+fn helpers_rest_when_they_lose_most_of_their_work() {
+    let mut goal = Goal::default();
+    let mut rests = |lost: usize| {
+        goal.rest_helpers(100, (lost, 5));
+        goal.rest
+    };
+    assert_eq!([50, 51, 0].map(&mut rests), [0, 1, 0]);
+    assert_eq!([90, 0, 0].map(&mut rests), [2, 1, 0], "the first rest did not help");
+    assert_eq!([10, 90].map(&mut rests), [0, 1]);
+    let mut goal = Goal::default();
+    goal.rest_helpers(100, (90, 10));
+    assert_eq!(goal.rest, 0, "the main thread has used their work");
+}
+
+#[test]
 fn the_goal_is_near_the_memory_of_nix() {
     let (_lock, mut vm) = vm_with(Options::default());
     assert!(!vm.is_due(0));

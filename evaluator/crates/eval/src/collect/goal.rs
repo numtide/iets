@@ -37,8 +37,8 @@ impl Weight {
 pub(super) struct Goal {
     /// The next collection is for a heap with so many bytes.
     pub bytes: usize,
-    /// The first record of the active `run` at the last collections, and the goal after each one. The records grow. What this `run` and
-    /// the native code below it have counts as live, but it is garbage when they end. So a goal says nothing about the code around them.
+    /// The first record that the last collections could look at, and the goal after each one. The records grow. What the native code
+    /// before this record has counts as live, but it is garbage when this code ends. So a goal says nothing about the code around it.
     levels: Vec<(usize, usize)>,
     /// The last collection left so much that the next one comes soon.
     pub is_poor: bool,
@@ -62,8 +62,10 @@ pub(super) struct Goal {
     last_rest: u32,
 }
 
-/// With helpers, each heap up to this size is good, and a larger one if at least half of it is live. Nix would need more, but the
-/// parts of the evaluation that wait in several threads are in its goal, too.
+/// Each heap up to this size is good, and a larger one if at least half of it is live. Nix would need more, but this is enough for few
+/// collections, and with helpers the parts of the evaluation that wait in several threads are in its goal, too. With one thread, no
+/// other one helps to collect. So a third is enough then, if the last collection was one of the whole heap: else, a part of what
+/// counts as live is garbage.
 const MOST_ABOVE: usize = 1000 * MIB;
 
 impl Goal {
@@ -72,7 +74,7 @@ impl Goal {
         self.highest = self.highest.max(bytes);
     }
 
-    /// The goal for a collection in the `run` whose first record is this one.
+    /// The goal for a collection that can look at the records from this one on.
     pub fn at(&self, place: usize) -> usize {
         let level = self.levels.iter().rfind(|level| level.0 <= place).or(self.levels.first());
         level.map_or(0, |level| level.1)
@@ -179,7 +181,7 @@ impl Vm {
         self.unused_room().max(MIB)
     }
 
-    /// After a collection that saw this much after the fence, in the `run` whose first record is `place`. `is_whole` is false after
+    /// After a collection that saw this much after the fence, and the records from `place` on. `is_whole` is false after
     /// `fence_after_survivors`. `settled` is the end of the collection before it. For `is_inside`, see `Goal`.
     pub(super) fn set_goal_after(
         &mut self,
@@ -196,7 +198,8 @@ impl Vm {
         let known = self.collector.goal.known.0 as f64 * (old as f64 / settled as f64).min(1.0);
         let known = Weight(known as usize + seen.0);
         let most = known.most_heap(self.other_bytes());
-        let most = if self.par.team.width() > 1 { most.min((2 * live).max(MOST_ABOVE)) } else { most };
+        let times = if is_whole && self.par.team.width() <= 1 { 3 } else { 2 };
+        let most = most.min((times * live).max(MOST_ABOVE));
         let most = most.max(self.collector.goal.highest);
         self.collector.goal.known = known;
         if is_whole && (old < self.collector.goal.whole || old <= self.least_old()) {
@@ -241,7 +244,7 @@ impl Vm {
         self.new_tables() >= self.most_new_tables()
     }
 
-    /// Whether the heap or the tables are large enough for a collection in the `run` whose first record is `place`.
+    /// Whether the heap or the tables are large enough for a collection that can look at the records from `place` on.
     pub(super) fn is_due(&self, place: usize) -> bool {
         let (ends, full, tables) = (self.heap.end_words(), self.collector.full, self.new_tables());
         bytes_before(ends) + tables >= self.collector.goal.at(place)
@@ -250,7 +253,7 @@ impl Vm {
             || ends.thunks >= full.thunks
     }
 
-    /// The next collection in the `run` whose first record is `place` is for a heap with so many bytes.
+    /// The next collection that can look at the records from `place` on is for a heap with so many bytes.
     pub(super) fn set_goal(&mut self, place: usize, bytes: usize) {
         let (ends, rooms) = (self.heap.end_words(), self.heap.rooms());
         let unused = self.unused_room();

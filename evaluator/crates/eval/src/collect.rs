@@ -461,15 +461,15 @@ impl Vm {
         let all = bytes_before(self.heap.end_words());
         let border = self.heap.new_border();
         self.collector.borders.push(border);
-        let (top, first, fence, births) = self.fence();
+        let (first, fence, births) = self.fence();
         let closed = fence;
-        self.collector.goal.bytes = self.collector.goal.at(top);
+        self.collector.goal.bytes = self.collector.goal.at(first);
         let wants_all = self.collector.wants_all;
         let is_program = matches!(active, Active::Native { caller: None, .. });
         let fence = if wants_all { fence } else { self.fence_after_survivors(fence, all, is_program) };
         let old = bytes_before(fence);
         let is_full = sys::is_memory_full();
-        let is_due = is_full || wants_all || self.is_due(top);
+        let is_due = is_full || wants_all || self.is_due(first);
         let (is_test, is_test_due) = self.look_in_test(all, old);
         if is_test && !is_due && !is_test_due {
             return self.look_later();
@@ -494,7 +494,7 @@ impl Vm {
                 if !is_full {
                     self.collector.goal.note_size(all);
                 }
-                self.set_goal_after(seen, top, old, settled, fence == closed, is_inside);
+                self.set_goal_after(seen, first, old, settled, fence == closed, is_inside);
             }
             if is_full {
                 self.leave_room();
@@ -561,9 +561,8 @@ impl Vm {
         0
     }
 
-    /// The first record of the active `run`, the first one after the native code that can have unknown words, the fence, and what else
-    /// is older than this.
-    fn fence(&mut self) -> (usize, usize, EndWords, Births) {
+    /// The first record after the native code that can have unknown words, the fence, and what else is older than this.
+    fn fence(&mut self) -> (usize, EndWords, Births) {
         // The `NATIVE` records from the top down to one with a look. All lower ones have one, too.
         let (mut first, mut known, mut new) = (0, None, Vec::new());
         for place in (0..self.records().len()).rev() {
@@ -580,16 +579,16 @@ impl Vm {
             new.push(kind);
         }
         if first == 0 {
-            return (0, 0, self.collector.floor, self.collector.floor_births);
+            return (0, self.collector.floor, self.collector.floor_births);
         }
         self.collector.keep_looks(known);
         if !new.is_empty() {
             self.collector.looks.push(Look { last: first - 1, births: self.births() });
             new.into_iter().for_each(|kind| unsafe { *kind |= record::HAS_LOOK });
         }
-        let (top, first) = (first, self.first_closed(first));
+        let first = self.first_closed(first);
         if first == 0 {
-            return (top, 0, self.collector.floor, self.collector.floor_births);
+            return (0, self.collector.floor, self.collector.floor_births);
         }
         let depth = record::native_depth(unsafe { *self.place_of_kind(first - 1) });
         assert!((depth as usize) < self.machine.starts.capacity());
@@ -600,7 +599,7 @@ impl Vm {
         let shapes = births.shapes.max(floor_births.shapes);
         let births = Births { shapes, origins: births.origins.max(floor_births.origins) };
         let fence = EndWords { objects: fence.objects.max(floor.objects), thunks: fence.thunks.max(floor.thunks) };
-        (top, first, fence, births)
+        (first, fence, births)
     }
 
     /// Returns what is live after the fence.

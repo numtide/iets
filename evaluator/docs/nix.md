@@ -57,6 +57,10 @@ And these numbers have no effect:
 - `add` gets each object for the store one time, references first. The writer thread of the bridge writes them, and Nix waits for it after
   each question. If the store cannot take an object, the evaluation that made it fails. A later one fails only if it needs this object.
 - `read` gives a file in parts, so `hashFile` and a copy of a source need no memory for the whole file.
+- `known` gives the hash of a source if the cache of Nix has it. The evaluator then does not read the source, as Nix. A hash there that is wrong gives
+  the wrong path of Nix.
+- On macOS, the evaluator reads the copy of a source and not the source (`added.rs`, `READS_COPIES`): see `docs/macos.md`. The function of the
+  host waits until the store has the copy (`Bridge::waitForObject`).
 - Builtins with effects (`fetch*`, `getFlake`, plugins) go to Nix by name (`ec_host.builtin`), builds to `ec_host.realise`. They must not run
   two times: the evaluator keeps their answers and their failures.
 - The options have the list of builtins of this Nix. A builtin that is not in the list does not exist, also for `builtins ? x`.
@@ -78,7 +82,8 @@ processors: `nix-env -qaA python3Packages` then needed 2.4 times the time of Nix
 - While the evaluator works, a collection of Nix can come from another thread. So Nix calls the evaluator inside of `GC_do_blocking` (`ec_host.aside`):
   its collector then looks at the stack of Nix, as it was at the question. The stack of the evaluator never has a value of Nix.
 - If the evaluator ends in the middle, the asking thread goes to its last way out on the stack of Nix (`way_out`). A helper that ends the
-  evaluator cannot do that. The asking thread looks for this at its limit of calls and each 50 ms while it waits for a helper. If it does nothing for
+  evaluator cannot do that. The asking thread looks for this at its limit of calls, each 50 ms while it waits for a helper, and in each loop that waits for a
+  value of a helper. If it does nothing for
   200 ms, for example at a lock of the helper that ended, the helper sends it a signal (`desk::wake_asker`).
 - The end waits for a function of Nix that a helper is in. Nobody can stop such a function in the middle.
 - If the stack of Nix is full, the error is that of Nix, also in the middle of the change to the other stack. A thread counts as one of the evaluator
@@ -90,7 +95,7 @@ processors: `nix-env -qaA python3Packages` then needed 2.4 times the time of Nix
 
 Nix evaluates without this library for: `--debugger`, `-vv`, profilers, `NIX_SHOW_STATS`, the settings for lints, a second `EvalState` in the
 same process, `allow-unsafe-native-code-during-evaluation` (after a new start, `exec` would run its program again), an experimental feature that
-the library does not know, a processor without AVX2, a small address space (`ulimit -v`), another `use-case-hack` than the default of the
+the library does not know, an x86-64 processor without AVX2, a small address space (`ulimit -v`, only on Linux), another `use-case-hack` than the default of the
 system (the library reads sources itself, and this setting changes their names), and `NIX_EVAL_CORE=off`. A derivation that uses content
 addresses, or a feature like that, is made by Nix.
 
@@ -157,7 +162,8 @@ middle. The evaluator checks what is in the file. Each failure means only that a
 `EC_CAREFUL`: the evaluation needs the order of one thread. `EC_DEAD`: the heap is full, the process has more memory than `max_bytes` allows, or a
 panic. The tables have no limit of their own, so each new part of the heap asks for the memory of the process (`sys::is_memory_lost`). Nix then starts itself again, with one
 thread or without the library. It hides the messages and the output that the user has seen, and ends with an error if the new output is not the
-same (`src/nix/eval-core-mode.cc`). In a repl, or after a question to the user, there is no new start: then Nix prints an error that names
+same (`src/nix/eval-core-mode.cc`). A start under another name than those of the programs of Nix is one of `nix`, and
+it can begin again, too (`package/starts.py`). In a repl, or after a question to the user, there is no new start: then Nix prints an error that names
 `NIX_EVAL_CORE=off`.
 
 ## Open

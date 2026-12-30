@@ -20,9 +20,10 @@ NIX = os.path.dirname(os.environ.get("NIX_ORACLE", "/nix/store/2k0k60h2bzva1ic8s
 JOBS = int(os.environ.get("JOBS", "5"))
 MARK = "~nix~case~hack~"
 WRONG = "sha256-" + "A" * 43 + "="
-FLAKE = """{ outputs = { self }: let copy = "${./.}"; in { a = builtins.pathExists "${copy}/README.nix"; b = import "${copy}/README.nix"; c = builtins.pathExists "${self}/README.nix";
+FLAKE = """{ outputs = { self }: let copy = "${./.}"; part = builtins.path { path = ./.; name = "m"; filter = p: t: t != "directory"; }; in { a = builtins.pathExists "${copy}/README.nix"; b = import "${copy}/README.nix"; c = builtins.pathExists "${self}/README.nix";
   d = import "${self}/Readme.nix"; e = builtins.pathExists ./README.nix; f = builtins.readDir "${self}/dir"; g = builtins.readDir "${./Dir}"; h = builtins.pathExists "${./Dir}/X";
-  i = builtins.hashFile "md5" "${copy}/README.nix"; j = builtins.readDir copy; k = builtins.path { path = ./.; name = "k"; filter = p: t: builtins.trace "${baseNameOf p} ${t}" true; }; l = "${./.} ${./Dir}"; }; }"""
+  i = builtins.hashFile "md5" "${copy}/README.nix"; j = builtins.readDir copy; k = builtins.path { path = ./.; name = "k"; filter = p: t: builtins.trace "${baseNameOf p} ${t}" true; }; l = "${./.} ${./Dir}";
+  m = import (part + "/README.nix"); n = builtins.readFile "${part}/README.nix" + builtins.toJSON (builtins.readDir part); }; }"""
 
 
 def write(path, text):
@@ -74,7 +75,7 @@ def commands(folder):
         yield f'builtins.filterSource (p: t: t != "directory") ./{name}'
         yield f'builtins.path {{ path = ./{name}; name = "n"; filter = p: t: builtins.trace "${{baseNameOf p}} ${{t}}" true; }}'
         yield f'"${{./{name}}}"'
-    yield from (f"git+file://{folder}/g#{letter}" for letter in "abcdefghijkl")
+    yield from (f"git+file://{folder}/g#{letter}" for letter in "abcdefghijklmn")
     yield f"--read-only git+file://{folder}/g#l"
 
 

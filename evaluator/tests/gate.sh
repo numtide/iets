@@ -275,6 +275,7 @@ part_package() {
   python "$tests/package/images.py" "$PACKAGE" || code=1
   python "$tests/package/settings.py" "$SEED" 1000 "$PACKAGE" || code=1
   python "$tests/package/names.py" "$PACKAGE" || code=1
+  python "$tests/package/starts.py" "$PACKAGE" || code=1
   if [ -n "${CHECKED_PACKAGE:-}" ]; then
     python "$tests/package/mixed.py" "$SEED" 300 "$CHECKED_PACKAGE" || code=1
     python "$tests/package/orders.py" "$CHECKED_PACKAGE" answers printed results || code=1

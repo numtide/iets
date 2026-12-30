@@ -728,6 +728,7 @@ impl Team {
                 turns.show(signs);
             });
             self.signs.parkers[0].sleep_for(Duration::from_millis(1));
+            native::host::while_waiting();
             if start.elapsed() > MOST_AWAY {
                 self.take_from_those_away(self.signs.asked.load(Ordering::SeqCst));
             }
@@ -1261,6 +1262,7 @@ impl Team {
                 *area = self.turns.handed[0].take().expect("a turn");
                 return Waited::Changed;
             }
+            native::host::while_waiting();
             let own = self.arrange(|turns, signs| {
                 if !turns.has_guess(turns.waits[0], signs) {
                     return None;

@@ -403,3 +403,5 @@ fault("given-without-lock", "none",
 fault("grown-loses-rest", "none",
       ("eval/src/offer.rs", "self.par.team.put_back(Task { next: i + 1, stops: 0, ..task });",
        "self.par.team.put_back(Task { next: i + 1, stops: 0, is_result: false, ..task });"))
+fault("main-waits-for-a-lost-helper", "host abort",
+      ("eval/src/par/schedule.rs", "            native::host::while_waiting();\n            let own = self.arrange(", "            let own = self.arrange("))

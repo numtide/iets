@@ -65,7 +65,7 @@ impl Vm {
                 let name = self.syms.text(name).to_vec();
                 return Err(self.fail_nul_in_toml(&name));
             }
-            self.ranks.note(name);
+            self.note_name(name);
             entries.push((name, self.toml_value(item.content)?));
         }
         Ok(self.set_of(&mut entries, 0))

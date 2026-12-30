@@ -8,7 +8,7 @@
 //! is too much for a long chain of thunks. So a high one is a number of calls: those of the thunk that needed most, and the
 //! records in front of it are counted.
 //!
-//! An evaluation that made something for the store has the number of its span in place of the height. See `early.rs`.
+//! An evaluation that did something in the order of Nix has the number of its span in place of the height. See `early.rs`.
 
 use crate::depth::MOST_ALONE;
 use crate::heap::{FIRST_OBJECT, at, read_shared, state};
@@ -62,6 +62,20 @@ impl Vm {
     /// At the end of a thunk. The result is its height, as a part of its state.
     #[inline(always)]
     pub(crate) unsafe fn close_height(&mut self, record: *mut Record) -> u32 {
+        // SAFETY: as here.
+        let (height, start) = unsafe { self.end_height(record) };
+        if self.early.size == start { height } else { self.close_span(start, height) }
+    }
+
+    /// As `close_height`, for a thunk that failed.
+    pub(crate) unsafe fn close_failed(&mut self, record: *mut Record) {
+        // SAFETY: as here.
+        let (_, start) = unsafe { self.end_height(record) };
+        self.lose_span(start);
+    }
+
+    #[inline(always)]
+    unsafe fn end_height(&mut self, record: *mut Record) -> (u32, u32) {
         // SAFETY: `open_height` wrote it.
         let (outer, start) = unsafe {
             let saved = (*record).stack();
@@ -74,7 +88,7 @@ impl Vm {
         } else {
             height = self.close_high(record, height, calls);
         }
-        if self.early.size == start { height } else { self.close_span(start, height) }
+        (height, start)
     }
 
     #[cold]

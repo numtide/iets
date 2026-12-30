@@ -56,6 +56,8 @@ pub struct Checks {
     exact_files: Vec<FileId>,
     /// Files with a warning, which each new import has to give again.
     warned: Vec<FileId>,
+    /// The warnings of files that the main thread does not use yet.
+    warnings: Vec<(FileId, Vec<Warning>)>,
     /// The first file with an error.
     error: Option<(FileId, SyntaxError)>,
     /// Only with `Cached`.
@@ -211,7 +213,7 @@ impl Vm {
         if self.files.text(f).len() > MAX_SOURCE {
             return Err(self.failed(Class::Syntax, "the text of an expression is too large"));
         }
-        self.ranks.note_file(f);
+        self.note_file(f);
         if self.options.check == CheckMode::Off {
             return Ok(());
         }
@@ -277,13 +279,12 @@ impl Vm {
         let reading = exact::read(&text.bytes, shared.dialect, &mut self.syms, &base);
         if !reading.warnings.is_empty() {
             self.note_warned(text.file);
-            if self.may_print() {
-                self.print_warnings(text.file, &reading.warnings);
-            }
+            self.give_warnings(text.file, reading.warnings);
         }
         self.go_on()?;
         self.go_on_ahead()?;
         if reading.result.is_err() {
+            self.need_main()?;
             let error = self.error_of(&text);
             return Err(self.fail_syntax(text.file, error));
         }
@@ -292,6 +293,28 @@ impl Vm {
             self.note_exact(text.file);
         }
         Ok(())
+    }
+
+    /// Prints the warnings of a file. If the main thread does not use the file yet, they wait for that.
+    fn give_warnings(&mut self, file: FileId, warnings: Vec<Warning>) {
+        if self.is_helper() || !self.is_file_noted(file) {
+            let _lock = self.checks.lock();
+            self.checks.warnings.push((file, warnings));
+        } else if self.may_print() {
+            self.print_warnings(file, &warnings);
+        }
+    }
+
+    /// The main thread uses a file for the first time.
+    pub(crate) fn say_warnings_of(&mut self, file: FileId) {
+        let warnings = {
+            let _lock = self.checks.lock();
+            let at = self.checks.warnings.iter().position(|entry| entry.0 == file);
+            at.map(|at| self.checks.warnings.swap_remove(at).1)
+        };
+        if let Some(warnings) = warnings {
+            self.give_warnings(file, warnings);
+        }
     }
 
     fn note_warned(&mut self, file: FileId) {
@@ -373,13 +396,12 @@ impl Vm {
             if !reading.warnings.is_empty() {
                 self.note_warned(text.file);
             }
-            // With several threads, the files do not come in the order of Nix.
-            if !reading.warnings.is_empty() && self.need_order().is_ok() {
-                self.print_warnings(text.file, &reading.warnings);
+            if !reading.warnings.is_empty() {
+                self.give_warnings(text.file, reading.warnings);
             }
             match reading.result {
                 // With several threads, only a new start gives the right one.
-                Err(error) if !self.knows_order() => self.set_late_error(Some((text.file, error))),
+                Err(error) if !self.is_sequential() => self.set_late_error(Some((text.file, error))),
                 Err(_) => {
                     let error = self.error_of(&text);
                     self.set_late_error(Some((text.file, error)));
@@ -407,7 +429,7 @@ impl Vm {
         is_late && !self.checks.exact_files.is_empty()
     }
 
-    fn print_warnings(&self, file: FileId, warnings: &[Warning]) {
+    fn print_warnings(&mut self, file: FileId, warnings: &[Warning]) {
         for warning in warnings {
             match warning {
                 &Warning::OldOr { start, end } => self.warn_of_old_or(file, start, end),
@@ -417,7 +439,7 @@ impl Vm {
     }
 
     /// `ExprCall::warnIfCursedOr` in N/nixexpr.cc.
-    fn warn_of_old_or(&self, file: FileId, start: u32, end: u32) {
+    fn warn_of_old_or(&mut self, file: FileId, start: u32, end: u32) {
         let file = self.files.file(file);
         let text = text_of_old_or(file.shown, &file.text, start, end);
         let text = text.as_bytes().trim_ascii_end();

@@ -200,7 +200,7 @@ impl Vm {
         }
     }
 
-    fn is_scalar(&self, v: Word) -> bool {
+    pub(crate) fn is_scalar(&self, v: Word) -> bool {
         matches!(v, NULL | TRUE | FALSE) || self.heap.as_number(v).is_some()
     }
 

@@ -315,7 +315,6 @@ impl Vm {
             let most = self.par.team.settings.most as usize;
             self.par.near = Processors::near().filter(|near| near.count >= most);
             self.note_first_helper();
-            self.note_first_helper_in_ranks();
         }
         let near = self.par.near;
         self.code.share();
@@ -441,6 +440,7 @@ impl Vm {
                 break;
             }
             self.par.start_task();
+            self.early.start_task();
             self.par.has_small_result = task.is_result && !task.is_far;
             let cell = self.cell_of(&task, i);
             let code = self.heap.code_of(cell);
@@ -491,6 +491,7 @@ impl Vm {
     /// The one cell of a task of `Vm::settle`.
     fn do_asked(&mut self, task: Task, given: u32) {
         self.par.start_task();
+        self.early.start_task();
         let cell = self.heap.item(task.source, task.next as usize);
         let (is_decided, has_value, is_thrown) = match self.forced(cell) {
             Ok(value) => {

@@ -336,7 +336,7 @@ fn names(names: &[Text]) {
     for text in names {
         // SAFETY: the texts of the host stay until the return.
         let name = vm.syms.intern(unsafe { text.bytes() });
-        vm.ranks.note(name);
+        vm.note_name(name);
     }
 }
 

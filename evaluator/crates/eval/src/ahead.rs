@@ -579,12 +579,13 @@ impl Vm {
         thrown
     }
 
-    /// Lets this helper evaluate something that Nix perhaps does not evaluate, or not yet.
+    /// Lets this helper evaluate something that Nix perhaps does not evaluate, or not yet. The only error that comes out of it is
+    /// one that a `tryEval` catches.
     pub(crate) fn guess<T>(&mut self, evaluate: impl FnOnce(&mut Vm) -> Result<T, Failed>) -> Result<T, Failed> {
         let is_new = self.par.team.start_guess();
         let result = evaluate(self);
         self.par.team.end_guess(is_new);
-        if result.is_err() {
+        if result.is_err() && !self.is_caught() {
             self.stop();
         }
         result

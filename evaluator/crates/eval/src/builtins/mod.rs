@@ -378,7 +378,7 @@ impl Vm {
     #[inline(always)]
     pub fn need_name(&mut self, cell: Word) -> Result<Sym, Failed> {
         let name = self.need_symbol(cell)?;
-        self.ranks.note(name);
+        self.note_name(name);
         Ok(name)
     }
 

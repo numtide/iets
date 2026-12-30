@@ -244,10 +244,10 @@ fn read_dir(vm: &mut Vm, a: Args) -> Answer {
         let kind = vm.word_of_kind(kind);
         entries.push((vm.syms.intern(&name), kind));
     }
-    let set = vm.set_of(&mut entries, 0);
-    let shape = vm.shape_of(set);
-    vm.ranks.note_folder(shape);
-    Ok(set)
+    let mut names: Box<[Sym]> = entries.iter().map(|entry| entry.0).collect();
+    names.sort_unstable_by(|&a, &b| vm.syms.text(a).cmp(vm.syms.text(b)));
+    vm.note_folder(names);
+    Ok(vm.set_of(&mut entries, 0))
 }
 
 fn base_name_of(vm: &mut Vm, a: Args) -> Answer {

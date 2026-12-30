@@ -196,9 +196,6 @@ impl Files<'_> {
         let mut buffer = std::mem::take(&mut self.vm.ops.buffer);
         let tree = nar_hash(self.source, &mut buffer, self);
         self.vm.ops.buffer = buffer;
-        if self.is_ahead {
-            self.vm.end_ahead();
-        }
         tree.map_err(|error| self.vm.fail_nar(error))
     }
 
@@ -933,7 +930,7 @@ impl Vm {
             let mut store = self.files.added.store.lock().unwrap_or_else(PoisonError::into_inner);
             store.references(&self.options.store, path, &mut said)
         };
-        if !said.is_empty() && self.may_print() {
+        if !said.is_empty() && self.may_write() {
             said.iter().for_each(|text| messages::log(text));
         }
         let references = answer?.map(|paths| {

@@ -66,13 +66,13 @@ impl Vm {
     /// A warning without a position.
     pub fn warn(&mut self, text: &str) {
         if messages::shows(Level::Warning) && self.may_print() {
-            if native::host::is_there() { self.say(Message::Warning(text.as_bytes(), None)) } else { warn(text) }
+            self.say(Message::Plain(text));
         }
     }
 
     /// A message for `-v` and `-vv`.
     pub(crate) fn tell(&mut self, level: Level, text: impl FnOnce(&mut Vm) -> Vec<u8>) {
-        if messages::shows(level) && self.may_print() {
+        if messages::shows(level) && self.may_write() {
             messages::log(&text(self));
         }
     }

@@ -1,14 +1,16 @@
 //! What a `Vm` does as one of several threads: claims, results, and what only a sequential evaluation does right. See `par.rs`.
 //!
 //! An evaluation with several threads is a first pass. If it fails, `Vm::go_alone` prepares a second pass with one thread. It
-//! evaluates only what failed, and finds the error of Nix with all of its text. What needs the order of a sequential evaluation
-//! calls `Vm::need_order`. Then the program starts again with one thread and a new heap.
+//! evaluates only what failed, and finds the error of Nix with all of its text. The main thread evaluates in the order of Nix,
+//! and `early.rs` keeps what the helpers did for it. What only an evaluation with one thread does right calls
+//! `Vm::need_order`. Then the program starts again with one thread and a new heap.
 
 use std::mem::swap;
 use std::panic::Location;
 use std::time::Instant;
 
 use crate::ahead::pace;
+use crate::builtins::messages;
 use crate::by_word::ByWord;
 use crate::drv::Drafts;
 
@@ -40,15 +42,12 @@ pub struct Par {
     is_second: bool,
     /// See `Vm::note_mixed`.
     has_mixed: bool,
-    /// The first pass did not come to the texts of what runs now, or not to all those before them.
-    pub(crate) has_new_texts: bool,
     /// The text of an `addErrorContext` runs whose error a `tryEval` catches. So an error in it has no second pass.
     pub(crate) is_caught_context: bool,
     caught: u32,
     pub(crate) failed: Vec<Failure>,
-    /// How many walks through a set are active whose order is not that of Nix.
-    unordered: u32,
-    /// A helper did not evaluate the text of an `addErrorContext`, which can print something.
+    /// A helper did not evaluate the text of an `addErrorContext`, which can print something, or it keeps a message of a thunk
+    /// that failed. So no `tryEval` may catch the error.
     pub(crate) has_skipped: bool,
     /// A copy of the process has evaluated a part of the result. So a cell can have no value here, and one in Nix.
     pub(crate) has_forgotten: bool,
@@ -113,9 +112,7 @@ impl Par {
         self.failed = second.failed;
         self.order = second.order;
         self.has_mixed = second.has_mixed;
-        self.has_new_texts = second.has_new_texts;
         self.is_caught_context = second.is_caught_context;
-        self.unordered = second.unordered;
     }
 
     pub fn again(&self, helper: u32) -> Par {
@@ -130,11 +127,9 @@ impl Par {
             order: None,
             is_second: false,
             has_mixed: false,
-            has_new_texts: false,
             is_caught_context: false,
             caught: 0,
             failed: Vec::new(),
-            unordered: 0,
             has_skipped: false,
             has_forgotten: false,
             offered: 0,
@@ -148,7 +143,7 @@ impl Par {
 
     pub(crate) fn start_task(&mut self) {
         (self.stopped, self.has_skipped) = (false, false);
-        (self.caught, self.unordered) = (0, 0);
+        self.caught = 0;
     }
 }
 
@@ -300,7 +295,7 @@ impl Vm {
             if state & par::WAITED != 0 {
                 self.wake_waiters(thunk);
             }
-        } else if state != state::FAILED && !self.knows_order() {
+        } else if state != state::FAILED && !self.is_sequential() {
             // An application ran a second time inside of itself and has written its value over the function.
             self.note_order();
         }
@@ -399,9 +394,15 @@ impl Vm {
         !self.par.stopped
     }
 
-    /// Whether everything ran in the order of Nix until now.
+    /// Whether this thread evaluates in the order of Nix, and knows the order of all names.
     #[inline(always)]
     pub(crate) fn knows_order(&self) -> bool {
+        !self.is_helper()
+    }
+
+    /// Whether everything ran in the order of Nix until now.
+    #[inline(always)]
+    pub(crate) fn is_sequential(&self) -> bool {
         !par::had_helpers()
     }
 
@@ -425,7 +426,7 @@ impl Vm {
     #[cold]
     #[track_caller]
     pub fn need_order(&mut self) -> Result<(), Failed> {
-        if self.knows_order() && !self.needs_order() {
+        if self.is_sequential() && !self.needs_order() {
             return Ok(());
         }
         self.note_order();
@@ -436,14 +437,17 @@ impl Vm {
     /// As `need_order`, at the end of the evaluation.
     #[track_caller]
     pub(crate) fn note_order(&mut self) {
-        self.par.order.get_or_insert(Location::caller());
+        // Nobody sees the errors of a helper.
+        if !self.is_helper() {
+            self.par.order.get_or_insert(Location::caller());
+        }
     }
 
     /// There are too many calls. A cell that a helper has evaluated makes no calls in the second pass, so the place can be
     /// another one.
     #[track_caller]
     pub(crate) fn note_deep_error(&mut self) {
-        if !self.knows_order() {
+        if !self.is_sequential() {
             self.note_order();
         }
     }
@@ -455,7 +459,7 @@ impl Vm {
 
     /// Whether the second pass will make the details of an error, because the order of the first one is not that of Nix.
     pub fn has_second_pass(&self) -> bool {
-        par::is_on() && !self.knows_order()
+        par::is_on() && !self.is_sequential()
     }
 
     /// Whether a cell has a value that Nix perhaps does not have now. This is for the end of an evaluation, or its error.
@@ -486,48 +490,17 @@ impl Vm {
         }
     }
 
-    /// Calls a function that goes through so many cells of a set in any order. Its result does not depend on the order, but its
-    /// error does. The main thread may only do this with cells that are done: see `settle`.
-    #[inline(always)]
-    #[track_caller]
-    pub(crate) fn unordered<T>(
-        &mut self,
-        count: usize,
-        walk: impl FnOnce(&mut Vm) -> Result<T, Failed>,
-    ) -> Result<T, Failed> {
-        if count < 2 || self.knows_order() {
-            return walk(self);
-        }
-        if self.is_helper() {
-            return self.guess(walk);
-        }
-        self.par.unordered += 1;
-        let result = walk(self);
-        self.par.unordered -= 1;
-        if result.is_err() {
-            self.need_order()?;
-        }
-        result
-    }
-
-    /// Whether other threads can help. Until `end_ahead`, this thread evaluates what Nix evaluates later, or not at all if the
-    /// others find an error.
+    /// Whether other threads can help with something that this thread does now.
     pub(crate) fn start_ahead(&mut self) -> bool {
-        // Before the first helper, a text would not ask for a new start.
         if par::is_on() && !par::has_helpers() {
             self.start_helpers();
         }
-        self.par.unordered += par::has_helpers() as u32;
         par::has_helpers()
     }
 
-    pub(crate) fn end_ahead(&mut self) {
-        self.par.unordered -= 1;
-    }
-
-    /// For a part of the evaluation that the host does. A walk in another order than that of Nix can have it, because Nix walks to
-    /// its end, too. If it fails, `unordered` asks for the order.
-    pub(crate) fn need_main_for_host(&mut self) -> Result<(), Failed> {
+    /// For something that only the main thread does, because it reads other places or gives warnings from places that have no `Vm`.
+    #[inline]
+    pub(crate) fn need_main(&mut self) -> Result<(), Failed> {
         if self.is_helper() {
             self.stop();
             return Err(Failed);
@@ -535,55 +508,23 @@ impl Vm {
         Ok(())
     }
 
-    /// For something that only the main thread does, because it reads other places or gives warnings from places that have no `Vm`.
-    #[inline]
-    #[track_caller]
-    pub(crate) fn need_main(&mut self) -> Result<(), Failed> {
-        if self.is_helper() {
-            self.stop();
-            return Err(Failed);
-        }
-        if self.par.unordered > 0 { self.need_order() } else { Ok(()) }
-    }
-
-    /// Whether the evaluation can write a text to stderr now. All texts come through here. If this thread is stopped after a
-    /// `false`, the text comes later: from the main thread, or after a new start.
-    #[track_caller]
+    /// Whether the evaluation can give a message to `Vm::say` now. A helper can, too: it keeps the message.
     pub(crate) fn may_print(&mut self) -> bool {
-        let may_print = self.may_print_later();
-        if may_print {
-            self.say_held();
-        }
-        may_print
+        !self.par.stopped && if self.is_helper() { !messages::is_muted() } else { self.can_speak() }
     }
 
-    /// The same for a text that waits.
-    #[track_caller]
-    pub(crate) fn may_print_later(&mut self) -> bool {
-        if self.par.is_second {
-            // The first pass has written all texts up to the error.
-            if self.par.has_new_texts {
-                self.note_order();
-            }
+    /// The same for a text that does not go to `Vm::say`. A helper is stopped then, and the text comes from the main thread.
+    pub(crate) fn may_write(&mut self) -> bool {
+        if self.need_main().is_err() || !self.may_print() {
             return false;
         }
-        if self.is_helper() {
-            self.stop();
-            return false;
-        }
-        if self.par.stopped || !self.can_speak() {
-            return false;
-        }
-        self.par.unordered == 0 && !self.par.has_new_texts || self.need_order().is_ok()
+        self.say_held();
+        true
     }
 
-    /// Runs something, perhaps for the first time in the last pass. If it writes a new text, the program starts again with one thread.
+    /// Runs something that the last pass evaluates for the first time, if `are_new`. So it prints its messages.
     pub(crate) fn with_new_texts<T>(&mut self, are_new: bool, run: impl FnOnce(&mut Vm) -> T) -> T {
-        let before = self.par.has_new_texts;
-        self.par.has_new_texts |= are_new;
-        let result = run(self);
-        self.par.has_new_texts = before;
-        result
+        if are_new && self.par.is_second { messages::aloud(|| run(self)) } else { run(self) }
     }
 
     /// Prepares the second pass, after an error of the first one. The caller evaluates the same cells again. If this gives

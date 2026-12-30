@@ -630,7 +630,7 @@ impl Vm {
         self.swap_failed();
         self.host.shorten_cells(&self.heap);
         let Vm {
-            shapes, code, origins, heap, machine, files, drvs, error, aliases, collector, par, ranks, host, ..
+            shapes, code, origins, heap, machine, files, drvs, error, aliases, collector, par, host, ..
         } = self;
         let uses = collector.uses.get_or_insert_with(|| Uses::new(code));
         let areas = (Area::new(fence.objects, end.objects), Area::new(fence.thunks, end.thunks));
@@ -677,7 +677,6 @@ impl Vm {
                 literals
                     .iter()
                     .map(|literal| literal.shape)
-                    .chain(ranks.shapes())
                     .for_each(|shape| ground.note_shape(shape));
             }
             let is_single = !collector.is_mixed

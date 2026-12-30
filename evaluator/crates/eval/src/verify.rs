@@ -33,6 +33,8 @@ mod is {
     pub const CELL: u8 = 32;
     /// Nobody may use it.
     pub const NOTHING: u8 = 64;
+    /// A set that gets more names. See `code::Together`.
+    pub const OPEN: u8 = 128;
     /// What `PUSHS` gives with `part::FIRST`.
     pub const PART: u8 = NUMBER | TEXT | PATH;
     pub const VALUE: u8 = PART | SET | OTHER;
@@ -405,7 +407,7 @@ impl Verifier<'_> {
                     self.jump(pc, a, acc, own)?;
                 }
                 op::PUSH => {
-                    need(acc, is::VALUE | is::CELL, "nothing to push")?;
+                    need(acc, is::VALUE | is::CELL | is::OPEN, "nothing to push")?;
                     self.operands.push(acc);
                 }
                 op::PUSHK => {
@@ -465,9 +467,12 @@ impl Verifier<'_> {
                 }
                 op::ADYN => {
                     need(acc, is::VALUE, NO_VALUE)?;
-                    need(self.pop(own)?, is::SET, "a dynamic name without a set")?;
+                    let together = Together::read(operand(2));
+                    ensure(together.is_good(), "a wrong number of dynamic names")?;
+                    let set = if together.index == 0 { is::SET } else { is::OPEN };
+                    need(self.pop(own)?, set, "a dynamic name without a set")?;
                     self.descriptor(operand(1))?;
-                    acc = is::SET;
+                    acc = if together.is_last() { is::SET } else { is::OPEN };
                 }
                 op::MK => {
                     acc = match desc::read(operand(1)) {

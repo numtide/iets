@@ -188,6 +188,7 @@ struct Recent {
 }
 
 const RECENT: usize = 4096;
+const MET: usize = 2048;
 
 #[inline(always)]
 fn recent_at(s: ShapeId, y: Sym) -> usize {
@@ -200,6 +201,8 @@ pub struct Shapes {
     recent: Box<[Recent; RECENT]>,
     /// By the numbers of the plans.
     origins: Vec<Origins>,
+    /// Pairs of shapes that `merge` got.
+    met: Box<[u64; MET]>,
     /// The arrays that this thread adds: names, their orders, and the runs of plans.
     arena: Arena,
     all: Shared<All>,
@@ -217,8 +220,6 @@ struct All {
     removed: Vec<u64>,
     /// The shapes of the layers of an overlay, and the shape with all their names.
     union_of: HashMap<Box<[ShapeId]>, ShapeId>,
-    /// The shape with only this name.
-    single: NumberMap,
     chunks: Chunks,
     /// The shapes that were in use when `free_unused` came the last time, and how many numbers there were.
     kept: Vec<ShapeId>,
@@ -268,7 +269,6 @@ impl Shapes {
             removal_of: NumberMap::small(1 << 10),
             removed: vec![u64::MAX; 1 << 10],
             union_of: HashMap::default(),
-            single: NumberMap::small(1 << 12),
             chunks: Chunks::default(),
             kept: Vec::new(),
             settled: 0,
@@ -286,7 +286,13 @@ impl Shapes {
     }
 
     fn with(all: Shared<All>) -> Shapes {
-        Shapes { recent: no_searches(), origins: Vec::new(), arena: Arena::default(), all }
+        Shapes {
+            recent: no_searches(),
+            origins: Vec::new(),
+            met: Box::new([u64::MAX; MET]),
+            arena: Arena::default(),
+            all,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -333,12 +339,6 @@ impl Shapes {
         }
         (all.settled, all.settled_bytes) = (count, all.bytes);
         all.index.restart(INDEX, &all.kept, |shape| shapes.get(shape).hash);
-        all.single = NumberMap::new(1 << 12);
-        for &shape in &all.kept {
-            if let [name] = unsafe { names_of(&shapes.get(shape)) } {
-                all.single.insert(*name as u64, shape);
-            }
-        }
         all.union_of = HashMap::default();
         all.plan_of = NumberMap::new(1 << 14);
         all.plans.free_after(0);
@@ -356,7 +356,7 @@ impl Shapes {
         let _lock = self.all.lock();
         let all = &*self.all;
         let unions = all.union_of.keys().map(|shapes| shapes.len() * 4 + size_of::<(Box<[ShapeId]>, ShapeId)>());
-        all.index.bytes() + all.plan_of.bytes() + all.single.bytes() + unions.sum::<usize>()
+        all.index.bytes() + all.plan_of.bytes() + unions.sum::<usize>()
     }
 
     #[inline(always)]
@@ -406,17 +406,6 @@ impl Shapes {
         all.bytes += lanes_of(sorted.len()) * size_of::<Lane>() + ENTRY;
         all.index.add(slot, number, |shape| all.shapes.get(shape).hash);
         number
-    }
-
-    /// The shape with only this name.
-    pub fn single(&mut self, y: Sym) -> ShapeId {
-        if let Some(shape) = self.all.single.get(y as u64) {
-            return shape;
-        }
-        let _lock = self.all.lock();
-        let shape = self.intern(&[y]);
-        self.all.single.set(y as u64, shape);
-        shape
     }
 
     /// The slot of a name.
@@ -505,20 +494,14 @@ impl Shapes {
         unsafe { par::publish_address(&raw mut self.all.shapes[s as usize].order, first) };
     }
 
-    /// The plan for `a // b`.
-    pub fn merge(&mut self, a: ShapeId, b: ShapeId) -> PlanId {
-        match self.known_plan(a, b) {
-            Some(plan) => plan,
-            None => self.make_plan(a, b),
-        }
-    }
-
+    /// The shape of `a // b`, and how to make this set. The pair has no plan. It gets one if `keeps_plan` holds, or if it comes for
+    /// the second time: in a loop, the names can be new in each round.
     #[inline(never)]
-    fn make_plan(&mut self, a: ShapeId, b: ShapeId) -> PlanId {
+    pub(crate) fn merge(&mut self, (a, b): (ShapeId, ShapeId), keeps_plan: bool, runs: &mut Vec<Run>) -> ShapeId {
         assert!(self.size(a).max(self.size(b)) <= Run::MAX_NAMES);
         let (a_names, b_names) = (self.names(a), self.names(b));
         let mut names = Vec::with_capacity(a_names.len() + b_names.len());
-        let mut runs: Vec<Run> = Vec::with_capacity(8);
+        runs.clear();
         merge_names(a_names, b_names, |part, right, first| {
             names.extend_from_slice(part);
             match runs.last_mut() {
@@ -527,15 +510,35 @@ impl Shapes {
             }
         });
         let shape = self.intern(&names);
-        let plan = self.new_plan(shape, &runs);
-        let _lock = self.all.lock();
-        if let Some(plan) = self.known_plan(a, b) {
-            return plan;
+        let was_here = std::mem::replace(&mut self.met[recent_at(a, b) % MET], pair(a, b)) == pair(a, b);
+        if was_here || keeps_plan {
+            self.keep_plan(a, b, shape, runs);
         }
-        self.all.bytes += lanes_of(runs.len()) * size_of::<Lane>() + ENTRY;
-        let plan = self.all.plans.push(plan);
-        self.all.plan_of.insert(pair(a, b), plan);
-        plan
+        shape
+    }
+
+    #[cfg(test)]
+    pub fn plan_count(&self) -> usize {
+        self.all.plans.len() as usize
+    }
+
+    /// Whether each pair of shapes gets a plan. It is quick if the pair comes again, but it needs more memory than the shapes. So
+    /// a program with a small heap has few of them.
+    pub(crate) fn has_few_plans(&self, heap_bytes: usize) -> bool {
+        const LEAST: usize = 1 << 13;
+        const BYTES: usize = 128;
+        let _lock = self.all.lock();
+        self.all.plans.len() as usize <= LEAST.max(heap_bytes / 16 / BYTES)
+    }
+
+    fn keep_plan(&mut self, a: ShapeId, b: ShapeId, shape: ShapeId, runs: &[Run]) {
+        let plan = self.new_plan(shape, runs);
+        let _lock = self.all.lock();
+        if self.known_plan(a, b).is_none() {
+            self.all.bytes += lanes_of(runs.len()) * size_of::<Lane>() + ENTRY;
+            let plan = self.all.plans.push(plan);
+            self.all.plan_of.insert(pair(a, b), plan);
+        }
     }
 
     fn new_plan(&mut self, shape: ShapeId, runs: &[Run]) -> Plan {
@@ -762,6 +765,15 @@ mod tests {
         }
     }
 
+    /// A pair that comes one time needs only its shape.
+    fn plan_of(shapes: &mut Shapes, a: ShapeId, b: ShapeId) -> PlanId {
+        let mut runs = Vec::new();
+        let shape = shapes.merge((a, b), false, &mut runs);
+        assert!(shapes.known_plan(a, b).is_none());
+        assert_eq!(shapes.merge((a, b), false, &mut runs), shape);
+        shapes.known_plan(a, b).expect("a plan after the second time")
+    }
+
     const MANY: u32 = if cfg!(miri) { 500 } else { 50_000 };
 
     #[test]
@@ -785,9 +797,9 @@ mod tests {
         for round in 0..3 {
             let numbers: Vec<ShapeId> = (0..MANY).map(|i| shapes.intern(&[first + i, first + i + 1])).collect();
             let large = shapes.intern(&long);
-            let single = shapes.single(first + round);
+            let single = shapes.intern(&[first + round]);
             let is_kept = |shape: ShapeId| shape % 1000 == round || shape == large || shape == single;
-            shapes.merge(numbers[0], numbers[7]);
+            plan_of(&mut shapes, numbers[0], numbers[7]);
             let order = numbers.iter().position(|&shape| is_kept(shape)).expect("one that stays");
             let read_order = |shapes: &Shapes| {
                 let order = shapes.order_of(numbers[order]);
@@ -809,13 +821,13 @@ mod tests {
                 }
             }
             assert_eq!(
-                (shapes.intern(&long), shapes.single(first + round), shapes.names(large)),
+                (shapes.intern(&long), shapes.intern(&[first + round]), shapes.names(large)),
                 (large, single, &long[..])
             );
             assert_eq!(read_order(&shapes), expected);
             let again = shapes.intern(&[first + 5, first + 6]);
             assert!(is_kept(numbers[5]) || again as usize >= count, "a number has one meaning");
-            let plan = shapes.merge(again, single);
+            let plan = plan_of(&mut shapes, again, single);
             assert_eq!(shapes.names(shapes.plan(plan).0).len(), if round == 5 || round == 6 { 2 } else { 3 });
         }
     }
@@ -824,14 +836,14 @@ mod tests {
     fn plan_takes_the_right_side() {
         let mut shapes = Shapes::new();
         let (a, b) = (shapes.intern(&[1, 3, 5]), shapes.intern(&[3, 4]));
-        let plan = shapes.merge(a, b);
+        let plan = plan_of(&mut shapes, a, b);
         let (shape, runs) = shapes.plan(plan);
         let runs: Vec<_> = runs.iter().map(|run| (run.is_right(), run.first(), run.count())).collect();
         assert_eq!(runs, [(false, 0, 1), (true, 0, 2), (false, 2, 1)]);
         assert_eq!(shapes.names(shape), [1, 3, 4, 5]);
         assert_eq!(shapes.union(&[a, b]), shape);
         assert_eq!(shapes.union(&[b, a, b]), shape);
-        assert_eq!(shapes.merge(a, b), plan);
+        assert_eq!(shapes.known_plan(a, b), Some(plan));
     }
 
     #[test]

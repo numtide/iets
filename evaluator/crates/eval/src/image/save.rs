@@ -383,7 +383,7 @@ impl<'v> Saver<'v> {
                         let word = self.descriptor(word, unit)?;
                         self.units.push(word);
                     }
-                    Operand::Slot | Operand::Depth | Operand::Length => self.units.push(word),
+                    Operand::Slot | Operand::Depth | Operand::Length | Operand::Together => self.units.push(word),
                 }
             }
             pc += 4 * (1 + operands.len() as u32);

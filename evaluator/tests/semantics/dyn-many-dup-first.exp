@@ -1,0 +1,43 @@
+! error:
+!        … in an operand of '+'
+!          at /pwd/dyn-many-dup-first.nix:11:78:
+!            10| in
+!            11| foldl' (n: i: n + length (attrNames (make i "z"))) 0 (genList (i: i) 9000) + length (attrNames (make 1 "x"))
+!              |                                                                              ^
+!            12|
+! 
+!        … while calling the 'length' builtin
+!          at /pwd/dyn-many-dup-first.nix:11:78:
+!            10| in
+!            11| foldl' (n: i: n + length (attrNames (make i "z"))) 0 (genList (i: i) 9000) + length (attrNames (make 1 "x"))
+!              |                                                                              ^
+!            12|
+! 
+!        … while calling the 'attrNames' builtin
+!          at /pwd/dyn-many-dup-first.nix:11:86:
+!            10| in
+!            11| foldl' (n: i: n + length (attrNames (make i "z"))) 0 (genList (i: i) 9000) + length (attrNames (make 1 "x"))
+!              |                                                                                      ^
+!            12|
+! 
+!        … from call site
+!          at /pwd/dyn-many-dup-first.nix:11:97:
+!            10| in
+!            11| foldl' (n: i: n + length (attrNames (make i "z"))) 0 (genList (i: i) 9000) + length (attrNames (make 1 "x"))
+!              |                                                                                                 ^
+!            12|
+! 
+!        … while calling 'make'
+!          at /pwd/dyn-many-dup-first.nix:4:13:
+!             3|   inherit (builtins) attrNames foldl' genList length toString;
+!             4|   make = i: n: {
+!              |             ^
+!             5|     x = 1;
+! 
+!        error: dynamic attribute 'x' already defined at /pwd/dyn-many-dup-first.nix:5:5
+!        at /pwd/dyn-many-dup-first.nix:8:5:
+!             7|     "b${toString i}" = 2;
+!             8|     ${n} = 3;
+!              |     ^
+!             9|   };
+= 1

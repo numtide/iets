@@ -1,0 +1,31 @@
+! error:
+!        … while evaluating list element at index 2
+! 
+!        … from call site
+!          at /pwd/dyn-many-error.nix:9:4:
+!             8|   (tryEval (length (attrNames (make 1 (throw "no")))))
+!             9|   (make 1 2)
+!              |    ^
+!            10| ]
+! 
+!        … while calling 'make'
+!          at /pwd/dyn-many-error.nix:4:13:
+!             3|   inherit (builtins) attrNames foldl' genList length toString tryEval;
+!             4|   make = i: n: { x = 1; "a${toString i}" = i; "b${toString i}" = 2; ${n} = 3; "c${toString i}" = 4; };
+!              |             ^
+!             5| in
+! 
+!        … while evaluating the name of a dynamic attribute
+!          at /pwd/dyn-many-error.nix:4:69:
+!             3|   inherit (builtins) attrNames foldl' genList length toString tryEval;
+!             4|   make = i: n: { x = 1; "a${toString i}" = i; "b${toString i}" = 2; ${n} = 3; "c${toString i}" = 4; };
+!              |                                                                     ^
+!             5| in
+! 
+!        error: expected a string but found an integer: 2
+!        at /pwd/dyn-many-error.nix:4:69:
+!             3|   inherit (builtins) attrNames foldl' genList length toString tryEval;
+!             4|   make = i: n: { x = 1; "a${toString i}" = i; "b${toString i}" = 2; ${n} = 3; "c${toString i}" = 4; };
+!              |                                                                     ^
+!             5| in
+= 1

@@ -46,6 +46,40 @@ pub enum Operand {
     Depth,
     /// As `Arg::Length`.
     Length,
+    /// See `Together`.
+    Together,
+}
+
+/// Dynamic names that follow each other in one literal become one set at once. So the names of a set make one shape and not one for
+/// each part of them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Together {
+    /// Which of them this is.
+    pub index: usize,
+    pub count: usize,
+}
+
+impl Together {
+    /// Each name looks at all before it, to find a double one.
+    pub const MOST: usize = 64;
+
+    pub fn word(self) -> u32 {
+        (self.index << 8 | self.count) as u32
+    }
+
+    #[inline(always)]
+    pub fn read(word: u32) -> Together {
+        Together { index: (word >> 8) as usize, count: (word & 0xFF) as usize }
+    }
+
+    pub fn is_good(self) -> bool {
+        self.index < self.count && self.count <= Together::MOST
+    }
+
+    #[inline(always)]
+    pub fn is_last(self) -> bool {
+        self.index + 1 == self.count
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -161,7 +195,7 @@ operations! {
     /// `acc` = a list of `a` items.
     LIST(Count; list) 0 0,
     /// `acc` is a name and `top` a set. `acc` = the set with one more name, which has the origin `a`. A null name adds nothing.
-    ADYN(Origin, Desc) 1 0,
+    ADYN(Origin, Desc, Together) 1 0,
     /// `acc` = what the descriptor makes.
     MK(None, Desc) 0 0,
     /// Finds a name in `a` sets of `with`, the inner one first. The descriptors are `LOCAL` or `WIDE_LOCAL`.

@@ -605,7 +605,7 @@ impl<'v, const MANY: bool> Marker<'v, MANY> {
                     has_list |= self.origin(right);
                     left
                 }
-                OriginEntry::Value(origin) => origin,
+                OriginEntry::Value(origin) | OriginEntry::Name { left: origin, .. } => origin,
                 OriginEntry::Each(list) => {
                     has_list |= ground.is_new(list);
                     self.word(list);

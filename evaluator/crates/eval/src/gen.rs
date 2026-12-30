@@ -1304,7 +1304,11 @@ impl Gen<'_> {
             return Ok(());
         }
         let tree = self.tree;
-        for binding in tree.bindings_of(set).filter(|binding| binding.name & DYNAMIC != 0) {
+        let all = tree.sets[set as usize].dynamic as usize;
+        let dynamic = tree.bindings_of(set).filter(|binding| binding.name & DYNAMIC != 0);
+        for (number, binding) in dynamic.enumerate() {
+            let index = number % Together::MOST;
+            let together = Together { index, count: (all - (number - index)).min(Together::MOST) };
             self.emit(op::PUSH, 0);
             self.expr(binding.name & !DYNAMIC, false)?;
             let value = self.named_desc(binding.value, NAMED_LATER)?;
@@ -1314,6 +1318,7 @@ impl Gen<'_> {
             let origin = if self.trail.is_none() { self.origins.dynamic(at, may_be_function) } else { 0 };
             self.emit(op::ADYN, origin);
             self.operand(value);
+            self.operand(together.word());
         }
         Ok(())
     }

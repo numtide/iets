@@ -376,9 +376,7 @@ impl Vm {
         }
         let before = self.early.size;
         if self.set_size(a) != self.set_size(b)
-            || self.is_known_to_differ(a, b, KNOWN_LEVELS)
-                && self.ops.evaluated.is_empty()
-                && self.early.size == before
+            || self.is_known_to_differ(a, b, KNOWN_LEVELS) && self.ops.evaluated.is_empty() && self.early.size == before
         {
             return Ok(false);
         }

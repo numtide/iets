@@ -296,7 +296,9 @@ impl Vm {
     /// With several threads, the state of a busy thunk has no room for the numbers of very many bodies. Then the error says
     /// nothing, because the program starts again with one thread.
     fn has_room_for_unit(&mut self) -> std::result::Result<(), SyntaxError> {
-        if self.code.bodies.len() < par::MAX_BODIES - MOST_IN_UNIT || self.need_order("too many functions for several threads").is_ok() {
+        if self.code.bodies.len() < par::MAX_BODIES - MOST_IN_UNIT
+            || self.need_order("too many functions for several threads").is_ok()
+        {
             return Ok(());
         }
         Err(SyntaxError::nothing())

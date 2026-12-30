@@ -85,7 +85,10 @@ impl Vm {
     pub(crate) fn fail_read_by_host(&mut self, name: &str, args: &[Word]) -> Failed {
         // The second pass asks. A pipe gives its text only one time.
         let is_first = self.has_second_pass();
-        if is_first || !native::host::is_there() || !(self.error.current.class.is_of_file() || self.error.current.class == Class::Host) {
+        if is_first
+            || !native::host::is_there()
+            || !(self.error.current.class.is_of_file() || self.error.current.class == Class::Host)
+        {
             return Failed;
         }
         let waiting = self.error.set_aside();

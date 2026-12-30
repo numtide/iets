@@ -286,9 +286,10 @@ mod tests {
         }
         let span = |start, end| Span { helper: 2, start, end, ..Span::default() };
         table.replace(2, 1, Effect::Used(2));
-        assert_eq!([span(1, 2), span(1, 3), span(1, 4), span(0, 1)].map(|span| table.is_used(span)), [
-            true, true, false, false
-        ]);
+        assert_eq!(
+            [span(1, 2), span(1, 3), span(1, 4), span(0, 1)].map(|span| table.is_used(span)),
+            [true, true, false, false]
+        );
     }
 
     #[test]

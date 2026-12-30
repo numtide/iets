@@ -155,12 +155,7 @@ impl Vm {
     /// Before the use of the value of a thunk that is done, at the place `cs`. False if this can be too deep for Nix.
     /// After many errors a session has one thread, and values of its helpers are left.
     #[inline(always)]
-    pub(crate) fn may_use<const HELPER: bool>(
-        &mut self,
-        thunk: *mut u32,
-        state: u32,
-        cs: *mut Record,
-    ) -> bool {
+    pub(crate) fn may_use<const HELPER: bool>(&mut self, thunk: *mut u32, state: u32, cs: *mut Record) -> bool {
         if HELPER {
             self.note_height(state, cs);
             return true;
@@ -194,7 +189,10 @@ impl Vm {
         }
         let is_low = height < HIGH && cs.wrapping_add((height / UNIT) as usize) < self.machine.limit.get();
         // After a stop, the limit is wrong, and the next call ends the evaluation.
-        is_low || self.has_calls_for(cs, height) || native::host::was_stopped() || self.need_order("perhaps too many calls").is_ok()
+        is_low
+            || self.has_calls_for(cs, height)
+            || native::host::was_stopped()
+            || self.need_order("perhaps too many calls").is_ok()
     }
 
     /// Whether an evaluation with this height has surely not too many calls at the place `cs`.

@@ -1224,8 +1224,7 @@ impl Team {
 
     pub fn has_room(&self) -> bool {
         let most = self.signs.heap.load(Ordering::Relaxed);
-        ahead::heap_bytes() <= most
-            || most != 0 && self.waits_for_result()
+        ahead::heap_bytes() <= most || most != 0 && self.waits_for_result()
     }
 
     /// The end of a pause. Each helper forgets the words that it has: see `is_other_pause`.

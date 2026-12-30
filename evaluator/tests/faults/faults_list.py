@@ -112,8 +112,8 @@ fault("tasks-stay", "none",
       ("eval/src/slow.rs", "                        self.par.team.drop_tasks(top.fp);\n",
        ""))
 fault("depth-guess", "ways*8 depth-of-many-items",
-      ("eval/src/height.rs", "is_low || self.has_calls_for",
-       "is_low || true || self.has_calls_for"))
+      ("eval/src/height.rs", "        is_low\n            || self.has_calls_for",
+       "        is_low\n            || true\n            || self.has_calls_for"))
 # A helper never uses its old errors.
 fault("helper-keeps", "none",
       ("eval/src/collect/pause.rs", "            self.error = Errors::new();\n",
@@ -220,8 +220,8 @@ fault("comparisons-unnamed", "ways equal-with-garbage",
       ("eval/src/equal.rs", "&mut [&mut running]",
        "&mut []"))
 fault("literal-names", "ways names-that-go-away",
-      ("eval/src/collect.rs", "                    .map(|literal| literal.shape)\n",
-       "                    .map(|_| crate::shape::EMPTY)\n"))
+      ("eval/src/collect.rs", "literals.iter().map(|literal| literal.shape)",
+       "literals.iter().map(|_| crate::shape::EMPTY)"))
 fault("old-names", "ways names-that-go-away",
       ("eval/src/collect/old.rs", "                    self.ground.note_shape(shape);\n",
        "                    let _ = shape;\n"))

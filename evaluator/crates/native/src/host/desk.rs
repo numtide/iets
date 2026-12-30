@@ -14,11 +14,11 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use std::thread::Thread;
 use std::time::Duration;
 
+use super::Other;
 use super::layout::{
     Attribute, AttributeOf, Core, EC_VERSION, Failure, Functions, Host, Json, JsonFor, Options, Put, PutNumber,
     Question, Ref, Released, Soon, SoonFor, Text, Value, Values,
 };
-use super::Other;
 use super::layout::{class, items, state, what};
 use super::{context, way_out};
 use crate::{fault, futex};

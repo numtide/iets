@@ -163,6 +163,8 @@ pub struct EvalError {
     pub at: Place,
     /// Names that somebody could mean instead of an absent one, the best one first.
     pub similar: Vec<Similar>,
+    /// The number at the host of the error that this one is a copy of, or 0.
+    pub(crate) copy_of: u64,
 }
 
 /// How many letters are different, and the name.
@@ -290,7 +292,7 @@ impl Errors {
     }
 
     fn none() -> EvalError {
-        EvalError { class: Class::Eval, msg: Msg::default(), at: Place::Unknown, similar: Vec::new() }
+        EvalError { class: Class::Eval, msg: Msg::default(), at: Place::Unknown, similar: Vec::new(), copy_of: 0 }
     }
 
     pub fn bytes(&self) -> usize {
@@ -489,6 +491,11 @@ impl Errors {
         self.last = last;
     }
 
+    /// The host has the error with this number now.
+    pub(crate) fn tell(&mut self, raised: u32, number: u64) {
+        self.raised[raised as usize].error.copy_of = number;
+    }
+
     /// Prepares for the next question for the value of a thunk that has failed for a native function. The answer is then as
     /// if this were the first question.
     pub(crate) fn ask_again(&mut self) {
@@ -572,7 +579,7 @@ impl Vm {
     #[cold]
     #[inline(never)]
     pub fn fail(&mut self, class: Class, msg: impl Into<Msg>) -> Word {
-        self.error.start(EvalError { class, msg: msg.into(), at: Place::Unknown, similar: Vec::new() });
+        self.error.start(EvalError { class, msg: msg.into(), at: Place::Unknown, similar: Vec::new(), copy_of: 0 });
         ERR
     }
 

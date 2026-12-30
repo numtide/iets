@@ -2,7 +2,7 @@
 
 use std::ffi::c_void;
 
-pub const EC_VERSION: u32 = 9;
+pub const EC_VERSION: u32 = 10;
 
 /// `ec_text`
 #[repr(C)]
@@ -235,6 +235,7 @@ pub struct Failure {
     pub suggestion_count: usize,
     pub suggestions: *const Text,
     pub distances: *const i32,
+    pub copy_of: u64,
 }
 
 impl Failure {
@@ -260,6 +261,7 @@ impl Default for Failure {
             suggestion_count: 0,
             suggestions: std::ptr::null(),
             distances: std::ptr::null(),
+            copy_of: 0,
         }
     }
 }

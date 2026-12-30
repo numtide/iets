@@ -137,9 +137,11 @@ impl Vm {
             suggestion_count: similar.len(),
             suggestions: similar.as_ptr(),
             distances: distances.as_ptr(),
+            copy_of: error.copy_of,
         };
         let number = self.host.last_error.max(FIRST_NUMBER - 1) + 1;
         self.host.last_error = number;
+        self.error.tell(raised, number);
         let kept = Kept {
             failure,
             raised,

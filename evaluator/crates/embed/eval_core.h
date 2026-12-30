@@ -31,7 +31,7 @@ extern "C" {
 
 /* It changes with each change of this file. Each side compares `version` and `size` of the tables of the other side for
  * equality. If one is different, there is no core. */
-#define EC_VERSION 9
+#define EC_VERSION 10
 
 typedef struct ec_text {
   const char *data;
@@ -207,6 +207,9 @@ typedef struct ec_error {
   size_t suggestion_count;
   const ec_text *suggestions; /* the best one first */
   const int32_t *distances;
+  /* Not 0: this error began as a copy of an earlier one of the sender with this number. An exception keeps the text that
+   * somebody asked it for, and so does its copy. */
+  ec_failure copy_of;
 } ec_error;
 
 enum ec_message_kind {

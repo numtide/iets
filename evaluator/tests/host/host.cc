@@ -725,9 +725,9 @@ static void afterError()
     std::cout << "2000 errors, and 32 comparisons\n";
 }
 
-/// The files of a folder in one session, each one as the only file in Nix. Some end in an error, and the session goes on. After 30 files,
-/// or if the evaluator gives its work back, a new session comes.
-static void session(const std::string & folder)
+/// The files of a folder in one session, each one as the only file in Nix. Some end in an error, and the session goes on. After so many
+/// files, or if the evaluator gives its work back, a new session comes.
+static void session(const std::string & folder, int most)
 {
     settings.readOnlyMode = true;
     int files = 0, errors = 0, again = 0, different = 0;
@@ -745,7 +745,7 @@ static void session(const std::string & folder)
     for (auto & entry : std::filesystem::directory_iterator(folder)) paths.push_back(entry.path());
     std::sort(paths.begin(), paths.end());
     for (auto & path : paths) {
-        if (files++ % 30 == 0) now.reset();
+        if (files++ % most == 0) now.reset();
         if (!now) {
             now.emplace();
             nix = std::make_shared<EvalState>(LookupPath{}, openStore(), fetchSettings, evalSettings);
@@ -1401,7 +1401,7 @@ int main(int argc, char ** argv)
         else if (mode == "after-error") afterError(), sameError();
         else if (mode == "abort") abortInside("BRIDGE_ABORTS", args.front(), args.back());
         else if (mode == "late") abortInside("BRIDGE_IS_LATE", args.front(), args.back());
-        else if (mode == "session") session(args.front());
+        else if (mode == "session") session(args.front(), std::stoi(args.back()));
         else if (mode == "ignored") ignored();
         else if (mode == "small") small(500000000);
         else if (mode == "short-memory") shortMemory();

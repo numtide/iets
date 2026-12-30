@@ -321,6 +321,8 @@ fault("names-full", "unit nixeval --lib a_full_table_says_so",
        "            self.is_full = true;\n"))
 fault("grammar-asks-nothing", "ahead calls import-large-set",
       ("eval/src/lex.rs", "if self.next >= self.ask as usize {", "if false && self.next >= self.ask as usize {"))
+fault("host-with-at-an-old-place", "host many-errors",
+      ("eval/src/slow.rs", "None if !par::is_on() || self.heap.done(*place).is_none()", "None if self.heap.done(*place).is_none()"))
 fault("host-numbers-no-root", "host numbers",
       ("eval/src/host.rs", "            .words()\n            .chain(kept)",
        "            .words()\n            .take(0)\n            .chain(kept)"))

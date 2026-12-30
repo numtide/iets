@@ -20,6 +20,7 @@ def load(folder):
 def text(answer):
     err = re.sub(r"\x1b\[[0-9;]*m", "", answer["err"])
     err = re.sub(r"/proc/\d+/fd/pipe:\[\d+\]", "/proc/PID/fd/PIPE", err)
+    err = re.sub(r" after \d+ ms: ", " after N ms: ", err)
     return answer["code"], answer["out"], err
 
 

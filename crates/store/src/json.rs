@@ -4,7 +4,9 @@
 //! comes back with its keys sorted bytewise and the last of two equal keys.
 
 use std::collections::BTreeMap;
-use std::str;
+use std::{fmt, str};
+
+use serde_core::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 
 use crate::sys::json_float::json_float;
 use crate::sys::json_string::json_escape_str;
@@ -25,10 +27,95 @@ enum Node {
 /// JSON object, else Nix's error. The text is kept: its encoding is part of
 /// the derivation (parsed-derivations.cc:StructuredAttrs::parse).
 pub fn check_structured_attrs(text: &[u8]) -> Result<String, DrvError> {
+    if let Ok(s) = str::from_utf8(text)
+        && is_valid_json_object(s)
+    {
+        return Ok(s.to_owned());
+    }
+    // Fall back to the full parser so every error matches nlohmann verbatim.
     normalise_structured_attrs(text)?;
     // the parser stops at a NUL, so the bytes after it are not checked
     String::from_utf8(text.to_vec())
         .map_err(|_| DrvError("cannot process __json attribute: it is not UTF-8".into()))
+}
+
+/// Like [`check_structured_attrs`], reusing an already-owned buffer on success.
+pub(crate) fn check_structured_attrs_owned(text: Vec<u8>) -> Result<String, DrvError> {
+    match String::from_utf8(text) {
+        Ok(s) if is_valid_json_object(&s) => Ok(s),
+        Ok(s) => {
+            normalise_structured_attrs(s.as_bytes())?;
+            Ok(s)
+        }
+        Err(e) => {
+            normalise_structured_attrs(e.as_bytes())?;
+            Err(DrvError(
+                "cannot process __json attribute: it is not UTF-8".into(),
+            ))
+        }
+    }
+}
+
+/// Validates a UTF-8 `__json` object via `serde_json` without building a DOM.
+/// Uses `deserialize_any` (not `IgnoredAny`) for values so overflowing floats
+/// like `1e400` are rejected. Any error, including `serde_json`'s 128-level
+/// recursion limit, falls back to [`normalise_structured_attrs`].
+fn is_valid_json_object(text: &str) -> bool {
+    struct AnyValue;
+
+    impl<'de> Deserialize<'de> for AnyValue {
+        fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+            de.deserialize_any(AnyValue)
+        }
+    }
+
+    impl<'de> Visitor<'de> for AnyValue {
+        type Value = AnyValue;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("any JSON value")
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<Self, E> {
+            Ok(Self)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Self, E> {
+            Ok(Self)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Self, E> {
+            Ok(Self)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Self, E> {
+            Ok(Self)
+        }
+        fn visit_str<E>(self, _: &str) -> Result<Self, E> {
+            Ok(Self)
+        }
+        fn visit_unit<E>(self) -> Result<Self, E> {
+            Ok(Self)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self, A::Error> {
+            while seq.next_element::<AnyValue>()?.is_some() {}
+            Ok(Self)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self, A::Error> {
+            while map.next_entry::<AnyValue, AnyValue>()?.is_some() {}
+            Ok(Self)
+        }
+    }
+
+    struct RootObject;
+
+    impl<'de> Visitor<'de> for RootObject {
+        type Value = ();
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a JSON object")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<(), A::Error> {
+            AnyValue.visit_map(map).map(|_| ())
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_str(document_of(text));
+    de.deserialize_map(RootObject).is_ok() && de.end().is_ok()
 }
 
 /// The members of a `__json` object that `pick` gives a name, each with its
@@ -473,6 +560,11 @@ mod tests {
             (r#"{"a":{},"b":[]}"#, r#"{"a":{},"b":[]}"#),
         ] {
             assert_eq!(norm(text.as_bytes()).as_deref(), Ok(nix), "{text}");
+            assert_eq!(
+                check_structured_attrs(text.as_bytes()).as_deref(),
+                Ok(text),
+                "{text}"
+            );
         }
     }
 
@@ -511,6 +603,14 @@ mod tests {
             (b"", "unexpected end of input"),
             (br#"{"a":01}"#, "expected ',' or '}'"),
             (br#"{"a":1.}"#, "expected digit after '.'"),
+            (br#"{"a":1,}"#, "invalid literal"),
+            (br#"{"a":[1,]}"#, "invalid literal"),
+            (br#"{"a":[1}"#, "expected ',' or ']'"),
+            (br#"{"a":1e}"#, "expected digit after exponent"),
+            (br#"{"a":-}"#, "expected digit after '-'"),
+            (br#"{"a":"\x"}"#, "forbidden character after backslash"),
+            (br#"{"a":tru}"#, "invalid literal"),
+            (br#"{"\ud800":1}"#, "invalid string"),
         ];
         for &(text, err) in cases {
             let got = norm(text).unwrap_err().0;
@@ -519,6 +619,7 @@ mod tests {
                 "{got}"
             );
             assert!(got.contains(err), "{got}");
+            assert_eq!(check_structured_attrs(text).unwrap_err().0, got);
         }
     }
 

@@ -11,7 +11,7 @@ use crate::sys::fx::FxHashMap;
 use super::hash::{
     Hash, HashAlgo, HashError, HashFormat, base16_encode_into, base16_encode_into_bytes, hash_bytes,
 };
-use super::json::{check_structured_attrs, document_of, members};
+use super::json::{check_structured_attrs_owned, document_of, members};
 use super::path::{
     DRV_EXTENSION, IngestionMethod, StorePath, StorePathError, make_fixed_output_path,
     make_output_path, make_text_path_sorted, output_path_name, store_dir,
@@ -750,7 +750,7 @@ impl Derivation {
             ascending(last.as_ref(), &k, || format!("environment variable '{k}'"))?;
             last = Some(k.clone());
             if k == STRUCTURED_ATTRS_ENV {
-                drv.structured_attrs = Some(check_structured_attrs(&v)?);
+                drv.structured_attrs = Some(check_structured_attrs_owned(v)?);
             } else {
                 drv.env.push((k, v));
             }
@@ -1060,22 +1060,27 @@ impl Parser<'_> {
     /// other escape.
     fn bytes(&mut self) -> Result<Vec<u8>, DrvError> {
         self.expect(b"\"")?;
-        let mut out = Vec::new();
-        loop {
-            let c = *self
-                .s
-                .get(self.pos)
-                .ok_or_else(|| DrvError("unterminated string in derivation".into()))?;
-            self.pos += 1;
+        let rest = &self.s[self.pos..];
+        let mut out: Option<Vec<u8>> = None;
+        let mut run = 0;
+        let mut i = 0;
+        while let Some(&c) = rest.get(i) {
             match c {
-                b'"' => break,
+                b'"' => {
+                    self.pos += i + 1;
+                    return Ok(match out {
+                        None => rest[..i].to_vec(),
+                        Some(mut buf) => {
+                            buf.extend_from_slice(&rest[run..i]);
+                            buf
+                        }
+                    });
+                }
                 b'\\' => {
-                    let e = *self
-                        .s
-                        .get(self.pos)
+                    let e = *rest
+                        .get(i + 1)
                         .ok_or_else(|| DrvError("unterminated string in derivation".into()))?;
-                    self.pos += 1;
-                    out.push(match e {
+                    let decoded = match e {
                         b'n' => b'\n',
                         b'r' => b'\r',
                         b't' => b'\t',
@@ -1083,15 +1088,20 @@ impl Parser<'_> {
                         e => {
                             return Err(DrvError(format!("unknown escape '\\{}'", e as char)));
                         }
-                    });
+                    };
+                    let buf = out.get_or_insert_with(|| Vec::with_capacity(i + 16));
+                    buf.extend_from_slice(&rest[run..i]);
+                    buf.push(decoded);
+                    i += 2;
+                    run = i;
                 }
                 b'\n' | b'\r' | b'\t' => {
                     return Err(DrvError("invalid character in string".into()));
                 }
-                c => out.push(c),
+                _ => i += 1,
             }
         }
-        Ok(out)
+        Err(DrvError("unterminated string in derivation".into()))
     }
 
     /// Mirrors aterm.cc:parseUnquotedString: a field from a restricted

@@ -702,7 +702,7 @@ mod memory {
 /// Miri has no `mmap`. Its first addresses are low, so one large allocation has the fixed address of the heap inside.
 #[cfg(miri)]
 mod memory {
-    use super::{CONSTANT_OBJECTS, TABLE_AREAS, TABLES};
+    use super::{CONSTANT_OBJECTS, PAGE, TABLE_AREAS, TABLES};
     use std::alloc::{Layout, alloc};
     use std::io::Result;
     use std::sync::Once;
@@ -713,7 +713,8 @@ mod memory {
         static HEAP: Once = Once::new();
         let (last, last_bytes) = TABLE_AREAS[CONSTANT_OBJECTS - 1];
         HEAP.call_once(|| assert!(allocate(last + last_bytes) <= TABLES));
-        Ok(std::ptr::with_exposed_provenance_mut(if at == 0 { allocate(bytes) } else { at }))
+        let at = if at == 0 { allocate(bytes + PAGE).next_multiple_of(PAGE) } else { at };
+        Ok(std::ptr::with_exposed_provenance_mut(at))
     }
 
     // With a larger alignment than 16, Miri writes zeros to all of these gigabytes.

@@ -57,6 +57,10 @@ pub(super) struct Goal {
     pub tables: usize,
 }
 
+/// With helpers, each heap up to this size is good, and a larger one if at least half of it is live. Nix would need more, but the
+/// parts of the evaluation that wait in several threads are in its goal, too.
+const MOST_ABOVE: usize = 1000 * MIB;
+
 impl Goal {
     /// The goal for a collection behind native code that can hold the first `old` bytes.
     pub fn at(&self, old: usize) -> usize {
@@ -166,6 +170,7 @@ impl Vm {
         let known = self.collector.goal.known.0 as f64 * (old as f64 / settled as f64).min(1.0);
         let known = Weight(known as usize + seen.0);
         let most = known.most_heap(self.other_bytes());
+        let most = if self.par.team.width() > 1 { most.min((2 * live).max(MOST_ABOVE)) } else { most };
         self.collector.goal.known = known;
         if is_whole && (old < self.collector.goal.whole || old <= self.least_old()) {
             self.collector.goal.whole = live;

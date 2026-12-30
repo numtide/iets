@@ -1,6 +1,6 @@
-//! The `narHash` and `lastModified` of archives fetched by `rev` alone, so
-//! each is downloaded once. One file per archive under `<cache root>/revs/`,
-//! named by the sha256 of its URL.
+//! The `narHash` and `lastModified` of archives and Git commits fetched by
+//! `rev` alone, so each is read once. One file per tree under
+//! `<cache root>/revs/`, named by the sha256 of its URL or fingerprint.
 //!
 //! Entries are not verified: anyone who can write the cache directory can
 //! change which tree a revision maps to. Nix's fetcher cache is the same.

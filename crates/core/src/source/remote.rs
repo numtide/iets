@@ -549,6 +549,20 @@ fn substitute(ev: &mut Evaluator, store_path: &str) -> bool {
     }
 }
 
+/// Whether `/nix/store` or the input store has the tree at `sp`. It is
+/// readable there then.
+pub(super) fn held(ev: &mut Evaluator, sp: &StorePath, nar_hash: &Hash) -> bool {
+    ev.known.lock().entry(sp.clone()).or_default();
+    if valid_in_store(ev, sp, IngestionMethod::Recursive, nar_hash) {
+        return true;
+    }
+    let entry = treestore::get(sp.base_name());
+    if let Some(entry) = &entry {
+        adopt(ev, sp, entry);
+    }
+    entry.is_some()
+}
+
 /// A remote input's tree must be readable at its store path so `import` reads
 /// exactly what Nix reads. `/nix/store` is used when it has the tree, then the
 /// user-level input store; archives and files in neither are downloaded into
@@ -564,13 +578,8 @@ pub fn ensure_readable(
     pos: Pos,
 ) -> EvalResult<()> {
     check_local(ev, attrs, pos)?;
-    ev.known.lock().entry(sp.clone()).or_default();
     let full = sp.to_full_string();
-    if valid_in_store(ev, sp, IngestionMethod::Recursive, nar_hash) {
-        return Ok(());
-    }
-    if let Some(entry) = treestore::get(sp.base_name()) {
-        adopt(ev, sp, &entry);
+    if held(ev, sp, nar_hash) {
         return Ok(());
     }
     let name = input_name(ev, attrs);

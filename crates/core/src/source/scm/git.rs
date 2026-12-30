@@ -17,7 +17,8 @@ use std::{fs, iter, str, thread};
 use super::{Commit, Entry, Scm, Snapshot};
 use crate::fetch::git as clone;
 use crate::git;
-use crate::trace::{Kind, Obs, Query, Trace, run_query};
+use crate::source::keyed;
+use crate::trace::{Kind, Obs, Query, Trace, run_query, sha256};
 
 const NULL_REV: &str = "0000000000000000000000000000000000000000";
 
@@ -129,18 +130,21 @@ fn observe(trace: &Trace, p: &Path) -> Option<Vec<u8>> {
 /// file `core.attributesFile` names. libgit2 has no default for the second,
 /// where git reads `$XDG_CONFIG_HOME/git/attributes`, so the `-c` this
 /// gives makes git read the same files. Both files, and the setting, are
-/// observed.
-fn attr_files(trace: &Trace, root: &Path) -> Result<String, String> {
+/// observed. The second value is what the files hold, `None` when one is there
+/// and iets cannot read it.
+fn attr_files(trace: &Trace, root: &Path) -> Result<(String, Option<Vec<u8>>), String> {
+    let read = |p: PathBuf| observe(trace, &p).or_else(|| (!p.exists()).then(Vec::new));
     let info = output(root, &["rev-parse", "--git-path", "info/attributes"])?;
     let info = String::from_utf8_lossy(&info).trim_end().to_string();
-    observe(trace, &root.join(info));
+    let info = read(root.join(info));
     let (status, global) = ask(trace, root, Query::GitAttributesFile)?;
     let global = String::from_utf8_lossy(printed_path(&global)).to_string();
     if status != 0 || global.is_empty() {
-        return Ok("core.attributesFile=/dev/null".into());
+        return Ok(("core.attributesFile=/dev/null".into(), info));
     }
-    observe(trace, &root.join(&global));
-    Ok(format!("core.attributesFile={global}"))
+    let files = info.zip(read(root.join(&global)));
+    let config = format!("core.attributesFile={global}");
+    Ok((config, files.map(|(a, b)| [a, b].join(&0))))
 }
 
 /// Paths with a given attribute value, relative to the repository root.
@@ -152,7 +156,7 @@ pub(crate) fn attribute_paths(
     attr: (&str, &[u8]),
     paths: impl Iterator<Item = impl AsRef<[u8]>>,
 ) -> Result<Option<HashSet<Vec<u8>>>, String> {
-    let config = attr_files(trace, root)?;
+    let (config, _) = attr_files(trace, root)?;
     let mut stdin = Vec::new();
     for p in paths {
         stdin.extend_from_slice(p.as_ref());
@@ -606,12 +610,37 @@ pub fn resolve_submodule_url(base: &str, url: &str) -> String {
     format!("{base}{sep}{rest}")
 }
 
+/// Whether the repository at `root` has the commit `rev`.
+fn has_commit(root: &Path, rev: &str) -> Result<bool, String> {
+    Ok(run(root, &["cat-file", "-e", &format!("{rev}^{{commit}}")])?.0 == 0)
+}
+
+/// git.cc:getFingerprint, and the attribute files outside the commit, which
+/// can change the tree too. `None` when the repository does not have `rev`
+/// or iets cannot read such a file.
+pub fn fingerprint(
+    trace: &Trace,
+    root: &Path,
+    rev: &str,
+    export: bool,
+    lfs: bool,
+) -> Result<Option<String>, String> {
+    if !has_commit(root, rev)? {
+        return Ok(None);
+    }
+    let key = format!("git:{rev};exportIgnore={export};lfs={lfs}");
+    if !export && !lfs {
+        return Ok(Some(key));
+    }
+    let (_, files) = attr_files(trace, root)?;
+    Ok(files.map(|f| format!("{key};attributes={}", keyed::name(&sha256(&f)))))
+}
+
 /// The tree of `rev`, as git.cc:getAccessorFromCommit reads a local
 /// repository: every blob as it is stored, a submodule as an empty
 /// directory, and with `export`, no entry that `export-ignore` drops.
 fn tree_at(trace: &Trace, root: &Path, rev: &str, export: bool) -> Result<Option<Commit>, String> {
-    let commit = format!("{rev}^{{commit}}");
-    if run(root, &["cat-file", "-e", &commit])?.0 != 0 {
+    if !has_commit(root, rev)? {
         return Ok(None);
     }
     let unreadable = || {
@@ -1140,7 +1169,7 @@ mod tests {
         let root = d.path();
         commit(root, &[("a", "a")]);
         git(root, &["config", "core.attributesFile", "/attributes "]);
-        let attributes = attr_files(&Trace::default(), root).unwrap();
+        let (attributes, _) = attr_files(&Trace::default(), root).unwrap();
         assert_eq!(attributes, "core.attributesFile=/attributes ");
         fs::write(root.join(".git/commondir"), "/common \r\n").unwrap();
         assert_eq!(common_dir(root).unwrap(), Path::new("/common "));

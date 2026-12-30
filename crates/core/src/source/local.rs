@@ -15,8 +15,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::{fs, io, mem, thread};
 
+use super::remote::held;
 use super::scm::{self, Commit, Entry, Scm, Snapshot, git};
-use super::{AttrVal, Attrs, Tree, store_commit};
+use super::{AttrVal, Attrs, Tree, revs, store_commit};
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos};
 use crate::store::hash::{Hash, HashAlgo};
 use crate::store::nar;
@@ -176,26 +177,49 @@ pub fn commit_tree(
     lfs: bool,
     pos: Pos,
 ) -> EvalResult<Option<Tree>> {
-    let commit = scm
-        .tree_at(ev.trace(), root, rev, export)
-        .and_then(|c| match c {
-            Some(mut c) if lfs => {
-                fetch::lfs::smudge(ev.trace(), root, rev, &mut c.entries).map(|_| Some(c))
+    let io = |e: String| Error::boxed(ErrorKind::Io, e, pos);
+    // with `local_ok`, a run that refuses a submodule on this machine does not
+    // get one from another run
+    let key = git::fingerprint(ev.trace(), root, rev, export, lfs)
+        .map_err(io)?
+        .map(|k| format!("{k};submodules={};local={local_ok}", submodules.is_some()))
+        // the key has no attribute files of a submodule on this machine
+        .filter(|_| !(lfs && local_ok && submodules.is_some()));
+    let kept = revs::dir(None).zip(key);
+    let known = kept.as_ref().and_then(|(dir, key)| {
+        let (hash, date) = revs::get(dir, key, ev.trace())?;
+        let path = treestore::store_path(name, &hash).ok()?;
+        held(ev, &path, &hash).then_some((path, hash, date))
+    });
+    let (path, hash, last_modified) = match known {
+        Some(known) => known,
+        None => {
+            let commit = scm
+                .tree_at(ev.trace(), root, rev, export)
+                .and_then(|c| match c {
+                    Some(mut c) if lfs => {
+                        fetch::lfs::smudge(ev.trace(), root, rev, &mut c.entries).map(|_| Some(c))
+                    }
+                    c => Ok(c),
+                })
+                .and_then(|c| match (c, submodules) {
+                    (Some(c), Some(r#ref)) => {
+                        mount_submodules(ev.trace(), root, c, r#ref, local_ok, lfs).map(Some)
+                    }
+                    (c, _) => Ok(c),
+                })
+                .map_err(io)?;
+            let Some(commit) = commit else {
+                return Ok(None);
+            };
+            let date = commit.last_modified;
+            let (path, hash) = store_commit(ev, name, commit, pos)?;
+            if let Some((dir, key)) = &kept {
+                revs::put(dir, key, &hash, date);
             }
-            c => Ok(c),
-        })
-        .and_then(|c| match (c, submodules) {
-            (Some(c), Some(r#ref)) => {
-                mount_submodules(ev.trace(), root, c, r#ref, local_ok, lfs).map(Some)
-            }
-            (c, _) => Ok(c),
-        })
-        .map_err(|e| Error::boxed(ErrorKind::Io, e, pos))?;
-    let Some(commit) = commit else {
-        return Ok(None);
+            (path, hash, date)
+        }
     };
-    let last_modified = commit.last_modified;
-    let (path, hash) = store_commit(ev, name, commit, pos)?;
     Ok(Some(Tree {
         path,
         attrs: Attrs::from([

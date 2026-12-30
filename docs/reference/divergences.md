@@ -497,6 +497,8 @@ ways:
   `file` for local repositories, even if your git config allows more. In
   pure evaluation and under `restrict-eval`, a mirror that the `insteadOf` of
   your git config names is local too, but not for a URL with a `..`.
+- When `core.attributesFile` or `info/attributes` changes, `exportIgnore` and
+  `lfs` follow it. Nix keeps the result it cached for the `rev`.
 - In pure evaluation, an SCP-like URL (`user@host:path`) without a `rev`
   fails.
 

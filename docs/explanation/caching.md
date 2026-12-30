@@ -13,7 +13,7 @@ directory with no daemon and no signature.
 | fetched inputs | `~/.cache/iets/inputs` | one file | the store path the lock implies |
 | Git clones | `~/.cache/iets/git` | one bare repository | the URL |
 | Git LFS objects | `~/.cache/iets/lfs` | one file | the object's sha256 |
-| fetched revisions | `~/.cache/iets/revs` | one file | the URL of the archive |
+| fetched revisions | `~/.cache/iets/revs` | one file | the URL of the archive, or the Git revision and fetch options |
 | build outputs | `~/.cache/iets/outputs` | one directory | the output's store path |
 
 `--no-tracing-cache` and `--no-ir-cache` turn off one cache each, and
@@ -420,9 +420,12 @@ full nixpkgs revision takes 7.7 s and 94 MB peak, unpacked 13.5 s and
 382 MB.
 
 `revs/` holds the NAR hash of each archive that was fetched by revision
-alone, one file per archive URL, so the archive is downloaded once. Unlike
-an input-store entry, these files are not verified: anyone who can write
-the cache directory can change which tree a revision maps to. Nix's fetcher
+alone, one file per archive URL, so the archive is downloaded once. It
+also holds the NAR hash of each Git revision, keyed as in Nix on the
+revision, `submodules`, `exportIgnore` and `lfs`. iets adds the attribute
+files outside the commit, because they can change the tree. Unlike an
+input-store entry, these files are not verified: anyone who can write the
+cache directory can change which tree a revision maps to. Nix's fetcher
 cache is the same.
 
 `valid-paths/` holds one file per path in `/nix/store` that iets hashed

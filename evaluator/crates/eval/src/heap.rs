@@ -424,10 +424,12 @@ pub struct Heap {
     earlier_bytes: usize,
     /// See `Task::root`.
     pub(crate) root: u32,
-    /// What this helper filled, where the last pieces of objects and of thunks start, and how many belong to earlier cells.
+    /// What this helper filled, where the last pieces of objects and of thunks start, and how many belong to earlier cells, with how
+    /// many bytes.
     pieces: Vec<Piece>,
     piece: EndWords,
     earlier_pieces: usize,
+    bytes_of_pieces: usize,
     /// The bytes of the area for objects and of the one for thunks that have their memory, at the last collection.
     touched: [usize; 2],
     /// The frame of a file: no slots, no outer frame.
@@ -496,6 +498,7 @@ impl Heap {
             pieces: Vec::new(),
             piece: EndWords::default(),
             earlier_pieces: 0,
+            bytes_of_pieces: 0,
             touched: [0; 2],
             root_frame: 0,
             counts: Counts::default(),
@@ -610,20 +613,38 @@ impl Heap {
     /// After a cell of a task. The pieces of small ones stay for the next one.
     pub(crate) fn end_pieces(&mut self, has_value: bool, has_parts: bool) -> Option<Vec<Piece>> {
         self.end_piece();
-        if !has_value {
-            self.pieces.truncate(self.earlier_pieces);
-        } else if has_parts || ahead::bytes_of(&self.pieces) >= ahead::SMALL_ROOT {
-            self.earlier_pieces = 0;
-            return Some(std::mem::take(&mut self.pieces));
+        if has_value {
+            self.join_pieces();
+            if has_parts || self.bytes_of_pieces >= ahead::SMALL_ROOT {
+                (self.earlier_pieces, self.bytes_of_pieces) = (0, 0);
+                return Some(std::mem::take(&mut self.pieces));
+            }
         }
-        self.earlier_pieces = self.pieces.len();
+        self.pieces.truncate(self.earlier_pieces);
         None
+    }
+
+    /// The last cell has a value, so its pieces belong to the earlier ones. Mostly each of them starts at the end of one of these.
+    fn join_pieces(&mut self) {
+        let mut count = self.earlier_pieces;
+        for i in self.earlier_pieces..self.pieces.len() {
+            let (start, end) = self.pieces[i];
+            self.bytes_of_pieces += (end - start) as usize * 8;
+            match self.pieces[count.saturating_sub(2)..count].iter_mut().find(|last| last.1 == start) {
+                Some(last) => last.1 = end,
+                None => {
+                    self.pieces[count] = (start, end);
+                    count += 1;
+                }
+            }
+        }
+        self.earlier_pieces = count;
     }
 
     /// A collection has moved all.
     pub(crate) fn forget_pieces(&mut self) {
         self.pieces.clear();
-        self.earlier_pieces = 0;
+        (self.earlier_pieces, self.bytes_of_pieces) = (0, 0);
     }
 
     /// Without the sign of `note_part`.
@@ -1740,5 +1761,25 @@ mod tests {
         let thunk = heap.new_thunk(3 << 2 | state::CODE, 4);
         assert!(is_thunk(thunk) && heap.done(thunk).is_none());
         assert_eq!(heap.done(TRUE), Some(TRUE));
+    }
+
+    #[test]
+    fn the_pieces_of_many_small_cells_are_few() {
+        let (_lock, mut heap) = heap();
+        let most = (ahead::SMALL_ROOT / 8) as Word;
+        let mut end_cell = |new: &[Piece], has_value: bool| {
+            heap.pieces.extend_from_slice(new);
+            let ended = heap.end_pieces(has_value, false);
+            (heap.pieces.clone(), ended)
+        };
+        for i in 0..100 {
+            end_cell(&[(100 + i, 101 + i), (1 << 20 | i * 2, 1 << 20 | (i * 2 + 2))], true);
+        }
+        let first = [(100, 200), (1 << 20, 1 << 20 | 200)];
+        assert_eq!(end_cell(&[], true).0, first);
+        assert_eq!(end_cell(&[(200, 300)], false).0, first, "a cell without a value");
+        let (kept, ended) = end_cell(&[(300, most)], true);
+        assert_eq!((kept, ended), (vec![], Some(vec![first[0], first[1], (300, most)])));
+        assert_eq!(end_cell(&[(most, most + 5)], true).0, [(most, most + 5)], "the sum starts again");
     }
 }

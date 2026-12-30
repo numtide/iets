@@ -137,6 +137,8 @@ Some parts still say BAD there, and no value is wrong:
   error, and `nixeval eval` does not. The package has the text of Nix;
 - on macOS, `ways/copies` and the way `copies` of `random/items.py` are "unused", because the evaluator makes no copies of the process there;
 - `errors-of-a-loop` of `garbage` needs more memory than its limit, and on macOS also `set-equal` and `text-trim`, and with 8 threads sometimes `loop-try` (75 to 80 MB, the limit is 76);
+- `ways/copies/equal-with-large-results` says "crash" in the part `collections`: a collection and a copy at each place need more than 8 minutes, and the
+  limit is 4. It is the same on x86-64;
 - `edits/time` says "value" or "test" if its first runs need more than 3 seconds, as on a busy computer;
 - on macOS, `garbage` and `ways/cycle-of-items` need a Nix that may use more than 3 GB, and `package/texts.py` needs more than 3 GB itself;
 - a computer where the user root has channels gives them in `builtins.nixPath`. `semantics/misc-names` and `nix/eval-okay-search-path` do

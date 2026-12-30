@@ -181,7 +181,7 @@ enum ec_class {
   EC_INTERRUPTED,
   EC_USAGE,              /* Nix adds "Try 'nix --help' for more information." */
   /* The core cannot go on. No other question of this session has an answer.
-   * EC_CAREFUL: a new session with EC_IN_ORDER will work. EC_DEAD: only Nix can do it. */
+   * EC_CAREFUL: try a new session with EC_IN_ORDER first. EC_DEAD: only Nix can do it. */
   EC_CAREFUL = 100,
   EC_DEAD,
 };
@@ -299,8 +299,9 @@ typedef struct ec_read {
 typedef struct ec_memory {
   uint64_t free;         /* how many bytes this process can still take, with all that the system can take back, such as the
                           * pages of files. ~0: nobody knows it */
-  uint32_t can_end;      /* 1: the evaluation can begin again without the core. So the core ends with EC_DEAD before the system
-                          * ends a process that has too much. 0: it goes on, as Nix does */
+  uint64_t most;         /* how many bytes all processes with this limit can have together */
+  uint32_t can_end;      /* 1: the evaluation can begin again. So the core ends before the system ends a process that has too
+                          * much: with EC_CAREFUL if it has several threads, and with EC_DEAD if not. 0: it goes on, as Nix does */
   uint32_t zero;
 } ec_memory;
 

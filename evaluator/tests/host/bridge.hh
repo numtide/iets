@@ -351,7 +351,7 @@ struct Bridge
             },
             .memory = [](void * self, ec_memory * out) {
                 auto & c = of(self);
-                *out = {.free = ~0ull, .can_end = c.memory.canEnd};
+                *out = {.free = ~0ull, .most = c.memory.all, .can_end = c.memory.canEnd};
                 if (!c.memory.all) return;
                 auto taken = c.memory.others + ownMemory();
                 out->free = c.memory.all - std::min(c.memory.all, taken);

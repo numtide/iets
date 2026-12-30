@@ -131,7 +131,7 @@ nothing else has words, so a collection comes there, too: it can free what the l
 - With little memory, the goal is at most one half of what the heap can have, and the helpers stop when two thirds are full. If only 1 part in 16 is
   free, the next safe point collects if an eighth of the heap is new after its fence (`Vm::is_memory_full`), what it freed goes back to the system,
   and the helpers rest for some collections. Without the rule for the new part, a program that needs nearly all memory would only collect.
-  `docs/nix.md` says what a full memory means.
+  `docs/nix.md` says what a full memory means, and `sys::need_memory` is for each large step between two safe points.
 
 A helper that is in a function of the host can stay there for ever: a pipe can have no writer. The main thread waits for it 20 ms, and
 then takes its part of the heap and its thunks (`Team::take_from_those_away`). The thread sleeps when it comes back, and another one gets its

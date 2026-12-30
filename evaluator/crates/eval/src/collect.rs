@@ -488,7 +488,7 @@ impl Vm {
                 let is_inside = !is_program && self.par.team.are_results_large();
                 self.set_goal_after(seen, old, settled, is_outside, fence == native, is_inside);
             }
-            if is_full {
+            if is_full || sys::has_to_end(0) {
                 self.leave_room();
             }
             if native::host::is_there() {
@@ -497,6 +497,9 @@ impl Vm {
         }
         if is_good || is_test && !is_due {
             return self.look_later();
+        }
+        if sys::has_to_end(0) {
+            self.leave_room();
         }
         if is_due {
             // The main thread goes on, and it can be a long time until a collection is possible.

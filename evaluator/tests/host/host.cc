@@ -5,6 +5,7 @@
 //   host stop [LOOP]         an interrupt in each kind of loop
 //   host dead                too little room for values: Nix goes on without the evaluator
 //   host full-tables         the same if the names of sets need all memory
+//   host full-native         the same if one call of a builtin needs it
 //   host small               much garbage with little memory
 //   host short-memory        other processes have the memory, at the start or all the time
 //   host ignored             errors that Nix ignores (EC_TRY), with several threads
@@ -290,11 +291,14 @@ static void shortMemory()
     auto usual = run("much memory");
     memory.all = 4000 * MB;
     memory.others = 3900 * MB;
+    std::atomic<bool> isDone = false;
     std::thread other([&] {
+        while (!memory.questions && !isDone) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
         memory.others = 0;
     });
     auto atStart = run("little at the start");
+    isDone = true;
     other.join();
     check(memory.least < 100 * MB, "the memory was never short");
     check(atStart <= usual + 12, fmt("%d collections, but %d with much memory", atStart, usual));
@@ -321,10 +325,13 @@ static void dead(size_t limit, bool isRoom, const std::string & program)
         why = e.why;
         what = e.what();
     }
-    check(why == EC_DEAD, fmt("the class of the error is %d", why));
+    // With less memory, one thread can perhaps do it. With less room for the heap, it cannot.
+    auto want = !isRoom && getEnv("BRIDGE_THREADS") != "1" ? EC_CAREFUL : EC_DEAD;
+    check(why == want, fmt("the class of the error is %d, and not %d", why, uint32_t(want)));
     rusage use;
     getrusage(RUSAGE_SELF, &use);
-    auto most = limit / 4 * 5 + (250u << 20);
+    // The libraries of Nix are in the memory, too.
+    auto most = isRoom ? limit / 4 * 5 + (250u << 20) : limit + (100u << 20);
     check(use.ru_maxrss * 1024ul < most, fmt("the limit is %d MB, and the process had %d MB", limit >> 20, use.ru_maxrss >> 10));
     Value v;
     session.state->eval(session.state->parseExprFromString("1 + 1", session.state->rootPath(CanonPath::root)), v);
@@ -334,7 +341,7 @@ static void dead(size_t limit, bool isRoom, const std::string & program)
         session.force("1");
         check(false, "a question to a dead evaluator has an answer");
     } catch (CoreStopped & e) {
-        check(e.why == EC_DEAD, "a second error has another class");
+        check(e.why == want, "a second error has another class");
     }
     auto start = Clock::now();
     session.bridge.reset();
@@ -1329,6 +1336,9 @@ int main(int argc, char ** argv)
         else if (mode == "full-tables")
             dead(1500000000, false, "(builtins.foldl' (a: i: { s = a.s // { \"k${toString i}\" = i; }; n = a.n + builtins.length (builtins.attrValues a.s); before = a; })"
                  " { s = { }; n = 0; } (builtins.genList (i: i) 25000)).n");
+        else if (mode == "full-native")
+            dead(400000000, false, "builtins.length (builtins.attrNames (builtins.listToAttrs"
+                 " (builtins.genList (i: { name = \"n${toString i}\"; value = i; }) 3000000)))");
         else if (mode == "collections" || mode == "numbers" || mode == "answers") collections(mode);
         else if (mode == "away") away();
         else if (mode == "fork") children(args.front());

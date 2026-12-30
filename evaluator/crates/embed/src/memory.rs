@@ -6,6 +6,13 @@ use std::alloc::{GlobalAlloc, Layout, System};
 
 use native::vm::{self, LEAST_PAGE};
 
+/// The system can end the process while such an area gets its pages, so the evaluator ends before.
+fn need(bytes: usize) {
+    if bytes >= nixeval::sys::LEAST_NEED {
+        nixeval::sys::need_memory_for_area(bytes);
+    }
+}
+
 /// An area costs some calls of the system, so small ones must stay in the allocator.
 const LARGE: usize = 4 * LEAST_PAGE;
 
@@ -18,6 +25,7 @@ fn is_large(bytes: usize, align: usize) -> bool {
 unsafe impl GlobalAlloc for Memory {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if is_large(layout.size(), layout.align()) {
+            need(layout.size());
             return vm::area(layout.size());
         }
         unsafe { System.alloc(layout) }
@@ -41,7 +49,10 @@ unsafe impl GlobalAlloc for Memory {
 
     unsafe fn realloc(&self, at: *mut u8, layout: Layout, bytes: usize) -> *mut u8 {
         match (is_large(layout.size(), layout.align()), is_large(bytes, layout.align())) {
-            (true, true) => unsafe { vm::resize_area(at, layout.size(), bytes) },
+            (true, true) => {
+                need(bytes.saturating_sub(layout.size()));
+                unsafe { vm::resize_area(at, layout.size(), bytes) }
+            }
             (false, false) => unsafe { System.realloc(at, layout, bytes) },
             _ => {
                 // SAFETY: the caller has made sure that the new size is good for this alignment.

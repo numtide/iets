@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""memory.py PACKAGE [programs|jobs|full|shared]    little free memory, in a small control group, against Nix 2.36.0
+"""memory.py PACKAGE [programs|again|jobs|names|full|shared]    little free memory, in a small control group, against Nix 2.36.0
 
 First another process has most of the memory for one second, or pages of a file fill it. Nix goes on, so the evaluator has to do so, too: no
-new start without it, and no job without its result. `full`: the evaluator really cannot go on. Then nix-eval-jobs may not look successful.
-`shared`: two jobs with the same failed value. The first three need systemd-run, and the last three need NIX_EVAL_JOBS, a nix-eval-jobs
-with the libraries of PACKAGE."""
+new start without it, and no job without its result. `again`: the evaluator needs more memory than there is, so the program begins again
+before the system ends it. `names`: a job with very many names of attributes, in the memory that Nix needs for it. `full`: the evaluator
+really cannot go on. Then nix-eval-jobs may not look successful. `shared`: two jobs with the same failed value. All need systemd-run, and those
+with jobs need NIX_EVAL_JOBS, a nix-eval-jobs with the libraries of PACKAGE."""
 
 import json
 import os
@@ -24,7 +25,7 @@ JOBS = 300
 # About 100 MB live from the start to the end, and much garbage.
 PROGRAM = """
 let
-  inherit (builtins) concatLists foldl' genList length listToAttrs toString;
+  inherit (builtins) attrNames concatLists foldl' genList length listToAttrs toString;
   keep = genList (i: { inherit i; j = [ i i i i ]; }) 400000;
   sum = foldl' (a: x: a + x.i) 0;
   work = n: i: foldl' (a: k: a + length (concatLists (genList (x: [ x a k i ]) 300)) - 1200) i (genList (k: k) n);
@@ -47,6 +48,31 @@ in
       input = drv "input" (builtins.fetchurl "https://example.invalid/a");
     in
     { a = drv "job-a" input; b = drv "job-b" input; };
+  # All of it lives until the end, and no collection is possible before it.
+  nested =
+    let
+      go = d:
+        let g = foldl' (a: k: a + length (genList (x: [ x a k d ]) 1000)) 0 (genList (k: k) 200);
+        in if d == 0 then g else foldl' (a: x: a + x + go (d - 1)) g [ 1 ];
+    in go 240;
+  tables =
+    let
+      l = genList (i: {
+        "a${toString i}" = i; "b${toString i}" = 2; "c${toString i}" = 2; "d${toString i}" = 2;
+        "e${toString i}" = 2; "f${toString i}" = 2; "g${toString i}" = 2; "h${toString i}" = 2;
+      }) 200000;
+    in foldl' (a: x: a + length (attrNames x)) 0 l + length l;
+  long = length (attrNames (listToAttrs (genList (i: { name = "n${toString i}"; value = i; }) 3000000)));
+  names = {
+    a = (job 1).value;
+    b = (job (
+      let l = genList (i: { "a${toString i}" = i; "b${toString i}" = 2; c = 3; }) 400000;
+      in foldl' (a: x: a + x.c + length (attrNames x)) 0 l + length l)).value;
+    c = (job 2).value;
+    d = (job (
+      let s = { a = 1; b = 2; c = 3; }; l = genList (i: s // { "a${toString i}" = i; }) 400000;
+      in foldl' (a: x: a + length (attrNames x)) 0 l + length l)).value;
+  };
 }
 """.replace("JOBS", str(JOBS))
 
@@ -78,13 +104,13 @@ def inside(before, folder, command):
     os.execv(command[0], command)
 
 
-def run(before, command, **more):
+def run(before, command, room=None, **more):
     """@return the exit status, stdout, stderr and the log of the evaluator"""
     with tempfile.TemporaryDirectory() as folder:
         env = {name: value for name, value in os.environ.items() if not name.startswith(("NIX_", "_NIX_"))}
         env |= dict(HOME=folder, XDG_CACHE_HOME=f"{folder}/cache", NIX_REMOTE=f"{folder}/root", NIX_CONF_DIR="/var/empty",
                     NIX_USER_CONF_FILES="/dev/null", _NIX_EVAL_CORE_LOG=f"{folder}/log", NO_COLOR="1") | more
-        scope = ["systemd-run", "--user", "--scope", "-q", "--expand-environment=no", "-p", f"MemoryMax={ROOM[before]}", "-p", "MemorySwapMax=0",
+        scope = ["systemd-run", "--user", "--scope", "-q", "--expand-environment=no", "-p", f"MemoryMax={room or ROOM[before]}", "-p", "MemorySwapMax=0",
                  "-p", "OOMPolicy=continue"]
         itself = [sys.executable, os.path.abspath(__file__), "--inside", before, folder]
         try:
@@ -117,6 +143,43 @@ def programs(package, file):
                 problems.append(f"the log is {got[3]!r}"[:300])
             count = re.search(r" collections (\d+)", got[3])
             report(f"a program with {threads} threads, memory full by {before}", problems, f", {count and count[1]} collections")
+
+
+# The value, its room in MB, the number of threads, and how the program begins again. Nix needs less than the room, but not for `long`:
+# only the evaluator with one thread can do that.
+AGAIN = [
+    ("nested", 600, 1, "again without the core.*"),
+    ("nested", 880, 1, "again without the core.*"),
+    ("nested", 600, 8, "again in order.*again without the core.*"),
+    ("tables", 400, 1, ""),
+    ("tables", 300, 8, ".*"),
+    ("long", 480, 8, "(again in order[^,]*)?"),
+    ("long", 520, 8, "(again in order[^,]*)?"),
+]
+
+
+def again(package, file):
+    want = {}
+    for name, room, threads, how in AGAIN:
+        command = ["nix-instantiate", "--eval", "--strict", "-E", f"(import {file}).{name}"]
+        want[name] = want.get(name) or run("nothing", [f"{NIX}/{command[0]}", *command[1:]])
+        assert want[name][0] == 0, want[name]
+        got = run("nothing", [f"{package}/bin/{command[0]}", *command[1:]], room * MB, _NIX_EVAL_CORE_THREADS=str(threads))
+        problems = [] if got[:3] == want[name][:3] else [f"Nix gives {want[name][:3]}, and this {got[:3]}"[:600]]
+        starts = ", ".join(line for line in got[3].splitlines() if "again" in line)
+        if not got[3].startswith("on\n") or not re.fullmatch(how, starts):
+            problems.append(f"the log is {got[3]!r}"[:300])
+        report(f"{name} with {threads} threads in {room} MB", problems, f", {starts or 'no new start'}")
+
+
+def names(program, file):
+    """The room is a little more than Nix 2.36.0 needs."""
+    for room in (220, 240):
+        code, out, err, log = run("nothing", [program, "--workers", "1", "--expr", f"(import {file}).names"], room * MB)
+        lines = [json.loads(line) for line in out.splitlines()]
+        good = sorted(line["attr"] for line in lines if line.get("drvPath"))
+        is_good = code == 0 and good == ["a", "b", "c", "d"] and log.startswith("on\n")
+        report(f"jobs with many names in {room} MB", [] if is_good else [f"status {code}, good: {good}, {lines} {err[-300:]}"[:900]])
 
 
 def jobs(program, file):
@@ -161,7 +224,7 @@ def shared(program, file):
 
 
 def main():
-    package, parts = sys.argv[1].rstrip("/"), sys.argv[2:] or ["programs", "jobs", "full", "shared"]
+    package, parts = sys.argv[1].rstrip("/"), sys.argv[2:] or ["programs", "again", "jobs", "names", "full", "shared"]
     if not shutil.which("systemd-run"):
         sys.exit("not run: there is no systemd-run")
     program = os.environ.get("NIX_EVAL_JOBS")
@@ -170,12 +233,12 @@ def main():
         with open(file, "w") as out:
             out.write(PROGRAM)
         for part in parts:
-            if part == "programs":
-                programs(package, file)
+            if part in ("programs", "again"):
+                {"programs": programs, "again": again}[part](package, file)
             elif not program:
                 print(f"{part}: not run, set NIX_EVAL_JOBS")
             else:
-                {"jobs": jobs, "full": full, "shared": shared}[part](program, file)
+                {"jobs": jobs, "names": names, "full": full, "shared": shared}[part](program, file)
     sys.exit(bad != 0)
 
 

@@ -1,6 +1,7 @@
 //! A thin layer over the crate `native` and the file system.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::io::{Error, ErrorKind, Read, Result};
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
@@ -156,8 +157,9 @@ static FREE_MEMORY: AtomicUsize = AtomicUsize::new(usize::MAX);
 static NEXT_QUESTION: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// The time of the last question.
 static LAST_QUESTION: Mutex<Option<Instant>> = Mutex::new(None);
-/// `can_end` of `ec_memory`.
+/// `can_end` and `most` of `ec_memory`.
 static CAN_END: AtomicBool = AtomicBool::new(false);
+static MOST_MEMORY: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 /// How full the memory is. A part of all, but at least so many bytes, is free.
 #[derive(Clone, Copy)]
@@ -198,6 +200,7 @@ pub(crate) fn ask_memory() -> Option<usize> {
     FREE_MEMORY.store(free, Ordering::Relaxed);
     ALL_MEMORY.store(own.saturating_add(free), Ordering::Relaxed);
     CAN_END.store(memory.can_end != 0, Ordering::Relaxed);
+    MOST_MEMORY.store(memory.most as usize, Ordering::Relaxed);
     NEXT_QUESTION.store(own.saturating_add((free / 16).clamp(LEAST, MOST)), Ordering::Relaxed);
     *LAST_QUESTION.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
     Some(own.saturating_add(free))
@@ -208,8 +211,13 @@ pub(crate) fn has_memory_limit() -> bool {
 }
 
 /// It reads a file, so ask only after some megabytes.
-#[cold]
 pub(crate) fn is_memory(full: Full) -> bool {
+    is_memory_after(full, 0)
+}
+
+/// The same for the time after the process has taken so many bytes more.
+#[cold]
+fn is_memory_after(full: Full, bytes: usize) -> bool {
     // In a full memory, each of many helpers asks again and again, and the host has to read many files.
     const NEW: Duration = Duration::from_millis(5);
     let is_over = |own: usize, all: usize| own.saturating_add(full.left(all)) > all;
@@ -219,7 +227,7 @@ pub(crate) fn is_memory(full: Full) -> bool {
     if all == usize::MAX {
         return false;
     }
-    let Some(own) = private_bytes() else { return false };
+    let Some(own) = private_bytes().map(|own| own.saturating_add(bytes)) else { return false };
     if own < NEXT_QUESTION.load(Ordering::Relaxed) && !is_over(own, all) {
         return false;
     }
@@ -232,12 +240,60 @@ pub(crate) fn most_for_helpers() -> Option<usize> {
     (all != usize::MAX).then(|| all.saturating_sub(Full::ForHelpers.left(all)))
 }
 
-/// The evaluation has to end before the system ends the process. That is only of use if it can begin again with less memory, so not
-/// if other processes have nearly all.
+/// The evaluation has to end before it takes so many bytes, because the system would end the process. That is only of use if it can
+/// begin again with less memory, so not if other processes have nearly all.
+#[inline]
+pub(crate) fn has_to_end(bytes: usize) -> bool {
+    CAN_END.load(Ordering::Relaxed) && has_to_end_soon(bytes)
+}
+
 #[cold]
-pub(crate) fn has_to_end() -> bool {
+#[inline(never)]
+fn has_to_end_soon(bytes: usize) -> bool {
     const LEAST: usize = 256 << 20;
-    is_memory(Full::Lost) && CAN_END.load(Ordering::Relaxed) && private_bytes().is_some_and(|own| own >= LEAST)
+    let least = LEAST.min(MOST_MEMORY.load(Ordering::Relaxed) / 2);
+    is_memory_after(Full::Lost, bytes) && private_bytes().is_some_and(|own| own.saturating_add(bytes) >= least)
+}
+
+/// Before the process takes so many bytes at once: a table that grows, or a large object. The looks at the heap see such a step too
+/// late.
+#[inline]
+pub(crate) fn need_memory(bytes: usize) {
+    if bytes >= LEAST_NEED && has_to_end(bytes) {
+        exit_memory();
+    }
+}
+
+/// For less, nobody has to ask.
+pub const LEAST_NEED: usize = 1 << 20;
+
+/// The same for the allocator. A helper cannot leave there, because it can be in the middle of a change. What it takes is small, or
+/// it has asked.
+#[cold]
+pub fn need_memory_for_area(bytes: usize) {
+    if !crate::ahead::is_helper() && !ONLY_RESERVES.get() {
+        need_memory(bytes);
+    }
+}
+
+thread_local! {
+    static ONLY_RESERVES: Cell<bool> = const { Cell::new(false) };
+}
+
+/// For an area that gets most of its pages later, or never.
+pub(crate) fn only_reserve<T>(make: impl FnOnce() -> T) -> T {
+    ONLY_RESERVES.set(true);
+    let made = make();
+    ONLY_RESERVES.set(false);
+    made
+}
+
+/// Another evaluation has to do the work. One thread needs less memory than many, and mostly less than Nix.
+#[cold]
+pub(crate) fn exit_memory() -> ! {
+    const TEXT: &str = "error: evaluator memory is full\n";
+    crate::ahead::leave_if_helper();
+    if crate::par::is_on() { host::end_to_begin_in_order(TEXT) } else { host::end(TEXT) }
 }
 
 /// `bytes`, or a quarter of the free memory, if that is less.

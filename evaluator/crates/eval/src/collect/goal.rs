@@ -102,8 +102,8 @@ impl Vm {
         if self.heap.is_shared() || !sys::has_memory_limit() {
             return;
         }
-        if sys::has_to_end() {
-            sys::exit_full("heap");
+        if sys::has_to_end(0) {
+            sys::exit_memory();
         }
         self.heap.look_after(sys::step_in_memory(MOST_STEP).max(LEAST_STEP), false);
     }
@@ -111,10 +111,10 @@ impl Vm {
     /// The same for a loop of native code that has words, so no collection can help. The functions that it calls look themselves.
     pub(super) fn look_at_memory_inside(&mut self) {
         let bytes = self.heap.bytes();
-        if bytes.abs_diff(self.collector.measured) >= MOST_STEP {
+        if bytes.abs_diff(self.collector.measured) >= sys::step_in_memory(MOST_STEP).max(LEAST_STEP) {
             self.collector.measured = bytes;
-            if sys::has_to_end() {
-                sys::exit_full("heap");
+            if sys::has_to_end(0) {
+                sys::exit_memory();
             }
         }
     }
@@ -129,11 +129,11 @@ impl Vm {
         is_part(8) && sys::is_memory(Full::Yes) || is_part(16) && sys::is_memory(Full::Lost)
     }
 
-    /// After a collection because of the memory.
+    /// After a collection because of the memory, or if none is of use.
     pub(super) fn leave_room(&mut self) {
         self.alone(|vm| vm.heap.give_rest_back());
-        if sys::has_to_end() {
-            sys::exit_full("heap");
+        if sys::has_to_end(0) {
+            sys::exit_memory();
         }
     }
 

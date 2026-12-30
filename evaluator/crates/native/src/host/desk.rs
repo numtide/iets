@@ -248,20 +248,24 @@ fn is_back(seat: Option<&Seat>) -> bool {
 
 /// Ends the evaluator. Any thread of it calls this, also in a handler of a signal.
 pub(crate) fn on_end(text: &str) -> ! {
-    end(text, |_| {})
+    end(text, class::DEAD, |_| {})
+}
+
+pub(crate) fn on_end_to_begin_in_order(text: &str) -> ! {
+    end(text, super::Other::InOrder as u32, |_| {})
 }
 
 /// The same with a line for the user.
 pub(crate) fn on_fault(text: &str) -> ! {
-    end(text, fault::report)
+    end(text, class::DEAD, fault::report)
 }
 
-fn end(text: &str, report: fn(&str)) -> ! {
+fn end(text: &str, class: u32, report: fn(&str)) -> ! {
     static HAS_ENDED: AtomicBool = AtomicBool::new(false);
     if !HAS_ENDED.swap(true, SeqCst) {
         report(text);
         set_why(text);
-        DEAD.store(class::DEAD, SeqCst);
+        DEAD.store(class, SeqCst);
         IS_BROKEN.store(true, SeqCst);
         STOPPED.store(true, SeqCst);
         lower_limits();

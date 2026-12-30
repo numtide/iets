@@ -692,6 +692,7 @@ impl Heap {
             if words * 4 + MARGIN > self.object_end.saturating_sub(self.ends.objects.addr()) {
                 sys::exit_full("heap");
             }
+            sys::need_memory(words * 4);
             return;
         }
         if (words * 4).max(MARGIN) > self.object_end.saturating_sub(self.ends.objects.addr()) {
@@ -702,8 +703,8 @@ impl Heap {
             let old = Space { next: self.ends.objects.addr(), limit: 0, end: self.object_end };
             let is_first = self.team.is_some() && self.object_end == 0;
             let least = least.max(Part::Objects.usual_step(is_first));
-            if sys::has_to_end() {
-                sys::exit_full("heap");
+            if sys::has_to_end(least) {
+                sys::exit_memory();
             }
             let more = old.more(Part::Objects, least, self.rooms.0, self.can_grow_from(self.object_end));
             let (space, part) = more.unwrap_or_else(|| sys::exit_full("heap"));
@@ -731,6 +732,9 @@ impl Heap {
     #[cold]
     #[inline(never)]
     fn more_thunks(&mut self, words: usize) {
+        if !par::is_on() {
+            sys::need_memory(words * 4);
+        }
         if words * 4 > self.thunk_end.saturating_sub(self.ends.thunks.addr())
             || self.ends.thunks.addr() > self.thunk_limit
         {
@@ -738,8 +742,8 @@ impl Heap {
             let old = Space { next: self.ends.thunks.addr(), limit: 0, end: self.thunk_end };
             let is_first = self.team.is_some() && self.thunk_end == 0;
             let least = least.max(Part::Thunks.usual_step(is_first));
-            if sys::has_to_end() {
-                sys::exit_full("heap");
+            if sys::has_to_end(least) {
+                sys::exit_memory();
             }
             let more = old.more(Part::Thunks, least, self.rooms.1, self.can_grow_from(self.thunk_end));
             let (space, part) = more.unwrap_or_else(|| sys::exit_full("heap"));

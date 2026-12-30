@@ -338,6 +338,7 @@ pub mod flag {
 #[derive(Clone, Copy, Default)]
 pub struct Memory {
     pub free: u64,
+    pub most: u64,
     pub can_end: u32,
     pub zero: u32,
 }

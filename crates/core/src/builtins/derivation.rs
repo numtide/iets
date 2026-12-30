@@ -151,6 +151,11 @@ fn drv_references(drv: &Derivation) -> BTreeSet<StorePath> {
 }
 
 impl DrvState {
+    /// Returns the retained parsed derivation when `keep_drv` is enabled.
+    pub fn parsed(&self, path: &StorePath) -> Option<Arc<Derivation>> {
+        self.keep_drv.then(|| self.parsed.get(path)).flatten()
+    }
+
     /// The `.drv` references of a known derivation, computed lazily from
     /// `parsed` when `keep_drv` skipped populating `DrvInfo::references`.
     pub(crate) fn references(&self, path: &StorePath) -> Option<BTreeSet<StorePath>> {

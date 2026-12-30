@@ -874,6 +874,11 @@ in derivation {
                 .unwrap(),
         );
         assert!(!st.queried_digests.contains(&d));
+        assert_eq!(
+            b.hash_derivation_modulo.as_deref().map(<[u8]>::len),
+            Some(32),
+            "expected cached hash_derivation_modulo on BuildNode"
+        );
     }
 }
 

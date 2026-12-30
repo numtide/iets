@@ -26,7 +26,7 @@ use crate::remote::grpc::drvwire::PathInfo;
 use crate::remote::plan::{Object, Plan};
 use crate::remote::worker::wire::write_u64;
 use crate::remote::worker::{Connection, Missing, Options, create_root_symlink};
-use crate::store::drv::Derivation;
+use crate::store::drv::{Derivation, DrvHash};
 use crate::store::hash::{Hash, HashAlgo, Hasher};
 use crate::store::nar;
 use crate::store::path::StorePath;
@@ -113,22 +113,30 @@ impl RpcBackend {
     /// existence in up to [`TOP_DOWN_LEVELS`] waves so cached subgraphs are
     /// neither parsed nor queried.
     fn prepare_graph(&mut self, jobs: &[Job], raw: &[Drv]) -> Result<PreparedGraph> {
-        let by_path: FxHashMap<&StorePath, &[u8]> =
-            raw.iter().map(|d| (&d.path, d.aterm.as_slice())).collect();
-        let mut parsed: FxHashMap<StorePath, Derivation> = FxHashMap::default();
+        let by_path: FxHashMap<&StorePath, &Drv> = raw.iter().map(|d| (&d.path, d)).collect();
+        let mut parsed: FxHashMap<StorePath, Arc<Derivation>> = FxHashMap::default();
+        let mut modulo: FxHashMap<StorePath, Arc<DrvHash>> = FxHashMap::default();
         let mut pruned: FxHashSet<StorePath> = FxHashSet::default();
         let mut frontier: Vec<StorePath> = jobs.iter().map(|j| j.drv.clone()).collect();
         let rt = self.rt.as_ref().expect("runtime is only taken in Drop");
 
-        let parse_one = |p: &StorePath| -> Result<Derivation> {
-            let Some(&aterm) = by_path.get(p) else {
+        let load_one = |p: &StorePath| -> Result<(Arc<Derivation>, Option<Arc<DrvHash>>)> {
+            let Some(&entry) = by_path.get(p) else {
                 return Err(Error::Store(format!(
                     "missing derivation '{p}' in build graph"
                 )));
             };
-            let name = Derivation::name_from_path(p)?;
-            Derivation::parse(aterm, name)
-                .map_err(|e| Error::Store(format!("cannot parse '{p}': {e}")))
+            let drv = match &entry.parsed {
+                Some(d) => Arc::clone(d),
+                None => {
+                    let name = Derivation::name_from_path(p)?;
+                    Arc::new(
+                        Derivation::parse(&entry.aterm, name)
+                            .map_err(|e| Error::Store(format!("cannot parse '{p}': {e}")))?,
+                    )
+                }
+            };
+            Ok((drv, entry.modulo.clone()))
         };
 
         for level in 0..=TOP_DOWN_LEVELS {
@@ -142,7 +150,7 @@ impl RpcBackend {
                 if parsed.contains_key(&p) {
                     continue;
                 }
-                let drv = parse_one(&p)?;
+                let (drv, hash) = load_one(&p)?;
                 let outs = prunable_outputs(&drv)?;
                 if expand_all {
                     for dep in drv.input_drvs.keys() {
@@ -150,6 +158,9 @@ impl RpcBackend {
                             stack.push(dep.clone());
                         }
                     }
+                }
+                if let Some(h) = hash {
+                    modulo.insert(p.clone(), h);
                 }
                 parsed.insert(p.clone(), drv);
                 wave.push((p, outs));
@@ -177,7 +188,11 @@ impl RpcBackend {
             }
             frontier = next;
         }
-        Ok(PreparedGraph { parsed, pruned })
+        Ok(PreparedGraph {
+            parsed,
+            modulo,
+            pruned,
+        })
     }
 
     fn copy_to_local(&mut self, paths: &[StorePath], to: &mut Connection) -> Result<usize> {
@@ -346,6 +361,8 @@ impl Backend for RpcBackend {
                 self.drvs.get(p).map(|aterm| Drv {
                     path: p.clone(),
                     aterm: Arc::clone(aterm),
+                    parsed: None,
+                    modulo: None,
                 })
             })
             .collect();

@@ -404,9 +404,9 @@ pub fn cmd_eval_jobs(argv: &[String]) -> i32 {
         }
         .add_to(k)
     };
-    // the upload, `--submit`, and an entry's tables read the ATerm text after evaluation
-    let keep_aterm =
-        |cached: bool| !j.opts.no_instantiate || j.submit.is_some() || (j.tables && cached);
+    // the upload and an entry's tables read the ATerm text after evaluation;
+    // `--submit` keeps the typed `Derivation` directly via `keep_drv`.
+    let keep_aterm = |cached: bool| !j.opts.no_instantiate || (j.tables && cached);
     let mut run = run_for(&a);
     run.cfg = run.cfg.keep_site(j.opts.provenance);
     // imports build on the eval store. `--no-instantiate` is read-only, where
@@ -432,7 +432,10 @@ pub fn cmd_eval_jobs(argv: &[String]) -> i32 {
         if j.trace_dir.is_some() {
             run = run.cached_with(&a, "eval-jobs", key);
         }
-        run.cfg = run.cfg.keep_aterm(keep_aterm(run.cache.is_some()));
+        run.cfg = run
+            .cfg
+            .keep_aterm(keep_aterm(run.cache.is_some()))
+            .keep_drv(j.submit.is_some());
         let run = run.workers(1);
         return cli::run_parallel(run, move |ev, cache| {
             jobs_worker(
@@ -457,7 +460,7 @@ pub fn cmd_eval_jobs(argv: &[String]) -> i32 {
             };
             return jobs_submit_collector(&worker_args, a.workers, &j, &endpoint, t0);
         }
-        run.cfg = run.cfg.keep_aterm(true);
+        run.cfg = run.cfg.keep_aterm(false).keep_drv(true);
         return cli::run_parallel(run, move |ev, _| jobs_submit(ev, a, &j, endpoint, t0));
     }
     let mut run = run.cached_with(&a, "eval-jobs", key);

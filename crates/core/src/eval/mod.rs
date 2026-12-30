@@ -618,6 +618,7 @@ pub struct EvalConfig {
     lints: lint::Config,
     ir_cache: Option<Arc<IrCache>>,
     keep_aterm: bool,
+    keep_drv: bool,
     drv_source: bool,
     keep_site: bool,
     dump_dir: Option<PathBuf>,
@@ -643,6 +644,7 @@ impl Default for EvalConfig {
             lints: Default::default(),
             ir_cache: None,
             keep_aterm: true,
+            keep_drv: false,
             drv_source: false,
             keep_site: true,
             dump_dir: None,
@@ -833,6 +835,13 @@ impl EvalConfig {
         self
     }
 
+    /// Keep each created `Derivation` in memory as an `Arc` so callers like
+    /// `eval-jobs --submit` avoid copying and re-parsing ATerm text.
+    pub fn keep_drv(mut self, keep: bool) -> EvalConfig {
+        self.keep_drv = keep;
+        self
+    }
+
     /// Without `keep_aterm`: keep what each derivation was made of, so an
     /// import from derivation can render the ATerms it uploads
     /// (`builtins::derivation::materialize`).
@@ -974,7 +983,8 @@ impl EvalConfig {
                 self.keep_site,
                 self.dump_dir,
                 self.drv_source,
-            ),
+            )
+            .with_keep_drv(self.keep_drv),
             realise: Realiser::new(self.builds, self.builder, self.builder_options),
             par: Default::default(),
             prof: Default::default(),

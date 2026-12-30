@@ -13,10 +13,10 @@ mod generated {
 pub use generated::nix::eval::v1 as proto;
 
 pub(crate) use inner::{
-    BATCH_TARGET_BYTES, ByteSlab, EVENT_OVERHEAD, FilterHint, Filters, INLINE_MAX_BYTES,
-    MAX_FRAME_BYTES, SourceWriter, encode_build_node, encode_error_bounded, encode_nar,
-    encode_outputs, encode_source_node, encode_target, frame_size, modulo_bytes, offered_outputs,
-    shared_bytes, store_path_digest, store_path_with_digest,
+    BATCH_TARGET_BYTES, ByteSlab, EVENT_OVERHEAD, FilterHint, Filters, HandleMaps,
+    INLINE_MAX_BYTES, MAX_FRAME_BYTES, SourceWriter, encode_build_node, encode_error_bounded,
+    encode_nar, encode_outputs, encode_source_node, encode_target, frame_size, modulo_bytes,
+    offered_outputs, shared_bytes, store_path_digest, store_path_with_digest,
 };
 
 mod inner {
@@ -293,21 +293,27 @@ mod inner {
         }
     }
 
+    pub(crate) struct HandleMaps<'a> {
+        pub(crate) sources: &'a FxHashMap<StorePath, u32>,
+        pub(crate) builds: &'a FxHashMap<StorePath, u32>,
+    }
+
     pub(crate) fn encode_build_node(
         handle: u32,
         drv_path: proto::StorePath,
-        drv: Derivation,
+        drv: &Derivation,
         outputs: Vec<proto::Output>,
         modulo: Option<Bytes>,
-        sources: &FxHashMap<StorePath, u32>,
-        builds: &FxHashMap<StorePath, u32>,
+        handles: HandleMaps<'_>,
+        slab: &mut ByteSlab,
     ) -> proto::BuildNode {
+        let HandleMaps { sources, builds } = handles;
         let sched = drv.scheduling_options();
         let input_builds = drv
             .input_drvs
-            .into_iter()
+            .iter()
             .map(|(p, used)| proto::InputBuild {
-                handle: Some(builds[&p]),
+                handle: Some(builds[p]),
                 selection: MessageField::some(selection(used)),
             })
             .collect();
@@ -323,18 +329,21 @@ mod inner {
             outputs,
             input_source_handles: drv.input_srcs.iter().map(|p| sources[p]).collect(),
             input_builds,
-            system: Some(drv.platform),
-            builder: Some(Bytes::from(drv.builder.into_bytes())),
-            args: drv.args.into_iter().map(Bytes::from).collect(),
+            system: Some(drv.platform.clone()),
+            builder: Some(slab.copy(drv.builder.as_bytes())),
+            args: drv.args.iter().map(|a| slab.copy(a)).collect(),
             env: drv
                 .env
-                .into_iter()
+                .iter()
                 .map(|(name, value)| proto::EnvVar {
-                    name: Some(Bytes::from(name.into_bytes())),
-                    value: Some(Bytes::from(value)),
+                    name: Some(slab.copy(name.as_bytes())),
+                    value: Some(slab.copy(value)),
                 })
                 .collect(),
-            structured_attrs_json: drv.structured_attrs.map(|s| Bytes::from(s.into_bytes())),
+            structured_attrs_json: drv
+                .structured_attrs
+                .as_deref()
+                .map(|s| slab.copy(s.as_bytes())),
             options: MessageField::some(options),
         }
     }
@@ -432,14 +441,14 @@ mod inner {
         })
     }
 
-    fn selection(used: InputNode) -> proto::OutputSelection {
+    fn selection(used: &InputNode) -> proto::OutputSelection {
         proto::OutputSelection {
-            outputs: used.outputs.into_iter().collect(),
+            outputs: used.outputs.iter().cloned().collect(),
             dynamic: used
                 .children
-                .into_iter()
+                .iter()
                 .map(|(output, node)| proto::DynamicOutputSelection {
-                    output: Some(output),
+                    output: Some(output.clone()),
                     selection: MessageField::some(selection(node)),
                 })
                 .collect(),

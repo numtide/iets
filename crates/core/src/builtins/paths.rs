@@ -872,8 +872,8 @@ fn references(ev: &Evaluator, sp: Option<StorePath>) -> BTreeSet<StorePath> {
     let Some(sp) = sp else {
         return BTreeSet::new();
     };
-    if let Some(d) = ev.drv.drvs.get(&sp) {
-        return d.references;
+    if let Some(refs) = ev.drv.references(&sp) {
+        return refs;
     }
     match ev.known.get(&sp) {
         Some(k) if k.origin.is_some() => k

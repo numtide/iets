@@ -28,13 +28,6 @@ const MOST: u32 = (FIRST_OBJECT - HIGH) / UNIT - 1;
 const SPAN: u32 = FIRST_IMMEDIATE;
 const _: () = assert!(SPAN.is_multiple_of(UNIT));
 
-/// Not less than a height. Thunks with the same effects can share a span if their heights are similar.
-fn rounded(height: u32) -> u32 {
-    const STEP: u32 = 32 * UNIT;
-    let most = if height < HIGH { HIGH - UNIT } else { HIGH + MOST * UNIT };
-    height.next_multiple_of(STEP).min(most)
-}
-
 /// The fields of `Vm` for this module, in a helper. Both are for the thunk that runs now.
 #[derive(Default)]
 pub(crate) struct Heights {
@@ -102,7 +95,7 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn close_span(&mut self, start: u32, height: u32) -> u32 {
-        match self.end_span(start, rounded(height)).and_then(|number| number.checked_mul(UNIT)?.checked_add(SPAN)) {
+        match self.end_span(start, height).and_then(|number| number.checked_mul(UNIT)?.checked_add(SPAN)) {
             Some(number) => number,
             None => {
                 self.stop();

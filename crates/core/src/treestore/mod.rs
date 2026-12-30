@@ -47,7 +47,7 @@ use crate::eval::Evaluator;
 use crate::fetch::spool::{self, Blob, Node, Tree};
 use crate::session::Session;
 use crate::store::hash::{Hash, HashAlgo, Hasher};
-use crate::store::nar::{FileType, PathFilter};
+use crate::store::nar::{FileType, PathFilter, TreeSink};
 use crate::store::path::{IngestionMethod, StorePath, make_fixed_output_path};
 use crate::sys::errno;
 use crate::trace::Obs;
@@ -131,18 +131,17 @@ impl StoredTree {
         }
     }
 
-    /// The NAR of the member at `rel`, with `filter` asked about every entry
-    /// below it under the path Nix would show (`shown`), as
-    /// `nar::dump_path` asks. This is what an upload streams.
-    pub fn dump(
+    /// Walks the member at `rel` in canonical NAR order, driving `sink` for
+    /// every entry accepted by `filter`.
+    pub fn visit<S: TreeSink>(
         &self,
         rel: &[u8],
         shown: &Path,
-        sink: &mut dyn io::Write,
+        sink: &mut S,
         filter: &mut PathFilter<'_>,
     ) -> io::Result<()> {
         let node = (self.tree.resolve(rel, true)).ok_or_else(errno::not_found)?;
-        self.tree.dump_filtered(node, shown, sink, filter)
+        self.tree.visit_filtered(node, shown, sink, filter)
     }
 }
 

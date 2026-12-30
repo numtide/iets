@@ -1,0 +1,11 @@
+version: v2
+lint:
+  use:
+    - STANDARD
+    - PACKAGE_NO_IMPORT_CYCLE
+  ignore:
+    - nix_remote.proto
+breaking:
+  use:
+    - WIRE_JSON
+    - PACKAGE

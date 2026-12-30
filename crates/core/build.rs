@@ -1,6 +1,7 @@
 use std::path::Path;
-use std::{error, fs};
+use std::{env, error, fs};
 
+use buffa_codegen::{BytesRepr, CodeGenConfig, MapRepr};
 use sha2::{Digest, Sha256};
 
 /// Hashes every file under `dir` in path order into `h`, so the id changes with any source
@@ -22,14 +23,43 @@ fn hash_tree(h: &mut Sha256, dir: &Path) {
 }
 
 fn main() -> Result<(), Box<dyn error::Error>> {
-    let fds = protox::compile(["nix_remote.proto"], ["proto"])?;
+    println!("cargo::rerun-if-env-changed=PROTOC");
     tonic_prost_build::configure()
         .build_server(false)
         .build_client(true)
         // The service has its own `Connect` RPC (the worker-protocol tunnel),
         // whose generated method would clash with the transport constructor.
         .build_transport(false)
-        .compile_fds(fds)?;
+        .compile_protos(&["proto/nix_remote.proto"], &["proto"])?;
+
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("wasi") {
+        let mut buffa = CodeGenConfig::default();
+        buffa.bytes_fields.push((".".into(), BytesRepr::Bytes));
+        // A `HashMap` would encode the same message differently in each run.
+        buffa.map_fields.push((".".into(), MapRepr::BTreeMap));
+        // iets produces and consumes these messages directly rather than
+        // proxying them; omitting unknown-field vectors shrinks every struct.
+        buffa.preserve_unknown_fields = false;
+        // Keep hot, small, non-recursive oneofs inline to avoid per-entry Box
+        // allocations when streaming large source trees and derivation outputs.
+        buffa.unboxed_oneof_fields.extend(
+            [
+                ".nix.eval.v1.SourceEntry",
+                ".nix.eval.v1.Output",
+                ".nix.eval.v1.SourceNode",
+                ".nix.eval.v1.SubmitResponse",
+            ]
+            .map(String::from),
+        );
+        connectrpc_build::Config::new()
+            .files(&["proto/nix/eval/v1/eval.proto"])
+            .includes(&["proto"])
+            .buffa_config(buffa)
+            .file_per_package(true)
+            .generate_json(false)
+            .include_file("_connectrpc.rs")
+            .compile()?;
+    }
 
     for p in [
         "src",

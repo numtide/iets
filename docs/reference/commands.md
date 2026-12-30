@@ -690,6 +690,7 @@ lines have no `stats`.
 | instantiation (the default) | identical result | Every job's `.drv` is in the store before its line is printed. See **Instantiation** below. |
 | `--no-instantiate` | identical | `system` from the `system` attribute (`unknown` without one), no `requiredSystemFeatures`, no `inputDrvs`, no roots. Refused with `--show-input-drvs`, `--check-cache-status` or `--constituents`, with the same message. |
 | `--dump-drvs DIR` | iets only | Writes each derivation the evaluation creates to `DIR/<drv basename>`, but not the aggregates that `--constituents` rewrites afterwards. Needs no daemon with `--no-instantiate`. Also served from the tracing cache. |
+| `--submit URL` | iets only | Streams the jobs, their store derivation graph, and missing sources to a ConnectRPC endpoint instead of printing JSON lines. See **ConnectRPC submission** below. |
 | `--eval-store URL` | supported | `daemon`, `unix:///path`, `ssh-ng://host`. Cache status and constituents read the `.drv`s back from `/nix/store`, so they need the local daemon, as nix-eval-jobs needs a local store. |
 | `--gc-roots-dir DIR` | identical | A `DIR/<drv basename>` link, registered as a GC root, for every job and every rewritten aggregate. Skipped when the link exists. Nothing with `--no-instantiate`. iets creates `DIR`; nix-eval-jobs gives an error per job when it is missing. |
 | `--check-cache-status` | identical | `isCached`, `cacheStatus`, `neededBuilds`, `neededSubstitutes`. See **Cache status** below. |
@@ -699,7 +700,7 @@ lines have no `stats`.
 | `--workers N` | different meaning | Worker processes (default: the cores, at most 4; nix-eval-jobs: 1), or fibers of one process with `--max-memory-size 0`. |
 | `--max-memory-size MB` | identical default | Worker processes restart above `MB`, 4096 like nix-eval-jobs. `0` is iets's own: one process with no limit. |
 | `--chunks M --chunk N`, `--chunk-depth D` | iets only | Evaluate part `N` (0 to M-1) of `M` parts of the tree, split at depth `D` (default 2). Each chunk caches independently in the tracing cache. |
-| `--no-tracing-cache`, `--no-ir-cache`, `--no-cache`, `--cache-dir DIR` | as for `eval` | See `docs/explanation/caching.md`. |
+| `--no-tracing-cache`, `--no-ir-cache`, `--no-cache`, `--cache-dir DIR` | as for `eval` | See `docs/explanation/caching.md`. `--submit` never uses the tracing cache. |
 | `--impure` | identical | Turns off the pure evaluation that `--flake` implies. |
 | `--show-trace` | accepted | The trace is always in the error text. With `--log-format internal-json` it also goes into the error records, as in Nix. |
 | `--option k v` | as for `eval` | `allow-import-from-derivation`, `restrict-eval`, and `allowed-uris` are applied. `eval-cache` holds on its own: iets has no Nix evaluation cache. Unimplemented client settings and every store setting (substituters) give one `ignored-setting` warning. |
@@ -711,7 +712,7 @@ lines have no `stats`.
 | `--override-input`, `--override-flake` | error | iets evaluates a flake from a complete lock file only. |
 | `--repair` | error | iets never repairs store paths. |
 
-- stdout: one JSON line per job or error.
+- stdout: one JSON line per job or error (empty with `--submit`).
 - stderr: the summary line, unless `--quiet`.
 - Exit: 0 when only jobs fail (their errors are in the job lines); 1 on a
   fatal error, such as a stack overflow.
@@ -756,6 +757,38 @@ An error line:
 
 The error text has no color codes. It is also printed on stderr. An error
 line from a worker process has `stats` too.
+
+### ConnectRPC submission
+
+`--submit URL` streams the evaluated job set to a
+`nix.eval.v1.SubmissionService/Submit` endpoint over HTTP/2, defined in
+[`eval.proto`](../../crates/core/proto/nix/eval/v1/eval.proto). Supported
+schemes are `http://` (h2c), `https://` (TLS with ALPN `h2`), and `unix://`
+(Unix domain socket, Unix only). Requests use Zstandard compression on
+`http://` and `https://`, and stay uncompressed on `unix://`.
+
+Authentication uses `?token-file=PATH` (bearer token, `https://` or `unix://`),
+URL `user:password` (`https://` only), or `netrc-file` (`https://` only).
+Credentials are refused over cleartext `http://` and stripped from diagnostics.
+
+Before sending a derivation or source, iets offers its 20-byte store path digest
+in `OfferNodes`. Derivations omitted from `RequestNodes.missing_drv_digests` are
+sent as `PrunedNode` stubs without walking their inputs. Missing sources are
+sent inline when small (up to 64 KiB) or streamed as batched typed file system
+entries (`SourceData`) in canonical sorted order. On `unix://`, a server may
+instead request `local_hint` (`LocalPath` and optional `PathFilter`) for
+sources on the local file system.
+
+With `--max-memory-size` above 0 (the default 4096 MB), each worker opens its
+own `Submit` stream sharing a 16-byte `StreamHeader.run_id` and closes with
+`RUN_STATUS_PARTIAL`. After all workers exit, the coordinator opens one closing
+stream with `RUN_STATUS_COMPLETE` or `RUN_STATUS_FAILED`. Every stream verifies
+that the server's `SubmissionReceipt` counts match its `EvalSummary` before
+exiting 0.
+
+Like `--no-instantiate`, `--submit` needs no daemon, writes nothing to the
+store, and does not build derivations for Import From Derivation. It refuses
+the same options as `--no-instantiate`, plus `--apply`.
 
 ### Instantiation
 

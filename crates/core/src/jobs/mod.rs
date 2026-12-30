@@ -10,6 +10,12 @@ pub mod constituents;
 pub mod emit;
 pub mod instantiate;
 pub mod line;
+#[cfg(not(target_os = "wasi"))]
+mod lower;
+#[cfg(not(target_os = "wasi"))]
+pub use lower::proto;
+#[cfg_attr(target_os = "wasi", path = "submit_none.rs")]
+pub mod submit;
 pub mod trace_handoff;
 
 use std::collections::{BTreeMap, HashMap};

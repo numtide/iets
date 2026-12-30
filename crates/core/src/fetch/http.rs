@@ -28,6 +28,10 @@ mod netrc;
 mod url;
 
 pub use client::Kept;
+#[cfg(not(target_os = "wasi"))]
+pub(crate) use client::tls_config;
+#[cfg(not(target_os = "wasi"))]
+pub(crate) use netrc::authorization as netrc_authorization;
 pub use url::Url;
 
 /// The zip-bomb guard: past `RATIO_AFTER` bytes out, a stream that gives more

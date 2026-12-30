@@ -58,4 +58,5 @@ in
     ./ast-grep
     (fs.fileFilter (f: f.hasExt "rs") root)
   ];
+  proto = sourceOf [ ../crates/core/proto ];
 }

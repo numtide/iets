@@ -31,8 +31,8 @@ mod inner {
     use super::generated::nix::eval::v1 as proto;
     use super::generated::nix::eval::v1::eval_event::Event;
     use super::generated::nix::eval::v1::output::Kind as OutputKind;
-    use super::generated::nix::eval::v1::source_entry::Entry as SourceEntryKind;
     use super::generated::nix::eval::v1::source_node::{ContentAddress, Delivery};
+    use super::generated::nix::eval::v1::tree_entry::Entry as TreeEntryKind;
     use crate::error::{Error, Result};
     use crate::jobs::line::Job;
     use crate::store::drv::{Derivation, DerivationOutput, DrvHash, DrvHashKind, InputNode};
@@ -45,7 +45,7 @@ mod inner {
 
     /// ConnectRPC's default uncompressed message limit (4 MiB).
     pub(crate) const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
-    /// Target uncompressed size for `EventBatch` and `SourceData` frames.
+    /// Target uncompressed size for `EventBatch` and `TreeData` frames.
     pub(crate) const BATCH_TARGET_BYTES: usize = 256 * 1024;
     /// Maximum `Src::Mem` length carried directly in `SourceNode.inline_content`.
     pub(crate) const INLINE_MAX_BYTES: usize = 64 * 1024;
@@ -317,19 +317,19 @@ mod inner {
                 selection: MessageField::some(selection(used)),
             })
             .collect();
-        let options = proto::DerivationOptions {
-            required_system_features: sched.required_system_features.into_iter().collect(),
-            allow_substitutes: Some(sched.allow_substitutes),
+        let options = proto::SchedulingOptions {
+            required_features: sched.required_system_features.into_iter().collect(),
+            allow_fetch: Some(sched.allow_substitutes),
             prefer_local_build: Some(sched.prefer_local_build),
         };
         proto::BuildNode {
             handle: Some(handle),
-            drv_path: MessageField::some(drv_path),
+            derivation_path: MessageField::some(drv_path),
             hash_derivation_modulo: modulo,
             outputs,
             input_source_handles: drv.input_srcs.iter().map(|p| sources[p]).collect(),
             input_builds,
-            system: Some(drv.platform.clone()),
+            platform: Some(drv.platform.clone()),
             builder: Some(slab.copy(drv.builder.as_bytes())),
             args: drv.args.iter().map(|a| slab.copy(a)).collect(),
             env: drv
@@ -500,21 +500,21 @@ mod inner {
         }
     }
 
-    /// Streams a `TreeSink` walk as batched `SourceData` frames of roughly
+    /// Streams a `TreeSink` walk as batched `TreeData` frames of roughly
     /// `BATCH_TARGET_BYTES`. Separates transport errors from source read errors
-    /// so the caller sends `SourceAbort` only when the RPC stream is still healthy.
+    /// so the caller sends `TreeAbort` only when the RPC stream is still healthy.
     pub(crate) struct SourceWriter<'a, F> {
         handle: u32,
         rel: Vec<u8>,
         marks: Vec<usize>,
-        entries: Vec<proto::SourceEntry>,
+        entries: Vec<proto::TreeEntry>,
         buffered: usize,
         slab: &'a mut ByteSlab,
         send: F,
         pub(crate) transport_err: Option<Error>,
     }
 
-    impl<'a, F: FnMut(proto::SourceData) -> Result<()>> SourceWriter<'a, F> {
+    impl<'a, F: FnMut(proto::TreeData) -> Result<()>> SourceWriter<'a, F> {
         pub(crate) fn new(handle: u32, slab: &'a mut ByteSlab, send: F) -> Self {
             Self {
                 handle,
@@ -545,7 +545,7 @@ mod inner {
             Ok(usize::try_from(left).unwrap_or(room).min(room.max(1)))
         }
 
-        fn push(&mut self, kind: SourceEntryKind, approx_bytes: usize) -> io::Result<()> {
+        fn push(&mut self, kind: TreeEntryKind, approx_bytes: usize) -> io::Result<()> {
             let cost = approx_bytes.saturating_add(ENTRY_OVERHEAD);
             if cost > MAX_FRAME_BYTES - 64 {
                 return Err(io::Error::other(
@@ -555,7 +555,7 @@ mod inner {
             if !self.entries.is_empty() && self.buffered.saturating_add(cost) > BATCH_TARGET_BYTES {
                 self.flush_io()?;
             }
-            self.entries.push(proto::SourceEntry { entry: Some(kind) });
+            self.entries.push(proto::TreeEntry { entry: Some(kind) });
             self.buffered = self.buffered.saturating_add(cost);
             if self.buffered >= BATCH_TARGET_BYTES {
                 self.flush_io()?;
@@ -568,7 +568,7 @@ mod inner {
             let len = u64::try_from(data.len())
                 .map_err(|_| io::Error::other("in-memory source exceeds u64 length"))?;
             self.push(
-                SourceEntryKind::File(proto::FileEntry {
+                TreeEntryKind::File(proto::FileEntry {
                     path: None,
                     executable: Some(false),
                     size_bytes: Some(len),
@@ -581,7 +581,7 @@ mod inner {
                 let want = self.next_chunk_len(left)?;
                 let slice = data.slice(off..off + want);
                 self.push(
-                    SourceEntryKind::FileChunk(proto::FileChunk { data: Some(slice) }),
+                    TreeEntryKind::FileChunk(proto::FileChunk { data: Some(slice) }),
                     want,
                 )?;
                 off += want;
@@ -593,7 +593,7 @@ mod inner {
             if self.entries.is_empty() {
                 return Ok(());
             }
-            let frame = proto::SourceData {
+            let frame = proto::TreeData {
                 handle: Some(self.handle),
                 entries: mem::take(&mut self.entries),
             };
@@ -606,10 +606,10 @@ mod inner {
         }
 
         pub(crate) fn finish(mut self) -> Result<()> {
-            self.entries.push(proto::SourceEntry {
-                entry: Some(SourceEntryKind::End(proto::SourceEnd::default())),
+            self.entries.push(proto::TreeEntry {
+                entry: Some(TreeEntryKind::End(proto::TreeEnd::default())),
             });
-            (self.send)(proto::SourceData {
+            (self.send)(proto::TreeData {
                 handle: Some(self.handle),
                 entries: self.entries,
             })
@@ -619,10 +619,10 @@ mod inner {
             // Drop any buffered partial entries before sending the abort marker.
             self.entries.clear();
             truncate_utf8(&mut message, BATCH_TARGET_BYTES);
-            (self.send)(proto::SourceData {
+            (self.send)(proto::TreeData {
                 handle: Some(self.handle),
-                entries: vec![proto::SourceEntry {
-                    entry: Some(SourceEntryKind::Abort(proto::SourceAbort {
+                entries: vec![proto::TreeEntry {
+                    entry: Some(TreeEntryKind::Abort(proto::TreeAbort {
                         message: Some(message),
                     })),
                 }],
@@ -630,12 +630,12 @@ mod inner {
         }
     }
 
-    impl<F: FnMut(proto::SourceData) -> Result<()>> TreeSink for SourceWriter<'_, F> {
+    impl<F: FnMut(proto::TreeData) -> Result<()>> TreeSink for SourceWriter<'_, F> {
         fn regular(&mut self, executable: bool, len: u64, src: &mut dyn Read) -> io::Result<()> {
             let path = self.cur_path();
             let path_len = path.as_ref().map_or(0, Bytes::len);
             self.push(
-                SourceEntryKind::File(proto::FileEntry {
+                TreeEntryKind::File(proto::FileEntry {
                     path,
                     executable: Some(executable),
                     size_bytes: Some(len),
@@ -647,7 +647,7 @@ mod inner {
                 let want = self.next_chunk_len(left)?;
                 let data = self.slab.read_exact(src, want)?;
                 self.push(
-                    SourceEntryKind::FileChunk(proto::FileChunk { data: Some(data) }),
+                    TreeEntryKind::FileChunk(proto::FileChunk { data: Some(data) }),
                     want,
                 )?;
                 left -= u64::try_from(want).unwrap_or(left);
@@ -660,7 +660,7 @@ mod inner {
             let cost = path.as_ref().map_or(0, Bytes::len) + target.len();
             let target = self.slab.copy(target);
             self.push(
-                SourceEntryKind::Symlink(proto::SymlinkEntry {
+                TreeEntryKind::Symlink(proto::SymlinkEntry {
                     path,
                     target: Some(target),
                 }),
@@ -672,7 +672,7 @@ mod inner {
             let path = self.cur_path();
             let cost = path.as_ref().map_or(0, Bytes::len);
             self.push(
-                SourceEntryKind::Directory(proto::DirectoryEntry { path }),
+                TreeEntryKind::Directory(proto::DirectoryEntry { path }),
                 cost,
             )
         }

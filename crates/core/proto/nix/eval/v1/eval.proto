@@ -14,10 +14,10 @@ service SubmissionService {
   // 2. As jobs evaluate, the client negotiates unseen derivations and sources
   //    in `offer_nodes` waves. The server replies to each wave with a
   //    `request_nodes` message echoing `wave_id`.
-  // 3. The client sends `event_batch` and `source_data` messages in
+  // 3. The client sends `event_batch` and `tree_data` messages in
   //    topological order: every node appears once, after every node its
   //    handles reference. For a `SourceNode` with `streamed` delivery, all of
-  //    its `source_data` messages follow immediately after the batch holding
+  //    its `tree_data` messages follow immediately after the batch holding
   //    that `SourceNode`, ending with `end` or `abort`, before any event that
   //    references its handle.
   // 4. The client may send `heartbeat` while idle to keep long evaluations
@@ -34,7 +34,7 @@ message SubmitRequest {
   oneof message {
     OfferNodes offer_nodes = 1;
     EventBatch event_batch = 2;
-    SourceData source_data = 3;
+    TreeData tree_data = 3;
     Heartbeat heartbeat = 4;
   }
 }
@@ -65,14 +65,14 @@ message OfferNodes {
 
 // A candidate store derivation offered during cache negotiation.
 //
-// A server may omit `drv_digest` from `RequestNodes.missing_drv_digests` when
-// it already holds the derivation recipe (keyed by `drv_digest` or
+// A server may omit `digest` from `RequestNodes.missing_node_digests` when it
+// already holds the derivation recipe (keyed by `digest` or
 // `hash_derivation_modulo`), or when `outputs` is non-empty and it already
 // holds every declared output. Omitting it prunes the entire subgraph below
 // this derivation.
 message OfferedNode {
   // Raw 20-byte store path digest of the derivation path.
-  bytes drv_digest = 1;
+  bytes digest = 1;
   // Raw 32-byte SHA-256 `hashDerivationModulo` when every output shares one
   // resolved modulo hash. Unset for deferred or multi-hash derivations.
   bytes hash_derivation_modulo = 2;
@@ -108,14 +108,14 @@ message OfferedSource {
 message RequestNodes {
   // Matches `OfferNodes.wave_id`.
   uint64 wave_id = 1;
-  // Subset of `OfferNodes.nodes[].drv_digest` the server lacks. Omitted
+  // Subset of `OfferNodes.nodes[].digest` the server lacks. Omitted
   // derivations are sent as `PrunedNode` stubs without walking their inputs.
-  repeated bytes missing_drv_digests = 2;
+  repeated bytes missing_node_digests = 2;
   // Subset of `OfferNodes.sources[].digest` to deliver in-band via
-  // `inline_content` or `streamed` (`SourceData`).
+  // `inline_content` or `streamed` (`TreeData`).
   repeated bytes missing_source_digests = 3;
   // Subset of `OfferNodes.sources[].digest` with `has_local_path = true` to
-  // deliver via `SourceNode.local_hint` instead of `SourceData`. The client
+  // deliver via `SourceNode.local_hint` instead of `TreeData`. The client
   // may still fall back to `streamed` if `local_hint` would exceed 4 MiB.
   repeated bytes local_source_digests = 4;
 }
@@ -124,7 +124,7 @@ message RequestNodes {
 // its send half. Servers always set every count field. The client rejects a
 // receipt whose counts do not match `EvalSummary`.
 message SubmissionReceipt {
-  // Excludes sources terminated by `SourceAbort`.
+  // Excludes sources terminated by `TreeAbort`.
   uint64 accepted_source_count = 1;
   uint64 accepted_build_count = 2;
   uint64 accepted_pruned_count = 3;
@@ -161,8 +161,9 @@ message StreamHeader {
   // Evaluator name and version, such as "iets/0.5.1".
   string producer = 2;
   // Opaque 16-byte identifier shared by every stream of a multi-process run.
-  // Node handles stay scoped to their own stream; `store_path` and `drv_path`
-  // identify shared nodes across streams. Unset for a single-stream run.
+  // Node handles stay scoped to their own stream; `store_path` and
+  // `derivation_path` identify shared nodes across streams. Unset for a
+  // single-stream run.
   bytes run_id = 3;
 }
 
@@ -217,7 +218,7 @@ message NarMetadata {
 message SourceNode {
   // Stream-local 1-based handle, unique across all `SourceNode`, `BuildNode`,
   // and `PrunedNode` events in the stream. Never reused, even after a
-  // `SourceAbort`.
+  // `TreeAbort`.
   uint32 handle = 1;
   StorePath store_path = 2;
   // NAR digest and size when evaluation computed them.
@@ -241,8 +242,8 @@ message SourceNode {
     // when requested via `RequestNodes.local_source_digests`. If evaluation
     // added the same store object from several paths, this is any one of them.
     LocalPath local_hint = 8;
-    // Entries follow immediately in `SourceData` messages for `handle`,
-    // terminated by `SourceEnd` or `SourceAbort`.
+    // Entries follow immediately in `TreeData` messages for `handle`,
+    // terminated by `TreeEnd` or `TreeAbort`.
     StreamedContent streamed = 9;
   }
 }
@@ -280,32 +281,32 @@ message PathFilter {
   repeated bytes paths = 1;
 }
 
-// Batched file system entries for a `SourceNode` with `streamed` delivery.
+// Batched file system entries for a store object with `streamed` delivery.
 //
 // Entries arrive in canonical pre-order with directory children sorted by raw
-// byte name (the same order as NAR). A single-file or symlink source emits one
-// root entry with `path` unset. A directory source emits its root `directory`
+// byte name (the same order as NAR). A single-file or symlink object emits one
+// root entry with `path` unset. A directory object emits its root `directory`
 // entry with `path` unset, followed by descendants with `/`-separated paths
 // relative to the root.
-message SourceData {
-  // Handle of the preceding `SourceNode`.
+message TreeData {
+  // Handle of the preceding object header or `SourceNode`.
   uint32 handle = 1;
-  repeated SourceEntry entries = 2;
+  repeated TreeEntry entries = 2;
 }
 
-message SourceEntry {
+message TreeEntry {
   oneof entry {
     DirectoryEntry directory = 1;
     SymlinkEntry symlink = 2;
     FileEntry file = 3;
     // Raw bytes of the immediately preceding `file` entry.
     FileChunk file_chunk = 4;
-    // Marks the complete end of this source's entries.
-    SourceEnd end = 5;
-    // Discards a partially streamed source after a client read error. The
-    // server must not count the source in `accepted_source_count`. The
-    // affected job receives a non-fatal `TargetError`.
-    SourceAbort abort = 6;
+    // Marks the complete end of this object's entries.
+    TreeEnd end = 5;
+    // Discards a partially streamed object after a sender read error. On
+    // `Submit`, the server must not count it in `accepted_source_count`, and
+    // the affected job receives a non-fatal `TargetError`.
+    TreeAbort abort = 6;
   }
 }
 
@@ -335,9 +336,9 @@ message FileChunk {
   bytes data = 1;
 }
 
-message SourceEnd {}
+message TreeEnd {}
 
-message SourceAbort {
+message TreeAbort {
   string message = 1;
 }
 
@@ -347,7 +348,7 @@ message BuildNode {
   // and `PrunedNode` events in the stream.
   uint32 handle = 1;
   // Derivation path of this store derivation.
-  StorePath drv_path = 2;
+  StorePath derivation_path = 2;
   // Raw 32-byte SHA-256 `hashDerivationModulo` when every output shares one
   // resolved modulo hash. Unset for deferred or multi-hash derivations.
   bytes hash_derivation_modulo = 3;
@@ -356,10 +357,10 @@ message BuildNode {
   // Handles of earlier `SourceNode`s in `inputSrcs`, sorted by store path.
   repeated uint32 input_source_handles = 5;
   // Dependencies on earlier `BuildNode`s or `PrunedNode`s in `inputDrvs`,
-  // sorted by `drv_path`.
+  // sorted by `derivation_path`.
   repeated InputBuild input_builds = 6;
-  // Target system string, such as "x86_64-linux".
-  string system = 7;
+  // Target platform string, such as "x86_64-linux".
+  string platform = 7;
   // Builder executable path or builtin name, such as "builtin:fetchurl".
   bytes builder = 8;
   repeated bytes args = 9;
@@ -370,17 +371,17 @@ message BuildNode {
   // Pre-parsed options from `env`, `structured_attrs_json`, and output kinds.
   // Raw values stay in `env` and `structured_attrs_json` so the `.drv` ATerm
   // can be reconstructed without loss.
-  DerivationOptions options = 12;
+  SchedulingOptions options = 12;
 }
 
 // Compact stub emitted in place of `BuildNode` when the server omits a
-// derivation from `RequestNodes.missing_drv_digests`. Its transitive inputs
+// derivation from `RequestNodes.missing_node_digests`. Its transitive inputs
 // are not emitted.
 message PrunedNode {
   // Stream-local 1-based handle, unique across all `SourceNode`, `BuildNode`,
   // and `PrunedNode` events in the stream.
   uint32 handle = 1;
-  StorePath drv_path = 2;
+  StorePath derivation_path = 2;
   // Raw 32-byte SHA-256 `hashDerivationModulo` when every output shares one
   // resolved modulo hash. Unset for deferred or multi-hash derivations.
   bytes hash_derivation_modulo = 3;
@@ -388,14 +389,14 @@ message PrunedNode {
   repeated Output outputs = 4;
 }
 
-// Pre-parsed subset of Nix's `DerivationOptions` used for scheduling.
-message DerivationOptions {
-  // System features a build machine must provide, sorted. Includes features
-  // that Nix infers itself, such as "ca-derivations".
-  repeated string required_system_features = 1;
-  // Whether outputs may be fetched from substituters (`allowSubstitutes`).
+// Pre-parsed scheduling options extracted from a derivation.
+message SchedulingOptions {
+  // Features a build machine must provide (`requiredSystemFeatures`), sorted.
+  // Includes features that Nix infers itself, such as "ca-derivations".
+  repeated string required_features = 1;
+  // Whether outputs may be fetched from upstream stores (`allowSubstitutes`).
   // Defaults to true in Nix. Producers always set this field.
-  bool allow_substitutes = 2;
+  bool allow_fetch = 2;
   // Whether the derivation prefers running locally (`preferLocalBuild`).
   // Defaults to false in Nix. Producers always set this field.
   bool prefer_local_build = 3;
@@ -512,7 +513,7 @@ enum RunStatus {
 // Final event closing a stream. Counts cover this stream only.
 message EvalSummary {
   RunStatus status = 1;
-  // Excludes sources terminated by `SourceAbort`.
+  // Excludes sources terminated by `TreeAbort`.
   uint64 source_count = 2;
   uint64 build_count = 3;
   uint64 pruned_count = 4;

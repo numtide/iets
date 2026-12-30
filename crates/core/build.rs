@@ -44,7 +44,7 @@ fn main() -> Result<(), Box<dyn error::Error>> {
         // allocations when streaming large source trees and derivation outputs.
         buffa.unboxed_oneof_fields.extend(
             [
-                ".nix.eval.v1.SourceEntry",
+                ".nix.eval.v1.TreeEntry",
                 ".nix.eval.v1.Output",
                 ".nix.eval.v1.SourceNode",
                 ".nix.eval.v1.SubmitResponse",

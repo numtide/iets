@@ -28,7 +28,7 @@ service SubmissionService {
   // 5. The client sends a final `EvalSummary` event and closes its send half.
   // 6. The server replies with one `receipt` and closes the stream.
   //
-  // Every uncompressed message is at most 4 MiB.
+  // Every uncompressed message is at most 16 MiB.
   rpc Submit(stream SubmitRequest) returns (stream SubmitResponse);
 }
 
@@ -119,7 +119,7 @@ message RequestNodes {
   repeated bytes missing_source_digests = 3;
   // Subset of `OfferNodes.sources[].digest` with `has_local_path = true` to
   // deliver via `SourceNode.local_hint` instead of `TreeData`. The client
-  // may still fall back to `streamed` if `local_hint` would exceed 4 MiB.
+  // may still fall back to `streamed` if `local_hint` would exceed 16 MiB.
   repeated bytes local_source_digests = 4;
 }
 
@@ -233,7 +233,7 @@ message SourcePosition {
 }
 
 // An attribute that failed to evaluate, whose derivation or source could not
-// be read, or whose event exceeded the 4 MiB frame limit. An empty `attr_path`
+// be read, or whose event exceeded the 16 MiB frame limit. An empty `attr_path`
 // marks a failure of the root or of the walk.
 message TargetError {
   repeated string attr_path = 1;

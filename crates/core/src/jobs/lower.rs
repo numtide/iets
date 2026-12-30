@@ -48,8 +48,8 @@ mod inner {
     use crate::syntax::symbol::FxHashMap;
     use crate::sys::path_to_internal;
 
-    /// ConnectRPC's default uncompressed message limit (4 MiB).
-    pub(crate) const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+    /// Maximum uncompressed ConnectRPC message size (16 MiB).
+    pub(crate) const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
     /// Target uncompressed size for `EventBatch` and `TreeData` frames.
     pub(crate) const BATCH_TARGET_BYTES: usize = 256 * 1024;
     /// Maximum `Src::Mem` length carried directly in `SourceNode.inline_content`.
@@ -568,7 +568,7 @@ mod inner {
             let cost = approx_bytes.saturating_add(ENTRY_OVERHEAD);
             if cost > MAX_FRAME_BYTES - 64 {
                 return Err(io::Error::other(
-                    "source entry exceeds the 4 MiB frame limit",
+                    "source entry exceeds the 16 MiB frame limit",
                 ));
             }
             if !self.entries.is_empty() && self.buffered.saturating_add(cost) > BATCH_TARGET_BYTES {

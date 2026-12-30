@@ -10,7 +10,7 @@
 // a Unix socket. Backends choose their own storage layout and chunking without
 // NAR framing on the wire.
 //
-// Every uncompressed message is at most 4 MiB.
+// Every uncompressed message is at most 16 MiB.
 edition = "2023";
 
 package nix.store.v1;

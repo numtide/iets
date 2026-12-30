@@ -821,14 +821,15 @@ impl Heap {
     }
 
     /// Whether so little lies before a new object that native code need not tell what it has. All of this counts as live then, and most
-    /// small programs never have more.
+    /// small programs never have more. After the first collection, the answer is always no: the parts of the helpers can lie above
+    /// that of the main thread then.
     #[inline(always)]
     pub(crate) fn is_small(&self) -> bool {
         self.ends.objects.addr() < self.small_end
     }
 
-    /// For tests: native code always tells what it has.
-    pub(crate) fn is_never_small(&mut self) {
+    /// From now on, native code always tells what it has.
+    pub(crate) fn note_large(&mut self) {
         self.small_end = 0;
     }
 

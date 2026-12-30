@@ -632,6 +632,7 @@ impl Vm {
     unsafe fn collect(&mut self, first: usize, fence: EndWords, births: Births, active: Active) -> Weight {
         assert!(!self.collector.is_off, "a collection, but another one has words");
         self.collector.count += 1;
+        self.heap.note_large();
         self.drop_copy_after(fence);
         let crew = self.crew(bytes_before(self.heap.end_words()) - bytes_before(fence));
         let seen = unsafe {

@@ -73,6 +73,13 @@ threads=3 expect "an error without helper threads" unlimited 1 "error:
         20002| ]; c = nobody; }
              |        ^
         20003|" "(import $bad).a"
+# The tables of the compiler have no limit of their own, and the library of Rust says something before the last line.
+printf '{ a = %.0s' {1..300000} > "$large"
+got=$(run 2300000 "import $large"; echo "exit $?")
+case $got in
+  *$'\n'"error: the system gives no more memory"$'\nexit 1') echo "no more memory: same" ;;
+  *) echo "no more memory: DIFFERENT, ${got: -200}"; code=1 ;;
+esac
 threads=2 expect "no thread at all" unlimited 1 \
   "error: cannot start a thread: Resource temporarily unavailable (os error 11)" "1"
 rm -f "$large" "$bad"

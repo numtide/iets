@@ -4,6 +4,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 
+use native::fault::note_memory;
 use native::vm::{self, LEAST_PAGE};
 
 /// An area costs some calls of the system, so small ones must stay in the allocator.
@@ -18,9 +19,9 @@ fn is_large(bytes: usize, align: usize) -> bool {
 unsafe impl GlobalAlloc for Memory {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if is_large(layout.size(), layout.align()) {
-            return vm::area(layout.size());
+            return note_memory(vm::area(layout.size()));
         }
-        unsafe { System.alloc(layout) }
+        note_memory(unsafe { System.alloc(layout) })
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
@@ -28,7 +29,7 @@ unsafe impl GlobalAlloc for Memory {
         if is_large(layout.size(), layout.align()) {
             unsafe { self.alloc(layout) }
         } else {
-            unsafe { System.alloc_zeroed(layout) }
+            note_memory(unsafe { System.alloc_zeroed(layout) })
         }
     }
 
@@ -41,8 +42,8 @@ unsafe impl GlobalAlloc for Memory {
 
     unsafe fn realloc(&self, at: *mut u8, layout: Layout, bytes: usize) -> *mut u8 {
         match (is_large(layout.size(), layout.align()), is_large(bytes, layout.align())) {
-            (true, true) => unsafe { vm::resize_area(at, layout.size(), bytes) },
-            (false, false) => unsafe { System.realloc(at, layout, bytes) },
+            (true, true) => note_memory(unsafe { vm::resize_area(at, layout.size(), bytes) }),
+            (false, false) => note_memory(unsafe { System.realloc(at, layout, bytes) }),
             _ => {
                 // SAFETY: the caller has made sure that the new size is good for this alignment.
                 let new = unsafe { self.alloc(Layout::from_size_align_unchecked(bytes, layout.align())) };

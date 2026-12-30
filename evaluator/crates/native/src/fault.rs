@@ -17,6 +17,7 @@ use crate::{host, vm};
 const STACK_TEXT: &str = "error: stack overflow (possible infinite recursion)\n";
 const FILE_TEXT: &str = "error: a file that the evaluator uses became shorter, or its disk has an error\n";
 const PANIC_TEXT: &str = "error: panic\n";
+const MEMORY_TEXT: &str = "error: the system gives no more memory\n";
 const NO_STACK_TEXT: &str = "error: no memory for the stack of a handler\n";
 
 /// How far from the end of its stack a function can fault.
@@ -63,6 +64,7 @@ pub fn catch(code: i32) {
     use_signal_stack();
     install(SIGSEGV);
     install(SIGBUS);
+    install(SIGABRT);
 }
 
 /// The same in a process of another owner.
@@ -247,6 +249,17 @@ pub fn end(text: &str) -> ! {
     unsafe { libc::_exit(EXIT_CODE.load(Relaxed)) }
 }
 
+static HAS_NO_MEMORY: AtomicBool = AtomicBool::new(false);
+
+/// For an allocator, with each new place. If it is null and the caller cannot go on, `std` calls `abort`. Then the end is that of a limit.
+#[inline(always)]
+pub fn note_memory(at: *mut u8) -> *mut u8 {
+    if at.is_null() {
+        HAS_NO_MEMORY.store(true, Relaxed);
+    }
+    at
+}
+
 /// The same for a fault of the evaluator, which is not a limit. The host works on without a word, so this writes a line.
 pub fn end_by_fault(text: &str) -> ! {
     if HAS_HOST.load(SeqCst) {
@@ -405,6 +418,9 @@ fn handle(signal: Signal) {
     }
     if signal.is_from_outside() {
         return end_by_signal(number);
+    }
+    if number == SIGABRT && HAS_NO_MEMORY.load(Relaxed) {
+        end(MEMORY_TEXT)
     }
     if !matches!(number, SIGSEGV | SIGBUS) {
         if has_host {

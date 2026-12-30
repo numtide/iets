@@ -692,12 +692,16 @@ mod tests {
     fn helpers_have_a_small_part_of_the_memory() {
         let (_lock, _vm) = vm();
         forget();
+        sys::set_due(usize::MAX);
         assert!(has_share(CELL_AHEAD, 0, 0) && !has_share(CELL_AHEAD, 1, 0));
         MADE.store(ALL_AHEAD, Ordering::Relaxed);
         assert!(has_share(0, 0, 0) && !has_share(0, 1, 0));
         USED.store(MOST_AHEAD, Ordering::Relaxed);
         MADE.store(MOST_AHEAD, Ordering::Relaxed);
         assert!(has_share(0, 0, 0) && !has_share(0, 1, 0));
+        sys::set_due(0);
+        assert!(!has_share(0, 0, 0), "a collection is due");
+        sys::set_due(usize::MAX);
         forget();
     }
 
@@ -723,7 +727,7 @@ mod tests {
         forget();
         let [late, soon] = [1, 2].map(|order| start_root(order, false));
         note_made(ALL_AHEAD, late);
-        assert!(!has_share(0, 1, late) && has_share(0, ALL_AHEAD, soon));
+        assert!(!has_share(0, 1, late) && has_share(0, CELL_AHEAD, soon));
         note_made(ALL_AHEAD, soon);
         assert!(!has_share(0, 1, soon));
         end_root(soon, None);

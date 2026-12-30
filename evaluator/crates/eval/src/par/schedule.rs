@@ -1603,10 +1603,10 @@ mod tests {
     }
 
     #[test]
-    fn helpers_take_the_oldest_task() {
+    fn helpers_take_the_newest_task_of_the_main_thread() {
         let (_lock, mut vm) = vm_with(Options { threads: many(2), ..Options::default() });
         let team = &mut vm.par.team;
-        for (source, end) in [(1, 7), (2, 1)] {
+        for (source, end) in [(2, 1), (1, 7)] {
             team.push(Task::new(How::Value, source, 0..end));
         }
         let first = team.take().expect("a task");
@@ -1618,10 +1618,21 @@ mod tests {
     }
 
     #[test]
+    fn the_main_thread_pushes_the_last_task_out_of_a_full_queue() {
+        let (_lock, mut vm) = vm_with(Options { threads: many(2), ..Options::default() });
+        let team = &mut vm.par.team;
+        for source in 0..MOST_TASKS + 2 {
+            team.push(Task::new(How::Value, source, 0..1));
+        }
+        let tasks: Vec<_> = std::iter::from_fn(|| team.take()).map(|task| task.source).collect();
+        assert_eq!(tasks, (2..MOST_TASKS + 2).rev().collect::<Vec<_>>());
+    }
+
+    #[test]
     fn a_pause_keeps_the_tasks_for_live_values() {
         let (_lock, mut vm) = vm_with(Options { threads: many(2), ..Options::default() });
         let team = &mut vm.par.team;
-        for source in [1, 2] {
+        for source in [2, 1] {
             team.push(Task::new(How::Value, source, 0..1));
         }
         team.set_room(0);

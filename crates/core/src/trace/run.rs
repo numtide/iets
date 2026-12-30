@@ -342,19 +342,29 @@ impl Recorder {
             warnings.extend_from_slice(w.as_bytes());
             warnings.push(b'\n');
         }
+        let tables = match self.tables {
+            Some((drv, known)) => {
+                let drvs = wire::encode_drv_state(&drv).ok_or("cannot render derivation ATerm")?;
+                let fetched = known.all_fetched();
+                let drv_hashes = {
+                    let hashes = drv.hash_cache.lock().unwrap();
+                    (!hashes.is_empty()).then(|| wire::encode_drv_hashes(&hashes))
+                };
+                Some(Tables {
+                    drvs,
+                    sources: wire::encode_sources(&known.origins()),
+                    fetched: (!fetched.is_empty()).then(|| wire::encode_fetched(&fetched)),
+                    on_disk: wire::encode_store_paths(&known.on_disk()),
+                    drv_hashes,
+                })
+            }
+            None => None,
+        };
         Ok(RecordedRun {
             obs: self.trace.take(),
             warnings,
             nix_config: ignored::nix_config_was_seen(),
-            tables: self.tables.map(|(drv, known)| {
-                Tables::encode(
-                    &drv.drvs.lock(),
-                    &known.origins(),
-                    &known.all_fetched(),
-                    &known.on_disk(),
-                    &drv.hash_cache.lock().unwrap(),
-                )
-            }),
+            tables,
         })
     }
 }

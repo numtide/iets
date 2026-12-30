@@ -9,7 +9,7 @@ use std::str;
 use std::sync::Arc;
 
 use super::{Digest32, Filtered, Kind, Obs, Query};
-use crate::builtins::derivation::DrvInfo;
+use crate::builtins::derivation::{DrvInfo, DrvState, drv_references};
 use crate::fetch::http::Url;
 use crate::store::drv::{DrvHash, DrvHashCache, DrvHashKind};
 use crate::store::hash::{Hash, HashAlgo};
@@ -416,6 +416,20 @@ pub fn decode_readset(b: &[u8]) -> Option<Vec<Obs>> {
     d.done().then_some(v)
 }
 
+fn encode_drv_entry(
+    e: &mut Enc,
+    p: &StorePath,
+    info: &DrvInfo,
+    references: &BTreeSet<StorePath>,
+    aterm: &[u8],
+) {
+    e.bytes(p.base_name().as_bytes());
+    e.list(info.outputs.iter().map(String::as_bytes));
+    e.store_paths(references);
+    e.bytes(aterm);
+    e.opt_bytes(info.attr.as_deref().map(str::as_bytes));
+}
+
 /// Every drv this evaluation produced (the ones with an ATerm); drvs read from
 /// `/nix/store` are re-read by the planner.
 pub fn encode_drvs(drvs: &FxHashMap<StorePath, DrvInfo>) -> Vec<u8> {
@@ -425,18 +439,35 @@ pub fn encode_drvs(drvs: &FxHashMap<StorePath, DrvInfo>) -> Vec<u8> {
     items.sort_by(|a, b| a.0.cmp(b.0));
     e.u64(items.len() as u64);
     for (p, info) in items {
-        e.bytes(p.base_name().as_bytes());
-        e.list(info.outputs.iter().map(String::as_bytes));
-        e.store_paths(&info.references);
-        e.bytes(
-            info.aterm
-                .as_ref()
-                .map(|a| a.as_slice())
-                .unwrap_or_default(),
-        );
-        e.opt_bytes(info.attr.as_deref().map(str::as_bytes));
+        let aterm = info.aterm.as_deref().map(Vec::as_slice).unwrap_or_default();
+        encode_drv_entry(&mut e, p, info, &info.references, aterm);
     }
     e.0
+}
+
+/// Like [`encode_drvs`], but a derivation that `keep_drv` kept without its
+/// text gets the text and the references from the kept `Derivation`.
+/// `None` when one cannot be rendered.
+pub(crate) fn encode_drv_state(state: &DrvState) -> Option<Vec<u8>> {
+    let drvs = state.drvs.lock();
+    let mut items: Vec<_> = (drvs.iter())
+        .filter_map(|(p, info)| match &info.aterm {
+            Some(aterm) => Some((p, info, Ok(aterm))),
+            None => Some((p, info, Err(state.parsed(p)?))),
+        })
+        .collect();
+    items.sort_by(|a, b| a.0.cmp(b.0));
+    let mut e = Enc::new();
+    e.u64(items.len() as u64);
+    for (p, info, text) in items {
+        match text {
+            Ok(aterm) => encode_drv_entry(&mut e, p, info, &info.references, aterm),
+            Err(drv) => drv
+                .with_aterm(|t| encode_drv_entry(&mut e, p, info, &drv_references(&drv), t))
+                .ok()?,
+        }
+    }
+    Some(e.0)
 }
 
 fn store_path(b: &[u8]) -> R<StorePath> {

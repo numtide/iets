@@ -143,7 +143,7 @@ pub(crate) fn write_dump(
     tmp::replace(&file, |f| f.write_all(text)).map_err(|e| (file, e))
 }
 
-fn drv_references(drv: &Derivation) -> BTreeSet<StorePath> {
+pub(crate) fn drv_references(drv: &Derivation) -> BTreeSet<StorePath> {
     (drv.input_srcs.iter())
         .chain(drv.input_drvs.keys())
         .cloned()
@@ -271,6 +271,10 @@ impl DrvState {
     pub(crate) fn with_keep_drv(mut self, keep: bool) -> Self {
         self.keep_drv = keep;
         self
+    }
+
+    pub(crate) fn parsed(&self, path: &StorePath) -> Option<Arc<Derivation>> {
+        self.keep_drv.then(|| self.parsed.get(path)).flatten()
     }
 }
 
@@ -1484,6 +1488,7 @@ in
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::trace::wire;
 
     /// The reference values come from nix 2.35pre, `--extra-experimental-features
     /// 'ca-derivations dynamic-derivations'`, over
@@ -1561,6 +1566,14 @@ mod tests {
                 source: None,
             },
         );
+        let encoded = wire::encode_drv_state(&state).unwrap();
+        let decoded = wire::decode_drvs(&encoded).unwrap();
+        let entry = &decoded[&p];
+        assert_eq!(
+            entry.aterm.as_deref().map(Vec::as_slice),
+            Some(want.as_slice())
+        );
+        assert_eq!(entry.references, BTreeSet::from([src.clone()]));
         #[cfg(not(target_os = "wasi"))]
         {
             let got = state

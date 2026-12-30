@@ -82,7 +82,8 @@ fn map(vm: &mut Vm, a: Args) -> Answer {
 }
 
 fn gen_list(vm: &mut Vm, a: Args) -> Answer {
-    let n = vm.need_arg(a, 1, &mut [], Vm::need_int, "while evaluating the second argument passed to builtins.genList")?;
+    let n =
+        vm.need_arg(a, 1, &mut [], Vm::need_int, "while evaluating the second argument passed to builtins.genList")?;
     let Ok(n) = usize::try_from(n) else {
         return Err(vm.failed(Class::Eval, Msg::new("cannot create list of size ").shown(n)));
     };

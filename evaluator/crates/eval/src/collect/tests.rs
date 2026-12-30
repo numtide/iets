@@ -128,6 +128,46 @@ fn collections_change_no_value_for_native_code_that_waits() {
     }
 }
 
+/// The operations that can free the frame of their own code, with the place of the error in this frame.
+#[test]
+fn collections_change_no_error_of_an_operation() {
+    const START: &str =
+        "with builtins; let w = v: let old = genList (i: [ i ]) 9; in seq (foldl' (a: b: a + length b) 0 old) v; in ";
+    for operation in [
+        "a + { outPath = w (throw a); }",
+        "a + { b = 1; }",
+        "a + (w { outPath = w { c = a; }; })",
+        "\"${a}${{ __toString = s: w (throw a); }}\"",
+        "\"${{ outPath = w a.b; }}${a}\"",
+        "{ outPath = w (x: a); } + a",
+        "(a + { outPath = w a; }) + (a + { outPath = w (x + 1); })",
+        "a == \"b\" || { b = w (throw a); } == { b = 1; }",
+        "{ b = w a; } < { b = 1; }",
+        // The message has the names of the selection up to the one that failed.
+        "{ n1.y = { }; }.${b}.${\"y\"}.${\"q${{ outPath = w a.b; }}\"}",
+        "{ n1.y = { }; }.${b}.${\"y\"}.${\"q\" + { outPath = w a.b; }}",
+    ] {
+        // The garbage before the frame lets the frame move, and `b` makes none, so it does so in the middle of the operation.
+        let body = format!("let a = w \"n${{toString x}}\"; b = \"n${{toString x}}\"; in {operation}");
+        let program = format!("{START}map (i: let v = w (w i); in seq v ((x: {body}) v)) [ 1 2 ]");
+        let report = |options: Options| {
+            let (_lock, mut vm) = vm_with(options);
+            let cell = vm.eval_text(program.as_bytes(), b"/");
+            let (mut out, mut text) = (Vec::new(), Vec::new());
+            let failed = vm
+                .forced(cell)
+                .and_then(|value| vm.print_json(value, Place::Unknown, true, &mut out, &mut Union::default()));
+            assert!(failed.is_err(), "{program}");
+            vm.report(&mut text, true);
+            String::from_utf8(text).expect("a text")
+        };
+        let expected = report(Options::default());
+        for count in 1..20 {
+            assert_eq!(report(stress(count)), expected, "{count} {program}");
+        }
+    }
+}
+
 #[test]
 fn collections_with_helpers_change_no_value() {
     for program in PROGRAMS {
@@ -239,7 +279,8 @@ fn each_level_of_native_code_has_its_own_goal() {
 fn garbage_between_two_items_goes_away_inside_of_native_code() {
     let part = "builtins.concatMap (i: [ (builtins.length (builtins.genList (x: x + i) 500000)) ]) (builtins.genList (i: i) 100)";
     let live = "builtins.genList (x: { inherit x; }) 1000000";
-    let program = format!("let live = {live}; in builtins.deepSeq live (builtins.length live + builtins.length ({part}))");
+    let program =
+        format!("let live = {live}; in builtins.deepSeq live (builtins.length live + builtins.length ({part}))");
     let (_lock, mut vm) = vm_with(Options::default());
     let cell = vm.eval_text(program.as_bytes(), b"/");
     let value = vm.forced(cell).expect("a number");

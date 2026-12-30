@@ -40,7 +40,7 @@
 //! So a loop in Nix code can free all that it made. Native code that waits in `Vm::opened` or `Vm::ready` has said what it has: it is
 //! *open*, its words are roots, and the fence is that of the next lower native code that is not. In Nixpkgs, nearly all code runs below
 //! `derivationStrict`, `map`, `foldl'` or a comparison. If one of them is not open, all garbage before it stays, for example the whole
-//! system before this one. For shapes and origins, the first look at the heap after such a start notes how many there are (`Look`),
+//! system before this one. In a small heap (`Heap::is_small`), none is open, because there is little to free. For shapes and origins, the first look at the heap after such a start notes how many there are (`Look`),
 //! because that needs a lock. So the ones that came between both stay until the native code ends.
 //!
 //! Native code that makes much without a frame, such as `//`, calls `Vm::look_soon`, or the next look would come too late.
@@ -232,7 +232,10 @@ impl Collector {
 
     /// Whether no native code has given something to keep.
     pub(super) fn is_empty(&mut self) -> bool {
-        self.places.is_empty() && self.kept.is_empty() && self.opened.is_empty() && self.handles.words().next().is_none()
+        self.places.is_empty()
+            && self.kept.is_empty()
+            && self.opened.is_empty()
+            && self.handles.words().next().is_none()
     }
 
     /// `last` is the upper record that has a look. The records of all later looks are gone.
@@ -679,7 +682,21 @@ impl Vm {
         self.swap_failed();
         self.host.shorten_cells(&self.heap);
         let Vm {
-            shapes, code, origins, heap, machine, files, drvs, error, aliases, collector, par, ranks, host, ops, ..
+            shapes,
+            code,
+            origins,
+            heap,
+            machine,
+            files,
+            drvs,
+            error,
+            aliases,
+            collector,
+            par,
+            ranks,
+            host,
+            ops,
+            ..
         } = self;
         let uses = collector.uses.get_or_insert_with(|| Uses::new(code));
         let areas = (Area::new(fence.objects, end.objects), Area::new(fence.thunks, end.thunks));
@@ -721,7 +738,8 @@ impl Vm {
                 opened.held().iter_mut().for_each(|held| held.places(&mut |place| marker.root(place)));
             }
             let words = drvs.words(are_needed);
-            let kept = collector.handles.words().chain(&mut collector.kept).chain(host.words()).chain(par.team.kept_words());
+            let kept =
+                collector.handles.words().chain(&mut collector.kept).chain(host.words()).chain(par.team.kept_words());
             for word in files.cells().chain(words).chain(kept) {
                 marker.root(word);
             }

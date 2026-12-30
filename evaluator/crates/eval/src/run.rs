@@ -12,7 +12,7 @@ use std::hint::cold_path;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::builtins::{BUILTINS, Last};
-use crate::code::{self, Body, Code, desc, op};
+use crate::code::{self, Body, Code, desc, op, part};
 use crate::collect::Caller;
 use crate::error::Step;
 use crate::heap::{
@@ -106,6 +106,9 @@ pub(crate) enum Next {
     /// A function starts, and it is time to look at the heap. See `collect.rs`.
     Collect,
 }
+
+/// The `count` for `Next::Fail` if the free record has the frame, and not `fp`.
+pub(crate) const IN_RECORD: u32 = u32::MAX;
 
 /// The arguments of a builtin: an index into the operand stack.
 #[derive(Clone, Copy)]
@@ -805,6 +808,22 @@ impl Vm {
                         *self.heap.counts.operations.entry(self.code.operations_at(pc.addr() as u32)).or_default()
                     );
                     'returns: {
+                        // After native code that can have moved the frame: then only the record knows it. Another value for `fp` in the middle
+                        // of the loop would cost each call some instructions, also where this never runs.
+                        macro_rules! go_on_after {
+                            ($then:expr, $sp:expr) => {
+                                if acc == ERR {
+                                    leave_to!(Next::Fail, IN_RECORD);
+                                }
+                                if (*cs).fp != word_of(fp) {
+                                    (*cs).kind = record::RETURN;
+                                    (*cs).pc = $then.addr() as u32;
+                                    (*cs).sp = $sp.addr() as u32;
+                                    cs = cs.add(1);
+                                    break 'returns;
+                                }
+                            };
+                        }
                         // For an operation that often is the last one of its body.
                         macro_rules! return_or_continue {
                             ($next:expr) => {
@@ -1027,13 +1046,13 @@ impl Vm {
                                 }
                                 op::PUSHS => {
                                     let a = *pc >> 8;
-                                    if !self.heap.is_string(acc) {
+                                    let is_part = self.heap.is_string(acc) || is_small_int(acc) && a & part::FIRST != 0;
+                                    if !is_part {
                                         save!();
                                         (*cs).fp = word_of(fp);
-                                        let caller = Caller::Operation(args_at(sp.sub(1)));
-                                        let part = self.string_part(acc, a, caller);
-                                        fp = at((*cs).fp);
-                                        try_acc!(part);
+                                        acc = self.string_part(acc, a, Caller::Operation(args_at(sp.sub(1))));
+                                        *sp = acc;
+                                        go_on_after!(pc.add(1), sp.add(1));
                                     }
                                     *sp = acc;
                                     sp = sp.add(1);
@@ -1185,9 +1204,8 @@ impl Vm {
                                     } else {
                                         save!();
                                         (*cs).fp = word_of(fp);
-                                        let sum = self.add(left, acc);
-                                        fp = at((*cs).fp);
-                                        try_acc!(sum);
+                                        acc = self.add(left, acc);
+                                        go_on_after!(pc.add(1), sp);
                                     }
                                     pc = pc.add(1);
                                 }

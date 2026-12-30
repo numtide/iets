@@ -475,13 +475,7 @@ impl Vm {
     }
 
     /// The attribute `__json`, without `__structuredAttrs`.
-    fn read_json_attribute(
-        &mut self,
-        caller: Caller,
-        set: usize,
-        cell: Word,
-        draft: &mut Draft,
-    ) -> Result<(), Failed> {
+    fn read_json_attribute(&mut self, caller: Caller, set: usize, cell: Word, draft: &mut Draft) -> Result<(), Failed> {
         write_entry_start(b"__json", &mut draft.env);
         let start = draft.env.len();
         self.coerce_with(cell, Coerce::ENV, Line::of_value(caller, ""), &mut draft.env, &mut draft.contexts)?;

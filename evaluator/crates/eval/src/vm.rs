@@ -220,6 +220,9 @@ impl Vm {
             host: HostState::new(),
         };
         vm.set_max_calls(vm.options.max_call_depth);
+        if vm.options.collect_stress != 0 {
+            vm.heap.is_never_small();
+        }
         vm.define_builtins();
         vm.keep_all();
         vm.open_image();

@@ -189,7 +189,13 @@ impl Vm {
                 Place::Attribute(origin, _) | Place::Set(origin, _) => self.origins.is_all(origin, &|w| copy.has(w)),
                 _ => true,
             })
-            && self.collector.handles.words().map(|word| *word).chain(self.collector.kept.iter().copied()).all(|w| copy.has(w))
+            && self
+                .collector
+                .handles
+                .words()
+                .map(|word| *word)
+                .chain(self.collector.kept.iter().copied())
+                .all(|w| copy.has(w))
     }
 
     /// The caller has checked `can_go_back`.

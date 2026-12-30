@@ -20,10 +20,10 @@ mod stores;
 mod strings;
 mod width;
 
+use crate::collect::{Caller, Held};
 use crate::error::{Class, Failed, Msg};
 use crate::host::HostBuiltin;
 use crate::internal;
-use crate::collect::{Caller, Held};
 use crate::ops::Coerce;
 pub use crate::run::Args;
 use crate::sym;

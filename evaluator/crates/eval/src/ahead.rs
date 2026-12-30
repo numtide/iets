@@ -73,7 +73,12 @@ struct Root {
 }
 
 static ROOTS: [Root; MAX_THREADS] = [const {
-    Root { number: AtomicU32::new(0), order: AtomicU64::new(0), is_far: AtomicBool::new(false), made: AtomicUsize::new(0) }
+    Root {
+        number: AtomicU32::new(0),
+        order: AtomicU64::new(0),
+        is_far: AtomicBool::new(false),
+        made: AtomicUsize::new(0),
+    }
 }; MAX_THREADS];
 
 /// A part of the heap that one thread filled for one root: words of objects or of thunks.
@@ -130,7 +135,8 @@ fn root_of(number: u32) -> Option<&'static Root> {
 /// The helper `me` starts with a cell that the main thread gave away.
 pub(crate) fn start_root(me: u32, order: u64, is_far: bool) -> u32 {
     let root = &ROOTS[me as usize];
-    let number = (root.number.load(Ordering::Relaxed) & !(MAX_THREADS as u32 - 1) | me).wrapping_add(MAX_THREADS as u32);
+    let number =
+        (root.number.load(Ordering::Relaxed) & !(MAX_THREADS as u32 - 1) | me).wrapping_add(MAX_THREADS as u32);
     root.is_far.store(is_far, Ordering::Relaxed);
     root.order.store(order, Ordering::Relaxed);
     root.number.store(number, Ordering::Relaxed);
@@ -643,7 +649,6 @@ impl Vm {
             pace::note_rest(false);
         }
     }
-
 }
 
 /// How long the main thread waits for cells that Nix perhaps does not evaluate, at least. In a longer evaluation, it waits as long
@@ -856,9 +861,16 @@ mod tests {
         for (order, cell) in [(1, 100), (2, 200)] {
             let root = start_root(1, order, false);
             note_made(16 << 20, root);
-            end_root(root, FIRST_THUNK + cell, Some(vec![(cell, cell + 50), (FIRST_THUNK + cell, FIRST_THUNK + cell + 50)]));
+            end_root(
+                root,
+                FIRST_THUNK + cell,
+                Some(vec![(cell, cell + 50), (FIRST_THUNK + cell, FIRST_THUNK + cell + 50)]),
+            );
         }
-        move_pieces(|cell| (cell != FIRST_THUNK + 200).then_some(live), |place| if (place & 0xFFFF) % 100 == 0 { place - 60 } else { place - 90 });
+        move_pieces(
+            |cell| (cell != FIRST_THUNK + 200).then_some(live),
+            |place| if (place & 0xFFFF) % 100 == 0 { place - 60 } else { place - 90 },
+        );
         end_pause();
         assert_eq!(ahead_bytes(), 4 * 20 * 8, "the pieces of a dead cell, too");
         assert_eq!(USED.load(Ordering::Relaxed), heap_bytes().saturating_sub(640));

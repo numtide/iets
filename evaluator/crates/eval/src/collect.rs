@@ -119,6 +119,8 @@ pub(crate) struct Collector {
     full: EndWords,
     /// This is a helper, or a helper has left with its part of the heap.
     pub is_off: bool,
+    /// The helpers have no room, until the end of `Goal::is_resting`.
+    is_resting: bool,
     /// Where the heap ended after the last collection.
     settled: EndWords,
     /// Places where an object starts, for `old.rs`.
@@ -194,6 +196,7 @@ impl Collector {
             goal: Goal::default(),
             full: floor,
             is_off,
+            is_resting: false,
             settled: floor,
             borders: Vec::new(),
             crossings: Crossings::default(),
@@ -488,7 +491,7 @@ impl Vm {
         }
         if is_good || is_test_due {
             let Some(seen) = self.alone(|vm| unsafe { vm.collect(first, fence, births, active) }) else { return };
-            self.collector.goal.rest_helpers(all - settled, crate::ahead::take_lost());
+            self.collector.goal.rest_helpers(crate::ahead::all_bytes(), all - settled, crate::ahead::take_lost());
             if is_good {
                 let is_inside = !is_program && self.par.team.are_results_large();
                 if !is_full {
@@ -511,6 +514,9 @@ impl Vm {
             // `ahead::has_share` is the limit then.
             const LEAD: usize = 128 * MIB;
             self.let_helpers_use((all + LEAD).max(self.par.team.room_for_results()));
+        }
+        if self.collector.is_resting && !self.collector.goal.is_resting(crate::ahead::all_bytes()) {
+            self.let_helpers_use(self.collector.goal.bytes);
         }
         let step = self.next_step(old);
         let is_due_outside = self.is_due(0);

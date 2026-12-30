@@ -1,3 +1,4 @@
+use super::goal::FIRST_REST;
 use super::*;
 use crate::ctx::Union;
 use crate::sys;
@@ -117,26 +118,54 @@ fn a_derivation_comes_again_after_its_attributes_went_away() {
 
 #[test]
 fn helpers_rest_when_they_lose_most_of_their_work() {
-    let mut goal = Goal::default();
-    let mut rests = |lost: usize| {
-        goal.rest_helpers(100, (lost, 5));
-        goal.rest
+    const MADE: usize = FIRST_REST;
+    let (mut goal, mut all) = (Goal::default(), 0);
+    let mut rests = |percent: usize| {
+        all += MADE;
+        goal.rest_helpers(all, MADE, (MADE / 100 * percent, MADE / 100));
+        let start = all;
+        while goal.is_resting(all) {
+            all += MADE;
+        }
+        (all - start) / MADE
     };
-    assert_eq!([50, 51, 0].map(&mut rests), [0, 1, 0]);
-    assert_eq!([90, 0, 0].map(&mut rests), [2, 1, 0], "the first rest did not help");
-    assert_eq!([10, 90].map(&mut rests), [0, 1]);
+    assert_eq!([50, 51, 0, 90].map(&mut rests), [0, 1, 0, 1]);
+    assert_eq!([90, 90, 10, 90].map(&mut rests), [2, 4, 0, 1], "a rest that does not help is longer the next time");
     let mut goal = Goal::default();
-    goal.rest_helpers(100, (90, 10));
-    assert_eq!(goal.rest, 0, "the main thread has used their work");
+    goal.rest_helpers(MADE, MADE, (MADE / 10 * 9, MADE / 10));
+    assert!(!goal.is_resting(MADE), "the main thread has used their work");
+    let mut goal = Goal::default();
+    goal.rest_helpers(MADE, MADE, (MADE, 0));
+    goal.rest_helpers(2 * MADE + MIB, 2 * MADE, (MIB, 0));
+    assert!(!goal.is_resting(2 * MADE + MIB), "the rest has just ended, so this says nothing");
 }
 
 #[test]
-fn the_goal_is_near_the_memory_of_nix() {
+fn the_goal_is_near_the_memory_of_nix_or_near_what_is_live() {
     let (_lock, mut vm) = vm_with(Options::default());
     assert!(!vm.is_due(0));
-    vm.set_goal_after(Weight(2000 * MIB), 0, 0, 0, true, false);
-    let goal = vm.collector.goal.bytes;
-    assert!((3000 * MIB..3700 * MIB).contains(&goal), "{goal}");
+    let mut goal_for = |weight: usize| {
+        vm.collector.goal.highest = 0;
+        vm.set_goal_after(Weight(weight * MIB), 0, 0, 0, true, false);
+        vm.collector.goal.bytes / MIB
+    };
+    assert!((700..870).contains(&goal_for(420)));
+    assert_eq!(goal_for(2000), 1000, "Nix would need 3500 MiB, but nearly nothing is live");
+}
+
+#[test]
+fn a_large_heap_grows_only_after_a_collection_of_all_of_it() {
+    let (_lock, mut vm) = vm_with(Options::default());
+    let fence = EndWords { objects: FIRST_OBJECT, thunks: FIRST_THUNK };
+    vm.collector.settled = EndWords { objects: FIRST_OBJECT + (100 * MIB / 8) as Word, thunks: FIRST_THUNK };
+    vm.collector.goal.whole = 100 * MIB;
+    vm.collector.goal.bytes = 1500 * MIB;
+    assert_eq!(vm.fence_after_survivors(fence, 900 * MIB, false).objects, vm.collector.settled.objects);
+    assert_eq!(vm.fence_after_survivors(fence, 1100 * MIB, false).objects, fence.objects);
+    vm.collector.goal.note_size(1600 * MIB);
+    assert_eq!(vm.fence_after_survivors(fence, 1400 * MIB, false).objects, vm.collector.settled.objects);
+    assert_eq!(vm.fence_after_survivors(fence, 1500 * MIB, false).objects, fence.objects);
+    vm.collector.settled = fence;
 }
 
 #[test]
@@ -170,6 +199,7 @@ fn a_collection_inside_of_a_large_result_does_not_make_the_heap_large() {
     let (_lock, mut vm) = vm_with(Options::default());
     let fence = vm.heap.end_words();
     vm.collector.settled = EndWords { objects: fence.objects + 1000, thunks: fence.thunks + 1000 };
+    vm.collector.goal.highest = 2000 * MIB;
     for (is_inside, is_program, stays) in [(false, true, true), (true, false, true), (true, true, false)] {
         vm.set_goal_after(Weight(900 * MIB), 0, 0, 0, true, is_inside);
         assert_eq!(vm.collector.goal.bytes <= par::room_to_end(), is_inside);

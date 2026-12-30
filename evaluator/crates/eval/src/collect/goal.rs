@@ -45,9 +45,9 @@ pub(super) struct Goal {
     /// What lives in the heap, as far as the marks tell it.
     known: Weight,
     /// How many bytes were live at the last collection of the whole heap.
-    whole: usize,
+    pub(super) whole: usize,
     /// The most bytes that the heap had at a collection. The process has needed them already, so the heap may have them again.
-    highest: usize,
+    pub(super) highest: usize,
     /// The last collection came in the middle of a large result. What it left is garbage as soon as this result ends.
     is_inside: bool,
     /// Where the heap ended at the last look, and what the tables needed.
@@ -57,10 +57,13 @@ pub(super) struct Goal {
     others: f64,
     /// What the tables needed after the last collection.
     pub tables: usize,
-    /// The helpers rest until after so many collections, and how long they rested the last time. See `rest_helpers`.
-    pub rest: u32,
-    last_rest: u32,
+    /// The helpers rest until the threads have made so many bytes since the start, and how long the last rest was. See `rest_helpers`.
+    rest_until: usize,
+    last_rest: usize,
 }
+
+/// The first rest of the helpers ends when the main thread has made so many bytes.
+pub(super) const FIRST_REST: usize = 128 * MIB;
 
 /// Each heap up to this size is good, and a larger one if at least half of it is live. Nix would need more, but this is enough for few
 /// collections, and with helpers the parts of the evaluation that wait in several threads are in its goal, too. With one thread, no
@@ -69,9 +72,9 @@ pub(super) struct Goal {
 const MOST_ABOVE: usize = 1000 * MIB;
 
 impl Goal {
-    /// A collection starts with so many bytes in the heap.
+    /// A collection starts with so many bytes in the heap. What the threads took after the goal does not count.
     pub fn note_size(&mut self, bytes: usize) {
-        self.highest = self.highest.max(bytes);
+        self.highest = self.highest.max(bytes.min(self.bytes));
     }
 
     /// The goal for a collection that can look at the records from this one on.
@@ -96,18 +99,21 @@ impl Goal {
         old + (old / 2).max(old.min(FIRST_GOAL / 2))
     }
 
-    /// After a collection of a heap that got so many new bytes. A helper that has to stop in the middle of a cell loses all that it
-    /// did for it. If that is most of what is new, and if the main thread has used little of what the helpers made, the next
-    /// collection only comes earlier because of them. Then the main thread goes on alone for some time.
-    pub fn rest_helpers(&mut self, made: usize, (lost, helped): (usize, usize)) {
-        if self.rest > 0 {
-            self.rest -= 1;
-        } else if lost > made / 2 && helped < made / 16 {
-            self.last_rest = (self.last_rest * 2).max(1);
-            self.rest = self.last_rest;
-        } else {
-            self.last_rest = 0;
+    /// After a collection of a heap that got so many new bytes. `all` is what the threads have made since the start. A helper that has
+    /// to stop in the middle of a cell loses all that it did for it. If that is most of what is new, and if the main thread has used
+    /// little of what the helpers made, the next collection only comes earlier because of them. Then the main thread goes on alone for
+    /// some time, and each time that this does not help, for twice as long.
+    pub fn rest_helpers(&mut self, all: usize, made: usize, (lost, helped): (usize, usize)) {
+        let made = made.min(all.saturating_sub(self.rest_until));
+        if made < FIRST_REST / 2 {
+            return;
         }
+        self.last_rest = if lost > made / 2 && helped < made / 16 { (self.last_rest * 2).max(FIRST_REST) } else { 0 };
+        self.rest_until = all + self.last_rest;
+    }
+
+    pub fn is_resting(&self, all: usize) -> bool {
+        all < self.rest_until
     }
 }
 
@@ -161,9 +167,11 @@ impl Vm {
 
     /// Most of what the last collection left lives for a long time. So the next ones only look at what came later, until that
     /// has become much, too. The first part can have some garbage then, but not more than what was live before, or a quarter of
-    /// the heap. `all` is the size of the heap.
+    /// the heap. A large heap grows only after a collection of all of it, because this garbage would count twice in its goal. `all`
+    /// is the size of the heap.
     pub(super) fn fence_after_survivors(&self, fence: EndWords, all: usize, is_program: bool) -> EndWords {
-        if self.collector.goal.is_inside && is_program {
+        let is_larger = all >= self.collector.goal.highest.max(MOST_ABOVE);
+        if self.collector.goal.is_inside && is_program || is_larger {
             return fence;
         }
         let settled = self.collector.settled;

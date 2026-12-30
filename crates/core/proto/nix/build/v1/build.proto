@@ -3,7 +3,7 @@
 // BuildService owns execution only; it has no storage or upload model. Input
 // store objects are referenced by store path and live in the store the builder
 // reads from (typically a nix.store.v1.StoreService, on the same endpoint or a
-// separate one). Derivations travel as typed nix.eval.v1.BuildNode records
+// separate one). Derivations travel as typed BuildNode records
 // with no ATerm files on the wire.
 //
 // Every uncompressed message is at most 4 MiB.
@@ -11,7 +11,7 @@ edition = "2023";
 
 package nix.build.v1;
 
-import "nix/eval/v1/eval.proto";
+import "nix/store/v1/store.proto";
 
 // Plans and executes build graphs.
 service BuildService {
@@ -64,7 +64,7 @@ message BuildRequest {
     GraphBatch graph = 2;
     StartTargets start = 3;
     CancelTargets cancel = 4;
-    nix.eval.v1.Heartbeat heartbeat = 5;
+    Heartbeat heartbeat = 5;
   }
 }
 
@@ -111,15 +111,15 @@ message GraphBatch {
 message GraphNode {
   oneof node {
     SourceRef source = 1;
-    nix.eval.v1.BuildNode build = 2;
-    nix.eval.v1.PrunedNode pruned = 3;
+    BuildNode build = 2;
+    PrunedNode pruned = 3;
   }
 }
 
 // Reference to an input store object already present in the store.
 message SourceRef {
   uint32 handle = 1;
-  nix.eval.v1.StorePath store_path = 2;
+  nix.store.v1.StorePath store_path = 2;
 }
 
 message StartTargets {
@@ -145,7 +145,7 @@ message BuildResponse {
     BuildPhase phase = 2;
     BuildLog log = 3;
     BuildFinished finished = 4;
-    nix.eval.v1.Heartbeat heartbeat = 5;
+    Heartbeat heartbeat = 5;
   }
 }
 
@@ -193,7 +193,7 @@ message BuildSuccess {
 
 message OutputPath {
   string name = 1;
-  nix.eval.v1.StorePath store_path = 2;
+  nix.store.v1.StorePath store_path = 2;
 }
 
 enum FailureKind {
@@ -217,13 +217,140 @@ message BuildFailure {
 
 message PlanBuildResponse {
   // Derivation paths that would be built.
-  repeated nix.eval.v1.StorePath will_build = 1;
+  repeated nix.store.v1.StorePath will_build = 1;
   // Output paths that would be fetched from upstream stores.
-  repeated nix.eval.v1.StorePath will_fetch = 2;
+  repeated nix.store.v1.StorePath will_fetch = 2;
   // Store paths whose availability could not be determined.
-  repeated nix.eval.v1.StorePath unknown = 3;
+  repeated nix.store.v1.StorePath unknown = 3;
   // Estimated compressed download size in bytes.
   uint64 download_bytes = 4;
   // Estimated unpacked size in bytes.
   uint64 unpacked_bytes = 5;
+}
+
+// Keepalive sent while a stream is idle. Receivers ignore it.
+message Heartbeat {}
+
+// A store derivation carrying the full content of its `.drv` file.
+message BuildNode {
+  // Stream-local 1-based handle, unique across all source, `BuildNode`, and
+  // `PrunedNode` records in the stream.
+  uint32 handle = 1;
+  // Derivation path of this store derivation.
+  nix.store.v1.StorePath derivation_path = 2;
+  // Raw 32-byte SHA-256 `hashDerivationModulo` when every output shares one
+  // resolved modulo hash. Unset for deferred or multi-hash derivations.
+  bytes hash_derivation_modulo = 3;
+  // Declared outputs, sorted by name.
+  repeated Output outputs = 4;
+  // Handles of earlier source nodes in `inputSrcs`, sorted by store path.
+  repeated uint32 input_source_handles = 5;
+  // Dependencies on earlier `BuildNode`s or `PrunedNode`s in `inputDrvs`,
+  // sorted by `derivation_path`.
+  repeated InputBuild input_builds = 6;
+  // Target platform string, such as "x86_64-linux".
+  string platform = 7;
+  // Builder executable path or builtin name, such as "builtin:fetchurl".
+  bytes builder = 8;
+  repeated bytes args = 9;
+  // Builder environment variables, sorted by name, excluding `__json`.
+  repeated EnvVar env = 10;
+  // Raw `__json` payload for derivations with `__structuredAttrs`.
+  bytes structured_attrs_json = 11;
+  // Pre-parsed options from `env`, `structured_attrs_json`, and output kinds.
+  // Raw values stay in `env` and `structured_attrs_json` so the `.drv` ATerm
+  // can be reconstructed without loss.
+  SchedulingOptions options = 12;
+}
+
+// Compact stub emitted in place of `BuildNode` when the receiver already holds
+// the derivation or its outputs. Its transitive inputs are not emitted.
+message PrunedNode {
+  // Stream-local 1-based handle, unique across all source, `BuildNode`, and
+  // `PrunedNode` records in the stream.
+  uint32 handle = 1;
+  nix.store.v1.StorePath derivation_path = 2;
+  // Raw 32-byte SHA-256 `hashDerivationModulo` when every output shares one
+  // resolved modulo hash. Unset for deferred or multi-hash derivations.
+  bytes hash_derivation_modulo = 3;
+  // Declared outputs, sorted by name.
+  repeated Output outputs = 4;
+}
+
+// Pre-parsed scheduling options extracted from a derivation.
+message SchedulingOptions {
+  // Features a build machine must provide (`requiredSystemFeatures`), sorted.
+  // Includes features that Nix infers itself, such as "ca-derivations".
+  repeated string required_features = 1;
+  // Whether outputs may be fetched from upstream stores (`allowSubstitutes`).
+  // Defaults to true in Nix. Producers always set this field.
+  bool allow_fetch = 2;
+  // Whether the derivation prefers running locally (`preferLocalBuild`).
+  // Defaults to false in Nix. Producers always set this field.
+  bool prefer_local_build = 3;
+}
+
+message EnvVar {
+  // Raw bytes because Nix ATerm environment names and values need not be UTF-8.
+  bytes name = 1;
+  bytes value = 2;
+}
+
+// A declared output of a store derivation.
+message Output {
+  string name = 1;
+  oneof kind {
+    InputAddressedOutput input_addressed = 2;
+    FixedOutput fixed = 3;
+    FloatingContentAddressedOutput floating_ca = 4;
+    DeferredOutput deferred = 5;
+  }
+}
+
+// Input-addressed output whose output path is determined by hashing the
+// derivation and its inputs before the build.
+message InputAddressedOutput {
+  nix.store.v1.StorePath store_path = 1;
+}
+
+// Fixed-output content-addressed output with a digest declared before the
+// build.
+message FixedOutput {
+  nix.store.v1.StorePath store_path = 1;
+  nix.store.v1.ContentAddressMethod method = 2;
+  nix.store.v1.Digest digest = 3;
+}
+
+// Floating content-addressed output whose digest and output path are determined
+// when the build completes.
+message FloatingContentAddressedOutput {
+  nix.store.v1.ContentAddressMethod method = 1;
+  nix.store.v1.HashAlgorithm hash_algorithm = 2;
+}
+
+// Deferred input-addressed output whose output path depends on an upstream
+// floating content-addressed or deferred output.
+message DeferredOutput {}
+
+// A dependency on outputs of an earlier `BuildNode` or `PrunedNode`.
+message InputBuild {
+  // Handle of an earlier `BuildNode` or `PrunedNode`.
+  uint32 handle = 1;
+  OutputSelection selection = 2;
+}
+
+// Outputs selected from a derivation, including nested dynamic derivations
+// created by `builtins.outputOf`.
+message OutputSelection {
+  // Direct output names, sorted.
+  repeated string outputs = 1;
+  // Dynamic derivation outputs, sorted by `output`.
+  repeated DynamicOutputSelection dynamic = 2;
+}
+
+// Outputs selected from a dynamic derivation produced by `output`.
+message DynamicOutputSelection {
+  // Name of an output whose store object is a store derivation.
+  string output = 1;
+  OutputSelection selection = 2;
 }

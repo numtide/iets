@@ -44,8 +44,8 @@ fn main() -> Result<(), Box<dyn error::Error>> {
         // allocations when streaming large source trees and derivation outputs.
         buffa.unboxed_oneof_fields.extend(
             [
-                ".nix.eval.v1.TreeEntry",
-                ".nix.eval.v1.Output",
+                ".nix.store.v1.TreeEntry",
+                ".nix.build.v1.Output",
                 ".nix.eval.v1.SourceNode",
                 ".nix.eval.v1.SubmitResponse",
                 ".nix.store.v1.ObjectHeader",
@@ -57,9 +57,9 @@ fn main() -> Result<(), Box<dyn error::Error>> {
         );
         connectrpc_build::Config::new()
             .files(&[
-                "proto/nix/eval/v1/eval.proto",
                 "proto/nix/store/v1/store.proto",
                 "proto/nix/build/v1/build.proto",
+                "proto/nix/eval/v1/eval.proto",
             ])
             .includes(&["proto"])
             .buffa_config(buffa)

@@ -14,6 +14,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use super::build_proto::__buffa::view::oneof::build_finished::Outcome as OutcomeView;
 use super::build_proto::__buffa::view::oneof::build_response::Message as RespMsgView;
+use super::build_proto::PrunedNode;
 use super::build_proto::build_request::Message as BuildReqMsg;
 use super::build_proto::graph_node::Node as GraphNodeKind;
 use super::build_proto::plan_build_request::Message as PlanReqMsg;
@@ -22,6 +23,7 @@ use super::build_proto::{
     FailureKind, GetBuilderInfoRequest, GraphBatch, GraphNode, PlanBuildRequest, SourceRef,
     StartTargets,
 };
+use super::store_proto::StorePathView;
 use super::transport::Endpoint;
 use super::{
     REPLY_TIMEOUT, SEND_QUEUE_CAPACITY, block_timeout, rpc_err as fmt_rpc_err,
@@ -33,7 +35,6 @@ use crate::jobs::lower::{
     BATCH_TARGET_BYTES, ByteSlab, EVENT_OVERHEAD, HandleMaps, MAX_FRAME_BYTES, decode_store_path,
     encode_build_node, encode_outputs, encode_store_path, frame_size,
 };
-use crate::jobs::proto as ep;
 use crate::remote::event::{Event, Failed, Log, Phase, Started, Stopped};
 use crate::remote::worker::{Missing, Options};
 use crate::store::drv::Derivation;
@@ -297,7 +298,7 @@ impl BuildClient {
         }
         let resp = resp.map_err(|e| rpc_err(url, "PlanBuild", &e))?;
         let v = resp.view();
-        let decode_list = |list: &[ep::StorePathView<'_>]| -> Result<Vec<String>> {
+        let decode_list = |list: &[StorePathView<'_>]| -> Result<Vec<String>> {
             list.iter()
                 .map(|p| Ok(decode_store_path(p.digest, p.name)?.to_string()))
                 .collect()
@@ -394,7 +395,7 @@ fn stream_graph(
             drv_handles.insert(path.clone(), handle);
             by_handle.insert(handle, path.to_string());
             push_node(GraphNode {
-                node: Some(GraphNodeKind::Pruned(Box::new(ep::PrunedNode {
+                node: Some(GraphNodeKind::Pruned(Box::new(PrunedNode {
                     handle: Some(handle),
                     derivation_path: MessageField::some(drv_path),
                     hash_derivation_modulo: None,

@@ -27,6 +27,7 @@ use super::lower::{
     encode_nar, encode_outputs, encode_source_node, encode_target, frame_size, modulo_bytes,
     offered_outputs, shared_bytes, store_path_digest, store_path_with_digest,
 };
+use super::lower::{build_proto as bp, store_proto as sp};
 use super::proto;
 use super::proto::__buffa::view::oneof::submit_response::Message as RespMsgView;
 use super::proto::SubmissionServiceClient;
@@ -538,7 +539,7 @@ enum SourcePlan {
 
 struct LoadedDrv {
     drv: Arc<Derivation>,
-    outputs: Vec<proto::Output>,
+    outputs: Vec<bp::Output>,
     modulo: Option<Bytes>,
     digest: [u8; 20],
     digest_bytes: Bytes,
@@ -547,7 +548,7 @@ struct LoadedDrv {
 
 struct LoadedSrc {
     origin: Option<SourceOrigin>,
-    nar: Option<proto::NarMetadata>,
+    nar: Option<sp::NarMetadata>,
     digest: [u8; 20],
     digest_bytes: Bytes,
     has_local_path: bool,
@@ -1332,7 +1333,7 @@ impl SubmitSession {
                     let drv_path = store_path_with_digest(&p, entry.digest_bytes);
                     let pruned = entry.pruned;
                     let event = if pruned {
-                        Event::Pruned(Box::new(proto::PrunedNode {
+                        Event::Pruned(Box::new(bp::PrunedNode {
                             handle: Some(handle),
                             derivation_path: MessageField::some(drv_path),
                             hash_derivation_modulo: entry.modulo,
@@ -1399,7 +1400,7 @@ impl SubmitSession {
         let (delivery, mut needs_stream) = match (plan, origin.as_ref().map(|o| &o.at.src)) {
             (SourcePlan::Cached, _) => (None, false),
             (SourcePlan::Stream, Some(Src::Mem(b))) if b.len() <= INLINE_MAX_BYTES => (
-                Some(Delivery::InlineContent(proto::InlineContent {
+                Some(Delivery::InlineContent(sp::InlineContent {
                     content: Some(shared_bytes(Arc::clone(b))),
                 })),
                 false,
@@ -1411,18 +1412,18 @@ impl SubmitSession {
                     .expect("Src::Fs has a local path");
                 match self.filters.below(accepted, &full) {
                     FilterHint::TooLarge => (
-                        Some(Delivery::Streamed(proto::StreamedContent::default())),
+                        Some(Delivery::Streamed(sp::StreamedContent::default())),
                         true,
                     ),
                     FilterHint::Unfiltered => (
-                        Some(Delivery::LocalHint(proto::LocalPath {
+                        Some(Delivery::LocalHint(sp::LocalPath {
                             path: Some(Bytes::from(path_to_internal(&full))),
                             filter: MessageField::none(),
                         })),
                         false,
                     ),
                     FilterHint::Filtered(filter) => (
-                        Some(Delivery::LocalHint(proto::LocalPath {
+                        Some(Delivery::LocalHint(sp::LocalPath {
                             path: Some(Bytes::from(path_to_internal(&full))),
                             filter: MessageField::some(filter),
                         })),
@@ -1431,7 +1432,7 @@ impl SubmitSession {
                 }
             }
             (SourcePlan::Stream | SourcePlan::LocalHint, _) => (
-                Some(Delivery::Streamed(proto::StreamedContent::default())),
+                Some(Delivery::Streamed(sp::StreamedContent::default())),
                 true,
             ),
         };
@@ -1453,7 +1454,7 @@ impl SubmitSession {
         if size > MAX_FRAME_BYTES && is_local_hint {
             // Oversized LocalPath/PathFilter: swap to chunked streaming in place.
             if let Some(Event::Source(node)) = &mut ev.event {
-                node.delivery = Some(Delivery::Streamed(proto::StreamedContent::default()));
+                node.delivery = Some(Delivery::Streamed(sp::StreamedContent::default()));
             }
             needs_stream = true;
             size = frame_size(&ev, EVENT_OVERHEAD);

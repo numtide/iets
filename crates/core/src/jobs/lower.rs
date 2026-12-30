@@ -31,11 +31,13 @@ mod inner {
     use buffa::bytes::{Bytes, BytesMut};
     use buffa::{Message, MessageField};
 
+    use super::generated::nix::build::v1 as bp;
+    use super::generated::nix::build::v1::output::Kind as OutputKind;
     use super::generated::nix::eval::v1 as proto;
     use super::generated::nix::eval::v1::eval_event::Event;
-    use super::generated::nix::eval::v1::output::Kind as OutputKind;
     use super::generated::nix::eval::v1::source_node::{ContentAddress, Delivery};
-    use super::generated::nix::eval::v1::tree_entry::Entry as TreeEntryKind;
+    use super::generated::nix::store::v1 as sp;
+    use super::generated::nix::store::v1::tree_entry::Entry as TreeEntryKind;
     use crate::error::{Error, Result};
     use crate::jobs::line::Job;
     use crate::store::drv::{Derivation, DerivationOutput, DrvHash, DrvHashKind, InputNode};
@@ -138,8 +140,8 @@ mod inner {
             .map_err(|e| Error::Store(format!("invalid store path digest in '{path}': {e}")))
     }
 
-    pub(crate) fn store_path_with_digest(path: &StorePath, digest: Bytes) -> proto::StorePath {
-        proto::StorePath {
+    pub(crate) fn store_path_with_digest(path: &StorePath, digest: Bytes) -> sp::StorePath {
+        sp::StorePath {
             digest: Some(digest),
             name: Some(path.name().to_string()),
         }
@@ -148,7 +150,7 @@ mod inner {
     pub(crate) fn encode_store_path(
         path: &StorePath,
         slab: &mut ByteSlab,
-    ) -> Result<proto::StorePath> {
+    ) -> Result<sp::StorePath> {
         let digest = store_path_digest(path)?;
         Ok(store_path_with_digest(path, slab.copy(&digest)))
     }
@@ -169,28 +171,28 @@ mod inner {
             .map_err(|e| Error::Protocol(format!("invalid store path '{base}': {e}")))
     }
 
-    fn encode_hash_algo(algo: HashAlgo) -> proto::HashAlgorithm {
+    fn encode_hash_algo(algo: HashAlgo) -> sp::HashAlgorithm {
         match algo {
-            HashAlgo::Md5 => proto::HashAlgorithm::HASH_ALGORITHM_MD5,
-            HashAlgo::Sha1 => proto::HashAlgorithm::HASH_ALGORITHM_SHA1,
-            HashAlgo::Sha256 => proto::HashAlgorithm::HASH_ALGORITHM_SHA256,
-            HashAlgo::Sha512 => proto::HashAlgorithm::HASH_ALGORITHM_SHA512,
-            HashAlgo::Blake3 => proto::HashAlgorithm::HASH_ALGORITHM_BLAKE3,
+            HashAlgo::Md5 => sp::HashAlgorithm::HASH_ALGORITHM_MD5,
+            HashAlgo::Sha1 => sp::HashAlgorithm::HASH_ALGORITHM_SHA1,
+            HashAlgo::Sha256 => sp::HashAlgorithm::HASH_ALGORITHM_SHA256,
+            HashAlgo::Sha512 => sp::HashAlgorithm::HASH_ALGORITHM_SHA512,
+            HashAlgo::Blake3 => sp::HashAlgorithm::HASH_ALGORITHM_BLAKE3,
         }
     }
 
-    pub(crate) fn encode_method(method: IngestionMethod) -> proto::ContentAddressMethod {
+    pub(crate) fn encode_method(method: IngestionMethod) -> sp::ContentAddressMethod {
         match method {
-            IngestionMethod::Flat => proto::ContentAddressMethod::CONTENT_ADDRESS_METHOD_FLAT,
+            IngestionMethod::Flat => sp::ContentAddressMethod::CONTENT_ADDRESS_METHOD_FLAT,
             IngestionMethod::Recursive => {
-                proto::ContentAddressMethod::CONTENT_ADDRESS_METHOD_NIX_ARCHIVE
+                sp::ContentAddressMethod::CONTENT_ADDRESS_METHOD_NIX_ARCHIVE
             }
-            IngestionMethod::Text => proto::ContentAddressMethod::CONTENT_ADDRESS_METHOD_TEXT,
+            IngestionMethod::Text => sp::ContentAddressMethod::CONTENT_ADDRESS_METHOD_TEXT,
         }
     }
 
-    pub(crate) fn encode_digest(hash: &Hash, slab: &mut ByteSlab) -> proto::Digest {
-        proto::Digest {
+    pub(crate) fn encode_digest(hash: &Hash, slab: &mut ByteSlab) -> sp::Digest {
+        sp::Digest {
             algorithm: Some(encode_hash_algo(hash.algo).into()),
             value: Some(slab.copy(hash.bytes())),
         }
@@ -199,9 +201,9 @@ mod inner {
     pub(crate) fn encode_nar(
         nar: Option<&(Hash, u64)>,
         slab: &mut ByteSlab,
-    ) -> Option<proto::NarMetadata> {
+    ) -> Option<sp::NarMetadata> {
         nar.filter(|(hash, _)| hash.algo == HashAlgo::Sha256)
-            .map(|(hash, size_bytes)| proto::NarMetadata {
+            .map(|(hash, size_bytes)| sp::NarMetadata {
                 sha256: Some(slab.copy(hash.bytes())),
                 size_bytes: Some(*size_bytes),
             })
@@ -217,15 +219,12 @@ mod inner {
 
     /// Encodes all declared outputs of `drv` once so both `OfferedNode` and
     /// `BuildNode`/`PrunedNode` share the same decoded `Bytes` digests.
-    pub(crate) fn encode_outputs(
-        drv: &Derivation,
-        slab: &mut ByteSlab,
-    ) -> Result<Vec<proto::Output>> {
+    pub(crate) fn encode_outputs(drv: &Derivation, slab: &mut ByteSlab) -> Result<Vec<bp::Output>> {
         let mut outputs = Vec::with_capacity(drv.outputs.len());
         for (name, output) in &drv.outputs {
             let kind = match output {
                 DerivationOutput::InputAddressed(path) => {
-                    OutputKind::InputAddressed(proto::InputAddressedOutput {
+                    OutputKind::InputAddressed(bp::InputAddressedOutput {
                         store_path: MessageField::some(encode_store_path(path, slab)?),
                     })
                 }
@@ -233,23 +232,21 @@ mod inner {
                     let path = output.path(&drv.name, name)?.ok_or_else(|| {
                         Error::Store(format!("fixed output '{name}' has no store path"))
                     })?;
-                    OutputKind::Fixed(proto::FixedOutput {
+                    OutputKind::Fixed(bp::FixedOutput {
                         store_path: MessageField::some(encode_store_path(&path, slab)?),
                         method: Some(encode_method(*method).into()),
                         digest: MessageField::some(encode_digest(hash, slab)),
                     })
                 }
                 DerivationOutput::CaFloating { method, algo } => {
-                    OutputKind::FloatingCa(proto::FloatingContentAddressedOutput {
+                    OutputKind::FloatingCa(bp::FloatingContentAddressedOutput {
                         method: Some(encode_method(*method).into()),
                         hash_algorithm: Some(encode_hash_algo(*algo).into()),
                     })
                 }
-                DerivationOutput::Deferred => {
-                    OutputKind::Deferred(proto::DeferredOutput::default())
-                }
+                DerivationOutput::Deferred => OutputKind::Deferred(bp::DeferredOutput::default()),
             };
-            outputs.push(proto::Output {
+            outputs.push(bp::Output {
                 name: Some(name.clone()),
                 kind: Some(kind),
             });
@@ -259,7 +256,7 @@ mod inner {
 
     /// Projects pre-encoded `outputs` to `OfferedOutput`s when every output has
     /// a statically known store path; otherwise returns an empty `Vec`.
-    pub(crate) fn offered_outputs(outputs: &[proto::Output]) -> Vec<proto::OfferedOutput> {
+    pub(crate) fn offered_outputs(outputs: &[bp::Output]) -> Vec<proto::OfferedOutput> {
         let all_static = outputs.iter().all(|o| {
             matches!(
                 o.kind,
@@ -287,8 +284,8 @@ mod inner {
 
     pub(crate) fn encode_source_node(
         handle: u32,
-        store_path: proto::StorePath,
-        nar: Option<proto::NarMetadata>,
+        store_path: sp::StorePath,
+        nar: Option<sp::NarMetadata>,
         origin: Option<&SourceOrigin>,
         sources: &FxHashMap<StorePath, u32>,
         delivery: Option<Delivery>,
@@ -322,29 +319,29 @@ mod inner {
 
     pub(crate) fn encode_build_node(
         handle: u32,
-        drv_path: proto::StorePath,
+        drv_path: sp::StorePath,
         drv: &Derivation,
-        outputs: Vec<proto::Output>,
+        outputs: Vec<bp::Output>,
         modulo: Option<Bytes>,
         handles: HandleMaps<'_>,
         slab: &mut ByteSlab,
-    ) -> proto::BuildNode {
+    ) -> bp::BuildNode {
         let HandleMaps { sources, builds } = handles;
         let sched = drv.scheduling_options();
         let input_builds = drv
             .input_drvs
             .iter()
-            .map(|(p, used)| proto::InputBuild {
+            .map(|(p, used)| bp::InputBuild {
                 handle: Some(builds[p]),
                 selection: MessageField::some(selection(used)),
             })
             .collect();
-        let options = proto::SchedulingOptions {
+        let options = bp::SchedulingOptions {
             required_features: sched.required_system_features.into_iter().collect(),
             allow_fetch: Some(sched.allow_substitutes),
             prefer_local_build: Some(sched.prefer_local_build),
         };
-        proto::BuildNode {
+        bp::BuildNode {
             handle: Some(handle),
             derivation_path: MessageField::some(drv_path),
             hash_derivation_modulo: modulo,
@@ -357,7 +354,7 @@ mod inner {
             env: drv
                 .env
                 .iter()
-                .map(|(name, value)| proto::EnvVar {
+                .map(|(name, value)| bp::EnvVar {
                     name: Some(slab.copy(name.as_bytes())),
                     value: Some(slab.copy(value)),
                 })
@@ -463,13 +460,13 @@ mod inner {
         })
     }
 
-    fn selection(used: &InputNode) -> proto::OutputSelection {
-        proto::OutputSelection {
+    fn selection(used: &InputNode) -> bp::OutputSelection {
+        bp::OutputSelection {
             outputs: used.outputs.iter().cloned().collect(),
             dynamic: used
                 .children
                 .iter()
-                .map(|(output, node)| proto::DynamicOutputSelection {
+                .map(|(output, node)| bp::DynamicOutputSelection {
                     output: Some(output.clone()),
                     selection: MessageField::some(selection(node)),
                 })
@@ -479,7 +476,7 @@ mod inner {
 
     pub(crate) enum FilterHint {
         Unfiltered,
-        Filtered(proto::PathFilter),
+        Filtered(sp::PathFilter),
         TooLarge,
     }
 
@@ -518,7 +515,7 @@ mod inner {
             // PathBuf orders component-wise ("a/b" < "a-b"); sort by raw bytes
             // to match the wire contract.
             paths.sort_unstable();
-            FilterHint::Filtered(proto::PathFilter { paths })
+            FilterHint::Filtered(sp::PathFilter { paths })
         }
     }
 
@@ -529,14 +526,14 @@ mod inner {
         handle: u32,
         rel: Vec<u8>,
         marks: Vec<usize>,
-        entries: Vec<proto::TreeEntry>,
+        entries: Vec<sp::TreeEntry>,
         buffered: usize,
         slab: &'a mut ByteSlab,
         send: F,
         pub(crate) transport_err: Option<Error>,
     }
 
-    impl<'a, F: FnMut(proto::TreeData) -> Result<()>> SourceWriter<'a, F> {
+    impl<'a, F: FnMut(sp::TreeData) -> Result<()>> SourceWriter<'a, F> {
         pub(crate) fn new(handle: u32, slab: &'a mut ByteSlab, send: F) -> Self {
             Self {
                 handle,
@@ -577,7 +574,7 @@ mod inner {
             if !self.entries.is_empty() && self.buffered.saturating_add(cost) > BATCH_TARGET_BYTES {
                 self.flush_io()?;
             }
-            self.entries.push(proto::TreeEntry { entry: Some(kind) });
+            self.entries.push(sp::TreeEntry { entry: Some(kind) });
             self.buffered = self.buffered.saturating_add(cost);
             if self.buffered >= BATCH_TARGET_BYTES {
                 self.flush_io()?;
@@ -590,7 +587,7 @@ mod inner {
             let len = u64::try_from(data.len())
                 .map_err(|_| io::Error::other("in-memory source exceeds u64 length"))?;
             self.push(
-                TreeEntryKind::File(proto::FileEntry {
+                TreeEntryKind::File(sp::FileEntry {
                     path: None,
                     executable: Some(false),
                     size_bytes: Some(len),
@@ -603,7 +600,7 @@ mod inner {
                 let want = self.next_chunk_len(left)?;
                 let slice = data.slice(off..off + want);
                 self.push(
-                    TreeEntryKind::FileChunk(proto::FileChunk { data: Some(slice) }),
+                    TreeEntryKind::FileChunk(sp::FileChunk { data: Some(slice) }),
                     want,
                 )?;
                 off += want;
@@ -615,7 +612,7 @@ mod inner {
             if self.entries.is_empty() {
                 return Ok(());
             }
-            let frame = proto::TreeData {
+            let frame = sp::TreeData {
                 handle: Some(self.handle),
                 entries: mem::take(&mut self.entries),
             };
@@ -628,10 +625,10 @@ mod inner {
         }
 
         pub(crate) fn finish(mut self) -> Result<()> {
-            self.entries.push(proto::TreeEntry {
-                entry: Some(TreeEntryKind::End(proto::TreeEnd::default())),
+            self.entries.push(sp::TreeEntry {
+                entry: Some(TreeEntryKind::End(sp::TreeEnd::default())),
             });
-            (self.send)(proto::TreeData {
+            (self.send)(sp::TreeData {
                 handle: Some(self.handle),
                 entries: self.entries,
             })
@@ -641,10 +638,10 @@ mod inner {
             // Drop any buffered partial entries before sending the abort marker.
             self.entries.clear();
             truncate_utf8(&mut message, BATCH_TARGET_BYTES);
-            (self.send)(proto::TreeData {
+            (self.send)(sp::TreeData {
                 handle: Some(self.handle),
-                entries: vec![proto::TreeEntry {
-                    entry: Some(TreeEntryKind::Abort(proto::TreeAbort {
+                entries: vec![sp::TreeEntry {
+                    entry: Some(TreeEntryKind::Abort(sp::TreeAbort {
                         message: Some(message),
                     })),
                 }],
@@ -652,12 +649,12 @@ mod inner {
         }
     }
 
-    impl<F: FnMut(proto::TreeData) -> Result<()>> TreeSink for SourceWriter<'_, F> {
+    impl<F: FnMut(sp::TreeData) -> Result<()>> TreeSink for SourceWriter<'_, F> {
         fn regular(&mut self, executable: bool, len: u64, src: &mut dyn Read) -> io::Result<()> {
             let path = self.cur_path();
             let path_len = path.as_ref().map_or(0, Bytes::len);
             self.push(
-                TreeEntryKind::File(proto::FileEntry {
+                TreeEntryKind::File(sp::FileEntry {
                     path,
                     executable: Some(executable),
                     size_bytes: Some(len),
@@ -669,7 +666,7 @@ mod inner {
                 let want = self.next_chunk_len(left)?;
                 let data = self.slab.read_exact(src, want)?;
                 self.push(
-                    TreeEntryKind::FileChunk(proto::FileChunk { data: Some(data) }),
+                    TreeEntryKind::FileChunk(sp::FileChunk { data: Some(data) }),
                     want,
                 )?;
                 left -= u64::try_from(want).unwrap_or(left);
@@ -682,7 +679,7 @@ mod inner {
             let cost = path.as_ref().map_or(0, Bytes::len) + target.len();
             let target = self.slab.copy(target);
             self.push(
-                TreeEntryKind::Symlink(proto::SymlinkEntry {
+                TreeEntryKind::Symlink(sp::SymlinkEntry {
                     path,
                     target: Some(target),
                 }),
@@ -693,10 +690,7 @@ mod inner {
         fn dir(&mut self) -> io::Result<()> {
             let path = self.cur_path();
             let cost = path.as_ref().map_or(0, Bytes::len);
-            self.push(
-                TreeEntryKind::Directory(proto::DirectoryEntry { path }),
-                cost,
-            )
+            self.push(TreeEntryKind::Directory(sp::DirectoryEntry { path }), cost)
         }
 
         fn entry(&mut self, name: &[u8]) -> io::Result<()> {

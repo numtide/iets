@@ -5,7 +5,7 @@
 // StoreService that sets `writable = false` in GetStoreInfo and rejects
 // PutObjects.
 //
-// Store objects travel as typed file system entries (reusing nix.eval.v1), as
+// Store objects travel as typed file system entries, as
 // inline bytes for small regular files, or as a same-host local path hint over
 // a Unix socket. Backends choose their own storage layout and chunking without
 // NAR framing on the wire.
@@ -14,8 +14,6 @@
 edition = "2023";
 
 package nix.store.v1;
-
-import "nix/eval/v1/eval.proto";
 
 // Reads, writes, and fetches store objects.
 service StoreService {
@@ -121,14 +119,14 @@ message GetClosureResponse {
 
 // Metadata describing one store object.
 message ObjectInfo {
-  nix.eval.v1.StorePath store_path = 1;
+  StorePath store_path = 1;
   // NAR SHA-256 digest and serialized size when known, for Nix compatibility.
-  nix.eval.v1.NarMetadata nar = 2;
+  NarMetadata nar = 2;
   // Direct references, sorted by store path. May include `store_path` itself
   // for a self-referencing store object.
-  repeated nix.eval.v1.StorePath references = 3;
+  repeated StorePath references = 3;
   // Derivation path that produced this store object, when known.
-  nix.eval.v1.StorePath deriver = 4;
+  StorePath deriver = 4;
   // Detached signatures over the store object's fingerprint.
   repeated Signature signatures = 5;
   // Content address for content-addressed store objects. Unset for
@@ -147,8 +145,8 @@ message Signature {
 
 // Content address of a store object.
 message ContentAddress {
-  nix.eval.v1.ContentAddressMethod method = 1;
-  nix.eval.v1.Digest digest = 2;
+  ContentAddressMethod method = 1;
+  Digest digest = 2;
 }
 
 // Header introducing one store object on `GetObjects` or `PutObjects`.
@@ -158,13 +156,13 @@ message ObjectHeader {
   ObjectInfo info = 2;
   oneof delivery {
     // Small non-executable regular file carried directly in this header.
-    nix.eval.v1.InlineContent inline_content = 3;
+    InlineContent inline_content = 3;
     // Same-host file system path, used only on Unix sockets. On `GetObjects`,
     // `filter` must be unset.
-    nix.eval.v1.LocalPath local_hint = 4;
+    LocalPath local_hint = 4;
     // Typed file system entries follow immediately in `TreeData` messages
     // for `handle`, terminated by `TreeEnd` or `TreeAbort`.
-    nix.eval.v1.StreamedContent streamed = 5;
+    StreamedContent streamed = 5;
   }
 }
 
@@ -179,9 +177,9 @@ message GetObjectsRequest {
 message GetObjectsResponse {
   oneof message {
     ObjectHeader header = 1;
-    nix.eval.v1.TreeData data = 2;
+    TreeData data = 2;
     ObjectMissing missing = 3;
-    nix.eval.v1.Heartbeat heartbeat = 4;
+    Heartbeat heartbeat = 4;
   }
 }
 
@@ -193,8 +191,8 @@ message ObjectMissing {
 message PutObjectsRequest {
   oneof message {
     ObjectHeader header = 1;
-    nix.eval.v1.TreeData data = 2;
-    nix.eval.v1.Heartbeat heartbeat = 3;
+    TreeData data = 2;
+    Heartbeat heartbeat = 3;
   }
 }
 
@@ -207,14 +205,14 @@ message PutObjectsResponse {
 }
 
 message EnsureObjectsRequest {
-  repeated nix.eval.v1.StorePath store_paths = 1;
+  repeated StorePath store_paths = 1;
 }
 
 message EnsureObjectsResponse {
   oneof message {
     ObjectProgress progress = 1;
     EnsureResult result = 2;
-    nix.eval.v1.Heartbeat heartbeat = 3;
+    Heartbeat heartbeat = 3;
   }
 }
 
@@ -238,10 +236,145 @@ message EnsureReady {}
 
 message AddRootRequest {
   // Store object that `link_path` targets.
-  nix.eval.v1.StorePath store_path = 1;
+  StorePath store_path = 1;
   // Absolute path of the caller-created symlink on the local file system. Uses
   // raw OS path bytes on Unix and `/`-separated bytes on Windows.
   bytes link_path = 2;
 }
 
 message AddRootResponse {}
+
+// Keepalive sent while a stream is idle. Receivers ignore it.
+message Heartbeat {}
+
+// Hash algorithm used by Nix content addresses and digests.
+enum HashAlgorithm {
+  HASH_ALGORITHM_UNSPECIFIED = 0;
+  HASH_ALGORITHM_MD5 = 1;
+  HASH_ALGORITHM_SHA1 = 2;
+  HASH_ALGORITHM_SHA256 = 3;
+  HASH_ALGORITHM_SHA512 = 4;
+  HASH_ALGORITHM_BLAKE3 = 5;
+}
+
+// Content-addressing method for a store object.
+enum ContentAddressMethod {
+  CONTENT_ADDRESS_METHOD_UNSPECIFIED = 0;
+  // Raw bytes of a single regular file.
+  CONTENT_ADDRESS_METHOD_FLAT = 1;
+  // Nix Archive (NAR) serialization of a file system object.
+  CONTENT_ADDRESS_METHOD_NIX_ARCHIVE = 2;
+  // Raw bytes of a text store object with explicit references, such as
+  // `builtins.toFile` or a store derivation.
+  CONTENT_ADDRESS_METHOD_TEXT = 3;
+}
+
+// A raw cryptographic digest tagged with its algorithm.
+message Digest {
+  HashAlgorithm algorithm = 1;
+  // Raw digest bytes: 16 for MD5, 20 for SHA-1, 32 for SHA-256 and BLAKE3,
+  // and 64 for SHA-512.
+  bytes value = 2;
+}
+
+// A store path relative to the store's `store_dir`. Its base name is
+// `<nix32(digest)>-<name>`.
+message StorePath {
+  // Raw 20-byte compressed store path digest.
+  bytes digest = 1;
+  // Name component after the digest and `-`.
+  string name = 2;
+}
+
+// Nix Archive (NAR) digest and serialized size of a store object.
+message NarMetadata {
+  // Raw 32-byte SHA-256 digest of the NAR serialization.
+  bytes sha256 = 1;
+  // Exact byte length of the NAR serialization.
+  uint64 size_bytes = 2;
+}
+
+// A single non-executable regular file held in memory.
+message InlineContent {
+  bytes content = 1;
+}
+
+message StreamedContent {}
+
+// A file or directory on the local file system.
+message LocalPath {
+  // Absolute path. Uses raw OS path bytes on Unix and `/`-separated bytes on
+  // Windows.
+  bytes path = 1;
+  // Accepted entries when `path` is a filtered directory from `builtins.path`,
+  // `builtins.filterSource`, or a git worktree. Unset means the entire tree.
+  // Set and empty means an empty directory.
+  PathFilter filter = 2;
+}
+
+// Explicit set of accepted paths relative to a tree root.
+message PathFilter {
+  // `/`-separated relative paths, sorted in raw byte order. A directory entry
+  // names only the directory itself. Included children are listed separately.
+  repeated bytes paths = 1;
+}
+
+// Batched file system entries for a store object with `streamed` delivery.
+//
+// Entries arrive in canonical pre-order with directory children sorted by raw
+// byte name (the same order as NAR). A single-file or symlink object emits one
+// root entry with `path` unset. A directory object emits its root `directory`
+// entry with `path` unset, followed by descendants with `/`-separated paths
+// relative to the root.
+message TreeData {
+  // Handle of the preceding object header or source node.
+  uint32 handle = 1;
+  repeated TreeEntry entries = 2;
+}
+
+message TreeEntry {
+  oneof entry {
+    DirectoryEntry directory = 1;
+    SymlinkEntry symlink = 2;
+    FileEntry file = 3;
+    // Raw bytes of the immediately preceding `file` entry.
+    FileChunk file_chunk = 4;
+    // Marks the complete end of this object's entries.
+    TreeEnd end = 5;
+    // Discards a partially streamed object after a sender read error. The
+    // receiver must not accept or count the aborted object.
+    TreeAbort abort = 6;
+  }
+}
+
+message DirectoryEntry {
+  // `/`-separated path relative to the tree root. Unset for the root.
+  bytes path = 1;
+}
+
+message SymlinkEntry {
+  // `/`-separated path relative to the tree root. Unset for the root.
+  bytes path = 1;
+  // Raw symlink target bytes.
+  bytes target = 2;
+}
+
+message FileEntry {
+  // `/`-separated path relative to the tree root. Unset for the root.
+  bytes path = 1;
+  // Whether the file is executable. Producers always set this field.
+  bool executable = 2;
+  // Exact byte length. Followed by zero or more `file_chunk` entries whose
+  // lengths sum to `size_bytes`.
+  uint64 size_bytes = 3;
+}
+
+message FileChunk {
+  bytes data = 1;
+}
+
+message TreeEnd {}
+
+message TreeAbort {
+  string message = 1;
+}

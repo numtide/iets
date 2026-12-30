@@ -202,7 +202,13 @@ impl Vm {
     /// As `force`, for a cell that is not settled.
     #[inline(always)]
     pub(crate) fn force_open(&mut self, cell: Word) -> Word {
-        if par::is_on() { self.force_early(cell) } else { unsafe { self.run::<false, false>(cell, 0, Next::Force) } }
+        if par::is_on() { self.force_early(cell) } else { self.force_alone(cell) }
+    }
+
+    /// `force_open` with one thread.
+    #[inline(always)]
+    pub(crate) fn force_alone(&mut self, cell: Word) -> Word {
+        unsafe { self.run::<false, false>(cell, 0, Next::Force) }
     }
 
     /// The value of a cell if using it now needs no evaluation and is no error.
@@ -213,7 +219,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    fn force_early(&mut self, cell: Word) -> Word {
+    pub(crate) fn force_early(&mut self, cell: Word) -> Word {
         // SAFETY: the address of a thunk, because the value is not settled.
         let (state, value) = unsafe { read_shared::<true>(at(cell)) };
         if state & 3 != state::DONE {

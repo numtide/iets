@@ -204,13 +204,27 @@ impl Vm {
     /// The cell, and its value or `ERR`.
     #[inline(never)]
     fn ready_later(&mut self, caller: Caller, mut cell: Word, held: &mut [&mut dyn Held]) -> (Word, Word) {
-        // No collection comes while a helper has words.
-        if par::is_on() && (self.is_helper() || self.heap.has_value(cell)) || !caller.can_open() {
-            return (cell, self.force_open(cell));
+        if par::is_on() {
+            return self.ready_with_threads(caller, cell, held);
+        }
+        if !caller.can_open() {
+            return (cell, self.force_alone(cell));
         }
         let place = &raw mut cell;
-        let value = self.opened_at(caller, place, held, |vm| vm.force_open(cell));
-        // SAFETY: a collection wrote the word only while `force_open` ran.
+        let value = self.opened_at(caller, place, held, |vm| vm.force_alone(cell));
+        // SAFETY: a collection wrote the word only while `force_alone` ran.
+        (unsafe { place.read() }, value)
+    }
+
+    #[inline(never)]
+    fn ready_with_threads(&mut self, caller: Caller, mut cell: Word, held: &mut [&mut dyn Held]) -> (Word, Word) {
+        // No collection comes while a helper has words.
+        if self.is_helper() || self.heap.has_value(cell) || !caller.can_open() {
+            return (cell, self.force_early(cell));
+        }
+        let place = &raw mut cell;
+        let value = self.opened_at(caller, place, held, |vm| vm.force_early(cell));
+        // SAFETY: as in `ready_later`.
         (unsafe { place.read() }, value)
     }
 

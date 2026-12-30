@@ -867,6 +867,22 @@ mod tests {
         forget();
     }
 
+    /// `Results` counts the far results that run: such a mark may not go away before the end of its result.
+    #[test]
+    fn a_helper_keeps_its_root_when_the_main_thread_has_used_all() {
+        let (_lock, _vm) = vm();
+        forget();
+        let root = start_root(1, 7, false);
+        note_made(LARGE, root);
+        make_far(root);
+        use_all();
+        assert!(ahead_bytes() == 0 && is_far(root) && has_parts(root));
+        assert_eq!(order_of(root), 7);
+        end_root(root, 0, None);
+        assert!(!is_far(root) && !has_parts(root));
+        forget();
+    }
+
     /// A helper takes a part for a cell that fails, and fills the rest of it for many small ones.
     #[test]
     fn the_rest_of_a_part_counts_for_the_next_cells() {

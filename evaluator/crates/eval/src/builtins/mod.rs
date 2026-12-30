@@ -259,27 +259,39 @@ impl Vm {
     /// `need_arg` for a function.
     #[inline(always)]
     pub fn function_arg(&mut self, a: Args, i: u32, held: &mut [&mut dyn Held], why: &str) -> Result<Word, Failed> {
-        self.need_arg(
-            a,
-            i,
-            held,
-            |vm, value| if vm.heap.is_function(value) { Ok(value) } else { vm.need_function(value) },
-            why,
-        )
+        match self.ready_value(Caller::Builtin(a), self.arg(a, i), held) {
+            Ok(value) if self.heap.is_function(value) => Ok(value),
+            other => {
+                let result = other.and_then(|value| self.need_function(value));
+                self.explain(result, why)
+            }
+        }
     }
 
     /// As `list_for`, for an argument, as in `need_arg`.
     #[inline(always)]
     pub fn list_arg(&mut self, a: Args, i: u32, held: &mut [&mut dyn Held], why: &str) -> Result<Word, Failed> {
-        let list = self.ready_value(Caller::Builtin(a), self.arg(a, i), held)?;
-        self.list_for(list, why)
+        self.list_at(a, self.arg(a, i), held, why)
     }
 
     /// As `set_for`, for an argument, as in `need_arg`.
     #[inline(always)]
     pub fn set_from_arg(&mut self, a: Args, i: u32, held: &mut [&mut dyn Held], why: &str) -> Result<Word, Failed> {
-        let set = self.ready_value(Caller::Builtin(a), self.arg(a, i), held)?;
-        self.set_for(set, why)
+        self.set_at(a, self.arg(a, i), held, why)
+    }
+
+    /// As `list_for`, for a cell that a builtin has, as in `ready_value`.
+    #[inline(always)]
+    pub fn list_at(&mut self, a: Args, cell: Word, held: &mut [&mut dyn Held], why: &str) -> Result<Word, Failed> {
+        let list = self.ready_value(Caller::Builtin(a), cell, held)?;
+        if self.heap.is_list(list) { Ok(list) } else { self.list_for(list, why) }
+    }
+
+    /// As `set_for`, for a cell that a builtin has, as in `ready_value`.
+    #[inline(always)]
+    pub fn set_at(&mut self, a: Args, cell: Word, held: &mut [&mut dyn Held], why: &str) -> Result<Word, Failed> {
+        let set = self.ready_value(Caller::Builtin(a), cell, held)?;
+        if self.is_set(set) { Ok(set) } else { self.set_for(set, why) }
     }
 
     /// Nix gives the reason only for a value that is no list, and not for a failure to get the value.

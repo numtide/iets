@@ -197,8 +197,8 @@ fn concat_lists(vm: &mut Vm, a: Args) -> Answer {
     for i in 0..count {
         safe_point!(vm, Caller::Builtin(a), [], [lists]);
         let why = "while evaluating a value of the list passed to builtins.concatLists";
-        let item = vm.ready(Caller::Builtin(a), vm.heap.item(vm.arg(a, 0), i), &mut [&mut lists])?;
-        lists.push(vm.list_for(item, why)?);
+        let next = vm.list_at(a, vm.heap.item(vm.arg(a, 0), i), &mut [&mut lists], why)?;
+        lists.push(next);
     }
     joined(vm, lists)
 }
@@ -432,8 +432,7 @@ fn generic_closure(vm: &mut Vm, a: Args) -> Answer {
     let mut args = vm.set_from_arg(a, 0, &mut [], why)?;
     let start = vm.attr_for(args, sym::START_SET, "in the attrset passed as argument to builtins.genericClosure")?;
     let why = "while evaluating the 'startSet' attribute passed as argument to builtins.genericClosure";
-    let start = vm.ready_value(Caller::Builtin(a), start, &mut [&mut args])?;
-    let mut start = vm.list_for(start, why)?;
+    let mut start = vm.list_at(a, start, &mut [&mut args], why)?;
     if start == EMPTY_LIST {
         return Ok(start);
     }

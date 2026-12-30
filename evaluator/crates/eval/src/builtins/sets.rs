@@ -126,7 +126,7 @@ fn remove_attrs(vm: &mut Vm, a: Args) -> Answer {
     let mut removed = vm.ops.words.take();
     for i in 0..vm.length(names) {
         let why = "while evaluating the values of the second argument passed to builtins.removeAttrs";
-        let name = vm.ready(Caller::Builtin(a), vm.heap.item(names, i), &mut [&mut set, &mut names]);
+        let name = vm.ready_value(Caller::Builtin(a), vm.heap.item(names, i), &mut [&mut set, &mut names]);
         let name = name.and_then(|name| vm.need_symbol(name));
         let name = vm.explain(name, why)?;
         match vm.shapes.find(shape, name) {
@@ -182,8 +182,7 @@ fn cat_attrs(vm: &mut Vm, a: Args) -> Answer {
     for i in 0..vm.length(list) {
         safe_point!(vm, Caller::Builtin(a), [list], [found]);
         let why = "while evaluating an element in the list passed as second argument to builtins.catAttrs";
-        let item = vm.ready(Caller::Builtin(a), vm.heap.item(list, i), &mut [&mut list, &mut found])?;
-        let set = vm.set_for(item, why)?;
+        let set = vm.set_at(a, vm.heap.item(list, i), &mut [&mut list, &mut found], why)?;
         found.extend(vm.get(set, name));
     }
     vm.ask_room(size_of_val(&found[..]))?;
@@ -207,11 +206,10 @@ fn list_to_attrs(vm: &mut Vm, a: Args) -> Answer {
     for i in 0..vm.length(list) {
         safe_point!(vm, Caller::Builtin(a), [list], [named]);
         let why = "while evaluating an element of the list passed to builtins.listToAttrs";
-        let item = vm.ready(Caller::Builtin(a), vm.heap.item(list, i), &mut [&mut list, &mut named])?;
-        let mut entry = vm.set_for(item, why)?;
+        let mut entry = vm.set_at(a, vm.heap.item(list, i), &mut [&mut list, &mut named], why)?;
         let name = vm.attr_for(entry, sym::NAME, PAIR)?;
         let why = "while evaluating the `name` attribute of an element of the list passed to builtins.listToAttrs";
-        let name = vm.ready(Caller::Builtin(a), name, &mut [&mut list, &mut named, &mut entry]);
+        let name = vm.ready_value(Caller::Builtin(a), name, &mut [&mut list, &mut named, &mut entry]);
         let name = name.and_then(|name| vm.need_name(name));
         let name = vm.explain_attribute(name, why, Place::Attribute(vm.origin_of(entry), sym::NAME))?;
         named.push((name, i as u32, vm.get(entry, sym::VALUE).unwrap_or(HOLE)));
@@ -248,8 +246,8 @@ fn zip_attrs_with(vm: &mut Vm, a: Args) -> Answer {
     for i in 0..vm.length(list) {
         safe_point!(vm, Caller::Builtin(a), [f, list], [named]);
         let why = "while evaluating a value of the list passed as second argument to builtins.zipAttrsWith";
-        let item = vm.ready(Caller::Builtin(a), vm.heap.item(list, i), &mut [&mut f, &mut list, &mut named])?;
-        let set = vm.whole_set_for(item, why)?;
+        let set = vm.set_at(a, vm.heap.item(list, i), &mut [&mut f, &mut list, &mut named], why)?;
+        vm.ask_names_of(set)?;
         let shape = vm.shape_of(set);
         let first = named.len();
         vm.ask_names(first as u32)?;

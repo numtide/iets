@@ -138,6 +138,25 @@ Some parts still say BAD there, and no value is wrong:
 
 An emulator shows nothing about the order of memory accesses. Its programs need a stack of 64 MB (`ulimit -s 65532`) and `SLOWER=20`.
 
+What ran on real processors, 2026-12-30. All results are those of Nix, except the known differences above:
+
+| | x86-64 Linux, AMD Zen 4 | ARM Linux, Neoverse N1 | macOS, Apple M4 |
+|---|---|---|---|
+| size of a page | 4 KiB | 4 KiB | 16 KiB |
+| the tests of Nix, in the build of the package | 227 good, 7 skipped | 227 good, 7 skipped | 202 good, 32 skipped |
+| unit tests | 328 | 324 | 320 |
+| `quick.sh` with 1 thread, with 8, and with small tasks | 4,655 cases each | 4,655 cases each | 4,655 cases each |
+| nixpkgs | all names, 1 to 16 threads | 1 name of 20, `platform.sh system` | 1 name of 20, `platform.sh system` |
+| random programs: heap, threads | 3,000 and 20,000 | 300 and 1,200 | 300 and 1,200 |
+| all scripts in `package/` | yes | yes | yes |
+| order of memory accesses | ThreadSanitizer, Miri | ThreadSanitizer without `ways` and `garbage`, which need hours there, `litmus/run.sh real`, `cargo test real::` | `cargo test real::` |
+| `host/run.sh` | yes, also with one processor | yes, without `processors` and `ahead` | the same, without two loops of `stop` that need more than 6 GB there |
+| `gate.sh`: `old-processor` and `instructions` | yes | no | no |
+
+The Neoverse N1 also ran a Linux with pages of 16 KiB: the unit tests, all scripts in `package/`, and `platform.sh eight system random`. The
+results are the same. Six cases of `garbage` need more memory than their limit, which is for pages of 4 KiB. Nix needs more there, too.
+Linux with pages of 64 KiB never ran.
+
 ## With several threads
 
 The program uses 8 threads where it can. So nearly all of these scripts test threads. These
@@ -151,8 +170,9 @@ settings change that for each program that a script starts:
 a full one. A debug build compiles each unit of an image again, and compares. But `garbage` measures the memory of the first run too, and
 there the program itself writes the image. With Nix, a copy of the process does that.
 
-Before a change of `par*`, `team`, `offer`, `heap` or a shared table is ready, `gate.sh` has to be good. Its last part is `races`: only
-ThreadSanitizer finds a wrong order of memory, because the processors of the tests do not show it.
+Before a change of `par*`, `team`, `offer`, `heap` or a shared table is ready, `gate.sh` has to be good. Its part `races` uses
+ThreadSanitizer, because an x86-64 processor does not show most wrong orders of memory. `sanitize.sh order` finds them with Miri, and
+`cargo test real::` finds most of them on an ARM processor.
 
 After a change of `collect*`, or a new field that keeps a word, also write a program for `ways` that fails without the new code. Give it the
 line "# often", if a collection has to come between two calls: then it also runs with one at each safe point.
@@ -335,7 +355,7 @@ some faults have no effect. `random/faults.py` changes any place: the first suit
 - A fault in a place that keeps words needs a program in `ways` whose garbage lies before a list or a set that lives. Without that, a
   collection does not move it.
 - Some faults need another order of threads. Their tests run up to 12 times.
-- A `publish` without `Release`: only `gate.sh races` finds it.
+- A `publish` without `Release`: only `gate.sh races`, `sanitize.sh order` and, on an ARM processor, `cargo test real::` find it.
 - Some faults in the collector are found only by the check of a debug build (`gate.sh checks`).
 
 ## Wide inputs

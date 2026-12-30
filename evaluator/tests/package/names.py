@@ -91,7 +91,9 @@ def run(program, text, folder, number, threads):
     if "git+" in text:
         command = [f"{program}/nix", "eval", "--json", *text.split()]
     else:
-        write(f"{folder}/t{number}.nix", text)
+        # Two runs of the evaluator read it at the same time.
+        if threads == "0":
+            write(f"{folder}/t{number}.nix", text)
         command = [f"{program}/nix-instantiate", "--eval", "--strict", "--read-write-mode", "-E", f"import {folder}/t{number}.nix"]
     result = subprocess.run(command, capture_output=True, cwd=place, env=env, timeout=120, stdin=subprocess.DEVNULL)
     works = os.path.exists(f"{place}/log") and re.search("^on$", open(f"{place}/log").read(), re.M) is not None

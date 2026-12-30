@@ -349,11 +349,7 @@ impl Vm {
         if let Some(v) = self.known_value(cell) {
             return Ok(v);
         }
-        let pending = self.heap.pending(cell);
-        if self.is_early(cell) {
-            self.note_order("whether a value that Nix has not evaluated is a call");
-        }
-        let what = match pending {
+        let what = match self.heap.pending(cell) {
             Pending::Failed => "an error",
             Pending::Application => "a function application",
             Pending::Busy | Pending::Code => "a thunk",

@@ -351,9 +351,14 @@ impl Vm {
 
     /// The value of a cell, if Nix has made it at this time. A late value such as a long string is not a thunk for Nix. The caller
     /// has the cell from `shared_cell`.
+    ///
+    /// The main thread has perhaps used another value for which a helper made this one, and nobody has noted that.
     pub(crate) fn known_value(&mut self, cell: Word) -> Option<Word> {
         self.evaluate_compared();
-        if let Some(value) = self.heap.settled(cell) {
+        if self.is_early(cell) {
+            self.note_order("whether Nix has a value that a helper made");
+        }
+        if let Some(value) = self.heap.done(cell) {
             return Some(value);
         }
         // A helper can run it now.

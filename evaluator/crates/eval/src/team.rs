@@ -57,7 +57,6 @@ pub struct Par {
     pub small: u32,
     /// This helper evaluates a result of a task that has only small ones, as far as somebody knows.
     pub has_small_result: bool,
-    /// How often `Vm::settle` had to ask the helpers.
     /// Where the helpers run that this thread starts, if that is not where it runs itself. Threads with one L3 cache need up to
     /// a third less time than threads with two. The main thread can go everywhere, because it is a thread of the caller, but
     /// the system keeps it near those that wake it.
@@ -416,7 +415,7 @@ impl Vm {
         self.par.order.is_some()
     }
 
-    /// Why, for a log: the line of the evaluator that asked first, its reason, and the error at that time.
+    /// Why, for a log: the line of the evaluator that asked first, its reason, and the last error at that time.
     pub fn reason_for_order(&self) -> String {
         let Some((at, why)) = &self.par.order else { return String::new() };
         let name = at.file().rsplit_once("src/").map_or(at.file(), |(_, name)| name);
@@ -443,7 +442,7 @@ impl Vm {
             const MOST: usize = 200;
             let error = String::from_utf8_lossy(self.error.current.msg.as_bytes());
             let error: String = error.lines().next().unwrap_or("").chars().take(MOST).collect();
-            let error = if error.is_empty() { error } else { format!(", with the error '{error}'") };
+            let error = if error.is_empty() { error } else { format!(". The last error was: {error}") };
             self.par.order = Some((Location::caller(), format!("{why}{error}")));
         }
     }

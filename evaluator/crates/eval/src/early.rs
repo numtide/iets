@@ -38,8 +38,8 @@ pub(crate) struct Early {
     end: u32,
     /// Spans, and where the own log has them.
     known: Vec<(u32, u32)>,
-    /// The places of the messages in the own log whose thunk still runs.
-    messages: Vec<u32>,
+    /// The end of the last own effect that has a message, perhaps in a span.
+    said: u32,
     /// What the main thread still has to look at: a log, and a part of it.
     waiting: Vec<(u32, u32, u32)>,
 }
@@ -65,7 +65,7 @@ impl Early {
             next: 0,
             end: 0,
             known: vec![(0, 0); KNOWN],
-            messages: Vec::new(),
+            said: 0,
             waiting: Vec::new(),
         }
     }
@@ -83,16 +83,7 @@ impl Early {
 
     /// A helper begins with another cell.
     pub(crate) fn start_task(&mut self) {
-        self.messages.clear();
         (self.start, self.last) = (self.size, self.size);
-    }
-
-    fn drop_messages(&mut self, start: u32) -> bool {
-        let before = self.messages.len();
-        while self.messages.last().is_some_and(|&at| at >= start) {
-            self.messages.pop();
-        }
-        self.messages.len() != before
     }
 }
 
@@ -124,8 +115,8 @@ impl Vm {
 
     /// This helper would print a message.
     pub(crate) fn keep_message(&mut self, message: Kept) {
-        self.early.messages.push(self.early.size);
         self.note_rare(Rare::Message(message));
+        self.early.said = self.early.size;
     }
 
     /// This helper made a name that the main thread does not know yet, or one that Nix makes again.
@@ -253,7 +244,7 @@ impl Vm {
     /// its span, if it needs one.
     pub(crate) fn end_span(&mut self, mut start: u32, height: u32) -> Result<Option<u32>, Failed> {
         let (helper, end) = (self.par.me, self.early.size);
-        self.early.drop_messages(start);
+        let has_message = self.early.said > start;
         while start < end {
             start += match self.early.table.effect(helper, start) {
                 Effect::Used(count) => count,
@@ -264,7 +255,7 @@ impl Vm {
         if start >= end {
             return Ok(None);
         }
-        let span = Span { helper, start, end, height };
+        let span = Span { helper, start, end, height, has_message };
         if let Some((number, last)) = self.early.last_span
             && last == span
         {
@@ -278,10 +269,10 @@ impl Vm {
         Ok(Some(number))
     }
 
-    /// A thunk of this helper failed. If it gave a message, no `tryEval` may catch the error: the thunk runs again if somebody
-    /// needs it, and gives the message again.
+    /// A thunk of this helper failed. If there was a message, no `tryEval` may catch the error: the thunk runs again if somebody
+    /// needs it. Then it gives the message again, or makes the value again that gives it.
     pub(crate) fn lose_span(&mut self, start: u32) {
-        self.par.has_skipped |= self.early.drop_messages(start);
+        self.par.has_skipped |= self.early.said > start;
     }
 
     /// The use of a value whose evaluation had this span. The result is the height.
@@ -298,6 +289,9 @@ impl Vm {
         if known.0 != number + 1 || known.1 < self.early.last.max(self.early.start) {
             *known = (number + 1, self.early.size);
             self.note_effect(Effect::Span(number));
+            if span.has_message {
+                self.early.said = self.early.size;
+            }
         }
         span.height
     }

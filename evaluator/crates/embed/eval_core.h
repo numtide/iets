@@ -335,7 +335,7 @@ typedef struct ec_host {
 
   /* ---- The asking thread, while it waits for the core, in the order of a sequential evaluation. ---- */
 
-  /* The core never prints. It calls this for each message at the moment when Nix prints it. */
+  /* The core never prints. It calls this for each message as often as Nix prints it, with one thread also in the same order. */
   void (*message)(void *self, const ec_message *message);
   /* Runs a builtin of Nix. The core calls it for each builtin that it does not have, or whose effect belongs to Nix:
    * downloads, fetchTree, getFlake, outputOf, exec, plugins; and `derivationStrict` for a derivation that uses

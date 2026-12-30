@@ -73,11 +73,14 @@ fn trace(vm: &mut Vm, a: Args) -> Answer {
     let cell = vm.arg(a, 0);
     let value = vm.forced(cell)?;
     if vm.may_print() {
-        if !vm.is_scalar(value) && !vm.heap.is_string(value) {
+        let mut text = Vec::new();
+        if vm.heap.is_string(value) {
+            text.extend_from_slice(vm.text_of(value));
+        } else if !vm.print_scalar(value, &mut text) {
             // Only the main thread knows which parts have a value in Nix, and the names of functions.
             vm.need_main()?;
+            text = vm.show_all(cell);
         }
-        let text = if vm.heap.is_string(value) { vm.text_of(value).to_vec() } else { vm.show_all(cell) };
         if vm.needs_order() {
             // The text can have a wrong name or position.
             vm.need_order("a trace with a value whose text is not known")?;

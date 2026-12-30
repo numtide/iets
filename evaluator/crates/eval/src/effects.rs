@@ -100,6 +100,8 @@ pub(crate) struct Span {
     pub start: u32,
     pub end: u32,
     pub height: u32,
+    /// Whether it has a message, perhaps in a span of another thunk.
+    pub has_message: bool,
 }
 
 /// The spans of one helper.
@@ -109,15 +111,17 @@ struct SpanChunk {
     spans: [[u32; 2]; CHUNK],
 }
 
-/// The bits of a height in `packed`. The length of the span has the others.
-const HEIGHT: u32 = 16;
+/// The bits of a height in `packed`. The next one is `has_message`, and the length of the span has the others.
+const HEIGHT: u32 = 15;
+const LENGTH_AT: u32 = HEIGHT + 1;
 /// Such a span is in `Table::large`.
 const LARGE: u32 = u32::MAX;
 
-/// The length and the height in one word. There are very many spans, and most are short and low.
-fn packed(length: u32, height: u32) -> u32 {
-    let fits = length < 1 << (32 - HEIGHT) && height < 1 << HEIGHT;
-    if fits { length << HEIGHT | height } else { LARGE }
+/// All but the start in one word. There are very many spans, and most are short and low.
+fn packed(Span { start, end, height, has_message, .. }: Span) -> u32 {
+    let length = end - start;
+    let fits = length < 1 << (32 - LENGTH_AT) && height < 1 << HEIGHT;
+    if fits { length << LENGTH_AT | (has_message as u32) << HEIGHT | height } else { LARGE }
 }
 
 pub(crate) struct Table {
@@ -223,7 +227,7 @@ impl Table {
 
     /// Before anybody else gets the number.
     pub(crate) fn set_span(&self, number: u32, span: Span) {
-        let packed = packed(span.end - span.start, span.height);
+        let packed = packed(span);
         if packed == LARGE {
             self.large.lock().unwrap_or_else(PoisonError::into_inner).insert(number, span);
         }
@@ -238,7 +242,8 @@ impl Table {
         if packed == LARGE {
             return self.large.lock().unwrap_or_else(PoisonError::into_inner)[&number];
         }
-        Span { helper, start, end: start + (packed >> HEIGHT), height: packed % (1 << HEIGHT) }
+        let has_message = packed & 1 << HEIGHT != 0;
+        Span { helper, start, end: start + (packed >> LENGTH_AT), height: packed % (1 << HEIGHT), has_message }
     }
 
     /// Whether the main thread has used a part of a log.
@@ -279,7 +284,7 @@ mod tests {
         for at in 0..4 {
             assert!(table.write(2, at, Effect::Name(at)));
         }
-        let span = |start, end| Span { helper: 2, start, end, height: 0 };
+        let span = |start, end| Span { helper: 2, start, end, ..Span::default() };
         table.replace(2, 1, Effect::Used(2));
         assert_eq!([span(1, 2), span(1, 3), span(1, 4), span(0, 1)].map(|span| table.is_used(span)), [
             true, true, false, false
@@ -292,7 +297,7 @@ mod tests {
         assert!(!table.write(1, (LOG_CHUNKS * CHUNK) as u32, Effect::Name(1)));
         table.span_chunks.store(SPAN_CHUNKS as u32 - 1, Ordering::Relaxed);
         let last = table.new_spans(1).expect("one more chunk").end - 1;
-        let span = Span { helper: 1, start: 2, end: 3, height: 4 };
+        let span = Span { helper: 1, start: 2, end: 3, height: 4, has_message: true };
         table.set_span(last, span);
         assert_eq!((table.span(last), table.new_spans(1)), (span, None));
     }
@@ -301,9 +306,10 @@ mod tests {
     fn a_span_can_be_long_or_high() {
         let table = Table::new();
         let numbers = table.new_spans(1).expect("a chunk");
-        let spans = [(0xFFFF, 0xFFFF), (0xFFFF, 0xFFF0), (0x10000, 0), (1, 0x10000), (MOST, u32::MAX)];
-        for (number, (length, height)) in numbers.zip(spans) {
-            let span = Span { helper: 1, start: 5, end: 5 + length, height };
+        let sizes = [(0xFFFF, 0x7FFF), (0xFFFF, 0x7FF0), (0x10000, 0), (1, 0x8000), (MOST, u32::MAX)];
+        let spans = sizes.iter().flat_map(|&size| [false, true].map(|has_message| (size, has_message)));
+        for (number, ((length, height), has_message)) in numbers.zip(spans) {
+            let span = Span { helper: 1, start: 5, end: 5 + length, height, has_message };
             table.set_span(number, span);
             assert_eq!(table.span(number), span);
         }

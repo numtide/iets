@@ -141,7 +141,7 @@ impl Vm {
     }
 
     /// Adds a constant, a number or a path. False for another value.
-    fn print_scalar(&self, v: Word, out: &mut Vec<u8>) -> bool {
+    pub(crate) fn print_scalar(&self, v: Word, out: &mut Vec<u8>) -> bool {
         let text = match v {
             NULL => "null".to_string(),
             TRUE => "true".to_string(),
@@ -200,7 +200,7 @@ impl Vm {
         }
     }
 
-    pub(crate) fn is_scalar(&self, v: Word) -> bool {
+    fn is_scalar(&self, v: Word) -> bool {
         matches!(v, NULL | TRUE | FALSE) || self.heap.as_number(v).is_some()
     }
 

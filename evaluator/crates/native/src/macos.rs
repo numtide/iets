@@ -59,6 +59,7 @@ struct Mapped {
     start: usize,
     end: usize,
     is_guard: bool,
+    rights: i32,
 }
 
 /// Whether an access to this address is a fault.
@@ -94,6 +95,7 @@ fn part_after(at: usize) -> Option<Mapped> {
         start: start as usize,
         end: (start + size) as usize,
         is_guard: info[0] & (PROT_READ | PROT_WRITE) == 0,
+        rights: info[0],
     })
 }
 
@@ -135,17 +137,102 @@ pub unsafe fn go_on_at(
     registers.__x[0] = argument.addr() as u64;
 }
 
-/// The pointers to the stack and to the code, and whether a call of the system made the signal. The numbers in `siginfo_t` are the
-/// same for a fault and for a signal that somebody sent.
+/// The pointers to the stack and to the code.
 ///
 /// # Safety
 /// The context is that of a handler that runs.
-pub unsafe fn registers(context: *const libc::ucontext_t) -> (usize, usize, bool) {
-    /// The kind of an exception that is no fault: the instruction SVC.
-    const CALL: u32 = 0x15;
+pub unsafe fn registers(context: *const libc::ucontext_t) -> (usize, usize) {
     // SAFETY: see above.
-    let all = unsafe { &*(*context).uc_mcontext };
-    (all.__ss.__sp as usize, all.__ss.__pc as usize, all.__es.__esr >> 26 == CALL)
+    let all = unsafe { &(*(*context).uc_mcontext).__ss };
+    (all.__sp as usize, all.__pc as usize)
+}
+
+/// Whether somebody sent this signal, and it is not for what the thread did. The numbers in `siginfo_t` are the same in both cases. For
+/// a signal that somebody sent, the registers of an exception are those of the last one after which the thread went on: a call of the
+/// system, the first use of a page, or one that no manual names (0x3f). The address can be 0 then.
+///
+/// # Safety
+/// The context is that of a handler that runs.
+pub unsafe fn is_sent(number: i32, context: *const libc::ucontext_t) -> bool {
+    const UNKNOWN: u32 = 0;
+    const NO_TARGET: u32 = 0x0d;
+    const BAD_STATE: u32 = 0x0e;
+    const BAD_SIGN: u32 = 0x1c;
+    const CODE: u32 = 0x20;
+    const CROOKED_CODE: u32 = 0x22;
+    const DATA: u32 = 0x24;
+    const CROOKED_STACK: u32 = 0x26;
+    const BREAK: u32 = 0x3c;
+    const IS_WRITE: u32 = 1 << 6;
+    const IS_CROOKED: u32 = 0x21;
+    // SAFETY: see above.
+    let (about, registers) = unsafe { (&(*(*context).uc_mcontext).__es, &(*(*context).uc_mcontext).__ss) };
+    let (kind, at) = (about.__esr >> 26, about.__far as usize);
+    match kind {
+        CODE | DATA if !matches!(number, libc::SIGSEGV | libc::SIGBUS) => true,
+        CODE => at != registers.__pc as usize || right_at(at) & libc::PROT_EXEC != 0,
+        DATA if about.__esr & 0x3f == IS_CROOKED => false,
+        DATA => {
+            // SAFETY: the thread can run this instruction, so it can read it.
+            let code = unsafe { std::ptr::with_exposed_provenance::<u32>(registers.__pc as usize).read_volatile() };
+            !can_use(code, registers, at)
+                || can_read(at) && (about.__esr & IS_WRITE == 0 || right_at(at) & PROT_WRITE != 0)
+        }
+        UNKNOWN => number != libc::SIGILL,
+        BREAK => number != libc::SIGTRAP,
+        NO_TARGET | BAD_STATE | BAD_SIGN | CROOKED_CODE | CROOKED_STACK => false,
+        _ => true,
+    }
+}
+
+/// Whether an instruction reads or writes near an address.
+fn can_use(code: u32, registers: &libc::__darwin_arm_thread_state64, at: usize) -> bool {
+    const NEAR: usize = 1 << 17;
+    let register = |number: u32| match number & 31 {
+        number @ 0..29 => registers.__x[number as usize] as usize,
+        29 => registers.__fp as usize,
+        30 => registers.__lr as usize,
+        _ => registers.__sp as usize,
+    };
+    let is_near = |place: usize| place.wrapping_sub(at).wrapping_add(NEAR) < 2 * NEAR;
+    let base = register(code >> 5);
+    if code & 0xffff_ffe0 == 0xd50b_7420 {
+        // DC ZVA, for zeros.
+        return is_near(register(code));
+    }
+    if code & 0x3f20_0c00 == 0x1900_0400 {
+        // A part of a copy, or of zeros.
+        return is_near(register(code)) || is_near(register(code >> 16));
+    }
+    if code & 0x3b20_0c00 == 0x3820_0800 {
+        // With a second register: all of it, or 32 bits with a sign or without one.
+        let index = match (code >> 16 & 31, code >> 13 & 7) {
+            (31, _) => 0,
+            (number, 2) => register(number) as u32 as usize,
+            (number, 6) => register(number) as i32 as usize,
+            (number, _) => register(number),
+        };
+        return (0..5).any(|shift| is_near(base.wrapping_add(index << shift)));
+    }
+    code & 0x0a00_0000 == 0x0800_0000 && is_near(base)
+}
+
+fn right_at(at: usize) -> i32 {
+    part_after(at).filter(|part| part.start <= at).map_or(0, |part| part.rights)
+}
+
+/// It asks the system, because a page after the end of a file looks as the others.
+fn can_read(at: usize) -> bool {
+    unsafe extern "C" {
+        fn mach_vm_read_overwrite(task: libc::mach_port_t, from: u64, size: u64, to: u64, got: *mut u64) -> i32;
+    }
+    let (mut byte, mut got) = (0u8, 0);
+    // SAFETY: the call writes only these places.
+    #[allow(deprecated)]
+    let status = unsafe {
+        mach_vm_read_overwrite(libc::mach_task_self(), at as u64, 1, (&raw mut byte).addr() as u64, &mut got)
+    };
+    status == libc::KERN_SUCCESS
 }
 
 pub mod cxx;
@@ -333,6 +420,80 @@ mod tests {
         unsafe { vm::discard(area.add(2 * STEP), STEP) }.unwrap();
         assert_eq!([0, 2, 3].map(|number| unsafe { area.add(number * STEP + 9).read() }), [7, 0, 7]);
         unsafe { vm::release(area, 5 * STEP) };
+    }
+
+    /// The first signal comes in a loop after the first use of a page, and the others are faults.
+    #[test]
+    fn who_made_a_signal() {
+        static ANSWERS: [AtomicU32; 7] = [const { AtomicU32::new(0) }; 7];
+        static NUMBER: AtomicU32 = AtomicU32::new(0);
+        static IS_READY: AtomicU32 = AtomicU32::new(0);
+        extern "C" fn answer(number: i32, _: *const libc::siginfo_t, context: *mut c_void) {
+            // SAFETY: a handler that runs. The thread goes on after the instruction that has the fault.
+            unsafe {
+                let context = context.cast::<libc::ucontext_t>();
+                let is_sent = is_sent(number, context);
+                let number = NUMBER.load(SeqCst);
+                ANSWERS[number as usize].store(1 + is_sent as u32, SeqCst);
+                if number != 0 {
+                    (*(*context).uc_mcontext).__ss.__pc += 4;
+                }
+            }
+        }
+        let numbers = [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGTRAP];
+        let before = numbers.map(|number| unsafe {
+            let (mut new, mut old): (libc::sigaction, libc::sigaction) = (std::mem::zeroed(), std::mem::zeroed());
+            new.sa_sigaction = answer as extern "C" fn(i32, *const libc::siginfo_t, *mut c_void) as usize;
+            new.sa_flags = libc::SA_SIGINFO;
+            libc::sigaction(number, &new, &mut old);
+            old
+        });
+        for number in numbers.repeat(100) {
+            for right in [PROT_READ, PROT_READ | PROT_WRITE] {
+                let area = vm::reserve(0, 64 << 10, vm::SMALL_PAGES).unwrap().expose_provenance();
+                NUMBER.store(0, SeqCst);
+                ANSWERS[0].store(0, SeqCst);
+                IS_READY.store(0, SeqCst);
+                let thread = std::thread::spawn(move || {
+                    let at = std::ptr::with_exposed_provenance_mut::<u8>(area);
+                    // SAFETY: the area is new.
+                    unsafe {
+                        if right == PROT_READ { _ = at.read_volatile() } else { at.write_volatile(1) }
+                    }
+                    IS_READY.store(1, SeqCst);
+                    while ANSWERS[0].load(SeqCst) == 0 {
+                        std::hint::spin_loop();
+                    }
+                });
+                while IS_READY.load(SeqCst) == 0 {
+                    std::hint::spin_loop();
+                }
+                unsafe { libc::pthread_kill(std::os::unix::thread::JoinHandleExt::as_pthread_t(&thread), number) };
+                thread.join().unwrap();
+                unsafe { vm::release(std::ptr::with_exposed_provenance_mut(area), 64 << 10) };
+                assert_eq!(ANSWERS[0].load(SeqCst), 2, "signal {number}, after an access with {right}");
+            }
+        }
+        let area = vm::reserve(0, 64 << 10, vm::SMALL_PAGES).unwrap();
+        unsafe { vm::protect(area, 64 << 10) }.unwrap();
+        let code = who_made_a_signal as fn() as usize;
+        let faults: [&dyn Fn(); 6] = [
+            &|| unsafe { std::arch::asm!("ldrb wzr, [{0}]", in(reg) area) },
+            // The program can read this page and not write it.
+            &|| unsafe { std::arch::asm!("strb wzr, [{0}]", in(reg) code) },
+            &|| unsafe { std::arch::asm!("ldr {1:w}, [{0}, {1:w}, uxtw #2]", in(reg) area.wrapping_sub(4 << 20), inout(reg) 1u32 << 20 => _) },
+            &|| unsafe { std::arch::asm!("ldr {0}, [{0}]", inout(reg) 0u64 => _) },
+            &|| unsafe { std::arch::asm!("udf #0") },
+            &|| unsafe { std::arch::asm!("brk #1") },
+        ];
+        for (i, fault) in faults.into_iter().enumerate() {
+            NUMBER.store(i as u32 + 1, SeqCst);
+            fault();
+        }
+        for (number, old) in numbers.into_iter().zip(before) {
+            unsafe { libc::sigaction(number, &old, std::ptr::null_mut()) };
+        }
+        assert_eq!(ANSWERS.each_ref().map(|answer| answer.load(SeqCst)), [2, 1, 1, 1, 1, 1, 1]);
     }
 
     #[test]

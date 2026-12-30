@@ -306,7 +306,7 @@ impl Signal {
     #[cfg(target_os = "macos")]
     fn is_sent(self) -> bool {
         // SAFETY: the context of a handler that runs.
-        unsafe { crate::macos::registers(self.context.cast()) }.2
+        unsafe { crate::macos::is_sent(self.number, self.context.cast()) }
     }
 }
 
@@ -407,7 +407,10 @@ fn handle(signal: Signal) {
         return end_by_signal(number);
     }
     if !matches!(number, SIGSEGV | SIGBUS) {
-        end_by_fault(PANIC_TEXT)
+        if has_host {
+            end_by_fault(PANIC_TEXT)
+        }
+        return end_by_signal(number);
     }
     // SAFETY: the system gives both to a handler with `SA_SIGINFO`.
     let (at, (stack, code)) = unsafe { ((*info).si_addr().addr(), registers(context.cast())) };
@@ -468,8 +471,7 @@ unsafe fn registers(context: *const libc::ucontext_t) -> (usize, usize) {
 /// As above.
 #[cfg(target_os = "macos")]
 unsafe fn registers(context: *const libc::ucontext_t) -> (usize, usize) {
-    let (stack, code, _) = unsafe { crate::macos::registers(context) };
-    (stack, code)
+    unsafe { crate::macos::registers(context) }
 }
 
 /// # Safety

@@ -818,7 +818,7 @@ pub fn sweep(root: &Path, shape: Shape, ttl: Duration, dry_run: bool) -> Swept {
                     continue;
                 }
                 let dir = shard.path();
-                if dir.is_dir() {
+                if shard.file_type().is_ok_and(|t| t.is_dir()) {
                     sweep_dir(&dir, shape, ttl, dry_run, &mut out);
                     if !dry_run {
                         let _ = fs::remove_dir(&dir);

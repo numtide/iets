@@ -2,6 +2,7 @@
 //! handshake. Evaluator-agnostic: the `Driver` supplies the per-fiber
 //! payload and runs tasks.
 
+use std::collections::VecDeque;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Mutex, OnceLock};
@@ -168,7 +169,8 @@ struct Padded<T>(T);
 pub struct Runtime {
     pub n: usize,
     lanes: Vec<Lanes>,
-    overflow: Mutex<Vec<*mut Slot>>,
+    /// First in, first out: `LatchGuard` wakes the demand fiber first.
+    overflow: Mutex<VecDeque<*mut Slot>>,
     overflow_len: Padded<AtomicUsize>,
     /// Summaries of queued work so idle workers poll two words instead of
     /// touching every lane's deque lines.
@@ -245,7 +247,7 @@ impl Runtime {
                     urgent: Deque::new(TASK_CAP),
                 })
                 .collect(),
-            overflow: Mutex::new(Vec::new()),
+            overflow: Mutex::new(VecDeque::new()),
             overflow_len: Padded(AtomicUsize::new(0)),
             pending_tasks: Padded(AtomicUsize::new(0)),
             pending_ready: Padded(AtomicUsize::new(0)),
@@ -555,6 +557,22 @@ impl Runtime {
     /// # Safety
     /// `slot` must point at a live slot (slots live until the teardown).
     pub unsafe fn wake(&self, w: &mut Worker, slot: *mut Slot) {
+        // SAFETY: forwarded from caller.
+        unsafe { self.wake_with(Some(w), slot) };
+    }
+
+    /// Like [`Runtime::wake`], for callers without a `&mut Worker` (such as a
+    /// `Drop` guard). Pushes straight to the shared overflow queue.
+    ///
+    /// # Safety
+    /// `slot` must point at a live slot of this runtime (before `teardown`
+    /// frees slots).
+    pub unsafe fn wake_external(&self, slot: *mut Slot) {
+        // SAFETY: forwarded from caller.
+        unsafe { self.wake_with(None, slot) };
+    }
+
+    unsafe fn wake_with(&self, w: Option<&mut Worker>, slot: *mut Slot) {
         // SAFETY: per the contract; only the atomic state is touched.
         let st = unsafe { &(*slot).fiber.state };
         loop {
@@ -569,7 +587,7 @@ impl Runtime {
                         )
                         .is_ok()
                     {
-                        self.push_ready(w, slot);
+                        self.push_ready_with(w, slot);
                         return;
                     }
                 }
@@ -592,10 +610,15 @@ impl Runtime {
     }
 
     fn push_ready(&self, w: &mut Worker, slot: *mut Slot) {
+        self.push_ready_with(Some(w), slot);
+    }
+
+    fn push_ready_with(&self, w: Option<&mut Worker>, slot: *mut Slot) {
         self.pending_ready.0.fetch_add(1, Ordering::SeqCst);
-        if !self.lanes[w.idx].ready.push(slot as u64, 0) {
-            let mut overflow = self.overflow.lock().unwrap();
-            overflow.push(slot);
+        let pushed = w.is_some_and(|w| self.lanes[w.idx].ready.push(slot as u64, 0));
+        if !pushed {
+            let mut overflow = self.overflow.lock().unwrap_or_else(|e| e.into_inner());
+            overflow.push_back(slot);
             self.overflow_len.0.fetch_add(1, Ordering::Release);
         }
         self.notify();
@@ -618,7 +641,7 @@ impl Runtime {
         }
         if self.overflow_len.0.load(Ordering::Acquire) > 0 {
             let mut o = self.overflow.lock().unwrap();
-            if let Some(s) = o.pop() {
+            if let Some(s) = o.pop_front() {
                 self.overflow_len.0.fetch_sub(1, Ordering::Release);
                 return Some(s);
             }

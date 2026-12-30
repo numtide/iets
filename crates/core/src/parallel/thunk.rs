@@ -139,6 +139,13 @@ pub fn wait(slot: &mut Slot, cell: &Cell, cur: Word) -> Result<(), Cancelled> {
             list.push(me);
         }
     }
+    park_slot(slot)
+}
+
+/// Yields a fiber whose state is already `PARKING` (or `WOKEN`), records park
+/// counters, and reports cancellation on resume.
+pub(super) fn park_slot(slot: &mut Slot) -> Result<(), Cancelled> {
+    let rt: &Runtime = slot.runtime();
     rt.stat_fiber_parks.fetch_add(1, Ordering::Relaxed);
     let t0 = slot.is_main.then(Instant::now);
     // SAFETY: we are on this slot's fiber stack.

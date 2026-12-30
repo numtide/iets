@@ -3,10 +3,18 @@
 //! and the range tasks helpers run.
 
 use std::collections::HashMap;
+#[cfg(not(target_os = "wasi"))]
+use std::marker::PhantomData;
 use std::mem;
 use std::ops::Range;
+#[cfg(not(target_os = "wasi"))]
+use std::ptr;
 use std::sync::Mutex;
+#[cfg(not(target_os = "wasi"))]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+#[cfg(not(target_os = "wasi"))]
+use std::sync::{Arc, Condvar, PoisonError};
 use std::time::Instant;
 
 use super::sched::{self, Driver, Runtime, Slot, Task, Worker};
@@ -172,6 +180,151 @@ fn slot_ref(ev: &Evaluator) -> &'static Slot {
 
 fn cancelled() -> Box<Error> {
     Error::boxed(ErrorKind::Cancelled, "cancelled", Pos::NONE)
+}
+
+#[cfg(not(target_os = "wasi"))]
+#[derive(Default)]
+struct LatchWaiters {
+    /// Parked demand fiber from `Latch::owner_rt`, woken before helpers.
+    main: Option<*mut Slot>,
+    /// Parked helper fibers from `Latch::owner_rt`.
+    helpers: Vec<*mut Slot>,
+}
+
+/// One-shot wait handle that parks fibers on the owner's runtime and blocks
+/// on a `Condvar` for sequential callers or callers from another runtime.
+#[cfg(not(target_os = "wasi"))]
+pub(crate) struct Latch {
+    /// Runtime of the fiber that created this latch, or null outside a fiber.
+    /// Only fibers of this runtime park here, so `Runtime::teardown` cannot
+    /// free a parked slot before the owner's `LatchGuard` drops.
+    owner_rt: *const Runtime,
+    /// Set to `true` under `waiters` before draining and notifying.
+    done: AtomicBool,
+    waiters: Mutex<LatchWaiters>,
+    ready: Condvar,
+}
+
+// SAFETY: `owner_rt` and `waiters` are only dereferenced by `LatchGuard::drop`,
+// which is `!Send` and runs inside `owner_rt` before `Runtime::teardown` joins
+// workers and frees slots.
+#[cfg(not(target_os = "wasi"))]
+unsafe impl Send for Latch {}
+#[cfg(not(target_os = "wasi"))]
+unsafe impl Sync for Latch {}
+
+/// Marks its [`Latch`] done and wakes all waiters on drop. `!Send` keeps it on
+/// the creating fiber or thread so it cannot outlive `owner_rt`.
+#[cfg(not(target_os = "wasi"))]
+#[must_use]
+pub(crate) struct LatchGuard {
+    latch: Arc<Latch>,
+    _local: PhantomData<*const ()>,
+}
+
+#[cfg(not(target_os = "wasi"))]
+impl Latch {
+    pub(crate) fn new(ev: &Evaluator) -> (Arc<Latch>, LatchGuard) {
+        let owner_rt = if ev.par.on {
+            ptr::from_ref(slot_ref(ev).runtime())
+        } else {
+            ptr::null()
+        };
+        let latch = Arc::new(Latch {
+            owner_rt,
+            done: AtomicBool::new(false),
+            waiters: Mutex::default(),
+            ready: Condvar::new(),
+        });
+        let guard = LatchGuard {
+            latch: Arc::clone(&latch),
+            _local: PhantomData,
+        };
+        (latch, guard)
+    }
+
+    pub(crate) fn wait(&self, ev: &mut Evaluator) -> EvalResult<()> {
+        if self.done.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let same_rt = ev.par.on && ptr::eq(slot_ref(ev).runtime(), self.owner_rt);
+        if !same_rt {
+            let st = self.waiters.lock().unwrap_or_else(PoisonError::into_inner);
+            drop(
+                self.ready
+                    .wait_while(st, |_| !self.done.load(Ordering::Acquire)),
+            );
+            return Ok(());
+        }
+        loop {
+            // SAFETY: `ev.par.on` is true and no other borrow of the slot is live.
+            let slot = unsafe { slot_mut(ev) };
+            let me = ptr::from_mut(slot);
+            {
+                let mut st = self.waiters.lock().unwrap_or_else(PoisonError::into_inner);
+                if self.done.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                // Store PARKING before exposing `me`, so a waker always sees
+                // PARKING or a later state.
+                slot.fiber.state.store(fiber::PARKING, Ordering::Release);
+                if slot.is_main && st.main.is_none() {
+                    st.main = Some(me);
+                } else {
+                    st.helpers.push(me);
+                }
+            }
+            let resumed = thunk::park_slot(slot);
+            if self.done.load(Ordering::Acquire) {
+                return if resumed.is_ok() {
+                    Ok(())
+                } else {
+                    ev.par.cancelled = true;
+                    Err(cancelled())
+                };
+            }
+            // Drop any leftover entry after a spurious wake or cancellation.
+            {
+                let mut st = self.waiters.lock().unwrap_or_else(PoisonError::into_inner);
+                if !self.done.load(Ordering::Acquire) {
+                    if st.main == Some(me) {
+                        st.main = None;
+                    } else if let Some(i) = st.helpers.iter().position(|&s| s == me) {
+                        st.helpers.swap_remove(i);
+                    }
+                }
+            }
+            if resumed.is_err() {
+                ev.par.cancelled = true;
+                return Err(cancelled());
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "wasi"))]
+impl Drop for LatchGuard {
+    fn drop(&mut self) {
+        let waiters = {
+            let mut st = self
+                .latch
+                .waiters
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.latch.done.store(true, Ordering::Release);
+            mem::take(&mut *st)
+        };
+        self.latch.ready.notify_all();
+        if waiters.main.is_some() || !waiters.helpers.is_empty() {
+            // SAFETY: `waiters` is non-empty only when `owner_rt` is non-null,
+            // and this `!Send` guard drops on a fiber of `owner_rt` before
+            // `Runtime::teardown` finishes joining workers and frees slots.
+            let rt = unsafe { &*self.latch.owner_rt };
+            for slot in waiters.main.into_iter().chain(waiters.helpers) {
+                unsafe { rt.wake_external(slot) };
+            }
+        }
+    }
 }
 
 /// The fiber is about to go below the margin above its guard page. A
@@ -1105,7 +1258,11 @@ mod tests {
     #[cfg(target_pointer_width = "64")]
     use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
     #[cfg(not(target_os = "wasi"))]
-    use std::{fs, sync::Arc};
+    use std::sync::{Arc, OnceLock, mpsc};
+    #[cfg(not(target_os = "wasi"))]
+    use std::time::Duration;
+    #[cfg(not(target_os = "wasi"))]
+    use std::{fs, hint, thread};
 
     use super::*;
     #[cfg(not(target_os = "wasi"))]
@@ -1337,5 +1494,150 @@ mod tests {
         })
         .unwrap()
         .unwrap_or_else(|panic| resume_unwind(panic));
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[test]
+    fn latch_wakes_sequential_waiter_on_drop() {
+        let owner = Evaluator::new();
+        let (latch, guard) = Latch::new(&owner);
+        let waiter = Arc::clone(&latch);
+        let (tx, rx) = mpsc::channel();
+        let t = thread::spawn(move || {
+            let mut ev = Evaluator::new();
+            tx.send(()).unwrap();
+            waiter.wait(&mut ev).unwrap();
+        });
+        rx.recv().unwrap();
+        drop(guard);
+        t.join().unwrap();
+        let mut again = Evaluator::new();
+        latch.wait(&mut again).unwrap();
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[test]
+    fn latch_parks_and_wakes_helper_and_main_fibers() {
+        const WAIT_ON_MAIN: u8 = 0;
+        const WAKE_MAIN: u8 = 1;
+
+        #[derive(Default)]
+        struct Shared {
+            main_latch: OnceLock<Arc<Latch>>,
+            helper_latch: OnceLock<Arc<Latch>>,
+            helper_done: AtomicBool,
+            main_slot: Mutex<Option<usize>>,
+        }
+
+        struct LatchDriver {
+            base: SyncEv,
+            shared: Arc<Shared>,
+        }
+
+        fn spin_until(mut cond: impl FnMut() -> bool) {
+            let t0 = Instant::now();
+            while !cond() {
+                assert!(t0.elapsed() < Duration::from_secs(10), "timed out waiting");
+                hint::spin_loop();
+            }
+        }
+
+        impl Driver for LatchDriver {
+            fn new_user(&self, rt: &Runtime) -> *mut () {
+                self.base.new_user(rt)
+            }
+            fn drop_user(&self, user: *mut ()) {
+                self.base.drop_user(user);
+            }
+            fn on_switch(&self, slot: &mut Slot, w: &mut Worker) {
+                self.base.on_switch(slot, w);
+            }
+            fn run_task(&self, _rt: &Runtime, slot: &mut Slot) {
+                let slot: *mut Slot = slot;
+                // SAFETY: this fiber owns `slot` and its evaluator for the task.
+                let (ev, kind) = unsafe {
+                    let ev = ev_of(slot);
+                    init_ctx(ev, slot);
+                    (ev, (*slot).task.kind)
+                };
+                match kind {
+                    WAIT_ON_MAIN => {
+                        let latch = self.shared.main_latch.get().unwrap();
+                        latch.wait(ev).unwrap();
+                        self.shared.helper_done.store(true, Ordering::Release);
+                    }
+                    WAKE_MAIN => {
+                        let (latch, guard) = Latch::new(ev);
+                        let _ = self.shared.helper_latch.set(latch);
+                        let main_ptr = self.shared.main_slot.lock().unwrap().unwrap() as *mut Slot;
+                        spin_until(|| {
+                            // SAFETY: `main_ptr` lives until `Runtime::teardown`.
+                            unsafe {
+                                (*main_ptr).fiber.state.load(Ordering::Acquire) == fiber::SUSPENDED
+                            }
+                        });
+                        drop(guard);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+
+        let mut ev = Evaluator::new();
+        let _entered = ev.session().clone().enter();
+        ev.interner.drop_cache();
+        let shared = Arc::new(Shared::default());
+        let driver = LatchDriver {
+            base: SyncEv(ev.clone()),
+            shared: Arc::clone(&shared),
+        };
+        let rt = Runtime::start(2, Box::new(driver), 1 << 20).unwrap();
+        let user = Box::into_raw(Box::new(ev)) as *mut ();
+        rt.run_main(
+            user,
+            Box::new(move |slot: &mut Slot| {
+                let slot_ptr: *mut Slot = slot;
+                // SAFETY: the main fiber owns `slot_ptr` and its evaluator.
+                let ev = unsafe {
+                    let ev = ev_of(slot_ptr);
+                    init_ctx(ev, slot_ptr);
+                    ev
+                };
+                *shared.main_slot.lock().unwrap() = Some(slot_ptr as usize);
+                let rt = slot_ref(ev).runtime();
+                let submit = |ev: &mut Evaluator, kind: u8| {
+                    // SAFETY: no other borrow of the slot is live.
+                    let s = unsafe { slot_mut(ev) };
+                    let task = Task {
+                        kind,
+                        obj: Word::EMPTY,
+                        start: 0,
+                        len: 1,
+                    };
+                    assert!(s.runtime().submit_urgent(s.worker(), task));
+                };
+
+                // 1. Helper fiber parks on a latch owned by the main fiber.
+                let (latch, guard) = Latch::new(ev);
+                let _ = shared.main_latch.set(Arc::clone(&latch));
+                submit(ev, WAIT_ON_MAIN);
+                spin_until(|| {
+                    let st = latch.waiters.lock().unwrap();
+                    st.helpers.first().is_some_and(|&h| {
+                        // SAFETY: `h` lives until `Runtime::teardown`.
+                        unsafe { (*h).fiber.state.load(Ordering::Acquire) == fiber::SUSPENDED }
+                    })
+                });
+                drop(guard);
+                spin_until(|| shared.helper_done.load(Ordering::Acquire));
+
+                // 2. Main fiber parks on a latch owned by a helper fiber.
+                submit(ev, WAKE_MAIN);
+                spin_until(|| shared.helper_latch.get().is_some());
+                shared.helper_latch.get().unwrap().wait(ev).unwrap();
+                assert!(rt.stat_fiber_parks.load(Ordering::Relaxed) >= 2);
+            }),
+        )
+        .unwrap();
     }
 }

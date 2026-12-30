@@ -161,7 +161,7 @@ impl Vm {
     }
 
     /// The bytes of the process outside of the heap, which are mostly tables.
-    fn other_bytes(&self) -> usize {
+    pub(super) fn other_bytes(&self) -> usize {
         sys::resident().unwrap_or(0).saturating_sub(self.heap.resident())
     }
 

@@ -47,10 +47,16 @@ different words have no order at all, also if an `if` lies between them.
 | the room that a growing text or list has left (`USED`) | `change_both` ↔ `change_both`, after `read_both` | both threads change the same two words, so only one gets the room. A view says itself how long it is, so nobody reads the bytes of the other one |
 | shape and `BOUND` of an overlay | `publish` → `read`, one after the other | who sees the shape also finds its entry. `BOUND` is an upper limit, and an old one is only larger |
 | parts of the table in `early.rs` | the address: `Release` → `Acquire` | the number of an entry comes only with the state of its thunk |
-| what a `Lock` protects | CAS `SeqCst` ↔ store `Release` | the next owner sees all that the last one wrote |
+| what a `Lock` protects, also each part of a `Parts` | CAS `SeqCst` ↔ store `Release` | the next owner sees all that the last one wrote |
 | `units_end` | `Release` → `Acquire` | who reads it (`all_units`) has ended all helpers before |
-| `Signs::queued` and `Signs::room` | all `SeqCst` | each side writes its own word and then reads that of the other one. An acquire and a release are not enough: both can see the old value, and nobody wakes the helper |
-| `asked`, `needed`, `guesses`, `Turns`, tasks | the lock of the turns or of the queue | outside of it, `ready`, `open`, `stops`, `is_over` and `heap` are hints. The thread looks again with the lock, or asks again in the next step |
+| `Signs::queued` and `Signs::is_asking` ↔ `Signs::room` | all `SeqCst` | each side writes its own word and then reads that of the other one. An acquire and a release are not enough: both can see the old value, and nobody wakes the helper. `push` reads `queued` with `Relaxed` for its limit of tasks (`MOST_TASKS`): some more or some less change nothing |
+| `asked`, `Turns`, tasks and results, with the list of `soon` | the lock of the turns or of the queue | outside of it, `ready`, `open`, `stops`, `is_over`, `heap` and `lost` are hints. The thread looks again with the lock, or asks again in the next step |
+| `guesses` | `SeqCst`, without a lock | the main thread looks again after each 5 ms of its sleep (`sleep_as_main`, `Vm::settle`), so it only sees a guess one step later |
+| `Signs::heap_for_asked` | `Relaxed` | the main thread writes it before the lock of the queue in `ask`, and a helper takes a cell of `ask` with this lock. So it has the new limit. At the end, a helper can have the old one for one step more |
+| the goals for many results: `Limits` | all `Relaxed`, written with the lock of the queue | who starts or ends a result does it with the lock. All others only want to know if this is a good time for a collection. With an old or mixed answer it comes too soon or too late, and it stops all helpers first (`Vm::alone`) |
+| `MADE`, `MADE_FAR`, `USED`, `FREED`, `PAUSED_BYTES` | `Relaxed` | numbers for the limits of memory. Nobody finds an object through them, and a pause sets them again while all others sleep |
+| `Turns::handed`, for a thread that wakes | the lock of the turns, then the `Mutex` of the `Parker` | who gives a turn writes it before the signal. After a sleep without a signal, the thread looks with the lock if it still waits |
+| `ended_imports`, and `lost` for who waits for an import | `Relaxed` | the thread then takes the lock of the files and looks again |
 | all of another thread in a pause of the collector | the lock of the turns, `Seat` | each helper writes that it rests, and only then the main thread reads |
 | cells that the threads of the collector move | `publish` → `read`; `Done`, all `SeqCst` | mark bits are `Relaxed`: they say who does the work, and the end of the threads makes all visible |
 | `INSIDE` and `IS_BROKEN` of `desk.rs` | all `SeqCst` | as `queued` and `room` |

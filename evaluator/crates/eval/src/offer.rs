@@ -355,7 +355,7 @@ impl Vm {
                 if self.par.team.is_over_width() {
                     break;
                 }
-                if !self.par.team.has_ready() || self.par.team.is_asking() {
+                if !self.par.team.has_ready() {
                     continue;
                 }
                 let area = self.take_area();
@@ -385,7 +385,7 @@ impl Vm {
     /// The cells of a task for this thread. The rest goes back to the queue, without the cells at both ends that need nobody.
     /// Most cells of a task are done when a helper comes to them, and this look at them needs no lock.
     fn part_of(&mut self, mut task: Task) -> Option<Task> {
-        if task.how == How::Work || task.is_asked || task.is_far {
+        if task.how == How::Work || task.is_far {
             return Some(task);
         }
         let mut looks = MOST_LOOKS;
@@ -425,9 +425,6 @@ impl Vm {
         self.par.has_small_result = false;
         self.heap.start_task();
         let given = self.par.team.given();
-        if task.is_asked {
-            return self.do_asked(task, given);
-        }
         let mut start = Instant::now();
         let (mut ended, mut bytes) = (0, 0);
         for i in task.next..task.end {
@@ -486,26 +483,6 @@ impl Vm {
         if task.is_result {
             self.par.team.end_result(&task, ended, bytes);
         }
-    }
-
-    /// The one cell of a task of `Vm::settle`.
-    fn do_asked(&mut self, task: Task, given: u32) {
-        self.par.start_task();
-        self.early.start_task();
-        let cell = self.heap.item(task.source, task.next as usize);
-        let (is_decided, has_value, is_thrown) = match self.forced(cell) {
-            Ok(value) => {
-                self.note_ahead(cell);
-                (value == FALSE, true, false)
-            }
-            // Only the main thread can do it.
-            Err(Failed) if self.par.stopped => (false, false, false),
-            Err(Failed) => (true, false, self.error.current.class.is_caught()),
-        };
-        if self.par.team.is_task_over() {
-            self.par.team.drop_tasks(given);
-        }
-        self.par.team.answer_asked(is_decided, has_value, is_thrown);
     }
 
     /// The task has to wait in the middle of its cell `i`.

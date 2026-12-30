@@ -70,10 +70,6 @@ pub struct Added {
     allowed: HashSet<Vec<u8>>,
     /// The references of objects on the disk. It is `None` for an object that is not valid.
     stored: HashMap<Vec<u8>, Option<CtxId>>,
-    /// Paths whose references a helper needed. See `Vm::ask_store_for_helpers`.
-    wanted: Vec<Vec<u8>>,
-    /// Those that the host does not have now. Only the main thread can change that, so helpers use it while this thread waits.
-    absent: Vec<Vec<u8>>,
     /// See `Vm::is_only_shown`.
     shown: HashSet<Vec<u8>>,
     /// Behind a lock of its own, as an answer can take 20 ms.
@@ -126,8 +122,6 @@ impl Added {
             mounts: HashSet::default(),
             allowed: HashSet::default(),
             stored: HashMap::default(),
-            wanted: Vec::new(),
-            absent: Vec::new(),
             shown: HashSet::default(),
             store: Mutex::default(),
             folders: HashMap::default(),
@@ -905,13 +899,6 @@ impl Vm {
         }
         if self.is_helper() {
             // The answer can come from a daemon or from the host.
-            let _lock = self.files.lock();
-            if self.files.added.absent.iter().any(|absent| absent == path) {
-                return Ok(None);
-            }
-            if !self.files.added.wanted.iter().any(|wanted| wanted == path) {
-                self.files.added.wanted.push(path.to_vec());
-            }
             return Err(Trouble::Own("the main thread asks".to_string()));
         }
         let mut said = Vec::new();
@@ -944,31 +931,6 @@ impl Vm {
             self.files.added.stored.insert(path.to_vec(), references);
         }
         Ok(references)
-    }
-
-    /// Asks the host what helpers could not ask. Nobody sees such a question. False: there was none with an answer.
-    pub(crate) fn ask_store_for_helpers(&mut self) -> bool {
-        let wanted = {
-            let _lock = self.files.lock();
-            std::mem::take(&mut self.files.added.wanted)
-        };
-        let mut has_answer = false;
-        for path in wanted {
-            let answer = if native::host::is_there() { self.stored_references(&path) } else { return false };
-            has_answer |= answer.is_ok();
-            if let Ok(None) = answer {
-                let _lock = self.files.lock();
-                self.files.added.absent.push(path);
-            }
-        }
-        has_answer
-    }
-
-    pub(crate) fn end_asking_store(&mut self) {
-        if !self.files.added.absent.is_empty() {
-            let _lock = self.files.lock();
-            self.files.added.absent.clear();
-        }
     }
 
     #[cold]

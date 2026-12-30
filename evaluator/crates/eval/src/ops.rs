@@ -57,10 +57,6 @@ impl Held for Comparison {
 
 /// How deep a comparison looks for values that are there already. It is a limit for the work that is done twice.
 const KNOWN_LEVELS: u32 = 3;
-/// The same if there is no other way to know the result.
-const MOST_LEVELS: u32 = 30;
-/// So many parts of a value are looked at to know whether all of it is done.
-const MOST_PARTS: u32 = 100_000;
 
 /// The options of `coerceToString` in N/eval.cc.
 #[derive(Clone, Copy, Debug)]

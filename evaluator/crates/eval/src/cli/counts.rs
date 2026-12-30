@@ -39,13 +39,12 @@ pub fn note_work(vm: &mut Vm) {
     let team = &vm.par.team;
     let copies = native::copy::count();
     note(&format!(
-        "threads {}\ntasks {}\ncopies {copies}\ncollections {}\nreturns {}\nlost {}\nasked {}\nlongest-work {}\nunasked {}\nspans {spans}\neffects {effects}",
+        "threads {}\ntasks {}\ncopies {copies}\ncollections {}\nreturns {}\nlost {}\nlongest-work {}\nunasked {}\nspans {spans}\neffects {effects}",
         team.width(),
         team.taken(),
         vm.collections(),
         vm.returns(),
         team.lost(),
-        vm.par.asked,
         pace::longest(),
         ahead::unasked(),
     ));

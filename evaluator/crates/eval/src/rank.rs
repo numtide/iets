@@ -626,7 +626,7 @@ mod tests {
             }
             let texts = (0..count + 60).map(|i| format!("name{i}")).chain([odd.to_string()]);
             let names: Vec<Sym> = texts.map(|text| vm.syms.intern(text.as_bytes())).collect();
-            let mut order = vm.in_order_of_log(names.iter().copied());
+            let mut order = vm.in_order(names.iter().copied());
             vm.find_all(&mut order);
             let found: Vec<Sym> = order.known.iter().rev().map(|&(_, i)| names[i as usize]).collect();
             let mut right = vm.symbols_of_nix();

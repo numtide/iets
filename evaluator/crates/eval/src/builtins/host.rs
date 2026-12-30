@@ -3,7 +3,6 @@
 //! A builtin of the host is a call of one of these with its name as the first argument. Errors and texts show that name.
 
 use super::{Answer, Args, BUILTINS, builtins, short_name, word_of};
-use crate::collect::Caller;
 use crate::error::{Place, calling_builtin};
 use crate::host::{HostBuiltin, parts_ahead};
 use crate::vm::Vm;
@@ -20,9 +19,6 @@ builtins! {
     "hostBuiltin6" 7 Cell run::<6>;
     "hostBuiltin7" 8 Cell run::<7>;
     "hostBuiltin8" 9 Cell run::<8>;
-    "aheadIsEqual" 2 Cell is_equal_ahead;
-    "aheadIsLikeItself" 1 Cell is_like_itself_ahead;
-    "aheadIsDeep" 1 Cell is_deep_ahead;
     "aheadParts" 2 Cell |vm: &mut Vm, a| { parts_ahead(vm, vm.arg(a, 0), vm.arg(a, 1)).map(|()| TRUE) };
     "aheadPart" 2 Cell part_ahead;
 }
@@ -69,24 +65,6 @@ fn run<const COUNT: usize>(vm: &mut Vm, a: Args) -> Answer {
 /// Whether no text shows this builtin itself.
 pub(crate) fn is_nameless(builtin: &str) -> bool {
     builtin.starts_with("host") || builtin.starts_with("ahead")
-}
-
-/// For `Vm::settle`: `==` for two cells.
-fn is_equal_ahead(vm: &mut Vm, a: Args) -> Answer {
-    let is_equal = vm.cell_eq(vm.arg(a, 0), vm.arg(a, 1))?;
-    Ok(if is_equal { TRUE } else { FALSE })
-}
-
-/// For `Vm::settle`: `==` for two cells with this value, which is there.
-fn is_like_itself_ahead(vm: &mut Vm, a: Args) -> Answer {
-    let is_equal = vm.objects_eq(vm.arg(a, 0), vm.arg(a, 0), Caller::Any)?;
-    Ok(if is_equal { TRUE } else { FALSE })
-}
-
-/// For `Vm::settle`: `deepSeq`.
-fn is_deep_ahead(vm: &mut Vm, a: Args) -> Answer {
-    vm.deep(vm.arg(a, 0))?;
-    Ok(TRUE)
 }
 
 /// For `soon` of the host: goes through these attributes. Nobody but the helpers has the result, so what is not there is null.

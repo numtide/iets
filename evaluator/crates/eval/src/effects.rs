@@ -191,7 +191,7 @@ impl Table {
 
     /// The first of so many numbers for new spans of a helper.
     pub(crate) fn new_spans(&self, helper: u32) -> Option<std::ops::Range<u32>> {
-        let chunk = self.span_chunks.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+        let chunk = self.span_chunks.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
             (count < SPAN_CHUNKS as u32).then_some(count + 1)
         });
         let chunk = chunk.ok()?;

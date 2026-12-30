@@ -60,7 +60,6 @@ pub struct Par {
     /// This helper evaluates a result of a task that has only small ones, as far as somebody knows.
     pub has_small_result: bool,
     /// How often `Vm::settle` had to ask the helpers.
-    pub asked: u32,
     /// Where the helpers run that this thread starts, if that is not where it runs itself. Threads with one L3 cache need up to
     /// a third less time than threads with two. The main thread can go everywhere, because it is a thread of the caller, but
     /// the system keeps it near those that wake it.
@@ -136,7 +135,6 @@ impl Par {
             started: Instant::now(),
             small: 0,
             has_small_result: false,
-            asked: 0,
             near: None,
         }
     }
@@ -476,11 +474,6 @@ impl Vm {
         is_thunk(cell) && self.heap.done(cell).is_some()
     }
 
-    /// The main thread has evaluated something that Nix perhaps does not evaluate, or not yet.
-    pub(crate) fn note_mixed(&mut self) {
-        self.par.has_mixed |= !self.is_helper();
-    }
-
     /// Before a text that shows which cells have a value, at the end of an evaluation. After this, no cell gets a value.
     pub fn prepare_to_show(&mut self) {
         par::wait_idle(self);
@@ -555,10 +548,8 @@ impl Vm {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
 
     use super::*;
-    use crate::par::{How, Task};
     use crate::sys::Part;
     use crate::testing::{eval, eval_and_count, eval_as, eval_as_program, eval_deep, eval_with_threads, many, vm_with};
     use crate::vm::Options;
@@ -751,57 +742,6 @@ mod tests {
             par::wait_idle(&mut vm);
             assert!(vm.par.team.is_idle());
         }
-    }
-
-    #[test]
-    fn two_cells_for_the_main_thread_end_the_wait() {
-        let (_lock, mut vm) = vm_with(Options { threads: many(3), ..Options::default() });
-        let work = "n: foldl' (a: b: a + b) n (genList (x: x) 20000)";
-        let text = format!("with builtins; [ (trace 1 1) (trace 2 2) ] ++ genList ({work}) 1000");
-        let list = vm.eval_text(text.as_bytes(), b"/");
-        let list = vm.forced(list).unwrap();
-        let cells: Vec<Word> = (0..vm.length(list)).map(|i| vm.heap.item(list, i)).collect();
-        let open = vm.settle(&cells).places;
-        assert_eq!((&open[..2], vm.par.asked), (&[0, 1][..], 1));
-        assert!(open.len() > 900, "{} cells are open", open.len());
-        par::wait_idle(&mut vm);
-    }
-
-    /// The text for cells that each make so many lists of 3.6 MB. After about 9 of them, a helper rests.
-    fn large_cells(count: u32, lists: u32) -> String {
-        let work = format!("n: foldl' (sum: i: sum + length (long ++ [ i ])) n (genList (x: x) {lists})");
-        format!("(let long = genList (x: x) 900000; in seq (length long) (genList ({work}) {count}))")
-    }
-
-    fn cells_of(vm: &mut Vm, text: &str) -> Vec<Word> {
-        let list = vm.eval_text(format!("with builtins; {text}").as_bytes(), b"/");
-        let list = vm.forced(list).unwrap();
-        (0..vm.length(list)).map(|i| vm.heap.item(list, i)).collect()
-    }
-
-    #[test]
-    fn no_helper_rests_with_a_cell_that_the_main_thread_waits_for() {
-        let (_lock, mut vm) = vm_with(Options { threads: many(4), ..Options::default() });
-        let cells = cells_of(&mut vm, &format!("[ (length [ 1 ] == 2) ] ++ {}", large_cells(4, 10)));
-        assert_eq!((vm.settle(&cells).places, vm.par.asked), (vec![], 1));
-        par::wait_idle(&mut vm);
-    }
-
-    #[test]
-    fn a_question_has_helpers_that_never_rest_with_other_tasks() {
-        let (_lock, mut vm) = vm_with(Options { threads: many(2), ..Options::default() });
-        let large = cells_of(&mut vm, &large_cells(60, 40));
-        let list = vm.heap.list(&large);
-        for i in 0..large.len() as u32 {
-            vm.par.team.push(Task::new(How::Value, list, i..i + 1));
-        }
-        for asked in 1..6 {
-            std::thread::sleep(Duration::from_millis(200));
-            let cells = cells_of(&mut vm, "genList (n: length (genList (k: n + k) 1000)) 20");
-            assert_eq!((vm.settle(&cells).places, vm.par.asked), (vec![], asked));
-        }
-        vm.par.team.drop_tasks(0);
-        par::wait_idle(&mut vm);
     }
 
     #[test]

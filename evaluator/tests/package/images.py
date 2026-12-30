@@ -32,7 +32,7 @@ in
 with numbers;
 [
   (even 11) (pattern { a = 1; }) (pattern { a = 1; d = 2; }) big float path text over.y (builtins.length (map (f: f 3) pad))
-  (map (x: { ${name} = x; other = (y: y + x) 4; }) [ 1 2 ]) ({ a = 1; } // { b = 2; }) (1 < 2 && 2 <= 3 || !false) (rec { a.b = 1; c = a.b; })
+  (map (x: { ${name} = x; other = (y: y + x) 4; }) [ 1 2 ]) ((x: { ${x} = 1; "${x}2" = x; ${null} = 2; "${x}3" = 3; "${x}4" = { }; }) "n") ({ a = 1; } // { b = 2; }) (1 < 2 && 2 <= 3 || !false) (rec { a.b = 1; c = a.b; })
   (assert builtins.length [ ] == 0; "good") (builtins.tryEval (assert false; 1)) (builtins.functionArgs pattern) (builtins.sort (a: b: a > b) [ 1 3 2 ])
 ]
 """ % " ".join(f"(x: x * {i} + (y: [ x y {i} ]) == x)" for i in range(60))
@@ -61,7 +61,7 @@ class Image:
     def __init__(self, data):
         self.words = list(struct.unpack(f"<{len(data) // 4}I", data))
         first, count, self.text_bytes, self.count = self.words[2:6]
-        self.head = {1: 20, 2: 28}[self.words[1]]
+        self.head = {1: 20, 2: 28, 3: 28}[self.words[1]]
         self.table = self.head + count
         for slots in (1 << i for i in range(4, 26)):
             self.text = self.table + 2 * slots
@@ -96,17 +96,17 @@ class Place:
         os.makedirs(self.cache)
         os.chmod(self.cache, 0o700)
 
-    def run(self, *command):
+    def run(self, *command, **more):
         log = f"{self.path}/log"
         if os.path.exists(log):
             os.remove(log)
-        env = {"PATH": "/none", "HOME": self.folder, "XDG_CACHE_HOME": self.path, "NIX_REMOTE": "dummy://", "NIX_PATH": "", "_NIX_EVAL_CORE_LOG": log}
+        env = {"PATH": "/none", "HOME": self.folder, "XDG_CACHE_HOME": self.path, "NIX_REMOTE": "dummy://", "NIX_PATH": "", "_NIX_EVAL_CORE_LOG": log, **more}
         result = subprocess.run([f"{self.package}/{command[0]}", *command[1:]], capture_output=True, env=env, cwd=self.folder, timeout=300)
         with open(log) as file:
             return result, file.read()
 
-    def value(self, file, *options):
-        return self.run("nix-instantiate", "--eval", "--strict", *options, "-E", f"import ./{file}")
+    def value(self, file, *options, **more):
+        return self.run("nix-instantiate", "--eval", "--strict", *options, "-E", f"import ./{file}", **more)
 
     def image(self):
         """The image, when its writer is ready."""
@@ -161,7 +161,8 @@ def wrong(package, folder):
         place = Place(package, folder, f"wrong{i}")
         with open(f"{place.cache}/{name}", "wb") as file:
             file.write(image.sealed())
-        _, log = place.value("code.nix")
+        # With collections, a literal with several dynamic names is an open set for some time.
+        _, log = place.value("code.nix", _NIX_EVAL_CORE_STRESS=str(i % 2))
         used += "loaded 1" in log
         if "again without the core" in log:
             ends += 1

@@ -6,7 +6,8 @@
 //!
 //! A changed image can give another value. It can also end the evaluator with a text: by a panic, at the end of a stack, at a
 //! limit, or after some time. Only a signal is an access to a wrong address. The exit status is 1 then.
-//! `THREADS` is the number of threads, and `ONE=NUMBER` shows the change with this number and what it does.
+//! `THREADS` is the number of threads, `STRESS=1` makes a collection at each safe point, and `ONE=NUMBER` shows the change with this
+//! number and what it does.
 
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -216,10 +217,13 @@ fn in_copy(work: impl FnOnce() -> i32 + Send) -> End {
 
 /// The value or the report, and how many files of the image were bad.
 fn evaluate(question: &str, keeps: bool) -> (String, u32) {
-    let count = std::env::var("THREADS").map_or(1, |count| count.parse().expect("a number"));
+    let number = |name, other| std::env::var(name).map_or(other, |text| text.parse().expect("a number"));
+    let count = number("THREADS", 1);
     let threads = Settings { batch: 1, start: 0, ..Settings::with_threads(count) };
     let threads = if count == 1 { Settings::with_threads(1) } else { threads };
-    let options = Options { check: CheckMode::Import, threads, max_call_depth: 500, ..Options::default() };
+    let collect_stress = number("STRESS", 0);
+    let options =
+        Options { check: CheckMode::Import, threads, max_call_depth: 500, collect_stress, ..Options::default() };
     let mut vm = Vm::new(options).expect("an evaluator");
     let cell = vm.eval_text(question.as_bytes(), b"/");
     let mut out = Vec::new();

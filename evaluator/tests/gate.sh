@@ -238,11 +238,11 @@ part_front() {
 part_fuzz() { "$tests/fuzz/run.sh" hunt "$SEED" 20000; }
 # Changed images of compiled code, with right hashes: no access to a wrong address
 part_images() {
-  local code=0 bin folder=$GATE/images
+  local code=0 way folder=$GATE/images
   in_shell cargo build -q -j "$THREADS" -p fuzz --bin images && in_shell cargo build -q -j "$THREADS" -p fuzz --bin images --release || return 1
-  for bin in debug release; do
+  for way in "0 debug" "0 release" "1 release"; do
     rm -rf "$folder"
-    "$CARGO_TARGET_DIR/$bin/images" "$folder" "$SEED" 10000 "$tests/fuzz/files/image.nix" || code=1
+    STRESS=${way% *} "$CARGO_TARGET_DIR/${way#* }/images" "$folder" "$SEED" 10000 "$tests/fuzz/files/image.nix" || code=1
   done
   return $code
 }

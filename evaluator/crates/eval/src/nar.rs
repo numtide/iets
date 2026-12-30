@@ -51,6 +51,11 @@ pub trait Guide {
     /// Whether a file is a part of the tree. The path starts with a slash that stands for the root of the tree.
     fn part(&mut self, path: &[u8], kind: FileKind) -> Result<Part, Failed>;
 
+    /// Whether Nix asks for the state of a file before `part`.
+    fn needs_state(&self) -> bool {
+        false
+    }
+
     /// Whether other threads can help. After a `true`, calls of `part` come before the files in front of them are read.
     fn start_sharing(&mut self) -> bool {
         false
@@ -420,18 +425,24 @@ impl Walk<'_> {
             self.check_names(&entries)?;
         }
         let folder = self.path.len();
+        let mut needs_state = self.guide.needs_state();
         for (name, kind) in entries {
             if self.path != b"/" {
                 self.path.push(b'/');
             }
             let (name, mark) = name.split_at(name_in_archive(&name).len());
             self.path.extend_from_slice(name);
-            let known = match self.guide.part(&self.path[self.root..], kind).map_err(|Failed| NarError::Failed)? {
+            let mut shown = kind;
+            // One file is enough to see that a folder can be read, but not searched. Without its mark, a path is that of another file.
+            if needs_state || HAS_CASE_HACK && !mark.is_empty() && self.guide.needs_state() {
+                shown = sys::lstat(&self.path).map_err(self.io(STATUS))?;
+                needs_state = false;
+            }
+            let known = match self.guide.part(&self.path[self.root..], shown).map_err(|Failed| NarError::Failed)? {
                 Part::Out => {
                     self.path.truncate(folder);
                     continue;
                 }
-                // Without its mark, the path is that of another file.
                 Part::Known(file) if mark.is_empty() => Some(file),
                 Part::In | Part::Known(_) => None,
             };

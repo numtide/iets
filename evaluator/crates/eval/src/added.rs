@@ -111,6 +111,10 @@ const EISDIR: i32 = 21;
 /// The limit of Nix for a chain of links.
 const MAX_LINKS: usize = 1024;
 
+/// On macOS, a file system can find a file by another form of its name, and a copy can have other names than its source. So the
+/// evaluator reads the copy there, as Nix does everywhere, and it waits for the copy.
+const READS_COPIES: bool = cfg!(target_os = "macos");
+
 pub(crate) fn is_kept(kept: &Kept, rest: &[u8]) -> bool {
     kept.as_ref().is_none_or(|kept| rest.is_empty() || kept.contains(rest))
 }
@@ -151,6 +155,7 @@ impl Added {
         let Some((object, rest)) = spath::split(store, path) else { return Located::Disk(path.into()) };
         match self.objects.get(object) {
             None => Located::Disk(path.into()),
+            Some(Object::Tree { .. }) if self.is_read_as_copy(object) => Located::Disk(path.into()),
             Some(Object::Text { text, .. }) if rest.is_empty() => Located::Text(text),
             Some(Object::Texts { names, .. }) if rest.is_empty() => Located::Names(names),
             Some(Object::Texts { names, texts, .. }) => {
@@ -164,11 +169,16 @@ impl Added {
         }
     }
 
+    /// Nix reads a mount from its source.
+    fn is_read_as_copy(&self, object: &[u8]) -> bool {
+        READS_COPIES && native::host::is_there() && !self.mounts.contains(object)
+    }
+
     /// The filter that hides files below a path.
     fn kept_below(&self, store: &[u8], path: &[u8]) -> (Kept, Vec<u8>) {
         match spath::split(store, path) {
             Some((object, rest)) => match self.objects.get(object) {
-                Some(Object::Tree { kept, .. }) => (kept.clone(), rest.to_vec()),
+                Some(Object::Tree { kept, .. }) if !self.is_read_as_copy(object) => (kept.clone(), rest.to_vec()),
                 _ => (None, Vec::new()),
             },
             None => (None, Vec::new()),
@@ -233,6 +243,10 @@ impl Guide for Files<'_> {
         Ok(self.known(file, kind))
     }
 
+    fn needs_state(&self) -> bool {
+        self.filter != NONE
+    }
+
     fn start_sharing(&mut self) -> bool {
         self.is_ahead = self.vm.start_ahead();
         self.is_ahead
@@ -259,6 +273,8 @@ impl Vm {
         }
         if path.ends_with(b".drv") {
             self.prepare_derivation(path)?;
+        } else if READS_COPIES {
+            self.prepare_copy(path)?;
         }
         // A host follows no links.
         if !self.options.pure && !native::host::is_there() {
@@ -296,6 +312,17 @@ impl Vm {
         }
         let drv = self.syms.intern(path);
         if self.is_helper() && self.is_kept_by_host(drv) { self.need_main() } else { Ok(()) }
+    }
+
+    /// The host has not written what a helper made too early.
+    fn prepare_copy(&mut self, path: &[u8]) -> Result<(), Failed> {
+        if !self.is_helper() {
+            return Ok(());
+        }
+        let Some((object, _)) = spath::split(&self.options.store_dir, path) else { return Ok(()) };
+        let object = object.to_vec();
+        let object = self.syms.intern(&object);
+        if self.is_kept_by_host(object) { self.need_main() } else { Ok(()) }
     }
 
     fn add_made_derivation(&mut self, path: &[u8]) -> Result<(), Failed> {

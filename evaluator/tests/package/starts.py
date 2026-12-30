@@ -81,8 +81,8 @@ def main(package):
         print(f"{name}: {problem or 'same'}")
     if MAC:
         (right, right_status, _), (found, status, state) = bytes_on_a_full_disk(NIX, folder), bytes_on_a_full_disk(package, folder)
-        # The free room of a new disk is not always the same.
-        is_good = status == right_status != 0 and abs(right - found) < 1 << 20 and state.startswith("on")
+        # Nix fills the disk and says nothing. The free room of a new disk is not always the same.
+        is_good = status == right_status and right > 1 << 24 and abs(right - found) < 1 << 20 and state.startswith("on")
         bad += not is_good
         print(f"a full disk: {'same' if is_good else 'DIFFERENT'}, {right} bytes and {found}, status {right_status} and {status}")
     else:

@@ -288,9 +288,8 @@ impl SymWords {
 
     #[inline]
     fn slot(&self, s: Sym) -> &AtomicU64 {
-        assert!((s.0 as usize) < super::interner::MAX_SYMS);
-        // SAFETY: in bounds of the mapping.
-        unsafe { &*self.0.0.add(s.0 as usize) }
+        // SAFETY: `sym_slot` is in bounds of the mapping.
+        unsafe { &*self.0.0.add(interner::sym_slot(s)) }
     }
 
     /// `Word::EMPTY` when no string was stored yet.

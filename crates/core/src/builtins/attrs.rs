@@ -50,7 +50,7 @@ fn attr_values(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> 
 }
 
 fn get_attr(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
-    let sym = ev.force_sym(
+    let name = ev.force_string_obj_no_ctx(
         args[0],
         pos,
         "while evaluating the first argument passed to builtins.getAttr",
@@ -60,6 +60,7 @@ fn get_attr(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
         pos,
         "while evaluating the second argument passed to builtins.getAttr",
     )?;
+    let sym = ev.string_sym(name);
     match a.get(sym) {
         Some(attr) if sym == ev.s.rev_count => purity::count_read(ev, &attr.cell, pos),
         Some(attr) => ev.force_cell(&attr.cell),
@@ -73,7 +74,7 @@ fn get_attr(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
 }
 
 fn has_attr(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
-    let sym = ev.force_sym(
+    let name = ev.force_string_obj_no_ctx(
         args[0],
         pos,
         "while evaluating the first argument passed to builtins.hasAttr",
@@ -83,6 +84,7 @@ fn has_attr(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
         pos,
         "while evaluating the second argument passed to builtins.hasAttr",
     )?;
+    let sym = ev.string_sym(name);
     Ok(Word::from_bool(a.get(sym).is_some()))
 }
 

@@ -124,9 +124,9 @@ impl AllOpened {
 }
 
 impl Opened {
-    /// The end of the operands of the code around it.
-    pub fn args(&self) -> *mut Word {
-        self.caller.operands().expect("a known caller")
+    /// The end of the operands of the code around it. `None` for the program.
+    pub fn args(&self) -> Option<*mut Word> {
+        self.caller.operands()
     }
 
     /// The places for the variables of the caller, which waits.
@@ -256,10 +256,15 @@ impl Caller {
         !matches!(self, Caller::Any)
     }
 
-    /// Whether a call from here can be in `Vm::opened`.
+    /// Whether a call from here can be in `Vm::opened`. With one thread, the loop of the program can go back to a copy of the heap,
+    /// and a collection of what lies before its result would drop this copy: see `Results`.
     #[inline(always)]
     fn can_open(self) -> bool {
-        matches!(self, Caller::Builtin(_) | Caller::Operation(_))
+        match self {
+            Caller::Any => false,
+            Caller::Builtin(_) | Caller::Operation(_) => true,
+            Caller::Program => par::is_on(),
+        }
     }
 
     /// The end of the operands of the code around the caller. `None` if there is no such code.

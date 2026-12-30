@@ -692,10 +692,12 @@ impl Vm {
             }
             let lowest = machine.first_record.add(first);
             for opened in collector.opened.iter().take_while(|opened| opened.record >= lowest) {
-                let (record, args) = (&mut *opened.record, opened.args());
-                let count = record.stack().offset_from_unsigned(args);
-                code_roots(&mut marker, record, args);
-                (0..count).for_each(|i| marker.root(args.add(i)));
+                if let Some(args) = opened.args() {
+                    let record = &mut *opened.record;
+                    let count = record.stack().offset_from_unsigned(args);
+                    code_roots(&mut marker, record, args);
+                    (0..count).for_each(|i| marker.root(args.add(i)));
+                }
                 if !opened.cell.is_null() {
                     marker.root(opened.cell);
                 }

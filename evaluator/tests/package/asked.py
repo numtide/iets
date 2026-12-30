@@ -8,7 +8,7 @@ kinds   `nix-env` and `nix search` with one package that fails in some way, besi
 orders  the same with two errors, or with something that is printed before an error
 once    a value of Nix that the evaluator gets back in a value that fails: Nix evaluates and prints it one time
 files   `toFile`, `findFile` and errors of `--eval`, with and without `--readonly-mode`, and with a store that has the files
-threads many long texts, and the system gives only a few threads
+threads many long texts, and the system gives only a few threads. macOS has no such limit for one program
 
 Each command runs with 1, 2 and 8 threads, and with a collection at each place. The output, the messages, the exit status and the paths in the
 store have to be those of Nix, and the evaluator has to work in all of them. JOBS=N (default 5) is for this script."""
@@ -108,7 +108,7 @@ READ = {
 
 def commands(files):
     """Adds the programs to `files`. A command is its words. A number before them limits its threads."""
-    parts = {"kinds": [], "orders": [], "once": [], "files": [], "threads": []}
+    parts = {"kinds": [], "orders": [], "once": [], "files": []}
     for kind, text in KINDS.items():
         for place, whole in PLACES.items():
             file = f"kind-{kind}-{place}.nix"
@@ -137,7 +137,8 @@ def commands(files):
             ["nix-instantiate", "--eval", "--strict", "--json", "--read-write-mode", "--show-trace", "-E", f"import ./read-{name}.nix"],
             ["nix", "eval", "--json", "--impure", "--expr", f"import ./read-{name}.nix"],
         ]
-    parts["threads"] = [[few, "nix-env", "-f", "./long.nix", "-qa", "--drv-path", "--readonly-mode"] for few in (2, 6, 12, 20, 40)]
+    if sys.platform == "linux":
+        parts["threads"] = [[few, "nix-env", "-f", "./long.nix", "-qa", "--drv-path", "--readonly-mode"] for few in (2, 6, 12, 20, 40)]
     return parts
 
 

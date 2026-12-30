@@ -104,7 +104,7 @@ need. LIBRARY is `target/release/libnixcore.a` (`cargo build --release -p embed`
 | `package/settings.py SEED COUNT PACKAGE` | one cache for commands with many different settings |
 | `package/expected.py SEED COUNT PACKAGE` | commands that ask for many packages one after the other (`nix-env -qa`, `nix search`, `nix flake show` and `check`), where many of them fail: with 1 and 8 threads, and with a collection at many places |
 | `package/asked.py PACKAGE [kinds\|orders\|once\|files\|threads]` | each kind of error in each place that such a command looks at, values of Nix that fail inside of the evaluator, files of the store in read-only mode, and a system that gives few threads |
-| `package/outside.py PACKAGE` | no system call for a path that Nix does not allow, in restricted and in pure mode (with `strace`) |
+| `package/outside.py PACKAGE` | no system call for a path that Nix does not allow, in restricted and in pure mode (with `strace`, so only on Linux) |
 | `package/names.py PACKAGE` | names of files that a file system can change or find in another form, folders that can be read and not searched, and a source whose hash Nix has in its cache |
 | `package/starts.py PACKAGE` | a new start of the program with strange arguments, names and files, and an output that has no room |
 | `package/mixed.py SEED COUNT PACKAGE` | random programs with one half in Nix and one half in the evaluator, with a collection at each safe point |
@@ -137,6 +137,7 @@ Some parts still say BAD there, and no value is wrong:
   error, and `nixeval eval` does not. The package has the text of Nix;
 - on macOS, `ways/copies` and the way `copies` of `random/items.py` are "unused", because the evaluator makes no copies of the process there;
 - `errors-of-a-loop` of `garbage` needs more memory than its limit, and on macOS also `set-equal` and `text-trim`, and with 8 threads sometimes `loop-try` (75 to 80 MB, the limit is 76);
+- on macOS, `garbage` and `ways/cycle-of-items` need a Nix that may use more than 3 GB, and `package/texts.py` needs more than 3 GB itself;
 - a computer where the user root has channels gives them in `builtins.nixPath`. `semantics/misc-names` and `nix/eval-okay-search-path` do
   not expect them. Nix has the same result there.
 
@@ -148,14 +149,18 @@ What ran on real processors, 2026-12-30. All results are those of Nix, except th
 |---|---|---|---|
 | size of a page | 4 KiB | 4 KiB | 16 KiB |
 | the tests of Nix, in the build of the package | 227 good, 7 skipped | 227 good, 7 skipped | 202 good, 32 skipped |
-| unit tests | 328 | 324 | 320 |
-| `quick.sh` with 1 thread, with 8, and with small tasks | 4,655 cases each | 4,655 cases each | 4,655 cases each |
+| unit tests | 342 | 342 | 338 |
+| `quick.sh` with 1 thread, with 8, and with small tasks | 4,698 cases each | 4,698 cases each | 4,698 cases each |
 | nixpkgs | all names, 1 to 16 threads | 1 name of 20, `platform.sh system` | 1 name of 20, `platform.sh system` |
-| random programs: heap, threads | 3,000 and 20,000 | 300 and 1,200 | 300 and 1,200 |
-| all scripts in `package/` | yes | yes | yes |
+| random programs: heap, threads | 3,000 and 20,000 | 3,000 and 20,000 | 3,000 and 20,000 |
+| all scripts in `package/` | yes | yes | yes, without `outside.py` and the part `threads` of `asked.py`, which need Linux |
 | order of memory accesses | ThreadSanitizer, Miri | ThreadSanitizer without `ways` and `garbage`, which need hours there, `litmus/run.sh real`, `cargo test real::` | `cargo test real::` |
 | `host/run.sh` | yes, also with one processor | yes, without `processors` and `ahead` | the same, without two loops of `stop` that need more than 6 GB there |
 | `gate.sh`: `old-processor` and `instructions` | yes | no | no |
+| `nix-env -qaP -A haskellPackages --drv-path`, 20 times with 3, 4 and 8 threads | yes | yes | yes |
+
+These ran before the work for large evaluations came in, and not again after it: `gate.sh one-processor` and `old-processor`, and the pages
+of 16 KiB.
 
 The Neoverse N1 also ran a Linux with pages of 16 KiB: the unit tests, all scripts in `package/`, and `platform.sh eight system random`. The
 results are the same. Six cases of `garbage` need more memory than their limit, which is for pages of 4 KiB. Nix needs more there, too.

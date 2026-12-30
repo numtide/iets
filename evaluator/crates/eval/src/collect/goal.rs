@@ -37,8 +37,9 @@ impl Weight {
 pub(super) struct Goal {
     /// The next collection is for a heap with so many bytes.
     pub bytes: usize,
-    /// The same outside of all native code that started late. While such code runs, `bytes` grows with the garbage before it.
-    pub low: usize,
+    /// Where the fences of native code were at the last collections, and the goal after each one. The fences grow. What lies before a
+    /// fence counts as live, also if it is garbage. So a goal says nothing about the code around that native code.
+    levels: Vec<(usize, usize)>,
     /// The last collection left so much that the next one comes soon.
     pub is_poor: bool,
     /// What lives in the heap, as far as the marks tell it.
@@ -60,6 +61,23 @@ pub(super) struct Goal {
 }
 
 impl Goal {
+    /// The goal for a collection behind native code that can hold the first `old` bytes.
+    pub fn at(&self, old: usize) -> usize {
+        let level = self.levels.iter().rfind(|level| level.0 <= old).or(self.levels.first());
+        level.map_or(0, |level| level.1)
+    }
+
+    /// The goal outside of all native code.
+    pub fn low(&self) -> usize {
+        self.at(0)
+    }
+
+    pub fn set(&mut self, old: usize, bytes: usize) {
+        self.levels.retain(|level| level.0 < old);
+        self.levels.push((old, bytes));
+        self.bytes = bytes;
+    }
+
     /// How large the heap has to be for a collection that cannot free the first `old` bytes, but reads them, too.
     pub fn least_after(old: usize) -> usize {
         old + (old / 2).max(old.min(FIRST_GOAL / 2))
@@ -88,7 +106,7 @@ impl Vm {
             self.look_at_memory();
             return self.par.team.set_room(usize::MAX);
         }
-        self.set_goal(0);
+        self.set_goal(0, 0);
         self.look_later();
     }
 
@@ -150,22 +168,10 @@ impl Vm {
         self.unused_room().max(MIB)
     }
 
-    /// Whether what native code can hold is not more than what was live at the last collection of the whole heap.
-    pub(super) fn is_outside(&self, old: usize) -> bool {
-        old <= self.collector.goal.whole.max(self.least_old())
-    }
-
-    /// After a collection that saw this much after the fence. `settled` is the end of the collection before it.
-    /// `is_whole` is false after `fence_after_survivors`. For `is_inside`, see `Goal`.
-    pub(super) fn set_goal_after(
-        &mut self,
-        seen: Weight,
-        old: usize,
-        settled: usize,
-        is_outside: bool,
-        is_whole: bool,
-        is_inside: bool,
-    ) {
+    /// After a collection that saw this much after the fence. `native` is what native code can hold. `old` is more after
+    /// `fence_after_survivors`. `settled` is the end of the collection before it. For `is_inside`, see `Goal`.
+    pub(super) fn set_goal_after(&mut self, seen: Weight, native: usize, old: usize, settled: usize, is_inside: bool) {
+        let is_whole = native == old;
         let live = bytes_before(self.heap.end_words());
         // What came between this fence and the collection before it counts as garbage, because nobody knows what is live there. If
         // that is wrong, `least_after` keeps the next collection away.
@@ -176,14 +182,10 @@ impl Vm {
         if is_whole && (old < self.collector.goal.whole || old <= self.least_old()) {
             self.collector.goal.whole = live;
         }
-        let low = self.collector.goal.low;
         self.collector.goal.is_poor = most < live * POOR && live > FIRST_GOAL / 4;
         self.collector.goal.is_inside = is_inside;
         let most = if is_inside { most.min(par::room_to_end()) } else { most };
-        self.set_goal(most.max(old + Goal::least_after(live - old)));
-        if !is_outside {
-            self.collector.goal.low = low;
-        }
+        self.set_goal(native, most.max(old + Goal::least_after(live - old)));
     }
 
     /// About the memory of what a collection can free outside of the heap. Nix needs little for a program that catches many errors,
@@ -204,7 +206,7 @@ impl Vm {
 
     /// The next look that is not too far inside frees what it can.
     pub(crate) fn collect_soon(&mut self) {
-        (self.collector.goal.bytes, self.collector.goal.low) = (0, 0);
+        self.collector.goal.set(0, 0);
         self.look_at_next_start();
     }
 
@@ -219,19 +221,17 @@ impl Vm {
         self.new_tables() >= self.most_new_tables()
     }
 
-    /// Whether the heap or the tables are large enough for a collection. For `is_outside`, see `Goal::low`.
-    pub(super) fn is_due(&self, is_outside: bool) -> bool {
+    /// Whether the heap or the tables are large enough for a collection behind native code that can hold the first `old` bytes.
+    pub(super) fn is_due(&self, old: usize) -> bool {
         let (ends, full, tables) = (self.heap.end_words(), self.collector.full, self.new_tables());
-        let goal = &self.collector.goal;
-        let least = if is_outside { goal.low } else { goal.bytes };
-        bytes_before(ends) + tables >= least
+        bytes_before(ends) + tables >= self.collector.goal.at(old)
             || tables >= self.most_new_tables()
             || ends.objects >= full.objects
             || ends.thunks >= full.thunks
     }
 
-    /// The next collection is for a heap with so many bytes.
-    pub(super) fn set_goal(&mut self, bytes: usize) {
+    /// The next collection behind native code that can hold the first `old` bytes is for a heap with so many bytes.
+    pub(super) fn set_goal(&mut self, old: usize, bytes: usize) {
         let (ends, rooms) = (self.heap.end_words(), self.heap.rooms());
         let unused = self.unused_room();
         let first = sys::part_of_memory(FIRST_GOAL, 50);
@@ -245,7 +245,7 @@ impl Vm {
         // A thread takes a part of the heap before it fills it.
         let least = least.max(bytes_before(self.collector.settled) + unused);
         let bytes = bytes.max(least);
-        (self.collector.goal.bytes, self.collector.goal.low) = (bytes, bytes);
+        self.collector.goal.set(old, bytes);
         // Each collection that frees nothing leaves half of the room for the next one, so there are only few of them.
         let half = |first: Word, end: Word, room: usize| end + ((room / 8) as u32).saturating_sub(end - first) / 2;
         self.collector.full = EndWords {

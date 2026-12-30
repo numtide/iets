@@ -130,16 +130,35 @@ fn helpers_rest_when_they_lose_most_of_their_work() {
 #[test]
 fn the_goal_is_near_the_memory_of_nix() {
     let (_lock, mut vm) = vm_with(Options::default());
-    assert!(!vm.is_due(true));
-    vm.set_goal_after(Weight(2000 * MIB), 0, 0, true, true, false);
+    assert!(!vm.is_due(0));
+    vm.set_goal_after(Weight(2000 * MIB), 0, 0, 0, false);
     let goal = vm.collector.goal.bytes;
     assert!((3000 * MIB..3700 * MIB).contains(&goal), "{goal}");
-    let mut goals = |is_outside: bool| {
-        vm.set_goal_after(Weight(MIB), 0, MIB, is_outside, true, false);
-        (vm.collector.goal.low, vm.collector.goal.bytes)
-    };
-    assert_eq!(goals(false), (goal, 512 * MIB), "inside of native code, this says nothing about the program");
-    assert_eq!(goals(true), (512 * MIB, 512 * MIB));
+}
+
+#[test]
+fn each_level_of_native_code_has_its_own_goal() {
+    let mut goal = Goal::default();
+    goal.set(0, 500);
+    goal.set(300, 900);
+    goal.set(800, 2000);
+    assert_eq!([0, 299, 300, 799, 800, 1700].map(|old| goal.at(old)), [500, 500, 900, 900, 2000, 2000]);
+    goal.set(200, 600);
+    assert_eq!([0, 199, 200, 800].map(|old| goal.at(old)), [500, 500, 600, 600], "what came later is gone");
+    assert_eq!(goal.bytes, 600);
+}
+
+/// Each item leaves 40 MB of garbage. The first ones come while native code around the loop runs.
+#[test]
+fn garbage_between_two_items_goes_away_inside_of_native_code() {
+    let part = "builtins.concatMap (i: [ (builtins.length (builtins.genList (x: x + i) 500000)) ]) (builtins.genList (i: i) 100)";
+    let live = "builtins.genList (x: { inherit x; }) 1000000";
+    let program = format!("let live = {live}; in builtins.deepSeq live (builtins.length live + builtins.length ({part}))");
+    let (_lock, mut vm) = vm_with(Options::default());
+    let cell = vm.eval_text(program.as_bytes(), b"/");
+    let value = vm.forced(cell).expect("a number");
+    assert_eq!(vm.heap.as_int(value), Some(1_000_100));
+    assert!(vm.heap.resident() < 900 * MIB, "{} MB", vm.heap.resident() / MIB);
 }
 
 /// One half of a large result is live, and it is garbage soon.
@@ -149,7 +168,7 @@ fn a_collection_inside_of_a_large_result_does_not_make_the_heap_large() {
     let fence = vm.heap.end_words();
     vm.collector.settled = EndWords { objects: fence.objects + 1000, thunks: fence.thunks + 1000 };
     for (is_inside, is_program, stays) in [(false, true, true), (true, false, true), (true, true, false)] {
-        vm.set_goal_after(Weight(900 * MIB), 0, 0, true, true, is_inside);
+        vm.set_goal_after(Weight(900 * MIB), 0, 0, 0, is_inside);
         assert_eq!(vm.collector.goal.bytes <= par::room_to_end(), is_inside);
         let next = vm.fence_after_survivors(fence, 1 << 30, is_program);
         assert_eq!(next.objects > fence.objects, stays, "{is_inside} {is_program}");

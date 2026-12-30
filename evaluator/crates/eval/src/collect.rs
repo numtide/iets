@@ -410,7 +410,7 @@ impl Vm {
     /// The main thread is between two results: see `par/results.rs`. If no helper has one, this is the time for a collection.
     /// `is_full`: the next one has to wait for it.
     pub(crate) fn look_between_results(&mut self, is_full: bool) {
-        if self.collector.is_off || !self.is_due(true) {
+        if self.collector.is_off || !self.is_due(0) {
             return;
         }
         if is_full && self.par.team.has_results() {
@@ -448,7 +448,7 @@ impl Vm {
         self.collector.crossings.note(end, vec![own.objects..end.objects, own.thunks..end.thunks]);
         self.collector.single_until = self.collector.single_until.least(own);
         if self.collector.count == 0 {
-            self.set_goal(0);
+            self.set_goal(0, 0);
         }
     }
 
@@ -457,14 +457,14 @@ impl Vm {
         let border = self.heap.new_border();
         self.collector.borders.push(border);
         let (first, fence, births) = self.fence();
-        let is_outside = self.is_outside(bytes_before(fence));
-        let native = fence;
+        let native = bytes_before(fence);
+        self.collector.goal.bytes = self.collector.goal.at(native);
         let wants_all = self.collector.wants_all;
         let is_program = matches!(active, Active::Native { caller: None, .. });
         let fence = if wants_all { fence } else { self.fence_after_survivors(fence, all, is_program) };
         let old = bytes_before(fence);
         let is_full = sys::is_memory_full();
-        let is_due = is_full || wants_all || self.is_due(is_outside);
+        let is_due = is_full || wants_all || self.is_due(native);
         let (is_test, is_test_due) = self.look_in_test(all, old);
         if is_test && !is_due && !is_test_due {
             return self.look_later();
@@ -486,7 +486,7 @@ impl Vm {
             self.collector.goal.rest_helpers(all - settled, self.heap.take_paused_bytes());
             if is_good {
                 let is_inside = !is_program && self.par.team.are_results_large();
-                self.set_goal_after(seen, old, settled, is_outside, fence == native, is_inside);
+                self.set_goal_after(seen, native, old, settled, is_inside);
             }
             if is_full {
                 self.leave_room();
@@ -508,7 +508,7 @@ impl Vm {
             });
         }
         let step = self.next_step(old);
-        let is_due_outside = self.is_due(true);
+        let is_due_outside = self.is_due(0);
         self.heap.look_after(step, is_due_outside);
         self.collector.tried = (first, all);
         if is_due_outside {

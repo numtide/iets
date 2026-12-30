@@ -117,7 +117,7 @@ impl Vm {
         }
         let bytes = bytes_before(self.heap.end_words());
         let copy = self.take_copy(results);
-        let goal = copy.as_ref().map_or(self.collector.goal.low, |copy| copy.bytes() + copy.step());
+        let goal = copy.as_ref().map_or(self.collector.goal.low(), |copy| copy.bytes() + copy.step());
         let stress = self.options.collect_stress != 0;
         if bytes < goal && !stress {
             if copy.is_some() {
@@ -168,7 +168,7 @@ impl Vm {
             usual_cost: None,
         };
         // A collection inside of a result is only for a very large one.
-        self.set_goal(copy.bytes() + 2 * copy.step());
+        self.set_goal(0, copy.bytes() + 2 * copy.step());
         self.collector.copy = Some(copy);
         self.collector.copies
     }

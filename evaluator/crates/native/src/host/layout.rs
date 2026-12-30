@@ -2,7 +2,7 @@
 
 use std::ffi::c_void;
 
-pub const EC_VERSION: u32 = 10;
+pub const EC_VERSION: u32 = 11;
 
 /// `ec_text`
 #[repr(C)]
@@ -226,7 +226,7 @@ pub struct Failure {
     pub class: u32,
     pub status: u32,
     pub is_from_expression: u32,
-    pub zero: u32,
+    pub cause: u32,
     pub origin: u64,
     pub text: Text,
     pub pos: u64,
@@ -251,7 +251,7 @@ impl Default for Failure {
             class: 0,
             status: 1,
             is_from_expression: 0,
-            zero: 0,
+            cause: 0,
             origin: 0,
             text: Text::default(),
             pos: 0,
@@ -331,6 +331,16 @@ pub mod flag {
     pub const IN_ORDER: u32 = 1 << 6;
     pub const TELL_PATHS: u32 = 1 << 7;
     pub const LATE_SETS: u32 = 1 << 8;
+}
+
+/// `ec_memory`
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Memory {
+    pub free: u64,
+    pub most: u64,
+    pub can_end: u32,
+    pub zero: u32,
 }
 
 /// `ec_builtin`
@@ -508,6 +518,7 @@ pub struct Host {
     pub keep: Option<extern "C" fn(*mut c_void, *const u8, *mut c_void, Write)>,
     pub aside: Option<extern "C" fn(*mut c_void, extern "C" fn(*mut c_void), *mut c_void)>,
     pub known: Option<extern "C" fn(*mut c_void, Text, u32, *mut u8) -> i32>,
+    pub memory: Option<extern "C" fn(*mut c_void, *mut Memory)>,
 }
 
 /// `ec_core`

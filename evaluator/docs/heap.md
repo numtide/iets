@@ -107,7 +107,7 @@ field of `Vm`, so a new field does not compile without an answer. A new cache wi
 **When it comes.** `collect/goal.rs` has the rule: when the heap has more bytes than Nix would need for the live values, when the tables
 that it can free have become large, or when an area is half full. Nothing is freed before 512 MiB, so an ordinary system has no collection.
 After the first one, 256 MiB are enough: what leaves little also costs little. The goal does not grow with the number of threads.
-All these numbers are smaller if the system gives less memory (`sys::part_of_memory`).
+With a host, all these numbers are smaller if there is little free memory (`sys::part_of_memory`).
 
 - The next collections look only at what came after the last one, as long as the old part is small enough to keep some garbage.
 - What is live in the middle of a large result is garbage soon. So such a collection gives no larger goal than the limit for large results
@@ -129,7 +129,10 @@ nothing else has words, so a collection comes there, too: it can free what the l
   safe point does it.
 - The cells for values of Nix (`HostState::cells`) are not roots. If one has its value, the value takes its place. If nothing has the cell, its number
   goes back to Nix. Only a function, a list or a set keeps the number for its value, because it can go to Nix again.
-- If the process has nearly as much memory as `max_bytes` allows, the next safe point collects, and what it freed goes back to the system.
+- With little memory, the goal is at most one half of what the heap can have, and the helpers stop when two thirds are full. If only 1 part in 16 is
+  free, the next safe point collects if an eighth of the heap is new after its fence (`Vm::is_memory_full`), what it freed goes back to the system,
+  and the helpers rest for some collections. Without the rule for the new part, a program that needs nearly all memory would only collect.
+  `docs/nix.md` says what a full memory means, and `sys::need_memory` is for each large step between two safe points.
 
 A helper that is in a function of the host can stay there for ever: a pipe can have no writer. The main thread waits for it 20 ms, and
 then takes its part of the heap and its thunks (`Team::take_from_those_away`). The thread sleeps when it comes back, and another one gets its

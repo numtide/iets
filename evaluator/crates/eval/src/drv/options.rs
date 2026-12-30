@@ -105,7 +105,7 @@ impl Vm {
         if self.read_options(draft, inputs, OnWarning::Say)? {
             let msg = "derivation uses the 'builder-rpc-v0' feature, which may only be used with content-addressing \
                        derivations";
-            return Err(self.failed(Class::Eval, msg));
+            return Err(self.failed(Class::Other, msg));
         }
         Ok(())
     }
@@ -182,7 +182,7 @@ impl Reader<'_> {
         let mut shown = Vec::new();
         self.vm.json(Caller::Any, value, false, &mut shown, &mut Union::default())?;
         let msg = format!("Expected JSON value to be of type '{kind}' but it is of type '{found}': ");
-        Err(self.vm.failed(Class::Eval, Msg::new(&msg).bytes(&shown)))
+        Err(self.vm.failed(Class::Other, Msg::new(&msg).bytes(&shown)))
     }
 
     fn each_item(&mut self, list: Word, mut check: impl FnMut(&mut Self, Word) -> Checked) -> Checked {
@@ -236,7 +236,7 @@ impl Reader<'_> {
         match self.vm.json_type(paths) {
             "array" => self.each_item(paths, Reader::graph_paths),
             "string" => self.store_object(&self.vm.text_of(paths).to_vec()),
-            _ => Err(self.vm.failed(Class::Eval, "'exportReferencesGraph' value is not an array or a string")),
+            _ => Err(self.vm.failed(Class::Other, "'exportReferencesGraph' value is not an array or a string")),
         }
     }
 
@@ -245,12 +245,12 @@ impl Reader<'_> {
         let words: Vec<&[u8]> = words(text).collect();
         if !words.len().is_multiple_of(2) {
             let msg = Msg::new("odd number of tokens in 'exportReferencesGraph': '").bytes(text).text("'");
-            return Err(self.vm.failed(Class::Eval, msg));
+            return Err(self.vm.failed(Class::Other, msg));
         }
         words.as_chunks::<2>().0.iter().try_for_each(|pair| {
             if !is_file_name(pair[0]) {
                 let msg = Msg::new("invalid file name '").bytes(pair[0]).text("' in 'exportReferencesGraph'");
-                return Err(self.vm.failed(Class::Eval, msg));
+                return Err(self.vm.failed(Class::Other, msg));
             }
             self.store_object(pair[1])
         })

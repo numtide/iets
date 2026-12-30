@@ -1,0 +1,43 @@
+! error:
+!        … in an operand of '+'
+!          at /pwd/dyn-many-dup.nix:6:78:
+!             5| in
+!             6| foldl' (n: i: n + length (attrNames (make i "z"))) 0 (genList (i: i) 9000) + length (attrNames (make 1 "a1"))
+!              |                                                                              ^
+!             7|
+! 
+!        … while calling the 'length' builtin
+!          at /pwd/dyn-many-dup.nix:6:78:
+!             5| in
+!             6| foldl' (n: i: n + length (attrNames (make i "z"))) 0 (genList (i: i) 9000) + length (attrNames (make 1 "a1"))
+!              |                                                                              ^
+!             7|
+! 
+!        … while calling the 'attrNames' builtin
+!          at /pwd/dyn-many-dup.nix:6:86:
+!             5| in
+!             6| foldl' (n: i: n + length (attrNames (make i "z"))) 0 (genList (i: i) 9000) + length (attrNames (make 1 "a1"))
+!              |                                                                                      ^
+!             7|
+! 
+!        … from call site
+!          at /pwd/dyn-many-dup.nix:6:97:
+!             5| in
+!             6| foldl' (n: i: n + length (attrNames (make i "z"))) 0 (genList (i: i) 9000) + length (attrNames (make 1 "a1"))
+!              |                                                                                                 ^
+!             7|
+! 
+!        … while calling 'make'
+!          at /pwd/dyn-many-dup.nix:4:13:
+!             3|   inherit (builtins) attrNames foldl' genList length toString;
+!             4|   make = i: n: { x = 1; "a${toString i}" = i; ${null} = 1; "b${toString i}" = 2; ${n} = 3; "c${toString i}" = 4; };
+!              |             ^
+!             5| in
+! 
+!        error: dynamic attribute 'a1' already defined at /pwd/dyn-many-dup.nix:4:25
+!        at /pwd/dyn-many-dup.nix:4:82:
+!             3|   inherit (builtins) attrNames foldl' genList length toString;
+!             4|   make = i: n: { x = 1; "a${toString i}" = i; ${null} = 1; "b${toString i}" = 2; ${n} = 3; "c${toString i}" = 4; };
+!              |                                                                                  ^
+!             5| in
+= 1

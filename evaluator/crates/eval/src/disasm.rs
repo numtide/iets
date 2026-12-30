@@ -53,6 +53,10 @@ impl Vm {
                 Operand::Depth => format!("^{operand}"),
                 Operand::Cache => format!("cache {operand}"),
                 Operand::Length => format!("of {operand}"),
+                Operand::Together => {
+                    let Together { index, count } = Together::read(operand);
+                    format!("{} of {count}", index + 1)
+                }
             };
         }
         out

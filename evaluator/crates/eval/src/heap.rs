@@ -34,7 +34,7 @@ use crate::ahead;
 use crate::by_word::ByWord;
 use crate::par::{self, Team};
 use crate::sym::Syms;
-use crate::sys::{self, LARGE_WORDS, OBJECT_START, Part, Region};
+use crate::sys::{self, Full, LARGE_WORDS, OBJECT_START, Part, Region};
 use crate::team::Caches;
 use crate::word::*;
 
@@ -662,15 +662,15 @@ impl Heap {
         }
     }
 
-    /// Takes new parts if those of this thread are nearly full. False: there is no part for a helper. The last ones are for the main
-    /// thread, and for what a helper makes before its next question.
+    /// Takes new parts if those of this thread are nearly full. False: there is no part for a helper, because the room or the memory
+    /// is so full. The last ones are for the main thread, and for what a helper makes before its next question.
     #[cold]
     #[inline(never)]
-    pub(crate) fn take_parts(&mut self, is_helper: bool) -> bool {
+    pub(crate) fn take_parts(&mut self, for_helper: Option<Full>) -> bool {
         const KEPT: usize = 16;
         let is_short = |part: Part, room: usize| part.taken() + KEPT * part.step() > room;
         let is_near_end = || is_short(Part::Objects, self.rooms.0) || is_short(Part::Thunks, self.rooms.1);
-        if is_helper && (is_near_end() || sys::is_memory_full()) {
+        if for_helper.is_some_and(|full| is_near_end() || sys::is_memory(full)) {
             return false;
         }
         self.object_limit = self.own_object_limit();
@@ -692,6 +692,7 @@ impl Heap {
             if words * 4 + MARGIN > self.object_end.saturating_sub(self.ends.objects.addr()) {
                 sys::exit_full("heap");
             }
+            sys::need_memory(words * 4);
             return;
         }
         if (words * 4).max(MARGIN) > self.object_end.saturating_sub(self.ends.objects.addr()) {
@@ -702,8 +703,8 @@ impl Heap {
             let old = Space { next: self.ends.objects.addr(), limit: 0, end: self.object_end };
             let is_first = self.team.is_some() && self.object_end == 0;
             let least = least.max(Part::Objects.usual_step(is_first));
-            if sys::is_memory_lost() {
-                sys::exit_full("heap");
+            if sys::has_to_end(least) {
+                sys::exit_memory();
             }
             let more = old.more(Part::Objects, least, self.rooms.0, self.can_grow_from(self.object_end));
             let (space, part) = more.unwrap_or_else(|| sys::exit_full("heap"));
@@ -731,6 +732,9 @@ impl Heap {
     #[cold]
     #[inline(never)]
     fn more_thunks(&mut self, words: usize) {
+        if !par::is_on() {
+            sys::need_memory(words * 4);
+        }
         if words * 4 > self.thunk_end.saturating_sub(self.ends.thunks.addr())
             || self.ends.thunks.addr() > self.thunk_limit
         {
@@ -738,8 +742,8 @@ impl Heap {
             let old = Space { next: self.ends.thunks.addr(), limit: 0, end: self.thunk_end };
             let is_first = self.team.is_some() && self.thunk_end == 0;
             let least = least.max(Part::Thunks.usual_step(is_first));
-            if sys::is_memory_lost() {
-                sys::exit_full("heap");
+            if sys::has_to_end(least) {
+                sys::exit_memory();
             }
             let more = old.more(Part::Thunks, least, self.rooms.1, self.can_grow_from(self.thunk_end));
             let (space, part) = more.unwrap_or_else(|| sys::exit_full("heap"));
@@ -1394,6 +1398,13 @@ impl Heap {
             // items has the same thunk there.
             unsafe { *sys::pointer(place).cast::<Word>() = value };
         }
+    }
+
+    /// Changes a list that no other code has seen.
+    pub(crate) fn set_item(&mut self, list: Word, i: usize, item: Word) {
+        let place = std::ptr::from_ref(&self.items(list).expect("a list")[i]).addr();
+        // SAFETY: an item, and nobody holds a reference to the items here.
+        unsafe { *sys::pointer(place).cast::<Word>() = item };
     }
 
     /// A list of `n > 0` items that the caller fills.

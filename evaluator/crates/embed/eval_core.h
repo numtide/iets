@@ -31,7 +31,7 @@ extern "C" {
 
 /* It changes with each change of this file. Each side compares `version` and `size` of the tables of the other side for
  * equality. If one is different, there is no core. */
-#define EC_VERSION 10
+#define EC_VERSION 11
 
 typedef struct ec_text {
   const char *data;
@@ -181,7 +181,7 @@ enum ec_class {
   EC_INTERRUPTED,
   EC_USAGE,              /* Nix adds "Try 'nix --help' for more information." */
   /* The core cannot go on. No other question of this session has an answer.
-   * EC_CAREFUL: a new session with EC_IN_ORDER will work. EC_DEAD: only Nix can do it. */
+   * EC_CAREFUL: try a new session with EC_IN_ORDER first. EC_DEAD: only Nix can do it. */
   EC_CAREFUL = 100,
   EC_DEAD,
 };
@@ -197,7 +197,8 @@ typedef struct ec_error {
   uint32_t error_class;
   uint32_t status;       /* exit status, 1 if nobody set it */
   uint32_t is_from_expression;
-  uint32_t zero;
+  uint32_t cause;        /* only of the core. A failed value gives its error again and again, each time with other traces. All of them
+                          * have this number */
   /* Not 0: the receiver made this error, and this is its number. Then only `traces` and `pos` have a meaning. */
   ec_failure origin;
   ec_text text;          /* without "error: " and without colors of its own, except those that Nix puts into it */
@@ -295,6 +296,16 @@ typedef struct ec_read {
   ec_text path;
 } ec_read;
 
+/* The memory of the system at this moment. */
+typedef struct ec_memory {
+  uint64_t free;         /* how many bytes this process can still take, with all that the system can take back, such as the
+                          * pages of files. ~0: nobody knows it */
+  uint64_t most;         /* how many bytes all processes with this limit can have together */
+  uint32_t can_end;      /* 1: the evaluation can begin again. So the core ends before the system ends a process that has too
+                          * much: with EC_CAREFUL if it has several threads, and with EC_DEAD if not. 0: it goes on, as Nix does */
+  uint32_t zero;
+} ec_memory;
+
 typedef struct ec_host {
   uint32_t version;      /* EC_VERSION */
   uint32_t size;         /* sizeof(ec_host) */
@@ -375,6 +386,9 @@ typedef struct ec_host {
   /* Any thread. Whether an earlier evaluation has written down the hash of this source, and the source cannot have changed. Then the
    * core does not read it. kind: EC_TREE or EC_FLAT. `hash` gets 32 bytes. */
   int (*known)(void *self, ec_text source, uint32_t kind, unsigned char *hash);
+  /* Any thread, also in the middle of an operation of the core. It only asks the system. The core asks again and again:
+   * with little free memory, it collects more. NULL: nobody knows the memory. */
+  void (*memory)(void *self, ec_memory *out);
 } ec_host;
 
 /* ---- The start ----------------------------------------------------------------------------------------------------- */
@@ -411,8 +425,8 @@ typedef struct ec_options {
   uint32_t max_call_depth;
   uint32_t lint_url_literals, lint_short_paths, lint_absolute_paths;
   int64_t now;           /* the time for the core itself. `currentTime` is a constant in `builtins` */
-  uint64_t max_bytes;    /* of memory for values. Above it the core fails with EC_DEAD. 0: its own limit, which is at least
-                          * the memory of this computer */
+  uint64_t max_bytes;    /* of addresses for values. Above it the core fails with EC_DEAD. 0: as many as it can have. The first
+                          * core of a process decides for all later ones. For the free memory, see `memory` of ec_host */
   ec_text store_folder;  /* "/nix/store" */
   ec_text home;          /* for "~/", empty in pure evaluation */
   size_t feature_count;

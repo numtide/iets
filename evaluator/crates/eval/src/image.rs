@@ -43,7 +43,7 @@ use crate::vm::{Options, Vm};
 use crate::word::*;
 
 /// The first words of an image. The last one has the version of the form.
-const START: [u32; 2] = [0x6378_696E, 2];
+const START: [u32; 2] = [0x6378_696E, 3];
 /// See `Head`.
 const HEAD_WORDS: usize = 28;
 /// An image that began so many days ago gets a new start.

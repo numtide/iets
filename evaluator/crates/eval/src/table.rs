@@ -7,7 +7,7 @@ use std::mem::MaybeUninit;
 use std::ops::{Index, IndexMut};
 
 use crate::par;
-use crate::sys::{exit_full, room_for};
+use crate::sys::{exit_full, need_memory, only_reserve, room_for};
 
 const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
 
@@ -58,6 +58,7 @@ impl<T: Copy> Slots<T> {
     fn filled(count: usize, unused: T) -> *mut T {
         assert!(count.is_power_of_two());
         let layout = Slots::<T>::layout(count);
+        need_memory(layout.size());
         // SAFETY: the layout has the head and `count` places.
         unsafe {
             let memory = std::alloc::alloc(layout);
@@ -445,7 +446,7 @@ impl<T> Table<T> {
     pub fn new(what: &'static str, room: usize) -> Table<T> {
         let mut entries = Vec::new();
         let mut fits = room_for(room * size_of::<T>()) / size_of::<T>();
-        while entries.try_reserve_exact(fits).is_err() {
+        while only_reserve(|| entries.try_reserve_exact(fits)).is_err() {
             fits /= 2;
         }
         Table { entries, ready: 0, fixed: Some(what) }
@@ -567,6 +568,7 @@ impl<T> Table<T> {
         }
         let step = (STEP_BYTES / size_of::<T>()).max(len / 16);
         let ready = (len + step).min(self.entries.capacity());
+        need_memory((ready - self.ready) * size_of::<T>());
         populate(&self.entries, self.ready, ready);
         self.ready = ready;
     }

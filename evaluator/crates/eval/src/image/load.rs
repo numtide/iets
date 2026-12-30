@@ -463,7 +463,7 @@ impl<'v, 't> Loader<'v, 't> {
                     Operand::Name => self.symbol(word)?,
                     Operand::Cache => self.cache()?,
                     Operand::Desc => self.descriptor(word, bodies)?,
-                    Operand::Slot | Operand::Depth | Operand::Length => word,
+                    Operand::Slot | Operand::Depth | Operand::Length | Operand::Together => word,
                 };
             }
             for i in at + fixed..at + length {

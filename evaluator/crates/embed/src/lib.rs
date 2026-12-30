@@ -66,7 +66,7 @@ fn prepare(from: &layout::Options) -> Result<host::Work, String> {
     let is_shown = from.flags & flag::WARNINGS_ARE_SHOWN != 0;
     messages::set_level(if is_shown { Level::Info } else { Level::Error });
     if from.max_bytes != 0 {
-        nixeval::sys::limit_memory(from.max_bytes as usize);
+        nixeval::sys::limit_room(from.max_bytes as usize);
     }
     let options = options(from);
     let [_, home] = from.folders();

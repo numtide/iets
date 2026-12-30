@@ -54,6 +54,14 @@ pub struct SetState {
     runs: Vec<Run>,
 }
 
+/// A name that a literal adds to its set.
+#[derive(Clone, Copy)]
+pub(crate) struct NewName {
+    pub name: Sym,
+    pub cell: Word,
+    pub origin: OriginId,
+}
+
 const FOUND: usize = 4096;
 
 pub(crate) fn no_searches() -> Vec<Found> {
@@ -323,8 +331,57 @@ impl Vm {
 
     /// The set with one name.
     pub fn single(&mut self, y: Sym, cell: Word, o: OriginId) -> Word {
-        let shape = self.shapes.single(y);
+        let shape = self.shapes.intern(&[y]);
         self.new_set(shape, o, |slots| slots[0] = cell)
+    }
+
+    /// The set with these names, which it does not have. They are in the order of the source, and there is at least one.
+    pub(crate) fn with_names(&mut self, set: Word, new: &mut [NewName]) -> Word {
+        let is_empty = set == EMPTY_SET || self.shape_word(set) == crate::shape::EMPTY;
+        if let &mut [new] = new
+            && is_empty
+        {
+            return self.single(new.name, new.cell, new.origin);
+        }
+        // Such a set gets a layer for them.
+        let is_large = !is_empty && self.bound(set) + new.len() as u32 >= OVERLAY_NAMES;
+        let old = if is_empty || is_large { EMPTY_SET } else { set };
+        let mut origin = self.origin_of(old);
+        for (i, new) in new.iter().enumerate() {
+            let is_first = old == EMPTY_SET && i == 0;
+            origin = if is_first { new.origin } else { self.origins.with_name(origin, new.origin, new.name) };
+        }
+        new.sort_unstable_by_key(|new| new.name);
+        let old_shape = self.shape_of(old);
+        let mut cells = if old == EMPTY_SET { std::ptr::null() } else { unsafe { self.all_slots(old) } };
+        let mut names = std::mem::take(&mut self.sets.names);
+        names.clear();
+        let mut rest = self.shapes.names(old_shape);
+        for new in &*new {
+            let (before, after) = rest.split_at(rest.partition_point(|&name| name < new.name));
+            names.extend_from_slice(before);
+            names.push(new.name);
+            rest = after;
+        }
+        names.extend_from_slice(rest);
+        let shape = self.shapes.intern(&names);
+        self.look_soon();
+        let mut new = new.iter().peekable();
+        let made = self.new_set(shape, origin, |slots| {
+            for (slot, &name) in slots.iter_mut().zip(&names) {
+                *slot = match new.next_if(|new| new.name == name) {
+                    Some(new) => new.cell,
+                    // SAFETY: the old set has a slot for each other name.
+                    None => unsafe {
+                        let cell = par::read(cells);
+                        cells = cells.add(1);
+                        cell
+                    },
+                };
+            }
+        });
+        self.sets.names = names;
+        if is_large { self.update(set, made) } else { made }
     }
 
     /// Changes a cell of a set that nobody has seen yet.
@@ -523,6 +580,10 @@ impl Vm {
         }
     }
 
+    pub(crate) fn has_few_plans(&self) -> bool {
+        self.options.collect_stress == 0 && self.shapes.has_few_plans(self.heap.bytes())
+    }
+
     #[inline(never)]
     unsafe fn update_first(&mut self, a: Word, b: Word) -> Word {
         // They can come from `new_empty_set`.
@@ -536,9 +597,19 @@ impl Vm {
                 return self.overlay(a, b);
             }
             let (left, right) = (self.shape_of(a), self.shape_of(b));
-            let plan = self.shapes.merge(left, right);
+            if let Some(plan) = self.shapes.known_plan(left, right) {
+                return self.update_by_plan(plan, a, b);
+            }
+            let mut runs = std::mem::take(&mut self.sets.runs);
+            let shape = self.shapes.merge((left, right), self.has_few_plans(), &mut runs);
             self.look_soon();
-            self.update_by_plan(plan, a, b)
+            let (from_a, from_b) = (self.origin_of(a), self.origin_of(b));
+            let origin = if from_a | from_b == 0 { 0 } else { self.origins.pair(from_a, from_b, right) };
+            let (a, b) = (self.all_slots(a), self.all_slots(b));
+            let object = self.alloc_set(shape, self.shapes.size(shape) as usize, origin);
+            copy_runs(&runs, a, b, object.add(SLOTS));
+            self.sets.runs = runs;
+            word_of(object)
         }
     }
 

@@ -14,7 +14,7 @@ mkdir -p "$HOST"
 HOST=$(readlink -f "$HOST")
 parts=(
   open processors again stop fork ends
-  dead full-tables small
+  dead full-tables full-native small short-memory
   questions
   after-error abort missing-argument session ignored
   memory unwritten changes pipes stored
@@ -177,7 +177,9 @@ for part; do
     away) BRIDGE_THREADS=8 mode "$part" ;;
     # A collection at each place would change what these two look at.
     ignored) _NIX_EVAL_CORE_STRESS=0 BRIDGE_THREADS=8 mode "$part" ;;
-    small) _NIX_EVAL_CORE_STRESS=0 BRIDGE_THREADS=1 mode "$part" ;;
+    full-tables | full-native) (for threads in 1 8; do BRIDGE_THREADS=$threads mode "$part" || exit; done) ;;
+    small | short-memory)
+      (for threads in 1 8; do _NIX_EVAL_CORE_STRESS=0 BRIDGE_THREADS=$threads mode "$part" || exit; done) ;;
     abort) aborts ;;
     *) mode "$part" ;;
   esac >"$HOST/$part.txt"; code=$?

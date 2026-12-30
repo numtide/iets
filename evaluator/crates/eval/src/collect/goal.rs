@@ -6,6 +6,7 @@
 //! any number of threads. Only the first one has some room for the parts that the helpers have not filled yet.
 
 use super::*;
+use crate::sys::Full;
 
 /// Nothing is freed before the heap has so many bytes. An ordinary system needs less, and Nix starts with nearly as much. After
 /// the first collection, half of it is enough: one that leaves little also costs little.
@@ -17,6 +18,8 @@ const LEAST_TABLES: usize = 64 * MIB;
 /// How many bytes are made between two looks at the heap, at most and at least.
 const MOST_STEP: usize = 32 * MIB;
 const LEAST_STEP: usize = MIB;
+/// The heap grows by so much, or by a part, between two collections because of the memory.
+const LEAST_GROWTH: usize = 8 * MIB;
 /// If a collection leaves so much that the heap can only grow by less than this, the next one comes soon.
 const POOR: usize = 2;
 
@@ -67,12 +70,13 @@ impl Goal {
 
     /// After a collection of a heap that got so many new bytes. A helper that has to stop in the middle of a cell loses all that it
     /// did for it. If that is most of what the helpers do, the next collection only comes earlier because of them. Then the main
-    /// thread goes on alone for some time.
-    pub fn rest_helpers(&mut self, made: usize, lost: usize) {
-        if self.rest > 0 {
+    /// thread goes on alone for some time, as it does without enough memory.
+    pub fn rest_helpers(&mut self, made: usize, lost: usize, is_full: bool) {
+        const MOST: u32 = 64;
+        if self.rest > 0 && !is_full {
             self.rest -= 1;
-        } else if lost > made / 2 {
-            self.last_rest = (self.last_rest * 2).max(1);
+        } else if is_full || lost > made / 2 {
+            self.last_rest = (self.last_rest * 2).clamp(1, MOST);
             self.rest = self.last_rest;
         } else {
             self.last_rest = 0;
@@ -98,33 +102,50 @@ impl Vm {
         if self.heap.is_shared() || !sys::has_memory_limit() {
             return;
         }
-        if sys::is_memory_full() {
-            sys::exit_full("heap");
+        if sys::has_to_end(0) {
+            sys::exit_memory();
         }
-        self.heap.look_after(MOST_STEP, false);
+        self.heap.look_after(sys::step_in_memory(MOST_STEP).max(LEAST_STEP), false);
     }
 
     /// The same for a loop of native code that has words, so no collection can help. The functions that it calls look themselves.
     pub(super) fn look_at_memory_inside(&mut self) {
         let bytes = self.heap.bytes();
-        if bytes.abs_diff(self.collector.measured) >= MOST_STEP {
+        if bytes.abs_diff(self.collector.measured) >= sys::step_in_memory(MOST_STEP).max(LEAST_STEP) {
             self.collector.measured = bytes;
-            if sys::is_memory_lost() {
-                sys::exit_full("heap");
+            if sys::has_to_end(0) {
+                sys::exit_memory();
             }
         }
     }
 
-    /// After a collection of a heap that had more memory than it may. The evaluation has to end before the system ends the process.
+    /// Whether a collection has to come only because of the memory. `old` is what lies before the fence. If the heap has too little
+    /// that is new, this is no use, and a program that needs nearly all memory would do nothing else.
+    pub(super) fn is_memory_full(&self, old: usize) -> bool {
+        // Not the end of the heap: this thread has just taken a part, and has not filled it.
+        let used = self.heap.bytes();
+        let new = used.saturating_sub(old.max(bytes_before(self.collector.settled)));
+        let is_part = |part: usize| new >= (used / part).max(LEAST_GROWTH);
+        is_part(8) && sys::is_memory(Full::Yes) || is_part(16) && sys::is_memory(Full::Lost)
+    }
+
+    /// After a collection because of the memory, or if none is of use.
     pub(super) fn leave_room(&mut self) {
         self.alone(|vm| vm.heap.give_rest_back());
-        if sys::is_memory_nearly_full() {
-            sys::exit_full("heap");
+        if sys::has_to_end(0) {
+            sys::exit_memory();
         }
     }
 
+    /// The heap for the next collection: one half of the memory that it can have now. Then there is time until the main thread is at
+    /// a safe point where a collection is of use.
+    fn most_in_memory(&self) -> usize {
+        let Some(all) = sys::ask_memory() else { return usize::MAX };
+        all.saturating_sub(self.other_bytes()) / 2
+    }
+
     /// The bytes of the process outside of the heap, which are mostly tables.
-    fn other_bytes(&self) -> usize {
+    pub(super) fn other_bytes(&self) -> usize {
         sys::resident().unwrap_or(0).saturating_sub(self.heap.resident())
     }
 
@@ -171,7 +192,7 @@ impl Vm {
         // that is wrong, `least_after` keeps the next collection away.
         let known = self.collector.goal.known.0 as f64 * (old as f64 / settled as f64).min(1.0);
         let known = Weight(known as usize + seen.0);
-        let most = known.most_heap(self.other_bytes());
+        let most = known.most_heap(self.other_bytes()).min(self.most_in_memory());
         self.collector.goal.known = known;
         if is_whole && (old < self.collector.goal.whole || old <= self.least_old()) {
             self.collector.goal.whole = live;
@@ -278,7 +299,7 @@ impl Vm {
             self.alone(|vm| vm.heap.give_back(needed));
         }
         let left = self.collector.goal.bytes.max(Goal::least_after(old)).saturating_sub(bytes_before(ends));
-        let step = left.clamp(LEAST_STEP, MOST_STEP);
+        let step = left.min(sys::step_in_memory(MOST_STEP)).max(LEAST_STEP);
         // After a collection there is nothing to compare, but the program mostly goes on as before.
         if objects >= LEAST_STEP || others >= MOST_STEP {
             self.collector.goal.others = others as f64 / objects.max(1) as f64;

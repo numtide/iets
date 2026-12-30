@@ -249,6 +249,22 @@ pub fn end(text: &str) -> ! {
     unsafe { libc::_exit(EXIT_CODE.load(Relaxed)) }
 }
 
+/// The same if an evaluator with one thread can perhaps go on.
+pub fn end_to_begin_in_order(text: &str) -> ! {
+    if HAS_HOST.load(SeqCst) {
+        host::on_end_to_begin_in_order(text)
+    }
+    end(text)
+}
+
+/// The same for a fault of the evaluator, which is not a limit. The host works on without a word, so this writes a line.
+pub fn end_by_fault(text: &str) -> ! {
+    if HAS_HOST.load(SeqCst) {
+        host::on_fault(text)
+    }
+    end(text)
+}
+
 static HAS_NO_MEMORY: AtomicBool = AtomicBool::new(false);
 
 /// For an allocator, with each new place. If it is null and the caller cannot go on, `std` calls `abort`. Then the end is that of a limit.
@@ -258,14 +274,6 @@ pub fn note_memory(at: *mut u8) -> *mut u8 {
         HAS_NO_MEMORY.store(true, Relaxed);
     }
     at
-}
-
-/// The same for a fault of the evaluator, which is not a limit. The host works on without a word, so this writes a line.
-pub fn end_by_fault(text: &str) -> ! {
-    if HAS_HOST.load(SeqCst) {
-        host::on_fault(text)
-    }
-    end(text)
 }
 
 /// No allocator: a handler of a signal can call it.

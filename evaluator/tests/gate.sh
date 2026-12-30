@@ -8,7 +8,7 @@
 #
 # BIN=PROGRAM       test this program, without a build and without unit tests. LIBRARY=libnixcore.a is the same for the library
 # CHECKED=PROGRAM   a debug build for the part `checks`
-# PACKAGE=FOLDER    a Nix with this evaluator, for the parts `access` and `package`
+# PACKAGE=FOLDER    a Nix with this evaluator, for the parts `access` and `package`. NIX_EVAL_JOBS is for `package`, with the same libraries
 # CHECKED_PACKAGE=FOLDER   the same with a debug build of the library: `package` looks with it for a wrong assertion
 # BEFORE=PROGRAM    the program without the change: `instructions` compares with it, too. MORE=0.5 is the limit in %
 # SEED=N            the first random program. Without it, each commit has its own. PROGRAMS=20000 is for the part `threads`
@@ -239,11 +239,11 @@ part_front() {
 part_fuzz() { "$tests/fuzz/run.sh" hunt "$SEED" 20000; }
 # Changed images of compiled code, with right hashes: no access to a wrong address
 part_images() {
-  local code=0 bin folder=$GATE/images
+  local code=0 way folder=$GATE/images
   in_shell cargo build -q -j "$THREADS" -p fuzz --bin images && in_shell cargo build -q -j "$THREADS" -p fuzz --bin images --release || return 1
-  for bin in debug release; do
+  for way in "0 debug" "0 release" "1 release"; do
     rm -rf "$folder"
-    "$CARGO_TARGET_DIR/$bin/images" "$folder" "$SEED" 10000 "$tests/fuzz/files/image.nix" || code=1
+    STRESS=${way% *} "$CARGO_TARGET_DIR/${way#* }/images" "$folder" "$SEED" 10000 "$tests/fuzz/files/image.nix" || code=1
   done
   return $code
 }
@@ -280,6 +280,7 @@ part_package() {
   python "$tests/package/settings.py" "$SEED" 1000 "$PACKAGE" || code=1
   python "$tests/package/names.py" "$PACKAGE" || code=1
   python "$tests/package/starts.py" "$PACKAGE" || code=1
+  python "$tests/package/memory.py" "$PACKAGE" || code=1
   if [ -n "${CHECKED_PACKAGE:-}" ]; then
     python "$tests/package/mixed.py" "$SEED" 300 "$CHECKED_PACKAGE" || code=1
     python "$tests/package/orders.py" "$CHECKED_PACKAGE" answers printed results || code=1

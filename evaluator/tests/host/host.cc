@@ -3,9 +3,11 @@
 //   host eval ARG..          nix-instantiate --eval, but the evaluator gets the files
 //   host again FILE          many sessions, one after the other, in one process
 //   host stop [LOOP]         an interrupt in each kind of loop
-//   host dead                too little memory: Nix goes on without the evaluator
-//   host full-tables         the same if the names of sets need it
-//   host small               much garbage below a small limit of the memory
+//   host dead                too little room for values: Nix goes on without the evaluator
+//   host full-tables         the same if the names of sets need all memory
+//   host full-native         the same if one call of a builtin needs it
+//   host small               much garbage with little memory
+//   host short-memory        other processes have the memory, at the start or all the time
 //   host ignored             errors that Nix ignores (EC_TRY), with several threads
 //   host collections         values that Nix has while the evaluator frees others
 //   host away                a helper that waits in a function of the host, perhaps for ever
@@ -270,10 +272,20 @@ static void stop(const std::string & only)
     std::cout << fmt("%d interrupts, the slowest one took %.0f ms\n", hits, worst);
 }
 
+static std::map<std::string, uint64_t> countsOf(Session & session)
+{
+    std::map<std::string, uint64_t> counts;
+    session.bridge->core->statistics(session.bridge->core->self, &counts, [](void * to, ec_text name, uint64_t count) {
+        (*static_cast<std::map<std::string, uint64_t> *>(to))[std::string(view(name))] = count;
+    });
+    return counts;
+}
+
 /// A program with much garbage, as many bytes of objects as of thunks, ends below a small limit.
 static void small(size_t limit)
 {
-    setenv("BRIDGE_BYTES", std::to_string(limit).c_str(), 1);
+    Bridge::memory.all = limit;
+    Bridge::memory.canEnd = true;
     Session session;
     auto value = session.file(createProgram("small", R"(
       let
@@ -283,12 +295,63 @@ static void small(size_t limit)
     rusage use;
     getrusage(RUSAGE_SELF, &use);
     check(value == "28", "the value is " + value);
-    std::cout << fmt("the limit is %d MB, and the process had %d MB\n", limit >> 20, use.ru_maxrss >> 10);
+    std::cout << fmt("the limit is %d MB, and the process had %d MB\n", limit >> 20, mostMemory(use) >> 20);
 }
 
-static void dead(size_t limit, const std::string & program)
+/// Other processes have nearly all memory at the start, or all the time. In a program that cannot begin again, no question may fail
+/// because of that, and the evaluator must not do much more work than with much memory.
+static void shortMemory()
 {
-    setenv("BRIDGE_BYTES", std::to_string(limit).c_str(), 1);
+    constexpr auto MB = uint64_t(1) << 20;
+    auto file = createProgram("short-memory", R"(
+      let
+        inherit (builtins) concatLists foldl' genList length;
+        keep = genList (i: { inherit i; j = [ i i i i ]; }) 1000000;
+        work = i: foldl' (a: k: a + length (concatLists (genList (x: [ x a k i ]) 300)) - 1200) i (genList (k: k) 8000);
+      in foldl' (a: x: a + x.i) 0 keep + foldl' (a: i: a + work i) 0 (genList (i: i) 8) + foldl' (a: x: a + x.i) 0 keep)");
+    auto collections = [](Session & session) { return countsOf(session).at("collections"); };
+    auto run = [&](std::string_view name) {
+        Session session;
+        auto start = Clock::now();
+        auto value = session.file(file);
+        check(value == "999999000028", fmt("%s: the value is %s", name, value));
+        for (int i = 0; i < 3; i++) {
+            auto next = session.result("builtins.length (builtins.genList (i: i) 1000)");
+            check(next.empty(), fmt("%s: a later question gives %s", name, next));
+        }
+        std::cout << fmt("%s: %.0f ms, %d collections, %d questions for the memory\n", name, since(start), collections(session),
+            Bridge::memory.questions.exchange(0));
+        return collections(session);
+    };
+    auto & memory = Bridge::memory;
+    auto usual = run("much memory");
+    memory.all = 4000 * MB;
+    memory.others = 3900 * MB;
+    std::atomic<bool> isDone = false;
+    std::thread other([&] {
+        while (!memory.questions && !isDone) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        memory.others = 0;
+    });
+    auto atStart = run("little at the start");
+    isDone = true;
+    other.join();
+    check(memory.least < 100 * MB, "the memory was never short");
+    check(atStart <= usual + 12, fmt("%d collections, but %d with much memory", atStart, usual));
+    memory.others = memory.all;
+    auto never = run("never any");
+    check(never > usual, "without memory, the evaluator collects no more than with much of it");
+    check(never < 300, fmt("%d collections", never));
+}
+
+static void dead(size_t limit, bool isRoom, const std::string & program)
+{
+    if (isRoom)
+        setenv("BRIDGE_BYTES", std::to_string(limit).c_str(), 1);
+    else {
+        Bridge::memory.all = limit;
+        Bridge::memory.canEnd = true;
+    }
     Session session;
     uint32_t why = 0;
     std::string what;
@@ -298,10 +361,13 @@ static void dead(size_t limit, const std::string & program)
         why = e.why;
         what = e.what();
     }
-    check(why == EC_DEAD, fmt("the class of the error is %d", why));
+    // With less memory, one thread can perhaps do it. With less room for the heap, it cannot.
+    auto want = !isRoom && getEnv("BRIDGE_THREADS") != "1" ? EC_CAREFUL : EC_DEAD;
+    check(why == want, fmt("the class of the error is %d, and not %d", why, uint32_t(want)));
     rusage use;
     getrusage(RUSAGE_SELF, &use);
-    auto most = limit / 4 * 5 + (250u << 20);
+    // The libraries of Nix are in the memory, too.
+    auto most = isRoom ? limit / 4 * 5 + (250u << 20) : limit + (100u << 20);
     check(mostMemory(use) < most, fmt("the limit is %d MB, and the process had %d MB", limit >> 20, mostMemory(use) >> 20));
     Value v;
     session.state->eval(session.state->parseExprFromString("1 + 1", session.state->rootPath(CanonPath::root)), v);
@@ -311,21 +377,12 @@ static void dead(size_t limit, const std::string & program)
         session.force("1");
         check(false, "a question to a dead evaluator has an answer");
     } catch (CoreStopped & e) {
-        check(e.why == EC_DEAD, "a second error has another class");
+        check(e.why == want, "a second error has another class");
     }
     auto start = Clock::now();
     session.bridge.reset();
     check(since(start) < 1000, "the end waits");
     std::cout << what << fmt(" with %d MB\n", mostMemory(use) >> 20);
-}
-
-static std::map<std::string, uint64_t> countsOf(Session & session)
-{
-    std::map<std::string, uint64_t> counts;
-    session.bridge->core->statistics(session.bridge->core->self, &counts, [](void * to, ec_text name, uint64_t count) {
-        (*static_cast<std::map<std::string, uint64_t> *>(to))[std::string(view(name))] = count;
-    });
-    return counts;
 }
 
 /// Nix has values from before and from after each collection, and asks for more of them. In the stress mode, only a program with
@@ -1329,10 +1386,13 @@ int main(int argc, char ** argv)
         } else if (mode == "again") again(args.front());
         else if (mode == "stop") stop(args.empty() ? "" : args.front());
         else if (mode == "dead")
-            dead(300000000, "builtins.foldl' (a: b: a + b.i) 0 (builtins.genList (i: { inherit i; j = [ i i i i i i i i ]; }) 20000000)");
+            dead(300000000, true, "builtins.foldl' (a: b: a + b.i) 0 (builtins.genList (i: { inherit i; j = [ i i i i i i i i ]; }) 20000000)");
         else if (mode == "full-tables")
-            dead(1500000000, "(builtins.foldl' (a: i: { s = a.s // { \"k${toString i}\" = i; }; n = a.n + builtins.length (builtins.attrValues a.s); before = a; })"
+            dead(1500000000, false, "(builtins.foldl' (a: i: { s = a.s // { \"k${toString i}\" = i; }; n = a.n + builtins.length (builtins.attrValues a.s); before = a; })"
                  " { s = { }; n = 0; } (builtins.genList (i: i) 25000)).n");
+        else if (mode == "full-native")
+            dead(400000000, false, "builtins.length (builtins.attrNames (builtins.listToAttrs"
+                 " (builtins.genList (i: { name = \"n${toString i}\"; value = i; }) 3000000)))");
         else if (mode == "collections" || mode == "numbers" || mode == "answers") collections(mode);
         else if (mode == "away") away();
         else if (mode == "fork") children(args.front());
@@ -1344,6 +1404,7 @@ int main(int argc, char ** argv)
         else if (mode == "session") session(args.front());
         else if (mode == "ignored") ignored();
         else if (mode == "small") small(500000000);
+        else if (mode == "short-memory") shortMemory();
         else if (mode == "memory") memory();
         else if (mode == "unwritten") unwritten();
         else if (mode == "changes") changes();

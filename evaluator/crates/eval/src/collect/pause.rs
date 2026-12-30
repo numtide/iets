@@ -48,7 +48,10 @@ impl Vm {
     /// where a collection is of use.
     pub(super) fn let_helpers_use(&mut self, bytes: usize) {
         let is_resting = self.collector.goal.rest > 0;
-        let most = bytes.saturating_add(bytes / 16);
+        let mut most = bytes.saturating_add(bytes / 16);
+        if let Some(all) = crate::sys::most_for_helpers() {
+            most = most.min(all.saturating_sub(self.other_bytes()));
+        }
         self.par.team.set_room(if is_resting { 0 } else { most });
         crate::sys::set_heap_goal(bytes.max(self.par.team.room_for_results()), self.par.team.width().max(1) as usize);
     }

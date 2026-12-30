@@ -19,9 +19,13 @@
 
 #include <boost/unordered/concurrent_flat_map.hpp>
 #include <fcntl.h>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <set>
+#ifdef __APPLE__
+#include <libproc.h>
+#endif
 
 namespace nix {
 
@@ -36,6 +40,14 @@ struct Depth
 };
 template struct Depth<&EvalState::callDepth>;
 size_t & depthOf(EvalState & state);
+
+/// A computer with so much memory. Other processes have some of it. 0: nobody knows it.
+struct Memory
+{
+    uint64_t all = 0;
+    std::atomic<uint64_t> others = 0, least = ~0ull, questions = 0;
+    bool canEnd = false;
+};
 
 struct Bridge;
 
@@ -173,6 +185,8 @@ struct Bridge
     bool parses = state.store->config.getHumanReadableURI().starts_with("dummy");
 
     std::map<std::string, std::atomic<size_t>> counts;
+
+    static inline Memory memory;
 
     static Bridge & of(void * self) { return *(Bridge *) self; }
 
@@ -340,7 +354,30 @@ struct Bridge
                     c.toCore(*v, *out);
                 });
             },
+            .memory = [](void * self, ec_memory * out) {
+                auto & c = of(self);
+                *out = {.free = ~0ull, .most = c.memory.all, .can_end = c.memory.canEnd};
+                if (!c.memory.all) return;
+                auto taken = c.memory.others + ownMemory();
+                out->free = c.memory.all - std::min(c.memory.all, taken);
+                c.memory.least = std::min<uint64_t>(c.memory.least, out->free);
+                c.memory.questions++;
+            },
         };
+    }
+
+    /// The bytes of this process without the pages of files.
+    static uint64_t ownMemory()
+    {
+#ifdef __APPLE__
+        rusage_info_v4 usage;
+        if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, reinterpret_cast<rusage_info_t *>(&usage)) != 0) throw Error("no size of the memory");
+        return usage.ri_phys_footprint;
+#else
+        uint64_t size = 0, all = 0, ofFiles = 0;
+        std::ifstream("/proc/self/statm") >> size >> all >> ofFiles;
+        return (all - ofFiles) * getpagesize();
+#endif
     }
 
     static uint32_t typeOf(const SourceAccessor::Stat & s)

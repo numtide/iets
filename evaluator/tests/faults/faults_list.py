@@ -361,7 +361,7 @@ fault("host-argument-early", "host numbers",
 fault("names-overflow", "ways more-names-than-room",
       ("eval/src/quick/names.rs", "entry.defined.wrapping_add(1)", "entry.defined + 1"))
 fault("one-goal-for-each-memory", "host small",
-      ("eval/src/sys.rs", "    bytes.min(MOST_BYTES.load(Ordering::Relaxed) / 100 * percent)", "    _ = percent;\n    bytes"))
+      ("eval/src/sys.rs", "    bytes.min(most / 100 * percent)", "    _ = (most, percent);\n    bytes"))
 fault("goal-for-half-a-result", "unit nixeval --lib a_collection_inside_of_a_large_result_does_not_make_the_heap_large",
       ("eval/src/collect/goal.rs", "let most = if is_inside { most.min(par::room_to_end()) } else { most };", "_ = is_inside;"))
 fault("half-a-result-is-settled", "unit nixeval --lib a_collection_inside_of_a_large_result_does_not_make_the_heap_large",

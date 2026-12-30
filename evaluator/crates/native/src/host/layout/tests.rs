@@ -41,7 +41,7 @@ fn structs() -> Vec<String> {
         }),
         same!(Trace = "ec_trace" {text = "text", pos = "pos", always = "always", zero = "zero"}),
         same!(Failure = "ec_error" {
-            class = "error_class", status = "status", is_from_expression = "is_from_expression", zero = "zero",
+            class = "error_class", status = "status", is_from_expression = "is_from_expression", cause = "cause",
             origin = "origin", text = "text", pos = "pos", trace_count = "trace_count", traces = "traces",
             suggestion_count = "suggestion_count", suggestions = "suggestions", distances = "distances",
         }),
@@ -65,8 +65,9 @@ fn structs() -> Vec<String> {
             version = "version", size = "size", own = "self", values = "values", kind = "type", read = "read", list = "list",
             locate = "locate", references = "references", add = "add", need = "need", message = "message",
             builtin = "builtin", realise = "realise", place = "place", file = "file", shown = "shown", reads = "reads",
-            recall = "recall", keep = "keep", aside = "aside", known = "known",
+            recall = "recall", keep = "keep", aside = "aside", known = "known", memory = "memory",
         }),
+        same!(Memory = "ec_memory" {free = "free", most = "most", can_end = "can_end", zero = "zero"}),
         same!(Builtin = "ec_builtin" {
             name = "name", arity = "arity", is_internal = "is_internal", is_global = "is_global",
             is_external = "is_external", value = "value",

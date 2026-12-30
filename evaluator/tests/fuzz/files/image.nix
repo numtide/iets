@@ -120,6 +120,8 @@ with { inherit (deep) list; };
         ${name} = x;
         other.${name} = y: y + x;
         ${if x == 1 then null else "third"} = 3;
+        "${name}4" = 4;
+        "${name}5".${name} = x;
       })
       [
         1

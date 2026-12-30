@@ -250,20 +250,24 @@ fn is_back(seat: Option<&Seat>) -> bool {
 
 /// Ends the evaluator. Any thread of it calls this, also in a handler of a signal.
 pub(crate) fn on_end(text: &str) -> ! {
-    end(text, |_| {})
+    end(text, class::DEAD, |_| {})
+}
+
+pub(crate) fn on_end_to_begin_in_order(text: &str) -> ! {
+    end(text, super::Other::InOrder as u32, |_| {})
 }
 
 /// The same with a line for the user.
 pub(crate) fn on_fault(text: &str) -> ! {
-    end(text, fault::report)
+    end(text, class::DEAD, fault::report)
 }
 
-fn end(text: &str, report: fn(&str)) -> ! {
+fn end(text: &str, class: u32, report: fn(&str)) -> ! {
     static HAS_ENDED: AtomicBool = AtomicBool::new(false);
     if !HAS_ENDED.swap(true, SeqCst) {
         report(text);
         set_why(text);
-        DEAD.store(class::DEAD, SeqCst);
+        DEAD.store(class, SeqCst);
         IS_BROKEN.store(true, SeqCst);
         STOPPED.store(true, SeqCst);
         lower_limits();
@@ -417,14 +421,24 @@ pub(super) fn refuse(class: u32, why: &str) {
 /// For the functions of the host that any thread can call. None of them starts after the end of the evaluator, and nothing uses
 /// what they gave.
 pub(super) fn any<T>(call: impl FnOnce(&Host) -> T) -> T {
+    inside(|host| {
+        let seat = leave_seat();
+        let result = call(host);
+        (result, is_back(seat))
+    })
+}
+
+/// `any` for a function that never waits. A helper keeps its seat, so it can be in the middle of an operation.
+pub(super) fn at_once<T>(call: impl FnOnce(&Host) -> T) -> T {
+    // A function of the host can give this thread something that needs memory.
+    if IS_INSIDE.get() { call(the_host()) } else { inside(|host| (call(host), true)) }
+}
+
+fn inside<T>(call: impl FnOnce(&Host) -> (T, bool)) -> T {
     // `is_waker` can come between two lines.
     IS_INSIDE.set(true);
     INSIDE.fetch_add(1, SeqCst);
-    let result = is_whole().then(|| {
-        let seat = leave_seat();
-        let result = call(the_host());
-        (result, is_back(seat))
-    });
+    let result = is_whole().then(|| call(the_host()));
     INSIDE.fetch_sub(1, SeqCst);
     IS_INSIDE.set(false);
     match result {

@@ -15,10 +15,10 @@ use std::io::{Error, ErrorKind, Result};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 
-pub use crate::fault::{end, end_by_fault};
+pub use crate::fault::{end, end_by_fault, end_to_begin_in_order};
 pub use desk::{STOPPED_LIMIT, Seat, Work, open, serve, set_wishes, there, unwatch, was_stopped, watch, while_waiting};
-pub(crate) use desk::{is_waker, on_end, on_fault};
-use layout::{Host, Object, Text};
+pub(crate) use desk::{is_waker, on_end, on_end_to_begin_in_order, on_fault};
+use layout::{Host, Memory, Object, Text};
 #[cfg(target_os = "macos")]
 pub(crate) use way_out::{call, leave as leave_call};
 
@@ -318,6 +318,14 @@ pub fn known_hash(source: &[u8], is_tree: bool) -> Option<[u8; 32]> {
     let is_known =
         desk::any(|host| host.known.map_or(0, |known| known(host.own, Text::new(source), kind, hash.as_mut_ptr())));
     (is_known != 0).then_some(hash)
+}
+
+/// What the system can still give to this process. `None`: nobody knows it.
+pub fn memory() -> Option<Memory> {
+    let mut memory = Memory::default();
+    let ask = |host: &Host| host.memory.map(|ask| ask(host.own, &mut memory));
+    desk::at_once(ask).filter(|()| memory.free != u64::MAX)?;
+    Some(memory)
 }
 
 /// Says that the evaluation needs an object that was early.

@@ -21,6 +21,8 @@ pub enum OriginEntry {
     Lit(LitId),
     /// `left // right`, with the shape of the right side.
     Pair { left: OriginId, right: OriginId, right_shape: ShapeId },
+    /// `left`, and one dynamic name more with the origin `right`.
+    Name { left: OriginId, right: OriginId, name: Sym },
     /// One dynamic name of a literal.
     Dynamic { at: Pos, may_be_function: bool },
     /// `listToAttrs` of elements with one origin: the `value` of an element.
@@ -39,6 +41,8 @@ impl OriginEntry {
             OriginEntry::Lit(literal) => (pair(1, literal), 0),
             OriginEntry::Pair { left, right, right_shape } => (pair(left, right), right_shape + 6),
             OriginEntry::Dynamic { at, may_be_function } => (pair(at.file, at.byte), 2 + may_be_function as u32),
+            // The number of a name and the number of a shape can be the same.
+            OriginEntry::Name { left, right, name } => (pair(left, !right), name + 6),
             OriginEntry::Value(origin) => (pair(3, origin), 0),
             OriginEntry::Each(list) => (pair(4, list), 0),
             OriginEntry::Formals(body) => (pair(5, body), 0),
@@ -194,13 +198,16 @@ impl Origins {
         while let Some(number) = waiting.pop() {
             let parts = match entries.get(number) {
                 OriginEntry::Pair { left, right, .. } => [left, right],
-                OriginEntry::Value(origin) => [origin, 0],
+                OriginEntry::Value(origin) | OriginEntry::Name { left: origin, .. } => [origin, 0],
                 _ => continue,
             };
             waiting.extend(parts.into_iter().filter(|&part| !std::mem::replace(&mut kept[part as usize], true)));
         }
         for number in (0..entries.len()).filter(|&number| !kept[number as usize]) {
-            if matches!(entries.get(number), OriginEntry::Pair { .. } | OriginEntry::Value(_)) {
+            if matches!(
+                entries.get(number),
+                OriginEntry::Pair { .. } | OriginEntry::Name { .. } | OriginEntry::Value(_)
+            ) {
                 entries.set(number, GONE);
                 free.push(number);
             }
@@ -222,7 +229,7 @@ impl Origins {
             let Some(origin) = waiting.pop() else { return true };
             match self.entry(origin) {
                 OriginEntry::Pair { left, right, .. } => waiting.extend([left, right]),
-                OriginEntry::Value(element) => waiting.push(element),
+                OriginEntry::Value(origin) | OriginEntry::Name { left: origin, .. } => waiting.push(origin),
                 OriginEntry::Each(list) if !is_so(list) => return false,
                 _ => {}
             }
@@ -272,6 +279,11 @@ impl Origins {
     /// Whether the value of this dynamic name may be a function.
     pub(crate) fn may_be_function(&self, dynamic: OriginId) -> bool {
         matches!(self.entry(dynamic), OriginEntry::Dynamic { may_be_function: true, .. })
+    }
+
+    /// The origin of a set with one name more, which it did not have.
+    pub fn with_name(&mut self, left: OriginId, right: OriginId, name: Sym) -> OriginId {
+        if left | right == 0 { 0 } else { self.intern(OriginEntry::Name { left, right, name }) }
     }
 
     /// At least one side is not 0.
@@ -387,6 +399,7 @@ impl Vm {
                 OriginEntry::Pair { left, right, right_shape } => {
                     origin = if self.shapes.find(right_shape, name).is_some() { right } else { left };
                 }
+                OriginEntry::Name { left, right, name: new } => origin = if name == new { right } else { left },
                 OriginEntry::Value(element) => (origin, name) = (element, sym::VALUE),
                 OriginEntry::Each(list) => {
                     let element = self.element_named(list, name)?;

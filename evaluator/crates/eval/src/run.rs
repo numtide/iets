@@ -12,7 +12,7 @@ use std::hint::cold_path;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::builtins::{BUILTINS, Last};
-use crate::code::{self, Body, Code, desc, op};
+use crate::code::{self, Body, Code, Together, desc, op};
 use crate::depth::PULLED;
 use crate::error::Step;
 use crate::heap::{
@@ -1103,16 +1103,17 @@ impl Vm {
                                 }
                                 op::ADYN => {
                                     let a = *pc >> 8;
+                                    let together = Together::read(*pc.add(2));
                                     let set = pop!();
                                     save!();
                                     try_acc!(self.check_dynamic(set, acc));
                                     if acc == NULL {
-                                        acc = if set == EMPTY_SET { self.new_empty_set() } else { set };
+                                        acc = self.add_no_name(set, together);
                                     } else {
                                         let cell = build!(*pc.add(1));
-                                        acc = self.add_dynamic(set, acc, cell, a);
+                                        acc = self.add_dynamic(set, acc, cell, a, together);
                                     }
-                                    pc = pc.add(2);
+                                    pc = pc.add(3);
                                 }
                                 op::MK => {
                                     let next = *pc.add(2);

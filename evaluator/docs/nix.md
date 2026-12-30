@@ -15,7 +15,7 @@ writes, prints and has the settings.
 sides compare the version and the sizes. `native::host::desk` moves the work between the stacks, `host.rs` answers questions, and `host/*`
 translates values, calls and errors.
 
-Version 10 has more than both sides use. These functions are NULL on both sides:
+Version 11 has more than both sides use. These functions are NULL on both sides:
 
 | Function | What happens without it |
 |---|---|
@@ -107,7 +107,7 @@ Nix evaluates without this library for: `--debugger`, `-vv`, profilers, `NIX_SHO
 same process, `allow-unsafe-native-code-during-evaluation` (after a new start, `exec` would run its program again), an experimental feature that
 the library does not know, an x86-64 processor without AVX2, a small address space (`ulimit -v`, only on Linux), another `use-case-hack` than the default of the
 system (the library reads sources itself, and this setting changes their names), and `NIX_EVAL_CORE=off`. A derivation that uses content
-addresses, or a feature like that, is made by Nix.
+addresses, or a feature like that, is made by Nix. A library has no new start, so there Nix also evaluates alone with a limit for addresses.
 
 `_NIX_EVAL_CORE_LOG=FILE` says if the library did the work: `on`, `off: REASON`, or `again without the core: REASON`. **A comparison proves
 nothing without this log.** `nix-instantiate --eval FILE` evaluates FILE with Nix itself: use `-E 'import FILE'`.
@@ -167,14 +167,44 @@ middle. The evaluator checks what is in the file. Each failure means only that a
   new code, and no collection moves them.
 - `eval-cache = false` and `NIX_EVAL_CORE=off` switch it off.
 
+## Memory
+
+Nix has no limit for memory: the system decides. So free memory is a goal for the collector here, and no limit, and the evaluator itself gives no
+error because of it. But the system ends a process that has too much. **So a program in which the evaluator needs more than Nix does can fail where
+Nix is good.** A program of Nix begins again before that. A library cannot, and `nix-eval-jobs` then says that the job needs too much memory, with the
+exit status 0. "Open" says what is known about such programs.
+
+- **Free memory is no property of the start.** Another program can have it now and give it back soon. The evaluator asks the host again (`memory` of
+  `ec_host`, `sys::ask_memory`): after each collection, after each 16th part of the free memory, and before it acts because of an old answer.
+- Free is all that the system gives before it ends the process. For a control group, that includes the pages of files that no process has mapped: a
+  build can fill a group with them.
+- **On macOS** nobody ends a process, but with too much memory all programs get slow. Free are the pages without use and those that nobody used for
+  some time. The system keeps few of them, and compresses the pages of other programs. So each process can have a quarter of the memory in each
+  case. All other rules are the same.
+- With little memory, a collection comes earlier, and the helpers stop when two thirds are full (`sys::Full`). Work ahead is never the reason for a
+  full memory: what is left is for the main thread, because its next good safe point can be far away.
+- **A library**, as in `nix-eval-jobs`, goes on without free memory, as Nix does. The system then ends the worker, and `nix-eval-jobs` gives its job to a new one.
+- **A program of Nix** can begin again. So the evaluator ends just before the system would end the process (`can_end`): with `EC_CAREFUL` if it has
+  several threads, because one thread needs less, and with `EC_DEAD` if not. It asks before each large step, also if no collection is possible: a new
+  part of the heap, a table that grows, and an area of 1 MiB or more from the allocator (`sys::need_memory`). A process with less than 256 MiB, or
+  less than half of its limit, does not end: then other processes have the memory, and a new start would not help.
+- **Very many names.** A set of names (a shape) stays until a collection, and Nix has no such thing. So the dynamic names of one literal make one
+  shape (`code::Together`), and `//` keeps how it made a set only if the same two shapes come again, or if the heap is large (`Shapes::merge`).
+- The areas for objects (14 GiB) and thunks (8 GiB) are addresses, so they have an end. `max_bytes` makes them smaller, for tests (`_NIX_EVAL_CORE_BYTES`).
+
 ## When it cannot go on
 
-`EC_CAREFUL`: the evaluation needs the order of one thread. `EC_DEAD`: the heap is full, the process has more memory than `max_bytes` allows, or a
-panic. The tables have no limit of their own, so each new part of the heap asks for the memory of the process (`sys::is_memory_lost`). Nix then starts itself again, with one
-thread or without the library. It hides the messages and the output that the user has seen, and ends with an error if the new output is not the
-same (`src/nix/eval-core-mode.cc`). A start under another name than those of the programs of Nix is one of `nix`, and
-it can begin again, too (`package/starts.py`). In a repl, or after a question to the user, there is no new start: then Nix prints an error that names
-`NIX_EVAL_CORE=off`.
+`EC_CAREFUL`: the evaluation needs the order of one thread, or the memory is full with several threads. `EC_DEAD`: an area of the heap is full, the
+memory is full with one thread in a program that can begin again, or a panic. Then all values of the evaluator are lost, also those that Nix has. What comes next depends on the program:
+
+- **A program of Nix** starts itself again, with one thread or without the library. It hides the messages and the output that the user has seen, and
+  ends with an error if the new output is not the same (`src/nix/eval-core-mode.cc`). A start under another name than those of the programs of Nix is
+  one of `nix`, and it can begin again, too (`package/starts.py`).
+- **In a repl**, with input from a pipe, or after a question to the user, there is no new start. Then Nix prints an error that names
+  `NIX_EVAL_CORE=off`.
+- **A library** ends the process: the text on stderr, and `abort`. An exception would look like an error of one job. But `nix-eval-jobs` keeps values
+  of the evaluator for all later jobs, so each of them would fail, and the exit status would be 0. After `abort`, it says that a worker crashed, and
+  its status is not 0. With SIGKILL it would start the job again, in the same way, and then say that the job needs too much memory.
 
 ## Open
 
@@ -187,6 +217,11 @@ it can begin again, too (`package/starts.py`). In a repl, or after a question to
   But the printer of Nix gets two values, in `nix eval`, `nix repl` and with `-E 'import FILE'`.
 - An error in a flake in a Git repository shows the store path of a file, and Nix shows its place in the repository (`tests/access/known`).
 - After `fork`, the child cannot use a value that the parent imported.
+- `stats.allocBytes` of `nix-eval-jobs` is nearly 0: it asks the collector of Nix, and nobody can add other memory to its number.
+- A program of only sets with new names needs up to 1.3 times the memory of Nix if there is enough, and about as much as Nix if there is not. No
+  program is known that needs more than Nix with little memory, but nobody has proved that there is none.
+- The evaluator sees `MemAvailable` and the limits of control groups of version 2 that are in `/sys/fs/cgroup`. It does not see a limit of version 1,
+  or one outside of the namespace. There, the system ends a program that begins again in other places. On macOS there are no such limits.
 
 The package, its documents and the scripts that compare it with Nix are in `~/tmp/nix-fast-core` and `~/tmp/nix-evaluator-seam`. They are not in this
 repository yet.

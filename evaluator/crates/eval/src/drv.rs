@@ -448,7 +448,7 @@ impl Vm {
                 }
             };
             let msg = Msg::new("cannot process ").shown("__json").text(" attribute: ").bytes(why.as_bytes());
-            return Err(self.failed(Class::Eval, msg));
+            return Err(self.failed(Class::Other, msg));
         }
         draft.options.extend_from_slice(&draft.env[start..]);
         end_entry(sym::JSON, start, draft);
@@ -710,7 +710,7 @@ impl Vm {
 
     #[cold]
     pub(crate) fn fail_name(&mut self, NameError(why): NameError) -> Failed {
-        self.failed(Class::Eval, why)
+        self.failed(Class::Other, why)
     }
 
     /// The set that `derivationStrict` returns.

@@ -49,7 +49,7 @@ need. LIBRARY is `target/release/libnixcore.a` (`cargo build --release -p embed`
 - `language` and `workloads` are suites of `quick.sh`. They are good only if the log says that the evaluator did the work.
 - `ONE_PROCESSOR=yes host/run.sh` gives each process one processor. Then the evaluator has one thread and checks each file first.
 - The other parts are for what only a library has: a stop in each kind of loop, a copy of the process, many starts and ends in one
-  process, a full heap, full tables, much garbage below a small limit (`small`), errors that Nix ignores (`ignored`), the price of a small question, helpers that need an answer of the host (`stored`) or that
+  process, a full heap, full tables, one builtin that needs all memory (`full-native`), much garbage with little memory (`small`), memory that other processes have (`short-memory`), errors that Nix ignores (`ignored`), the price of a small question, helpers that need an answer of the host (`stored`) or that
   work after an error (`after-error`), helpers that wait in the host for ever (`away`), a large second pass (`missing-argument`), random programs in one process with the errors of some
   between them (`session`), an abort inside of a function of the host (`abort`), and a processor that is too old (with `qemu-user`).
 - `_NIX_EVAL_CORE_STRESS=N`: a collection at each `N`th place where one is possible, and helpers from the first cell on. For each part of
@@ -107,6 +107,7 @@ need. LIBRARY is `target/release/libnixcore.a` (`cargo build --release -p embed`
 | `package/outside.py PACKAGE` | no system call for a path that Nix does not allow, in restricted and in pure mode (with `strace`, so only on Linux) |
 | `package/names.py PACKAGE` | names of files that a file system can change or find in another form, folders that can be read and not searched, and a source whose hash Nix has in its cache |
 | `package/starts.py PACKAGE` | a new start of the program with strange arguments, names and files, and an output that has no room |
+| `package/memory.py PACKAGE [programs\|again\|jobs\|names\|full\|shared]` | a control group whose memory is full at the start, by another process or by pages of a file: no new start of such a Nix, and all jobs of `nix-eval-jobs`. `again`: programs that need more memory than there is begin again before the system ends them. `names`: a job with very many names in the memory that Nix needs. `full`: a heap that is really full, so `nix-eval-jobs` fails. `shared`: two jobs with one failed value. `NIX_EVAL_JOBS` names one with the libraries of PACKAGE |
 | `package/mixed.py SEED COUNT PACKAGE` | random programs with one half in Nix and one half in the evaluator, with a collection at each safe point |
 | `front/front.sh PROGRAM check SEED` | the parser and the checks against `nix-instantiate --parse`, and the parts of the front end with each other. `ends` is for the searches at the end of a text |
 | `fuzz/run.sh hunt SEED COUNT` | random programs in one process. See `fuzz/README.md` |

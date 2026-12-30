@@ -2,13 +2,14 @@
 
 use crate::builtins::{BUILTINS, Last};
 use crate::code::desc::Desc;
-use crate::code::{self, Code, cache, desc, op};
+use crate::code::{self, Code, Together, cache, desc, op};
 use crate::ctx::Union;
 use crate::details::{Copied, Waiting, end_of, end_of_waiting};
 use crate::error::{CALL_SITE, Class, Failed, Msg, Place, Step, Trace, calling_builtin, similar_names};
 use crate::heap::{SLOTS, at, both, copy_few_up, read_pair, read_shared, state, word_of, write_pair};
 use crate::par;
 use crate::run::{Found, IN_BUILTIN, Next, Record, Regs, args_at, outer_frame, record};
+use crate::set::NewName;
 use crate::source::SELECTING;
 use crate::sym;
 use crate::sys::opaque;
@@ -18,6 +19,9 @@ use crate::word::*;
 
 /// In a plan: the name takes its default, which is this constant.
 const CONSTANT: u32 = 1 << 31;
+
+/// The words of an open set before its new names. See `Vm::add_dynamic`.
+const OPEN_NAMES: usize = 2;
 
 const SELECTED_NAME: &str = "while evaluating an attribute name";
 const CALLING_FUNCTOR: &str = "while calling a functor (an attribute set with a '__functor' attribute)";
@@ -966,7 +970,7 @@ impl Vm {
         result
     }
 
-    /// For `ADYN`: `NULL` for a null name, or `ERR` if the name cannot be added.
+    /// For `ADYN`: `NULL` for a null name, or `ERR` if the name cannot be added. `set` is what the `ADYN` before gave.
     #[inline(never)]
     pub(crate) fn check_dynamic(&mut self, set: Word, name: Word) -> Word {
         if name == NULL {
@@ -975,26 +979,87 @@ impl Vm {
         let Ok(name) = self.used_name(name, "while evaluating the name of a dynamic attribute", Place::Caller) else {
             return ERR;
         };
-        if self.get(set, name).is_some() {
-            return self.fail_defined(set, name);
+        let is_open = self.heap.is_kind(set, Kind::List);
+        let first = if is_open { self.heap.item(set, 0) } else { set };
+        if self.get(first, name).is_some() {
+            return self.fail_defined(self.origin_of(first), name);
+        }
+        let other = if is_open { self.new_names(set).find(|other| other.name == name) } else { None };
+        if let Some(other) = other {
+            return self.fail_defined(other.origin, name);
         }
         sym_word(name)
     }
 
     #[cold]
-    fn fail_defined(&mut self, set: Word, name: Sym) -> Word {
-        let first = self.attr_place(self.origin_of(set), name);
+    fn fail_defined(&mut self, origin: OriginId, name: Sym) -> Word {
+        let first = self.attr_place(origin, name);
         let msg = Msg::new("dynamic attribute '").bytes(&self.quoted_name(name)).text("' already defined at ");
         self.fail_here(Class::Eval, msg.bytes(&self.show_pos(first)))
     }
 
-    /// `name` comes from `check_dynamic`.
-    pub(crate) fn add_dynamic(&mut self, set: Word, name: Word, cell: Word, origin: OriginId) -> Word {
+    /// `name` comes from `check_dynamic`. In a program with many names, each part of the names of a set would need more memory than
+    /// Nix needs for the whole set. So before the last name, the result can be an open set, which only the next `ADYN` sees. It is a
+    /// list of the set, the number of the new names, and three words for each of them.
+    pub(crate) fn add_dynamic(
+        &mut self,
+        set: Word,
+        name: Word,
+        cell: Word,
+        origin: OriginId,
+        together: Together,
+    ) -> Word {
+        let name = word_sym(name);
         if self.origins.may_be_function(origin) {
-            self.name_dynamic_function(cell, word_sym(name));
+            self.name_dynamic_function(cell, name);
         }
-        let one = self.single(word_sym(name), cell, origin);
-        self.update(set, one)
+        let is_open = self.heap.is_kind(set, Kind::List);
+        if !is_open && self.has_few_plans() {
+            let one = self.single(name, cell, origin);
+            return self.update(set, one);
+        }
+        if !is_open && together.is_last() {
+            return self.with_names(set, &mut [NewName { name, cell, origin }]);
+        }
+        let open = if is_open {
+            set
+        } else {
+            let places = OPEN_NAMES + 3 * (together.count - together.index);
+            self.heap.list_of(places, |_, i| if i == 0 { set } else { FIRST_INT })
+        };
+        let used = small_int(self.heap.item(open, 1)) as usize;
+        let [origin, count] = [origin as usize, used + 1].map(|n| small_int_word(n as i64).expect("24 bits"));
+        for (i, word) in [sym_word(name), cell, origin].into_iter().enumerate() {
+            self.heap.set_item(open, OPEN_NAMES + 3 * used + i, word);
+        }
+        self.heap.set_item(open, 1, count);
+        if together.is_last() { self.close_set(open) } else { open }
+    }
+
+    /// The same for a null name.
+    pub(crate) fn add_no_name(&mut self, set: Word, together: Together) -> Word {
+        match self.heap.is_kind(set, Kind::List) {
+            true if together.is_last() => self.close_set(set),
+            // Nix makes it for the names of the literal.
+            false if set == EMPTY_SET => self.new_empty_set(),
+            _ => set,
+        }
+    }
+
+    fn close_set(&mut self, open: Word) -> Word {
+        let mut names: Vec<NewName> = self.new_names(open).collect();
+        self.with_names(self.heap.item(open, 0), &mut names)
+    }
+
+    fn new_names(&self, open: Word) -> impl Iterator<Item = NewName> {
+        let items = self.heap.items(open).expect("an open set");
+        let (names, _) = items[OPEN_NAMES..].as_chunks::<3>();
+        let new = |&[name, cell, origin]: &[Word; 3]| NewName {
+            name: word_sym(name),
+            cell,
+            origin: small_int(origin) as OriginId,
+        };
+        names[..small_int(items[1]) as usize].iter().map(new)
     }
 
     /// Runs `WVAR` at `pc`.
@@ -1058,6 +1123,7 @@ impl Vm {
 #[cfg(test)]
 mod tests {
     use crate::testing::{eval, eval_deep, vm};
+    use crate::word::small_int_word;
 
     const TOO_MANY: &str = "error: stack overflow; max-call-depth exceeded";
 
@@ -1142,5 +1208,29 @@ mod tests {
         assert_eq!(eval_deep(&format!("({}).v", chain("0"))), "200000");
         assert_eq!(eval_deep(&format!("({}).v", chain("throw \"a\""))), "error: a");
         assert_eq!(eval_deep(&format!("(builtins.tryEval ({}).v).success", chain("throw \"a\""))), "false");
+    }
+
+    /// In a loop, each literal can have names that no other one has. If each name made its own shape and its own plan, such a program
+    /// would need more memory than in Nix.
+    #[test]
+    fn new_names_of_a_literal_make_one_shape() {
+        const COUNT: usize = if cfg!(miri) { 20 } else { 20_000 };
+        const LITERALS: [(&str, usize); 3] = [
+            (r#"{ "a${toString i}" = i; "b${toString i}" = i; "c${toString i}" = i; "d${toString i}" = i; }"#, 1),
+            (r#"{ x = i; "a${toString i}" = i; ${null} = i; "b${toString i}" = i; "c${toString i}" = i; }"#, 1),
+            // The right side has a shape, too.
+            (r#"{ y = 1; z = 2; } // { "a${toString i}" = i; "b${toString i}" = i; }"#, 2),
+        ];
+        for (literal, shapes) in LITERALS {
+            let (_lock, mut vm) = vm();
+            let sum = "builtins.foldl' (n: i: n + builtins.length (builtins.attrNames";
+            let text = format!("{sum} ({literal}))) 0 (builtins.genList (i: i) {COUNT})");
+            let value = vm.eval_text(text.as_bytes(), b"/");
+            assert_eq!(vm.forced(value).ok(), small_int_word(4 * COUNT as i64), "{literal}");
+            // The first ones have a plan at once, because it is quick if they come again. It needs up to three shapes.
+            let few = if cfg!(miri) { 4 * COUNT } else { COUNT / 2 };
+            let made = (vm.shapes.len(), vm.shapes.plan_count());
+            assert!(made.0 <= shapes * COUNT + 3 * few && made.1 <= few, "{literal}: {made:?}");
+        }
     }
 }

@@ -1,6 +1,7 @@
 //! A thin layer over the crate `native` and the file system.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::io::{Error, ErrorKind, Read, Result};
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
@@ -9,12 +10,12 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use native::files::{AFTER, Facts, FileReader, O_NONBLOCK};
 use native::host;
-use native::vm::PAGE;
+use native::vm::{PAGE, private_bytes};
 
 use crate::ahead::{self, Pace};
 use crate::hash::{Algo, Digest, Hasher};
@@ -139,47 +140,175 @@ const THUNKS: Room = Room { bytes: 8 << 30, share: 10, percent: 45, has_huge_pag
 const TEXTS: Room =
     Room { bytes: if cfg!(miri) { 16 << 20 } else { 8 << 30 }, share: 8, percent: 100, has_huge_pages: false };
 
-/// See `limit_memory`.
+/// See `limit_room`.
 static MOST_BYTES: AtomicUsize = AtomicUsize::new(usize::MAX);
 
-/// What the whole process may have. The tables have no limit of their own, and the system ends a process that needs too much.
-static MOST_PRIVATE: AtomicUsize = AtomicUsize::new(usize::MAX);
-
-/// Objects and thunks get about so many bytes, if this comes before the first evaluator of the process.
-pub fn limit_memory(bytes: usize) {
+/// Objects and thunks get about so many bytes of addresses, if this comes before the first evaluator of the process.
+pub fn limit_room(bytes: usize) {
     MOST_BYTES.store(bytes, Ordering::Relaxed);
-    let most = bytes / 100 * (OBJECTS.percent + THUNKS.percent);
-    MOST_PRIVATE.store(native::vm::private_bytes().unwrap_or(0).saturating_add(most), Ordering::Relaxed);
 }
 
-/// `bytes`, or so many percent of what objects and thunks can have, if that is less.
-pub(crate) fn part_of_memory(bytes: usize, percent: usize) -> usize {
-    bytes.min(MOST_BYTES.load(Ordering::Relaxed) / 100 * percent)
+/// What the process has and what the system can still give to it, together, at the last question to the host. `usize::MAX`: nobody
+/// knows it, and then the memory is never full.
+static ALL_MEMORY: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// The part of it that was free.
+static FREE_MEMORY: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// The next question comes when the process has so much.
+static NEXT_QUESTION: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// The time of the last question.
+static LAST_QUESTION: Mutex<Option<Instant>> = Mutex::new(None);
+/// `can_end` and `most` of `ec_memory`.
+static CAN_END: AtomicBool = AtomicBool::new(false);
+static MOST_MEMORY: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// How full the memory is. A part of all, but at least so many bytes, is free.
+#[derive(Clone, Copy)]
+pub(crate) enum Full {
+    /// Work ahead ends. The main thread can still go on alone until a collection is possible.
+    ForHelpers,
+    /// A collection comes, also if it frees little.
+    Yes,
+    /// The system ends this process soon.
+    Lost,
+}
+
+impl Full {
+    fn left(self, all: usize) -> usize {
+        let (part, least) = match self {
+            Full::ForHelpers => (3, 48),
+            Full::Yes => (16, 32),
+            Full::Lost => (32, 12),
+        };
+        (all / part).max(least << 20)
+    }
+}
+
+/// For a new evaluator, and after a collection. The free memory changes all the time, because other processes have some of it, too.
+pub(crate) fn ask_memory() -> Option<usize> {
+    const LEAST: usize = 16 << 20;
+    const MOST: usize = 256 << 20;
+    if !host::is_there() {
+        return None;
+    }
+    let own = private_bytes()?;
+    let Some(memory) = host::memory() else {
+        ALL_MEMORY.store(usize::MAX, Ordering::Relaxed);
+        FREE_MEMORY.store(usize::MAX, Ordering::Relaxed);
+        return None;
+    };
+    let free = memory.free as usize;
+    FREE_MEMORY.store(free, Ordering::Relaxed);
+    ALL_MEMORY.store(own.saturating_add(free), Ordering::Relaxed);
+    CAN_END.store(memory.can_end != 0, Ordering::Relaxed);
+    MOST_MEMORY.store(memory.most as usize, Ordering::Relaxed);
+    NEXT_QUESTION.store(own.saturating_add((free / 16).clamp(LEAST, MOST)), Ordering::Relaxed);
+    *LAST_QUESTION.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+    Some(own.saturating_add(free))
 }
 
 pub(crate) fn has_memory_limit() -> bool {
-    MOST_PRIVATE.load(Ordering::Relaxed) != usize::MAX
+    ALL_MEMORY.load(Ordering::Relaxed) != usize::MAX
 }
 
-/// Whether the process has more than a host allows. It reads a file, so ask only after some megabytes.
-pub(crate) fn is_memory_full() -> bool {
-    has_more_than(|most| most)
+/// It reads a file, so ask only after some megabytes.
+pub(crate) fn is_memory(full: Full) -> bool {
+    is_memory_after(full, 0)
 }
 
-/// A collection that begins when the memory is full, or a native operation, still needs some.
-pub(crate) fn is_memory_lost() -> bool {
-    has_more_than(|most| most + most / 32)
+/// The same for the time after the process has taken so many bytes more.
+#[cold]
+fn is_memory_after(full: Full, bytes: usize) -> bool {
+    // In a full memory, each of many helpers asks again and again, and the host has to read many files.
+    const NEW: Duration = Duration::from_millis(5);
+    let is_over = |own: usize, all: usize| own.saturating_add(full.left(all)) > all;
+    let is_new =
+        || LAST_QUESTION.lock().unwrap_or_else(PoisonError::into_inner).is_some_and(|last| last.elapsed() < NEW);
+    let all = ALL_MEMORY.load(Ordering::Relaxed);
+    if all == usize::MAX {
+        return false;
+    }
+    let Some(own) = private_bytes().map(|own| own.saturating_add(bytes)) else { return false };
+    if own < NEXT_QUESTION.load(Ordering::Relaxed) && !is_over(own, all) {
+        return false;
+    }
+    if is_new() {
+        // The lock shows the answer to that question.
+        return is_over(own, ALL_MEMORY.load(Ordering::Relaxed));
+    }
+    ask_memory().is_some_and(|all| is_over(own, all))
 }
 
-/// Whether the next collection would come very soon.
-pub(crate) fn is_memory_nearly_full() -> bool {
-    has_more_than(|most| most - most / 32)
+/// What the process may have while helpers work ahead.
+pub(crate) fn most_for_helpers() -> Option<usize> {
+    let all = ALL_MEMORY.load(Ordering::Relaxed);
+    (all != usize::MAX).then(|| all.saturating_sub(Full::ForHelpers.left(all)))
+}
+
+/// The evaluation has to end before it takes so many bytes, because the system would end the process. That is only of use if it can
+/// begin again with less memory, so not if other processes have nearly all.
+#[inline]
+pub(crate) fn has_to_end(bytes: usize) -> bool {
+    CAN_END.load(Ordering::Relaxed) && has_to_end_soon(bytes)
 }
 
 #[cold]
-fn has_more_than(limit: impl Fn(usize) -> usize) -> bool {
-    has_memory_limit()
-        && native::vm::private_bytes().is_some_and(|bytes| bytes > limit(MOST_PRIVATE.load(Ordering::Relaxed)))
+#[inline(never)]
+fn has_to_end_soon(bytes: usize) -> bool {
+    const LEAST: usize = 256 << 20;
+    let least = LEAST.min(MOST_MEMORY.load(Ordering::Relaxed) / 2);
+    is_memory_after(Full::Lost, bytes) && private_bytes().is_some_and(|own| own.saturating_add(bytes) >= least)
+}
+
+/// Before the process takes so many bytes at once: a table that grows, or a large object. The looks at the heap see such a step too
+/// late.
+#[inline]
+pub(crate) fn need_memory(bytes: usize) {
+    if bytes >= LEAST_NEED && has_to_end(bytes) {
+        exit_memory();
+    }
+}
+
+/// For less, nobody has to ask.
+pub const LEAST_NEED: usize = 1 << 20;
+
+/// The same for the allocator. A helper cannot leave there, because it can be in the middle of a change. What it takes is small, or
+/// it has asked.
+#[cold]
+pub fn need_memory_for_area(bytes: usize) {
+    if !crate::ahead::is_helper() && !ONLY_RESERVES.get() {
+        need_memory(bytes);
+    }
+}
+
+thread_local! {
+    static ONLY_RESERVES: Cell<bool> = const { Cell::new(false) };
+}
+
+/// For an area that gets most of its pages later, or never.
+pub(crate) fn only_reserve<T>(make: impl FnOnce() -> T) -> T {
+    ONLY_RESERVES.set(true);
+    let made = make();
+    ONLY_RESERVES.set(false);
+    made
+}
+
+/// Another evaluation has to do the work. One thread needs less memory than many, and mostly less than Nix.
+#[cold]
+pub(crate) fn exit_memory() -> ! {
+    const TEXT: &str = "error: evaluator memory is full\n";
+    crate::ahead::leave_if_helper();
+    if crate::par::is_on() { host::end_to_begin_in_order(TEXT) } else { host::end(TEXT) }
+}
+
+/// `bytes`, or a quarter of the free memory, if that is less.
+pub(crate) fn step_in_memory(bytes: usize) -> usize {
+    bytes.min(FREE_MEMORY.load(Ordering::Relaxed) / 4)
+}
+
+/// `bytes`, or so many percent of what objects and thunks can have, if that is less. The host needs the rest.
+pub(crate) fn part_of_memory(bytes: usize, percent: usize) -> usize {
+    let most = (ALL_MEMORY.load(Ordering::Relaxed) / 4 * 3).min(MOST_BYTES.load(Ordering::Relaxed));
+    bytes.min(most / 100 * percent)
 }
 
 impl Room {

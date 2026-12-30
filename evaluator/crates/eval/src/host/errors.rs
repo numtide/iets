@@ -128,7 +128,7 @@ impl Vm {
             class: class_number(error.class, error.msg.as_bytes()),
             status: 1,
             is_from_expression: is_from_expression(error.class, error.msg.as_bytes()) as u32,
-            zero: 0,
+            cause: self.error.cause(),
             origin,
             text,
             pos,

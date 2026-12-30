@@ -44,7 +44,7 @@ Nix has these differences, too. `tests/platform/aarch64-darwin` has the names of
 ## Limits
 
 - Nobody ends the process if it has too much memory: the system writes pages to the disk, and that is slow. `ulimit -v` and `ulimit -d` have no
-  effect there. So a small program that makes a large list can take more than 10 GB, as it can with Nix alone. The limits of the evaluator are
-  16 GiB for objects and 8 GiB for thunks.
+  effect there. So a small program that makes a large list can take more than 10 GB, as it can with Nix alone. The areas for objects and thunks
+  have 16 GiB and 8 GiB of addresses. The evaluator looks at the free memory, as on Linux: see "Memory" in `docs/nix.md`.
 - If a disk has no room for a text, the system writes nothing of it. So the output of Nix goes there in parts of 4,096 bytes.
 - The number of processors counts all processes. There are no groups with a smaller part.

@@ -46,6 +46,8 @@ What was decided, why, and what was tried without a gain. Numbers are from an AM
 | A full collection of a young part | few values live at a border, so a whole one is cheap |
 | A heap at `0x4000_0000` | 9 % of the starts fail |
 | Give free memory back after each collection | the program gets it again: 16 systems with 4 threads need 3.8 s and not 2.8 s |
+| A plan for each `//`, and a shape for each part of a literal with dynamic names | with names that are new in each round of a loop, they needed up to 3 times the memory of Nix |
+| A limit for the heap from the memory that is free at the start | other programs had it only then: jobs of `nix-eval-jobs` without a result |
 | A short function for tokens of one byte | -0.5 to +0.3 % instructions of the parser, and +27 % of the lexer alone |
 | Read a source text without the check of the place | -3 to -6 % instructions of the front end, at most -0.7 % for one system without a cache |
 

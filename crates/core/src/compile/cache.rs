@@ -21,6 +21,7 @@ use super::ir::{
     AttrElemIr, AttrsIr, BindIr, BindScope, DynBindIr, FormalIr, Ir, IrRef, LambdaIr, LetIr,
     ParamIr, SelectIr,
 };
+use super::{RelPath, resolve_relative_path};
 use crate::cachefs::{self, Shape};
 use crate::eval::{Evaluator, Pos};
 use crate::lint::allow::{Allows, Line};
@@ -35,7 +36,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 use std::{fs, slice};
 
-const MAGIC: &[u8; 8] = b"IETS_IR4";
+const MAGIC: &[u8; 8] = b"IETS_IR5";
 
 /// Byte tags of an entry. The values are the format: changing one changes
 /// `MAGIC`.
@@ -116,6 +117,8 @@ tags! {
         Builtin = 6,
         EmptyList = 7,
         EmptyAttrs = 8,
+        /// Relative path literal, rebased onto the importing file's directory on load.
+        RelPath = 9,
     }
 }
 
@@ -191,7 +194,6 @@ impl IrCache {
     /// `lint::Config::compile_key`, whose warnings the entry carries.
     pub fn key(
         &self,
-        path: &[u8],
         src: &[u8],
         system: &str,
         store_dir: &[u8],
@@ -201,7 +203,6 @@ impl IrCache {
         let mut h = blake3::Hasher::new();
         for part in [
             BUILD_ID.as_bytes(),
-            path,
             system.as_bytes(),
             store_dir,
             lint_key.as_bytes(),
@@ -326,12 +327,14 @@ fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
     out.extend_from_slice(b);
 }
 
-struct Ser {
+struct Ser<'a> {
     out: Vec<u8>,
     symbols: FileSymbols,
     base: u32,
     /// Heap constant word -> (is a global, its name); built from the live tables.
     rev: FxHashMap<u64, (bool, Sym)>,
+    /// Relative path literals compiled in this file, keyed by `Word::bits()`.
+    rel_paths: &'a FxHashMap<u64, RelPath>,
     ok: bool,
 }
 
@@ -344,7 +347,15 @@ pub fn serialize(
     diags: &[Diag],
     allows: &Allows,
 ) -> Option<Vec<u8>> {
-    serialize_file(ev, ir, base, diags, allows, FileSymbols::default())
+    serialize_file(
+        ev,
+        ir,
+        base,
+        diags,
+        allows,
+        FileSymbols::default(),
+        &FxHashMap::default(),
+    )
 }
 
 /// Include names the parser or compiler saw even when folding removed
@@ -356,6 +367,7 @@ pub(crate) fn serialize_file(
     diags: &[Diag],
     allows: &Allows,
     symbols: FileSymbols,
+    rel_paths: &FxHashMap<u64, RelPath>,
 ) -> Option<Vec<u8>> {
     let mut rev = FxHashMap::default();
     if let Some(b) = ev.globals.builtins {
@@ -371,6 +383,7 @@ pub(crate) fn serialize_file(
         symbols,
         base,
         rev,
+        rel_paths,
         ok: true,
     };
     s.node(ir);
@@ -399,7 +412,7 @@ pub(crate) fn serialize_file(
     Some(file)
 }
 
-impl Ser {
+impl Ser<'_> {
     fn sym(&mut self, s: Sym) {
         let (id, _) = self.symbols.insert_full(s);
         put_u32(&mut self.out, id as u32);
@@ -470,6 +483,12 @@ impl Ser {
                     return;
                 }
                 Some(Kind::Path) => {
+                    if let Some(rel) = self.rel_paths.get(&w.bits()) {
+                        self.tag(ConstTag::RelPath);
+                        self.out.push(u8::from(rel.trailing_slash));
+                        put_bytes(&mut self.out, &rel.text);
+                        return;
+                    }
                     let p = match w.view() {
                         runtime::Value::Path(p) => p,
                         _ => unreachable!(),
@@ -755,6 +774,8 @@ struct De<'a, 'e> {
     data: &'a [u8],
     syms: Vec<Sym>,
     base: u32,
+    /// Directory relative path literals are rebased onto.
+    base_dir: &'a [u8],
     /// Byte length of the file this entry belongs to: every stored position
     /// is an offset inside it.
     span: u32,
@@ -781,6 +802,7 @@ pub fn deserialize(
     data: &[u8],
     base: u32,
     span: u32,
+    base_dir: &[u8],
     stats: bool,
 ) -> Option<(IrRef, Vec<Diag>, Allows)> {
     let t0 = Instant::now();
@@ -792,6 +814,7 @@ pub fn deserialize(
         data: &data[MAGIC.len()..],
         syms: Vec::new(),
         base,
+        base_dir,
         span,
         budget: data.len(),
         frames: Vec::new(),
@@ -1027,6 +1050,26 @@ impl<'a> De<'a, '_> {
                 Some(b) => self.ev.arena.mk_path(b),
                 None => Word::NULL,
             },
+            Some(ConstTag::RelPath) => {
+                let trailing_slash = match self.u8() {
+                    0 => false,
+                    1 => true,
+                    _ => {
+                        self.ok = false;
+                        return Word::NULL;
+                    }
+                };
+                match self.bytes() {
+                    Some(text) if !text.is_empty() && !text.starts_with(b"/") => {
+                        let resolved = resolve_relative_path(self.base_dir, text, trailing_slash);
+                        self.ev.arena.mk_path(&resolved)
+                    }
+                    _ => {
+                        self.ok = false;
+                        Word::NULL
+                    }
+                }
+            }
             Some(ConstTag::Float) => {
                 let mut raw = [0u8; 8];
                 for r in raw.iter_mut() {
@@ -1595,6 +1638,55 @@ mod tests {
         assert_eq!(read(&mut ev, b"/t"), b"/t/payload");
         assert_eq!(read(&mut ev, b"/other"), b"/other/payload");
         assert_eq!(read(&mut ev, b"/t"), b"/t/payload");
+        assert_eq!(cache.hits(), 3);
+    }
+
+    #[test]
+    fn ir_cache_reuses_entry_across_directories_and_keeps_absolute_paths() {
+        let dir = tempdir().unwrap();
+        let mut cache = IrCache::locate(Some(dir.path().to_str().unwrap()), false).unwrap();
+        cache.min_size = 0;
+        cache.stats = false;
+        let cache = Arc::new(cache);
+        let source = br#"let x = "sub"; in [ ./same ../up ./dir/${x} /a/b/same ]"#;
+        let run = |file: &[u8], base_dir: &[u8]| -> Vec<Vec<u8>> {
+            let mut ev = EvalConfig::new().ir_cache(Some(cache.clone())).build();
+            let ir = ev.compile_file(file, source.to_vec(), base_dir).unwrap();
+            let val = ev.eval(ev.root_env, ir).unwrap();
+            let runtime::Value::List(list) = val.view() else {
+                panic!("list")
+            };
+            list.cells()
+                .iter()
+                .map(|c| {
+                    let w = ev.force(c.get()).unwrap();
+                    let runtime::Value::Path(p) = w.view() else {
+                        panic!("path")
+                    };
+                    p.path.to_vec()
+                })
+                .collect()
+        };
+        assert_eq!(
+            run(b"/a/b/f.nix", b"/a/b"),
+            vec![
+                b"/a/b/same".to_vec(),
+                b"/a/up".to_vec(),
+                b"/a/b/dir/sub".to_vec(),
+                b"/a/b/same".to_vec(),
+            ]
+        );
+        // Same source at a different store path and depth hits and rebases only
+        // the relative literals, leaving the colliding absolute literal intact.
+        assert_eq!(
+            run(b"/x/y/z/f.nix", b"/x/y/z"),
+            vec![
+                b"/x/y/z/same".to_vec(),
+                b"/x/y/up".to_vec(),
+                b"/x/y/z/dir/sub".to_vec(),
+                b"/a/b/same".to_vec(),
+            ]
+        );
         assert_eq!(cache.hits(), 1);
     }
 
@@ -1603,7 +1695,7 @@ mod tests {
     #[test]
     fn a_malformed_entry_is_a_miss_and_never_a_crash() {
         let (mut ev, bytes, base, span) = entry();
-        let mut loads = |b: &[u8]| deserialize(&mut ev, b, base, span, false).is_some();
+        let mut loads = |b: &[u8]| deserialize(&mut ev, b, base, span, b"/", false).is_some();
         assert!(loads(&bytes), "the entry it made loads");
 
         // An overlong zero name count is valid. Overflowing the u32 count
@@ -1710,7 +1802,8 @@ mod tests {
                     }
                     let mut bad = bytes.clone();
                     bad[i] = b;
-                    let Some((ir, _, _)) = deserialize(&mut ev, &bad, base, span, false) else {
+                    let Some((ir, _, _)) = deserialize(&mut ev, &bad, base, span, b"/", false)
+                    else {
                         continue;
                     };
                     loaded += 1;
@@ -1740,7 +1833,7 @@ mod tests {
         reader.discard_rejected(&key, Some(&rejected));
         reader.discard_rejected(&key, None);
         let saved = reader.read(&key).expect("preserve the replacement");
-        assert!(deserialize(&mut ev, &saved, base, span, false).is_some());
+        assert!(deserialize(&mut ev, &saved, base, span, b"/", false).is_some());
 
         writer.write(&key, &rejected);
         reader.discard_rejected(&key, Some(&rejected));
@@ -1784,23 +1877,28 @@ mod tests {
     }
 
     #[test]
-    fn key_distinguishes_nul_in_the_path_from_nul_in_the_system() {
+    fn key_distinguishes_nul_in_the_system_from_nul_in_the_store_dir() {
         let dir = tempdir().unwrap();
         let cache = IrCache::locate(Some(dir.path().to_str().unwrap()), false).unwrap();
-        let key = |path: &[u8], system: &str| {
-            cache.key(
-                path,
-                b"builtins.currentSystem",
-                system,
-                b"/nix/store",
-                "",
-                false,
-            )
+        let key = |system: &str, store_dir: &[u8]| {
+            cache.key(b"builtins.currentSystem", system, store_dir, "", false)
         };
-        assert_ne!(
-            key(b"/t/f.nix\0left", "right"),
-            key(b"/t/f.nix", "left\0right")
-        );
+        assert_ne!(key("x86_64\0left", b"right"), key("x86_64", b"left\0right"));
+    }
+
+    #[test]
+    fn malformed_rel_path_entry_is_rejected() {
+        let mut ev = Evaluator::new();
+        for (flag, text) in [(2u8, &b"./a"[..]), (0, b""), (0, b"/abs")] {
+            let mut raw = Vec::from(MAGIC.as_slice());
+            raw.push(0); // no names
+            raw.push(IrTag::Const.into());
+            raw.push(ConstTag::RelPath.into());
+            raw.push(flag);
+            put_bytes(&mut raw, text);
+            raw.extend_from_slice(&[0, 0]); // no diags, no allows
+            assert!(deserialize(&mut ev, &raw, 0, 16, b"/t", false).is_none());
+        }
     }
 
     /// The nesting cap is sized for the evaluator's stack, not a test
@@ -1814,7 +1912,7 @@ mod tests {
             .stack_size(64 << 20)
             .spawn(move || {
                 let (mut ev, _, base, span) = entry();
-                deserialize(&mut ev, &deep, base, span, false).is_some()
+                deserialize(&mut ev, &deep, base, span, b"/", false).is_some()
             })
             .expect("spawn");
         assert!(!t.join().expect("decode"));

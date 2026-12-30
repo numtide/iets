@@ -8,7 +8,7 @@ directory with no daemon and no signature.
 
 | store | default root | entry | keyed on |
 |---|---|---|---|
-| compiled IR | `~/.cache/iets/ir` | one file | build id, path, system, store directory, `pure-eval`, lint levels, source |
+| compiled IR | `~/.cache/iets/ir` | one file | build id, system, store directory, `pure-eval`, lint levels, source |
 | tracing runs | `~/.cache/iets/trace` | one file in a directory | the whole command; for the count of a revision, the SCM and the revision |
 | fetched inputs | `~/.cache/iets/inputs` | one file | the store path the lock implies |
 | Git clones | `~/.cache/iets/git` | one bare repository | the URL |
@@ -130,7 +130,10 @@ the store directory, the compile-time lint levels, and `pure-eval`. Without
 `pure-eval` in the key, an impure run's entry would answer a pure run, and
 `builtins.currentSystem or "fallback"` would give the system. Every other
 constant is stored by name and looked up in the live tables on load, so the
-search path follows the run.
+search path follows the run. The file path is not in the key. Source positions
+and relative path literals are stored relative to the file and rebased onto the
+importing file's directory on load, so unchanged files hit across checkouts and
+store paths.
 
 With `--no-tracing-cache`, `eval-jobs` uses no other cache, so its effect is
 easy to see. On `nixos/release-small.nix` with four workers on a 16-core EPYC:

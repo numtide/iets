@@ -24,6 +24,7 @@ use crate::build::outputs::Pulled;
 use crate::build::realise::{self, Realiser};
 use crate::builtins::derivation::DrvState;
 use crate::builtins::{self, store_hooks};
+use crate::compile::RelPath;
 use crate::compile::cache::{self, IrCache};
 use crate::compile::ir::{
     AttrElemIr, AttrsIr, BindIr, BindScope, Ir, IrRef, LambdaIr, LetIr, ParamIr, SelectIr,
@@ -317,6 +318,13 @@ pub struct WellKnown {
     pub version: Sym,
     pub path: Sym,
     pub prefix: Sym,
+}
+
+struct Compiled {
+    ir: IrRef,
+    bypass_ir: bool,
+    diags: Vec<Diag>,
+    rel_paths: FxHashMap<u64, RelPath>,
 }
 
 /// Clone gives a fiber its own evaluator: shared tables by handle, a
@@ -1173,7 +1181,7 @@ impl Evaluator {
         let file = self.files.add_text(path, src);
         let lints = self.compile_lints(path);
         self.compile_source_inner(file, src, base_dir, extra_scope, Some(&lints))
-            .map(|(ir, _, _)| ir)
+            .map(|c| c.ir)
     }
 
     /// `compile_source` for the file at `path`, without the IR cache.
@@ -1187,7 +1195,7 @@ impl Evaluator {
         let file = self.add_file(path, &src);
         let lints = self.compile_lints(path);
         self.compile_source_inner(file, &src, base_dir, extra_scope, Some(&lints))
-            .map(|(ir, _, _)| ir)
+            .map(|c| c.ir)
     }
 
     /// `compile_source` for an embedded source (corepkgs, `call-flake.nix`):
@@ -1195,7 +1203,7 @@ impl Evaluator {
     pub fn compile_internal(&mut self, path: &[u8], src: &[u8]) -> EvalResult<IrRef> {
         let file = self.files.add_text(path, src);
         self.compile_source_inner(file, src, b"/", None, None)
-            .map(|(ir, _, _)| ir)
+            .map(|c| c.ir)
     }
 
     /// `compile_source` plus whether to bypass the IR cache and the lint
@@ -1207,7 +1215,7 @@ impl Evaluator {
         base_dir: &[u8],
         extra_scope: Option<&[Sym]>,
         lints: Option<&lint::Config>,
-    ) -> EvalResult<(IrRef, bool, Vec<Diag>)> {
+    ) -> EvalResult<Compiled> {
         let base = self.files[file.0 as usize].base;
         let ast = syntax::parse(src, file, &mut self.interner)
             .map_err(|e| Error::boxed(ErrorKind::Parse, e.msg, Pos(base + e.span.start)))?;
@@ -1227,6 +1235,7 @@ impl Evaluator {
         let r = c.compile_root(extra_scope);
         let used_home = c.used_home.get();
         let diags = mem::take(&mut c.diags);
+        let rel_paths = mem::take(&mut c.rel_paths);
         self.arena
             .stats
             .note(Stat::Ir, self.arena.bytes_allocated - before);
@@ -1257,7 +1266,12 @@ impl Evaluator {
                     .skip(parsed)
                     .any(|s| s.0 as usize >= self.initial_symbols)
             });
-        Ok((ir, bypass_ir, diags))
+        Ok(Compiled {
+            ir,
+            bypass_ir,
+            diags,
+            rel_paths,
+        })
     }
 
     /// `compile_source` for an imported file, through the IR cache when it is on.
@@ -1279,13 +1293,12 @@ impl Evaluator {
         let Some(cache) = self.ir_cache.clone() else {
             return self.compile_path(path, src, base_dir, None);
         };
-        if src.len() < cache.min_size || base_dir != dir_of(path) {
+        if src.len() < cache.min_size {
             return self.compile_path(path, src, base_dir, None);
         }
         let t0 = Instant::now();
         let lints = self.compile_lints(path);
         let key = cache.key(
-            path,
             &src,
             self.current_system,
             &self.store_dir,
@@ -1297,7 +1310,7 @@ impl Evaluator {
         if let Some(bytes) = cache.read(&key) {
             let before = self.arena.bytes_allocated;
             let span = u32::try_from(src.len()).unwrap_or(u32::MAX);
-            let loaded = cache::deserialize(self, &bytes, base, span, cache.stats);
+            let loaded = cache::deserialize(self, &bytes, base, span, base_dir, cache.stats);
             self.arena
                 .stats
                 .note(Stat::Ir, self.arena.bytes_allocated - before);
@@ -1324,11 +1337,16 @@ impl Evaluator {
         self.interner.file_symbols = Some(Box::default());
         let compiled = self.compile_source_inner(file, &src, base_dir, None, Some(&lints));
         let symbols = self.interner.file_symbols.take().expect("compiling a file");
-        let (ir, bypass_ir, diags) = compiled?;
+        let Compiled {
+            ir,
+            bypass_ir,
+            diags,
+            rel_paths,
+        } = compiled?;
         let t1 = Instant::now();
         let allows = self.files[file.0 as usize].allows();
         let stored = !bypass_ir
-            && cache::serialize_file(self, ir, base, &diags, allows, *symbols)
+            && cache::serialize_file(self, ir, base, &diags, allows, *symbols, &rel_paths)
                 .is_some_and(|bytes| cache.store(&key, &bytes));
         if cache.stats {
             let (action, phase) = if stored {

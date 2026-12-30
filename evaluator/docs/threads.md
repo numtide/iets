@@ -1,7 +1,8 @@
 # Several threads
 
 By default 8 threads evaluate, but no more than this process has processors. `par.rs` has the memory model, `par/schedule.rs` says who
-runs, `team.rs` has claims and passes, `offer.rs` gives cells to the helpers, and `ahead.rs` has the rule for their work.
+runs, `team.rs` has claims and passes, `offer.rs` gives cells to the helpers, `ahead.rs` has the rule for their work, and `early.rs` has the
+effects of their work.
 
 ## Why the result is that of one thread
 
@@ -12,11 +13,50 @@ runs, `team.rs` has claims and passes, `offer.rs` gives cells to the helpers, an
    The form of `run` for one thread does not look at the end of a part of the heap, so the parts are joined before it starts.
    A host can catch the error and go on. Then `Vm::go_together` starts a new team, but only 32 times: each team takes new room in the heap
    and in the tables of the code. For an error that the host ignores (`EC_TRY`), there is no second pass: only the class counts.
-4. **Some results need the order of one thread**: which names a set got first, or a text that a helper would print. Such code calls
-   `vm.need_order()?`, and the program starts again with one thread and a new heap. It costs the time of the whole evaluation.
+4. **An effect of a helper comes when the main thread uses the value.** Nix writes an object, says a message, reads a file and gives a number to a
+   new name when it evaluates an expression. A helper only notes this in its log. See "Effects" below.
+5. **Very few results need the order of one thread.** Such code calls `vm.need_order(why)?`, and the program starts again with one thread and a
+   new heap. It costs the time of the whole evaluation, so it is only for what a user can see: a value, or which error comes and its text.
 
-The log of Nix (`_NIX_EVAL_CORE_LOG`) has the line of the evaluator that asked for the new start. `NIXEVAL_COUNTS=FILE` shows each new
-start, and the suites fail if a case has one and is not in `tests/starts`.
+**A message never causes a new start.** Exact are the values, the paths of the derivations, which messages appear, how often each one appears, and
+the error that the user sees. With several threads the order of messages may be another one; with one thread it is that of Nix. Point 4 gives the order of
+Nix with several threads, too, but the messages of code that Nix runs only for the text of an error come in the second pass, so after others.
+
+The log of Nix (`_NIX_EVAL_CORE_LOG`) has the line of the evaluator that asked for the new start, its reason, and the last error at that time, which something has perhaps caught.
+`NIXEVAL_COUNTS=FILE` shows each new start, and the suites fail if a case has one and is not in `tests/starts`.
+
+## Effects
+
+- The part of the log that belongs to one thunk is a span. The state of the thunk has the number of its span in place of the height. `Vm::use_early`
+  is the first use by the main thread: it gives the height, and `Vm::need_span` does the effects, each one time. If a helper uses such a value, its
+  own log gets the number.
+- The main thread uses each value where Nix evaluates it first. So its log of names (`rank.rs`) is that of Nix, and it always knows the order of the
+  names of a set: `vm.knows_order()`.
+- A helper does not know this order. It goes through a set with `vm.walk_ahead(names, step)`, which notes the effects of each name. The main thread
+  puts the names in order, and does the effects up to the last step of Nix. If two steps end in different ways, the helper gives up.
+- A helper forgets the effects of a guess that does not count (`forget_effects`).
+- A thunk that fails in a helper runs again if somebody needs it, but Nix keeps its error and gives its messages one time. So a helper gives up if
+  `tryEval` catches an error, and a thunk that failed had a message: its own, or one of a value that it used. A span has a bit for this.
+- A name or a file that the main thread has in its log already is not noted (`Known` in `rank.rs`). That keeps the logs small.
+- `effects.rs` has the logs. All threads read them without a lock: a helper writes the state of the thunk after its effects. An effect needs 4 bytes
+  and a span 8. They stay until the end of the evaluation: about 270 MB for one system of nixpkgs. A full table is no error: the helper gives its thunk
+  back.
+- A literal that a helper read is `DONE` and not `EARLY`, because Nix has no thunk there.
+- **`EARLY` does not say that Nix has a thunk.** Perhaps the main thread used another value for which the helper made this one. Only a printer can see
+  the difference, so it asks `vm.known_value(cell)`, and this is a reason for `need_order`.
+
+What still needs a new start, and why:
+
+| Place | What the user would see |
+|---|---|
+| `Vm::known_value` | whether a printed value has «thunk» at this place |
+| `Vm::use_early` and `Vm::note_deep_error` | whether there are too many calls, and where |
+| `slow.rs`, a value that failed in a `tryEval` and fails again | the trace of this error |
+| `report.rs`, a function that has a value now | the place of an error |
+| `team.rs`, a call of a function with a value and an error | which of them comes |
+| `added.rs`, the first question to the store that failed; a file that nobody can read, before the next question to a filter | which error comes |
+| `gen.rs`, no room for the functions of several threads | an error in place of a value |
+| `check.rs`, a syntax error in a file, without a host | an error in place of a value |
 
 ## Rules for each line of code
 
@@ -44,10 +84,13 @@ start, and the suites fail if a case has one and is not in `tests/starts`.
 
 **Order and texts**
 
-- `vm.may_print()` is the only door for a text to stderr. `vm.warn` and `vm.tell` ask it.
-- `vm.need_main()?` comes before a read of the network, of a flake or of Git.
-- `vm.see_in_order(set, |vm, name, cell| ..)` goes through a set in the order of Nix. With several threads the order is not known, so an
-  error or a text in it needs a new start. `vm.unordered(count, |vm| ..)` is the part that does this; `count` is the number of ways to end.
+- `vm.say(message)` is the only door for a text to stderr. The code asks `vm.may_print()` before it makes the text. A helper may print, too: `say` keeps
+  the message for the main thread.
+- `vm.need_main()?` comes before a read of the network, of a flake or of Git, and before a text that shows a value.
+- `vm.see_in_order(set, |vm, name, cell| ..)` goes through a set in the order of Nix, for the main thread. Code that a helper runs, too, uses
+  `vm.walk_ahead` there.
+- Code that makes a name of a set out of a text calls `vm.note_name(name)`, and code that reads a file `vm.note_file(file)`.
+- A new reason for `vm.need_order` needs a line in the table above. A warning, a trace, or an error that `tryEval` catches is no reason.
 - A builtin that is about to force many cells calls `vm.offer_items(list, How::Value)` or `vm.offer_slots(set, how)` first. One that calls a
   function for each item uses `vm.calls(f, list)` and `vm.do_call(&calls, i)`. Offer only what Nix surely forces if nothing fails, and in the
   order in which the main thread needs it.
@@ -65,14 +108,8 @@ checks it, and `builtins/limits.rs` says for each builtin what limits it.
   other threads need too, such as late code, runs in `for_others`: this work cannot stop.
 - Before a large text, list or buffer: `vm.ask_room(bytes)?`. Before a set of any size: `vm.ask_names(count)?`. Before the read of a file:
   `vm.ask_to_read(path, most)?`. For the main thread, each of these costs one comparison.
-- The main thread forces nothing out of the order of Nix, also not to know the result of `==` sooner. `vm.settle(&cells)` lets the helpers
-  evaluate the cells, and the main thread only reads what is there. If this gives no answer, it needs the order. A helper may not ask the
-  host. So the main thread asks for the references that helpers needed, and they try again.
-- `settle` waits without an end only if each cell that is left has a helper that works, and Nix surely needs the cell. A helper that rests, that
-  waits for a turn, or whose cell waits for a guess or for an open cell of the main thread does not count.
-- The cells of `settle` come first. A helper with such a cell, or that one of them waits for, needs no share of the memory and has room beyond the
-  goal of the collector (`let_helpers_use_for_asked`). If all other helpers rest at their limit, some put their tasks back (`end_rests_for_asked`).
-  Without this, a large evaluation has no answer near the goal, and starts again with one thread.
+- The main thread forces nothing out of the order of Nix, also not to know the result of `==` or `deepSeq` sooner. It goes through the values one after
+  the other, and waits for a helper only at a value that it needs now.
 - A host that asks for many small values, one after the other, says before which ones, and which attributes it reads (`soon` with
   `EC_NEED_SMALL`). The helpers do this before all that waits already. Before each question, the main thread looks if they still work on it.
 - A guess is something that a helper evaluates and Nix perhaps not, inside of a value that Nix needs: `vm.guess(|vm| ..)`. The main thread does
@@ -101,10 +138,23 @@ Nix gives an error if too many calls are active where a thunk is needed first. S
 the main thread looks at it at the first use (`height.rs`). A helper has the same limits as the main thread. After eight tasks that were too
 deep, no helper takes a task until the end of the evaluation: in a chain that is nearly too deep, each of them loses its work.
 
+## Words that several threads use without a lock
+
+| Word | Who writes | Order |
+|---|---|---|
+| entry of a log (`effects.rs`) | its helper, one time; later only the main thread, or a helper in its own log | `Relaxed`. The state of the thunk is written after it with `Release`, and read before it with `Acquire` |
+| place of a chunk (`effects.rs`) | the thread that makes the chunk, one time | `Release`, and `Acquire` |
+| a span (`effects.rs`) | its helper, before anybody has the number | as an entry |
+| `Table::span_chunks`, `Log::size` | all, and the helper at its end | `Relaxed`: they are only numbers |
+| `Known::names`, `Known::files` (`rank.rs`) | the main thread | `Relaxed`. A bit that a helper sees too late costs one more entry. If it sees the bit, the main thread noted the name before it can use a value of this helper |
+
+A rare effect (a message, a walk, a folder) and a large span are in a table with a lock.
+
 ## Interfaces that stay
 
 | Name | Use |
 |---|---|
+| `vm.knows_order()`, `vm.is_sequential()` | this is the main thread; no helper has started until now |
 | `par::is_on()`, `par::has_helpers()` | more than one thread may run; a helper has started. Before the first one, the order is that of Nix |
 | `par::wait_idle(vm)` | the only way to stop threads, for the main thread when it runs no thunk. After it, all sleep and nobody has a lock |
 | `Vm::keep_room::<HELPER>()` | the only place between two steps that looks at the limits of the heap. False: the helper gives up |

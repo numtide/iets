@@ -79,7 +79,9 @@ checks it, and `builtins/limits.rs` says for each builtin what limits it.
   not wait for it, and makes no guess.
 - The main thread needs the cells that it gave away last first, because they belong to what it evaluates now. So the queue has the order of the
   main thread (`Task::order`), and a task that a cell gives away has the order of this cell, its *root*. The helpers end one test of NixOS before
-  they start the next one: many halves need much memory, and a collection stops them all.
+  they start the next one: many halves need much memory, and a collection stops them all. As long as a root made
+  little (`ahead::order_for_tasks`), its tasks come after the whole cells of its list: for many small packages, each question for a part of a cell
+  costs more than the part.
 - All helpers together may be 64 MB and twice the memory of the main thread ahead of it, for this root and those before it. All work ahead
   together, with large results, may need 1 GB. At these limits, they rest.
 - `ahead.rs` counts the pieces of the heap that a helper filled for a cell. When the main thread has used the cell, they are no work ahead any

@@ -267,7 +267,13 @@ impl Vm {
         if self.is_worth(&task) {
             let calls = self.active_calls();
             let root = self.heap.root;
-            self.par.team.push(Task { calls, is_far: ahead::is_far(root), root, order: ahead::order_of(root), ..task });
+            self.par.team.push(Task {
+                calls,
+                is_far: ahead::is_far(root),
+                root,
+                order: ahead::order_for_tasks(root),
+                ..task
+            });
             self.start_for_task();
         }
     }

@@ -84,6 +84,8 @@ static ROOTS: [Root; MAX_THREADS] = [const {
 /// A part of the heap that one thread filled for one root: words of objects or of thunks.
 pub(crate) type Piece = (Word, Word);
 
+/// A cell that made so much is a large one: see `order_for_tasks`. Most packages need less, and a test or a system needs more.
+const LARGE_ROOT: usize = 16 << 20;
 /// Many small cells count together, with the last one of them.
 pub(crate) const SMALL_ROOT: usize = 128 << 10;
 
@@ -329,9 +331,20 @@ fn count_used() {
     });
 }
 
-/// For the tasks that this root gives away. Something without a root is for a question of the main thread, which waits.
-pub(crate) fn order_of(root: u32) -> u64 {
+/// Something without a root is for a question of the main thread, which waits.
+fn order_of(root: u32) -> u64 {
     root_of(root).map_or(u64::MAX, |root| root.order.load(Ordering::Relaxed))
+}
+
+/// `Task::order` for the tasks that this root gives away. If its cell is a large one, the helpers end it before they start the next one.
+/// But the parts of a small cell are not worth a question to another thread as long as whole cells wait.
+pub(crate) fn order_for_tasks(root: u32) -> u64 {
+    match root_of(root) {
+        Some(root) if root.made.load(Ordering::Relaxed) < LARGE_ROOT => {
+            root.order.load(Ordering::Relaxed) & !(u32::MAX as u64)
+        }
+        _ => order_of(root),
+    }
 }
 
 /// What the helpers made for this root and for those that the main thread needs before it.
@@ -831,6 +844,20 @@ mod tests {
         assert_eq!(root_of(late).map(|root| root.number.load(Ordering::Relaxed)), None);
         let next = start_root(1, 1, false);
         assert_eq!((order_of(late), made_until(next)), (u64::MAX, ALL_AHEAD), "nobody has used it");
+        forget();
+    }
+
+    #[test]
+    fn the_parts_of_a_small_cell_come_after_whole_cells() {
+        let (_lock, _vm) = vm();
+        forget();
+        let [list, cell] = [5 << 32, 9];
+        let root = start_root(1, list | cell, false);
+        note_made(LARGE_ROOT - 1, root);
+        assert_eq!(order_for_tasks(root), list);
+        note_made(1, root);
+        assert_eq!(order_for_tasks(root), list | cell);
+        assert_eq!(order_for_tasks(0), u64::MAX, "for a question");
         forget();
     }
 

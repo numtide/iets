@@ -3,7 +3,7 @@
 # run.sh text FILE..               compares the programs in files. The first byte is the format: s, l, j, x, n or y (oracle.cc).
 # run.sh show SEED FIRST COUNT     prints programs
 # JOBS=5   MODE=helpers|all   GROUP=1: programs for one evaluator   PLACES=1: also compare traces   BUILD=0: no build
-# MEMORY=16G: for each of the JOBS   SLICE=NAME: the systemd slice for them
+# ROOM=16G: the memory for each of the JOBS   SLICE=NAME: the systemd slice for them
 # DEPTH=1000: max-call-depth   STATE=1: programs that show what an operation evaluated (src/state.rs)
 # $OUT/fuzz/report.txt gets each kind of difference with a small program. The exit code is not 0 if there is one.
 set -euo pipefail
@@ -38,7 +38,7 @@ fuzz() {
   mkdir -p "$folder"
   : >"$folder/report.txt"
   WORK=$folder REPORT=$folder/report.txt systemd-run --user --scope -q ${SLICE:+--slice="$SLICE"} \
-    -p MemoryMax="${MEMORY:-16G}" -p MemorySwapMax=0 -p OOMPolicy=continue nice -n 15 "$CARGO_TARGET_DIR/debug/fuzz" "$@"
+    -p MemoryMax="${ROOM:-16G}" -p MemorySwapMax=0 -p OOMPolicy=continue nice -n 15 "$CARGO_TARGET_DIR/debug/fuzz" "$@"
 }
 
 case $command in

@@ -5,7 +5,7 @@ First another process has most of the memory for one second, or pages of a file 
 new start without it, and no job without its result. `again`: the evaluator needs more memory than there is, so the program begins again
 before the system ends it. `names`: a job with very many names of attributes, in the memory that Nix needs for it. `full`: the evaluator
 really cannot go on. Then nix-eval-jobs may not look successful. `shared`: jobs with the same failed value. All need systemd-run, and those
-with jobs need NIX_EVAL_JOBS, a nix-eval-jobs with the libraries of PACKAGE. MEMORY=6G is the limit for a program with free memory, and SLICE
+with jobs need NIX_EVAL_JOBS, a nix-eval-jobs with the libraries of PACKAGE. ROOM=6G is the limit for a program with free memory, and SLICE
 names the systemd slice."""
 
 import json
@@ -19,7 +19,7 @@ import time
 
 NIX = os.path.dirname(os.environ.get("NIX_ORACLE", "/nix/store/2k0k60h2bzva1ic8smphmppq7d5fi5s3-nix-2.36.0/bin/nix-instantiate"))
 MB = 1 << 20
-ROOM = {"other": 700 * MB, "file": 450 * MB, "nothing": os.environ.get("MEMORY", "6G")}
+ROOM = {"other": 700 * MB, "file": 450 * MB, "nothing": os.environ.get("ROOM", "6G")}
 SLICE = os.environ.get("SLICE")
 SECONDS = 1.0
 JOBS = 300

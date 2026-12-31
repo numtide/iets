@@ -20,7 +20,7 @@ default: a test without its data says `not run`.
 cases that may have the state `again`, and `random/TOOL/WAY` for the random tools. A part that could not run is `not run`,
 which is not good.
 
-`fuzz/run.sh`, `limits.sh` and `package/memory.py` start each program in a systemd scope with a limit. `MEMORY=3G` is another limit, and
+`fuzz/run.sh`, `limits.sh` and `package/memory.py` start each program in a systemd scope with a limit for the memory. `ROOM=3G` is another limit, and
 `SLICE=NAME` puts the scopes into a slice.
 
 ## Speed against the number of threads

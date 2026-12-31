@@ -2,14 +2,14 @@
 # limits.sh BIN   checks that each full area ends the program with a text and exit 1, but only if nothing in it is free
 # With 8 GB of address space, the objects have 1 GB and the thunks have 512 MB, so a full heap is cheap.
 # It also checks that the evaluator works with a small address space, and without helper threads.
-# MEMORY=6G: for each program   SLICE=NAME: the systemd slice for them
+# ROOM=6G: the memory for each program   SLICE=NAME: the systemd slice for them
 set -uo pipefail
 bin=$(realpath "$1")
 code=0
 
 run() {
   systemd-run --user --scope -q --expand-environment=no ${SLICE:+--slice="$SLICE"} \
-    -p TasksMax="${threads:-100}" -p MemoryMax="${MEMORY:-6G}" -p MemorySwapMax=0 nice -n 15 timeout 60 \
+    -p TasksMax="${threads:-100}" -p MemoryMax="${ROOM:-6G}" -p MemorySwapMax=0 nice -n 15 timeout 60 \
     bash -c 'ulimit -v "$0"; exec "$@"' "$1" "$bin" --eval --strict -E "$2" 2>&1
 }
 

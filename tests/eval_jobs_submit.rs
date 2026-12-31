@@ -18,7 +18,8 @@ use buffa::EnumValue;
 use buffa::bytes::Bytes;
 use connectrpc::server::{ConnectionInfo, Server};
 use connectrpc::{
-    ConnectError, InboundStream, RequestContext, Response, Router, ServiceResult, ServiceStream,
+    ConnectError, InboundStream, Limits, RequestContext, Response, Router, ServiceResult,
+    ServiceStream,
 };
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -280,7 +281,10 @@ impl TestServer {
                 .enable_all()
                 .build()
                 .unwrap();
-            let server = Server::new(svc.register(Router::new()));
+            let limits = Limits::default()
+                .with_max_message_size(16 * 1024 * 1024)
+                .with_max_request_body_size(16 * 1024 * 1024);
+            let server = Server::new(svc.register(Router::new())).with_limits(limits);
             rt.block_on(serve(server, url_tx, stop_rx));
         });
         let url = url_rx.recv().unwrap();

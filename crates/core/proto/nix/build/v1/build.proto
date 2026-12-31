@@ -6,7 +6,7 @@
 // separate one). Derivations travel as typed BuildNode records
 // with no ATerm files on the wire.
 //
-// Every uncompressed message is at most 4 MiB.
+// Every uncompressed message is at most 16 MiB.
 edition = "2023";
 
 package nix.build.v1;

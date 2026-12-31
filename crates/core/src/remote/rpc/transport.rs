@@ -23,6 +23,9 @@ use crate::error::{Error, Result};
 use crate::fetch::http::{Url, netrc_authorization, tls_config};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const H2_STREAM_WINDOW_BYTES: u32 = 8 * 1024 * 1024;
+const H2_CONN_WINDOW_BYTES: u32 = 32 * 1024 * 1024;
+const H2_MAX_FRAME_BYTES: u32 = 1024 * 1024;
 const H2_MAX_SEND_BUF_BYTES: usize = 2 * 1024 * 1024;
 const ZSTD_LEVEL: i32 = 1;
 
@@ -338,14 +341,20 @@ pub(crate) async fn connect_h2(
     max_concurrent: usize,
     map_err: impl FnOnce(&ConnectError) -> Error,
 ) -> Result<SharedHttp2Connection> {
+    // Explicit windows avoid hyper's `adaptive_window(true)` resetting both
+    // initial windows to 64 KiB, which stalls bursty transfers on LAN and Unix
+    // sockets.
     let builder = Http2Connection::builder()
         .establishment_timeout(CONNECT_TIMEOUT)
-        .adaptive_window(true)
+        .adaptive_window(false)
         .keep_alive_interval(Duration::from_secs(30))
         .keep_alive_timeout(Duration::from_secs(10))
         .keep_alive_while_idle(true)
         .h2_settings(|b| {
-            b.max_send_buf_size(H2_MAX_SEND_BUF_BYTES);
+            b.initial_stream_window_size(H2_STREAM_WINDOW_BYTES)
+                .initial_connection_window_size(H2_CONN_WINDOW_BYTES)
+                .max_frame_size(H2_MAX_FRAME_BYTES)
+                .max_send_buf_size(H2_MAX_SEND_BUF_BYTES);
         });
     let conn = match &endpoint.target {
         Target::Tcp { tls: false, .. } => {

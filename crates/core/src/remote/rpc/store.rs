@@ -59,11 +59,13 @@ const MAX_META_BATCH: usize = 512;
 pub(crate) struct StoreCaps {
     pub(crate) writable: bool,
     pub(crate) accepts_local_paths: bool,
+    pub(crate) accepts_local_path_filter: bool,
     pub(crate) serves_local_paths: bool,
     pub(crate) supports_ensure: bool,
     pub(crate) accepts_unsigned: Option<bool>,
     pub(crate) supports_roots: bool,
     pub(crate) max_frame_bytes: usize,
+    pub(crate) max_batch_digests: Option<usize>,
 }
 
 /// Decoded store object metadata returned by `StoreService`.
@@ -127,11 +129,13 @@ impl StoreClient {
         let caps = StoreCaps {
             writable: v.writable.unwrap_or(false),
             accepts_local_paths: v.accepts_local_paths.unwrap_or(false),
+            accepts_local_path_filter: v.accepts_local_path_filter.unwrap_or(false),
             serves_local_paths: v.serves_local_paths.unwrap_or(false),
             supports_ensure: v.supports_ensure.unwrap_or(false),
             accepts_unsigned: v.accepts_unsigned,
             supports_roots: v.supports_roots.unwrap_or(false),
             max_frame_bytes: frame_limit("store", &url, v.max_frame_bytes)?,
+            max_batch_digests: v.max_batch_digests.filter(|&n| n > 0).map(|n| n as usize),
         };
         Ok(Self {
             client,
@@ -201,7 +205,11 @@ impl StoreClient {
         }
         let mut out = Vec::new();
         let mut seen = FxHashSet::default();
-        for chunk in paths.chunks(MAX_VALID_BATCH) {
+        let chunk_size = self
+            .caps
+            .max_batch_digests
+            .map_or(MAX_VALID_BATCH, |n| n.min(MAX_VALID_BATCH));
+        for chunk in paths.chunks(chunk_size) {
             let mut digests = Vec::with_capacity(chunk.len());
             for p in chunk {
                 let d = store_path_digest(p)?;
@@ -271,6 +279,10 @@ impl StoreClient {
         if paths.is_empty() {
             return Ok(());
         }
+        let chunk_size = self
+            .caps
+            .max_batch_digests
+            .map_or(chunk_size, |n| n.min(chunk_size));
         let mut reqs = Vec::with_capacity(paths.len().div_ceil(chunk_size));
         for chunk in paths.chunks(chunk_size) {
             let mut digests = Vec::with_capacity(chunk.len());
@@ -281,6 +293,7 @@ impl StoreClient {
             reqs.push(BatchGetObjectInfoRequest {
                 digests,
                 include_metadata: Some(include_metadata),
+                local_only: Some(true),
             });
         }
         if reqs.len() == 1 {
@@ -293,7 +306,9 @@ impl StoreClient {
                 self.client.batch_get_object_info(req),
             )?
             .map_err(|e| rpc_err(&self.url, "BatchGetObjectInfo", &e))?;
-            for obj in &resp.view().objects {
+            let view = resp.view();
+            check_object_errors(&self.url, &view.errors)?;
+            for obj in &view.objects {
                 on_obj(obj)?;
             }
             return Ok(());
@@ -319,7 +334,9 @@ impl StoreClient {
                     .map_err(|e| Error::Protocol(format!("BatchGetObjectInfo task failed: {e}")))?
                     .map_err(|_| timeout_err(url, "BatchGetObjectInfo"))?
                     .map_err(|e| rpc_err(url, "BatchGetObjectInfo", &e))?;
-                for obj in &resp.view().objects {
+                let view = resp.view();
+                check_object_errors(url, &view.errors)?;
+                for obj in &view.objects {
                     on_obj(obj)?;
                 }
             }
@@ -435,6 +452,7 @@ impl StoreClient {
         };
 
         let allow_local = self.is_unix && self.caps.accepts_local_paths;
+        let allow_local_filter = allow_local && self.caps.accepts_local_path_filter;
         let mut sent_count: u64 = 0;
         let mut total_bytes: u64 = 0;
         let mut next_handle: u32 = 1;
@@ -462,7 +480,7 @@ impl StoreClient {
                             &mut self.slab,
                         )?;
                         let (delivery, mut needs_stream) =
-                            pick_delivery(at, allow_local, &mut self.filters);
+                            pick_delivery(at, allow_local, allow_local_filter, &mut self.filters);
                         let is_hint = matches!(delivery, Delivery::LocalHint(_));
                         let mut header = ObjectHeader {
                             handle: Some(handle),
@@ -748,6 +766,20 @@ impl StoreClient {
                         Error::Store(format!("store '{}' has no '{path}'", self.url)).local(),
                     );
                 }
+                Some(GetMsgView::Error(e)) => {
+                    let digest = parse_digest20(e.digest)?;
+                    let Some(path) = wanted.remove(&digest) else {
+                        return Err(Error::Protocol(
+                            "GetObjects reported error for unrequested digest".into(),
+                        ));
+                    };
+                    let msg = e.message.filter(|m| !m.is_empty()).unwrap_or("read failed");
+                    return Err(Error::Store(format!(
+                        "store '{}' failed to read '{path}': {msg}",
+                        self.url
+                    ))
+                    .local());
+                }
                 Some(GetMsgView::Heartbeat(_)) | None => {}
             }
         }
@@ -765,7 +797,12 @@ impl StoreClient {
     }
 }
 
-fn pick_delivery(at: &SrcPath, allow_local: bool, filters: &mut Filters) -> (Delivery, bool) {
+fn pick_delivery(
+    at: &SrcPath,
+    allow_local: bool,
+    allow_local_filter: bool,
+    filters: &mut Filters,
+) -> (Delivery, bool) {
     if let Src::Mem(b) = &at.src
         && b.len() <= INLINE_MAX_BYTES
     {
@@ -782,6 +819,7 @@ fn pick_delivery(at: &SrcPath, allow_local: bool, filters: &mut Filters) -> (Del
     {
         match filters.below(accepted, &full) {
             FilterHint::TooLarge => {}
+            FilterHint::Filtered(_) if !allow_local_filter => {}
             FilterHint::Unfiltered => {
                 return (
                     Delivery::LocalHint(sp::LocalPath {
@@ -1031,6 +1069,17 @@ fn format_ca(ca: &sp::ContentAddressView<'_>) -> String {
         nix32_encode_into(&mut out, val);
     }
     out
+}
+
+fn check_object_errors(url: &str, errors: &[sp::ObjectErrorView<'_>]) -> Result<()> {
+    let Some(err) = errors.first() else {
+        return Ok(());
+    };
+    let msg = err
+        .message
+        .filter(|m| !m.is_empty())
+        .unwrap_or("lookup failed");
+    Err(Error::Store(format!("store '{url}' BatchGetObjectInfo failed: {msg}")).local())
 }
 
 fn parse_digest20(raw: Option<&[u8]>) -> Result<[u8; 20]> {

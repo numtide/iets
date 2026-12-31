@@ -23,34 +23,41 @@ service StoreService {
   }
 
   // Queries existence and optional metadata for a batch of store paths.
-  // Missing digests are omitted from the response.
+  // Missing digests are omitted from `objects`; lookup failures appear in
+  // `errors` so transient failures do not look like misses.
   rpc BatchGetObjectInfo(BatchGetObjectInfoRequest) returns (BatchGetObjectInfoResponse) {
     option idempotency_level = IDEMPOTENT;
   }
 
   // Streams metadata for the transitive reference closure of the requested
-  // store paths, deduplicated, with references before referrers. Missing
-  // digests are omitted.
+  // store paths, deduplicated, with references before referrers (excluding
+  // self-references). Missing digests are omitted.
   rpc GetClosure(GetClosureRequest) returns (stream GetClosureResponse) {
     option idempotency_level = IDEMPOTENT;
   }
 
   // Streams the contents of one or more store objects.
   //
-  // For each requested digest, the server sends either `missing` or a `header`
-  // with a unique stream-local 1-based handle. When `header` selects `streamed`
-  // delivery, all of its `data` messages follow immediately, ending with
-  // `TreeEnd` or `TreeAbort`, before the next object's `header`.
+  // Objects may be emitted in any order (for example, completion order so a
+  // slow object does not block ready ones). For each requested digest, the
+  // server sends `missing`, `error`, or a `header` with a unique stream-local
+  // 1-based handle. When `header` selects `streamed` delivery, all of its
+  // `data` messages follow immediately, ending with `TreeEnd` or `TreeAbort`,
+  // before the next object's `header`.
   rpc GetObjects(GetObjectsRequest) returns (stream GetObjectsResponse) {
     option idempotency_level = IDEMPOTENT;
   }
 
-  // Uploads one or more store objects, references before referrers.
+  // Uploads one or more store objects, references before referrers (excluding
+  // self-references and references already present in the store).
   //
   // Each object starts with a `header` carrying a unique stream-local 1-based
   // handle. When `header` selects `streamed` delivery, all of its `data`
   // messages follow immediately, ending with `TreeEnd` or `TreeAbort`,
-  // before the next object's `header`. Read-only stores reject this RPC with
+  // before the next object's `header`. When `info.nar` is omitted, the server
+  // may compute it from the canonical pre-order `TreeData`; when supplied, the
+  // server verifies it. On a mid-stream failure, already-completed immutable
+  // objects may remain committed. Read-only stores reject this RPC with
   // PERMISSION_DENIED or UNIMPLEMENTED.
   rpc PutObjects(stream PutObjectsRequest) returns (PutObjectsResponse);
 
@@ -62,7 +69,7 @@ service StoreService {
   // Registers an indirect GC root symlink pointing at a store object on a
   // same-host store, preventing garbage collection while `link_path` exists and
   // points into the store. Stores with `supports_roots = false` reject this RPC
-  // with UNIMPLEMENTED.
+  // with UNIMPLEMENTED. Other RPCs do not imply a cross-RPC GC pin.
   rpc AddRoot(AddRootRequest) returns (AddRootResponse) {
     option idempotency_level = IDEMPOTENT;
   }
@@ -92,6 +99,12 @@ message GetStoreInfoResponse {
   // Maximum uncompressed message size this store accepts, in bytes, at least
   // 1 MiB. Unset or 0 means the 16 MiB protocol default.
   uint64 max_frame_bytes = 8;
+  // Maximum number of digests accepted in one `BatchGetObjectInfo` or
+  // `GetClosure` request. Unset or 0 means no server-advertised cap.
+  uint32 max_batch_digests = 9;
+  // Whether `PutObjects` accepts `LocalPath.filter` on `local_hint`. When
+  // false, clients stream filtered directories via `TreeData`.
+  bool accepts_local_path_filter = 10;
 }
 
 message BatchGetObjectInfoRequest {
@@ -100,11 +113,16 @@ message BatchGetObjectInfoRequest {
   // When false, the server may populate only `ObjectInfo.store_path` for fast
   // existence checks.
   bool include_metadata = 2;
+  // When true, check only objects already present locally without probing
+  // upstream stores.
+  bool local_only = 3;
 }
 
 message BatchGetObjectInfoResponse {
   // Present store objects. Missing digests are omitted.
   repeated ObjectInfo objects = 1;
+  // Per-digest lookup failures, distinct from missing objects.
+  repeated ObjectError errors = 2;
 }
 
 message GetClosureRequest {
@@ -160,8 +178,11 @@ message ObjectHeader {
   oneof delivery {
     // Small non-executable regular file carried directly in this header.
     InlineContent inline_content = 3;
-    // Same-host file system path, used only on Unix sockets. On `GetObjects`,
-    // `filter` must be unset.
+    // Same-host file system path, used only on Unix sockets. On `PutObjects`,
+    // the caller must not mutate the path concurrently; servers reject
+    // disallowed or unreachable paths with FAILED_PRECONDITION and fail closed
+    // on an `info.nar` mismatch. On `GetObjects`, `filter` must be unset and
+    // the path remains valid at least until the stream closes.
     LocalPath local_hint = 4;
     // Typed file system entries follow immediately in `TreeData` messages
     // for `handle`, terminated by `TreeEnd` or `TreeAbort`.
@@ -183,12 +204,22 @@ message GetObjectsResponse {
     TreeData data = 2;
     ObjectMissing missing = 3;
     Heartbeat heartbeat = 4;
+    ObjectError error = 5;
   }
 }
 
 message ObjectMissing {
   // Raw 20-byte store path digest absent from the store.
   bytes digest = 1;
+}
+
+// Per-object failure distinct from `ObjectMissing`.
+message ObjectError {
+  // Raw 20-byte store path digest.
+  bytes digest = 1;
+  // True when the failure is transient and retrying may succeed.
+  bool retryable = 2;
+  string message = 3;
 }
 
 message PutObjectsRequest {
@@ -200,8 +231,9 @@ message PutObjectsRequest {
 }
 
 message PutObjectsResponse {
-  // Number of accepted objects, excluding objects terminated by `TreeAbort`.
-  // Servers always set this field; clients reject a mismatch.
+  // Number of accepted objects (including objects already present in the
+  // store), excluding objects terminated by `TreeAbort`. Servers always set
+  // this field; clients reject a mismatch.
   uint64 accepted_count = 1;
   // Optional count of bytes persisted after deduplication, for reporting.
   uint64 bytes_stored = 2;

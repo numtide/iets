@@ -56,15 +56,6 @@ impl Vm {
         crate::sys::set_heap_goal(bytes.max(self.par.team.room_for_results()), self.par.team.width().max(1) as usize);
     }
 
-    /// The limit during `Vm::settle` for the cells that the main thread waits for, because nobody can make a pause there. They get
-    /// much more: with no room, they have no answer, and then the whole program starts again with one thread. The other helpers
-    /// make no more than before, also if the heap is near its goal already.
-    pub(crate) fn let_helpers_use_for_asked(&mut self) {
-        let (goal, taken) = (self.collector.goal.bytes, crate::ahead::heap_bytes());
-        let most = (goal + goal / 16).max(taken + (taken / 2).clamp(FIRST_GOAL / 2, 2 * FIRST_GOAL));
-        self.par.team.set_room_for_asked(most);
-    }
-
     /// For a helper that wakes: a collection can have moved or freed all that it remembers.
     pub(crate) fn forget_before_pause(&mut self) {
         if self.par.team.is_other_pause(&mut self.collector.last_pause) {

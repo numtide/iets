@@ -630,7 +630,7 @@ impl Vm {
                 }
                 if is_thunk(top.kind) {
                     if self.is_helper() {
-                        self.close_height(regs.cs);
+                        self.close_failed(regs.cs);
                     }
                     if !self.has_second_pass() {
                         self.explain_thunk(top.kind);
@@ -698,7 +698,7 @@ impl Vm {
     /// now, or none.
     fn look_for_first_failure(&mut self, thunk: Word) {
         if !self.is_caught() && self.par.team.was_caught(thunk) {
-            self.note_order();
+            self.note_order("a value that failed in a tryEval before");
         }
     }
 
@@ -954,7 +954,7 @@ impl Vm {
     /// `dynamic_name` with the line for a value that is no name.
     fn used_name(&mut self, name: Word, what: &str, at: Place) -> Result<Sym, Failed> {
         if is_symbol(name) {
-            self.ranks.note(word_sym(name));
+            self.note_name(word_sym(name));
             return Ok(word_sym(name));
         }
         let result = self.need_name(name);

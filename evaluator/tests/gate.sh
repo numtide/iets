@@ -124,7 +124,7 @@ part_slow() {
   local bad
   STATES=$GATE/slow.states SLOW=1 "$tests/ways/run.sh" check "$bin"
   [ $? -le 1 ] || return 1
-  bad=$(grep -v '^ok ' "$GATE/slow.states" | sort | comm -23 - <({ cat "$tests/known"; sed 's/^/again /' "$tests/starts"; } | sort))
+  bad=$(grep -vE '^(ok|order) ' "$GATE/slow.states" | sort | comm -23 - <({ cat "$tests/known"; sed 's/^/again /' "$tests/starts"; } | sort))
   echo "$(wc -l <"$GATE/slow.states") runs, not known: ${bad:-none}" | tr '\n' ' '
   [ -z "$bad" ]
 }
@@ -204,6 +204,7 @@ part_growth() { python "$tests/random/growth.py" "$SEED" 1000 "$bin"; }
 part_items() {
   local code=0
   python "$tests/random/items.py" "$SEED" 3000 "$bin" || code=$?
+  python "$tests/random/messages.py" "$SEED" 2000 "$bin" || code=$?
   LIMIT=${LIMIT:-10} python "$tests/random/regexes.py" "$SEED" 600 "$bin" || code=$?
   return $code
 }

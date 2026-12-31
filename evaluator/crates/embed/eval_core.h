@@ -181,7 +181,7 @@ enum ec_class {
   EC_INTERRUPTED,
   EC_USAGE,              /* Nix adds "Try 'nix --help' for more information." */
   /* The core cannot go on. No other question of this session has an answer.
-   * EC_CAREFUL: try a new session with EC_IN_ORDER first. EC_DEAD: only Nix can do it. */
+   * EC_CAREFUL: a new session with EC_IN_ORDER can do it, or needs less memory. EC_DEAD: only Nix can do it. */
   EC_CAREFUL = 100,
   EC_DEAD,
 };
@@ -197,8 +197,7 @@ typedef struct ec_error {
   uint32_t error_class;
   uint32_t status;       /* exit status, 1 if nobody set it */
   uint32_t is_from_expression;
-  uint32_t cause;        /* only of the core. A failed value gives its error again and again, each time with other traces. All of them
-                          * have this number */
+  uint32_t zero;
   /* Not 0: the receiver made this error, and this is its number. Then only `traces` and `pos` have a meaning. */
   ec_failure origin;
   ec_text text;          /* without "error: " and without colors of its own, except those that Nix puts into it */
@@ -208,6 +207,9 @@ typedef struct ec_error {
   size_t suggestion_count;
   const ec_text *suggestions; /* the best one first */
   const int32_t *distances;
+  /* Not 0: this error began as a copy of an earlier one of the sender with this number. An exception keeps the text that
+   * somebody asked it for, and so does its copy. */
+  ec_failure copy_of;
 } ec_error;
 
 enum ec_message_kind {
@@ -349,7 +351,7 @@ typedef struct ec_host {
 
   /* ---- The asking thread, while it waits for the core, in the order of a sequential evaluation. ---- */
 
-  /* The core never prints. It calls this for each message at the moment when Nix prints it. */
+  /* The core never prints. It calls this for each message as often as Nix prints it, with one thread also in the same order. */
   void (*message)(void *self, const ec_message *message);
   /* Runs a builtin of Nix. The core calls it for each builtin that it does not have, or whose effect belongs to Nix:
    * downloads, fetchTree, getFlake, outputOf, exec, plugins; and `derivationStrict` for a derivation that uses

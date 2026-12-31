@@ -214,15 +214,20 @@ pub fn joined(dir: &[u8], name: &[u8]) -> Vec<u8> {
 impl Vm {
     /// The result cell of a file. It is the same one for each import of the file.
     pub fn import(&mut self, path: &[u8]) -> Word {
-        match self.imported(path) {
-            Some(cell) => cell,
-            None => self.import_new(path).map_or(ERR, |import| import.cell),
-        }
+        let import = match self.imported(path) {
+            Some(import) => Ok(import),
+            None => self.import_new(path),
+        };
+        import.map_or(ERR, |import| {
+            // Perhaps another thread has made it.
+            self.note_file(import.file);
+            import.cell
+        })
     }
 
-    fn imported(&self, path: &[u8]) -> Option<Word> {
+    fn imported(&self, path: &[u8]) -> Option<Import> {
         let _lock = self.files.lock();
-        self.files.imported.get(path).map(|import| import.cell)
+        self.files.imported.get(path).copied()
     }
 
     #[inline(never)]
@@ -292,7 +297,7 @@ impl Vm {
         let Some(hash) = self.hash_for_image(f) else { return self.compile(f, &[]) };
         let body = match self.code_from_image(f, hash) {
             Some(body) => {
-                self.ranks.note_file(f);
+                self.note_file(f);
                 body
             }
             None => self.compile(f, &[])?,
@@ -467,7 +472,7 @@ impl Vm {
         }
         for _ in 1..MAX_LINKS {
             let kind = self.file_kind(&path, false).or_else(|_| {
-                if self.error.current.class == Class::Io {
+                if self.error.current.class.is_of_file() {
                     // Links without an end: Nix names the folder, because it follows the links of the folder first.
                     self.resolved(parent(&path), true)?;
                 }

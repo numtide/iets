@@ -115,7 +115,9 @@ fn column_of_position(vm: &mut Vm, a: Args) -> Answer {
 fn remove_attrs(vm: &mut Vm, a: Args) -> Answer {
     let set = vm.whole_set_for(vm.arg(a, 0), "while evaluating the first argument passed to builtins.removeAttrs")?;
     let names = vm.list_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.removeAttrs")?;
-    if let Some(made) = vm.without_again(set, names) {
+    if let Some(made) = vm.without_again(set, names)
+        && (vm.is_sequential() || vm.notes_removed(set, names))
+    {
         return Ok(made);
     }
     vm.ask_time(20 * vm.length(names))?;
@@ -127,7 +129,7 @@ fn remove_attrs(vm: &mut Vm, a: Args) -> Answer {
         let name = vm.explain(name, why)?;
         match vm.shapes.find(shape, name) {
             Some(slot) => removed.push(slot),
-            None => vm.ranks.note(name),
+            None => _ = vm.note_name(name),
         }
     }
     removed.sort_unstable();
@@ -135,6 +137,21 @@ fn remove_attrs(vm: &mut Vm, a: Args) -> Answer {
     let made = vm.without(set, names, &removed);
     vm.ops.words.put(removed);
     Ok(made)
+}
+
+impl Vm {
+    /// Notes the names of a list that a set does not have, as `removeAttrs` does. False if a name has no value yet.
+    fn notes_removed(&mut self, set: Word, names: Word) -> bool {
+        let shape = self.shape_of(set);
+        (0..self.length(names)).all(|i| {
+            let name = self.heap.settled(self.heap.item(names, i));
+            let Some(name) = name.filter(|&name| is_symbol(name)).map(word_sym) else { return false };
+            if self.shapes.find(shape, name).is_none() {
+                self.note_name(name);
+            }
+            true
+        })
+    }
 }
 
 fn intersect_attrs(vm: &mut Vm, a: Args) -> Answer {

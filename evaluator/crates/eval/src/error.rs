@@ -25,9 +25,11 @@ pub enum Class {
     Recursion,
     Overflow,
     Syntax,
+    /// An `Error` of Nix that is no `EvalError`: `nix search` does not ignore it.
+    Plain,
     Io,
-    /// An error that Nix makes outside of the evaluator: of a hash, of the name of a store path, of JSON.
-    Other,
+    /// The context of a string has a store path that is not there.
+    InvalidPath,
     /// A path that pure evaluation may not read. `pathExists` catches it.
     Forbidden,
     /// Nix takes it for a wrong command line, and says how to get help.
@@ -52,6 +54,11 @@ impl Class {
     /// `tryEval` catches it.
     pub fn is_caught(self) -> bool {
         matches!(self, Class::Throw | Class::Assert | Class::HostCaught)
+    }
+
+    /// It comes from an operation with files.
+    pub(crate) fn is_of_file(self) -> bool {
+        matches!(self, Class::Io | Class::InvalidPath)
     }
 
     /// The next question for the value evaluates it again.
@@ -165,6 +172,8 @@ pub struct EvalError {
     pub at: Place,
     /// Names that somebody could mean instead of an absent one, the best one first.
     pub similar: Vec<Similar>,
+    /// The number at the host of the error that this one is a copy of, or 0.
+    pub(crate) copy_of: u64,
 }
 
 /// How many letters are different, and the name.
@@ -232,7 +241,6 @@ struct Raised {
     error: EvalError,
     /// Its last step, or `NONE`.
     last: u32,
-    cause: u32,
 }
 
 /// The fields of `Vm` for this module.
@@ -243,9 +251,6 @@ pub struct Errors {
     last: u32,
     /// The index of the current error in `raised`, if a failed thunk keeps it, or `NONE`.
     number: u32,
-    /// The number of the failure that the current error comes from, also if a failed thunk gave it again. Not 0.
-    cause: u32,
-    last_cause: u32,
     raised: Vec<Raised>,
     /// Numbers of `raised` that nobody has any more.
     free: Vec<u32>,
@@ -272,7 +277,6 @@ struct Aside {
     error: EvalError,
     last: u32,
     number: u32,
-    cause: u32,
     cycle: Word,
     is_caught: Option<bool>,
 }
@@ -283,8 +287,6 @@ impl Errors {
             current: Errors::none(),
             last: NONE,
             number: NONE,
-            cause: 1,
-            last_cause: 1,
             raised: Vec::new(),
             free: Vec::new(),
             waiting: Vec::new(),
@@ -299,7 +301,7 @@ impl Errors {
     }
 
     fn none() -> EvalError {
-        EvalError { class: Class::Eval, msg: Msg::default(), at: Place::Unknown, similar: Vec::new() }
+        EvalError { class: Class::Eval, msg: Msg::default(), at: Place::Unknown, similar: Vec::new(), copy_of: 0 }
     }
 
     pub fn bytes(&self) -> usize {
@@ -326,8 +328,6 @@ impl Errors {
         self.current = error;
         self.last = NONE;
         self.number = NONE;
-        self.last_cause = self.last_cause.wrapping_add(1).max(1);
-        self.cause = self.last_cause;
         self.cycle = NONE;
         self.is_caught = None;
         self.asked = false;
@@ -378,7 +378,7 @@ impl Errors {
         for (number, raised) in self.raised.iter_mut().enumerate() {
             let is_waiting = || self.waiting.iter().any(|waiting| waiting.number == number as u32);
             if !is_free[number] && !is_needed(number as u32) && self.number != number as u32 && !is_waiting() {
-                *raised = Raised { error: Errors::none(), last: NONE, cause: 0 };
+                *raised = Raised { error: Errors::none(), last: NONE };
                 self.free.push(number as u32);
             }
         }
@@ -467,14 +467,10 @@ impl Errors {
         self.traces.len() as u32 - 1
     }
 
-    pub(crate) fn cause(&self) -> u32 {
-        self.cause
-    }
-
     /// The number that a failed thunk keeps for the current error.
     pub(crate) fn keep(&mut self) -> u32 {
         if self.number == NONE {
-            let raised = Raised { error: self.current.clone(), last: NONE, cause: self.cause };
+            let raised = Raised { error: self.current.clone(), last: NONE };
             self.number = match self.free.pop() {
                 Some(number) => {
                     self.raised[number as usize] = raised;
@@ -498,11 +494,15 @@ impl Errors {
             return;
         }
         self.finish();
-        let Raised { error, last, cause } = &self.raised[number as usize];
-        let (error, last, cause) = (error.clone(), *last, *cause);
+        let Raised { error, last } = &self.raised[number as usize];
+        let (error, last) = (error.clone(), *last);
         self.start(error);
         self.last = last;
-        self.cause = cause;
+    }
+
+    /// The host has the error with this number now.
+    pub(crate) fn tell(&mut self, raised: u32, number: u64) {
+        self.raised[raised as usize].error.copy_of = number;
     }
 
     /// Prepares for the next question for the value of a thunk that has failed for a native function. The answer is then as
@@ -522,8 +522,8 @@ impl Errors {
     pub(crate) fn set_aside(&mut self) -> Waiting {
         self.finish();
         self.keep_steps();
-        let Errors { last, number, cause, cycle, is_caught, .. } = *self;
-        self.waiting.push(Aside { error: self.current.clone(), last, number, cause, cycle, is_caught });
+        let Errors { last, number, cycle, is_caught, .. } = *self;
+        self.waiting.push(Aside { error: self.current.clone(), last, number, cycle, is_caught });
         Waiting(self.waiting.len() - 1)
     }
 
@@ -539,7 +539,6 @@ impl Errors {
         self.current = waiting.error;
         self.last = waiting.last;
         self.number = waiting.number;
-        self.cause = waiting.cause;
         self.cycle = waiting.cycle;
         self.is_caught = waiting.is_caught;
         self.is_caught = None;
@@ -589,7 +588,7 @@ impl Vm {
     #[cold]
     #[inline(never)]
     pub fn fail(&mut self, class: Class, msg: impl Into<Msg>) -> Word {
-        self.error.start(EvalError { class, msg: msg.into(), at: Place::Unknown, similar: Vec::new() });
+        self.error.start(EvalError { class, msg: msg.into(), at: Place::Unknown, similar: Vec::new(), copy_of: 0 });
         ERR
     }
 

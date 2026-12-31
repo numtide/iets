@@ -143,7 +143,7 @@ impl Vm {
 
     /// The depth for a question to the host, if this thread can ask one now.
     fn depth_to_ask(&mut self) -> Result<u32, Failed> {
-        self.need_main_for_host()?;
+        self.need_main()?;
         let depth = self.depth_now();
         // After `stop`, the depth can be wrong.
         if host::was_stopped() { Err(self.failed(Class::Interrupted, INTERRUPTED)) } else { Ok(depth) }
@@ -285,7 +285,7 @@ impl Vm {
 
     /// Whether this evaluation is the second one of something.
     fn asks_again(&self) -> bool {
-        is_muted() && !self.par.has_new_texts
+        is_muted()
     }
 
     /// The answer of the first time.
@@ -438,6 +438,7 @@ impl Vm {
             Message::Trace(text) => (MessageKind::Trace, text, None, None),
             Message::Evaluation(text) => (MessageKind::EvaluationWarning, text, None, None),
             Message::Warning(text, at) => (MessageKind::Warning, text, at, None),
+            Message::Plain(text) => (MessageKind::Warning, text.as_bytes(), None, None),
             Message::WarningWhile(doing, text, at) => (MessageKind::Warning, text, at, Some(doing)),
         };
         let trace = |doing| Trace { text: Text::new(doing), pos: 0, always: 0, zero: 0 };

@@ -444,11 +444,12 @@ impl Vm {
             let why = match read {
                 ERR => std::mem::take(&mut self.error.current.msg),
                 _ => {
-                    Msg::new("[json.exception.type_error.302] type must be object, but is ").text(self.json_type(read))
+                    let why = "[json.exception.type_error.302] type must be object, but is ";
+                    Msg::default().shown(format!("{why}{}", self.json_type(read)))
                 }
             };
-            let msg = Msg::new("cannot process ").shown("__json").text(" attribute: ").bytes(why.as_bytes());
-            return Err(self.failed(Class::Other, msg));
+            let msg = Msg::new("cannot process ").shown("__json").text(" attribute: ").plain(why.as_bytes());
+            return Err(self.failed(Class::Plain, msg));
         }
         draft.options.extend_from_slice(&draft.env[start..]);
         end_entry(sym::JSON, start, draft);
@@ -515,7 +516,7 @@ impl Vm {
     }
 
     fn warn_about(&mut self, draft: &Draft, key: Sym, msg: impl Into<Msg>) {
-        if self.may_print_later() {
+        if self.may_print() {
             let at = self.attr_place(self.origin_of(draft.attrs), key);
             let doing = Msg::new("while evaluating derivation '").bytes(&draft.name).text("'");
             self.drafts.held.push(Held { doing, msg: msg.into(), at });
@@ -527,7 +528,7 @@ impl Vm {
     pub(crate) fn say_held(&mut self) {
         if !self.drafts.held.is_empty() {
             for Held { doing, msg, at } in std::mem::take(&mut self.drafts.held) {
-                self.say(Message::WarningWhile(doing.as_bytes(), msg.as_bytes(), at));
+                self.say_now(Message::WarningWhile(doing.as_bytes(), msg.as_bytes(), at));
             }
         }
     }
@@ -573,8 +574,15 @@ impl Vm {
         self.new_set(shape, 0, |copy| copy.copy_from_slice(&slots))
     }
 
-    /// See `use_object`.
+    /// This thread needs again what another evaluation did: see `early.rs`.
     fn use_made(&mut self, made: Word) {
+        if !self.is_sequential() {
+            let shape = self.shape_of(made);
+            let mut names = self.shapes.names(shape).to_vec();
+            names.retain(|&name| name != sym::DRV_PATH);
+            names.sort_unstable_by(|&a, &b| self.syms.text(a).cmp(self.syms.text(b)));
+            names.into_iter().for_each(|name| _ = self.note_name(name));
+        }
         if native::host::is_there()
             && let Some(path) = self.get(made, sym::DRV_PATH)
         {
@@ -710,7 +718,7 @@ impl Vm {
 
     #[cold]
     pub(crate) fn fail_name(&mut self, NameError(why): NameError) -> Failed {
-        self.failed(Class::Other, why)
+        self.failed(Class::Plain, why)
     }
 
     /// The set that `derivationStrict` returns.
@@ -719,7 +727,7 @@ impl Vm {
         let mut entries = Vec::with_capacity(outputs.len() + 1);
         let path = self.heap.slice(&self.syms, sym_word(drv), 0..self.syms.text(drv).len(), whole);
         entries.push((sym::DRV_PATH, path));
-        outputs.iter().for_each(|output| self.ranks.note(output.0));
+        outputs.iter().for_each(|output| _ = self.note_name(output.0));
         entries.extend_from_slice(outputs);
         self.set_of(&mut entries, 0)
     }
@@ -753,7 +761,7 @@ impl Vm {
         let names = self.heap.list_of(outputs.len(), |_, i| sym_word(outputs[i].0));
         let name = self.heap.string(&name, 0);
         let mut entries = vec![(sym::DRV_PATH, path), (sym::NAME, name), (sym::OUTPUTS, names)];
-        outputs.iter().for_each(|output| self.ranks.note(output.0));
+        outputs.iter().for_each(|output| _ = self.note_name(output.0));
         entries.extend_from_slice(&outputs);
         Ok(self.set_of(&mut entries, 0))
     }

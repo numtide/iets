@@ -10,9 +10,8 @@
 //!    Before a large result or buffer, it calls `Vm::ask_room`. A call asks for itself, but the force of a cell that is done does
 //!    not.
 //! 4. A helper changes nothing outside and waits for nothing outside. It reads only ordinary files and folders.
-//! 5. The main thread forces nothing out of the order of Nix. If it does not know the order, `Vm::settle` lets the helpers
-//!    evaluate the cells, and the main thread only reads what is there. If this gives no answer, the program starts again with
-//!    one thread. A helper that does not know the order calls `Vm::guess`. Then the main thread waits for it only a short time.
+//! 5. The main thread forces nothing out of the order of Nix, and waits for no helper to know a result sooner. A helper that does not
+//!    know the order calls `Vm::guess` or `Vm::walk_ahead`. The main thread waits for a guess only a short time.
 //!
 //! `tests/ahead` checks all this with a table of programs. With `NIXEVAL_PACE`, a helper also measures the longest time
 //! between two questions of rule 3. `builtins/limits.rs` says for each builtin what limits it.
@@ -20,12 +19,11 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
 
 use crate::builtins::internal_builtin;
 use crate::error::Failed;
 use crate::heap::{Heap, at, state};
-use crate::par::{self, How, LARGE, Progress, Task, Team};
+use crate::par::{self, LARGE, Team};
 use crate::sys::{self, Full, Part};
 use crate::vm::Vm;
 use crate::word::*;
@@ -421,9 +419,7 @@ impl Vm {
         if self.par.has_small_result && self.heap.task_bytes() >= LARGE && !self.grow_result() {
             return false;
         }
-        // The main thread cannot go on without the cells of `ask`.
-        let full = if self.par.team.is_asked() { Full::Yes } else { Full::ForHelpers };
-        self.waits_for_share(0) && self.heap.take_parts(Some(full))
+        self.waits_for_share(0) && self.heap.take_parts(Some(Full::ForHelpers))
     }
 
     /// The small result that this helper evaluates is a large one. False if too many have started: this one has to wait.
@@ -472,121 +468,14 @@ impl Vm {
     }
 }
 
-/// How long the main thread waits for cells that Nix perhaps does not evaluate, at least. In a longer evaluation, it waits as long
-/// as everything before took.
-/// In a unit test, other programs can use all processors for some time.
-const LEAST_WAIT: Duration = Duration::from_millis(if cfg!(test) { 5000 } else { 200 });
-/// If no helper has a new answer for so long, one more helper looks at the cells that nobody has taken.
-const NEXT_TURN: Duration = Duration::from_millis(50);
-
-/// The cells of `Vm::settle` that are not done, by their places.
-pub(crate) struct Open {
-    pub places: Vec<usize>,
-    /// Each of them has an error that `tryEval` catches.
-    pub throw: bool,
-}
-
 impl Vm {
-    /// Lets the helpers evaluate cells whose order the main thread does not know. A cell with the value `false` says that Nix
-    /// perhaps needs no other one.
-    ///
-    /// The main thread sleeps meanwhile. It waits without an end only if each cell that is left has a helper that works, and Nix
-    /// surely needs it: no cell has failed or is `false`, or can still do so in the main thread.
-    pub(crate) fn settle(&mut self, cells: &[Word]) -> Open {
-        let open = self.settle_together(cells);
-        self.end_asking_store();
-        open
-    }
-
-    fn settle_together(&mut self, cells: &[Word]) -> Open {
-        let open = |vm: &Vm| {
-            let is_open = |&i: &usize| is_thunk(cells[i]) && vm.heap.done(cells[i]).is_none();
-            (0..cells.len()).filter(is_open).collect::<Vec<_>>()
-        };
-        let mut throw = false;
-        loop {
-            let places = open(self);
-            let is_decided = places.len() < cells.len() && cells.iter().any(|&cell| self.is_false(cell));
-            let is_clear = places.is_empty() || places.len() == 1 && !is_decided;
-            if throw || is_clear || self.is_helper() || !par::is_on() {
-                return Open { places, throw };
-            }
-            let waiting: Vec<Word> = places.iter().map(|&i| cells[i]).collect();
-            let thrown = self.ask_helpers(&waiting, is_decided) as usize;
-            let places = open(self);
-            throw = thrown == places.len();
-            if !throw && !self.ask_store_for_helpers() {
-                return Open { places, throw };
-            }
-        }
-    }
-
-    /// Whether a cell has this value, also if Nix perhaps does not have it now.
-    pub(crate) fn is_false(&self, cell: Word) -> bool {
-        self.heap.done(cell) == Some(FALSE)
-    }
-
-    /// The result is the number of the cells with an error that `tryEval` catches.
-    #[cold]
-    fn ask_helpers(&mut self, cells: &[Word], is_decided: bool) -> u32 {
-        self.par.asked += 1;
-        let list = self.heap.list(cells);
-        let calls = self.active_calls();
-        self.let_helpers_use_for_asked();
-        let area = self.take_area();
-        self.par.team.ask(Task { calls, ..Task::new(How::Value, list, 0..cells.len() as u32) }, area);
-        let start = Instant::now();
-        let started = self.par.started;
-        let patience = |since: Instant| LEAST_WAIT.max(since - started);
-        let mut decided = is_decided.then_some(start);
-        let (mut left, mut answered, mut changed) = (cells.len() as u32, start, start);
-        let thrown = loop {
-            if self.par.team.is_asking() && !self.start_helper() {
-                self.par.team.end_rests_for_asked();
-            }
-            let asked = self.par.team.watch_asked();
-            let now = Instant::now();
-            if asked.running + asked.waiting < left {
-                (left, answered, changed) = (asked.running + asked.waiting, now, now);
-            }
-            if asked.is_decided && decided.is_none() {
-                decided = Some(now);
-            }
-            // Then each caller needs the order of Nix, whatever the other cells are.
-            let needs_order = asked.open > 1 && asked.open > asked.thrown;
-            if left == 0
-                || needs_order
-                || native::host::was_stopped()
-                || decided.is_some_and(|decided| now - decided > patience(start))
-            {
-                break asked.thrown;
-            }
-            let is_late = now - changed > NEXT_TURN;
-            let Progress { has_turns, is_sure } = self.par.team.look_at_asked(now - answered > NEXT_TURN);
-            let is_blocked = is_late && (asked.waiting > 0 || !has_turns) && !self.par.team.lend_turn();
-            // An open cell can fail when the main thread evaluates it.
-            let can_fail = is_blocked || !is_sure || asked.open > 0;
-            if decided.is_none() && can_fail && now - answered > patience(answered) {
-                break asked.thrown;
-            }
-            if is_late && !is_blocked {
-                changed = now;
-            }
-        };
-        self.par.team.end_asked();
-        let area = self.par.team.take_turn_back();
-        self.set_area(area);
-        self.take_thunks();
-        self.par.team.set_room_for_asked(0);
-        thrown
-    }
-
-    /// Lets this helper evaluate something that Nix perhaps does not evaluate, or not yet.
+    /// Lets this helper evaluate something that Nix perhaps does not evaluate, or not yet. The only error that comes out of it is
+    /// one that a `tryEval` catches.
     pub(crate) fn guess<T>(&mut self, evaluate: impl FnOnce(&mut Vm) -> Result<T, Failed>) -> Result<T, Failed> {
         let is_new = self.par.team.start_guess();
         let result = evaluate(self);
         self.par.team.end_guess(is_new);
-        if result.is_err() {
+        if result.is_err() && !self.is_caught() {
             self.stop();
         }
         result

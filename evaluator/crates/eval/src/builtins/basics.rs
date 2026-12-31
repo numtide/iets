@@ -73,14 +73,17 @@ fn trace(vm: &mut Vm, a: Args) -> Answer {
     let cell = vm.arg(a, 0);
     let value = vm.forced(cell)?;
     if vm.may_print() {
-        if vm.is_set(value) || vm.heap.is_list(value) {
-            // The text shows which parts have no value yet.
-            vm.need_order()?;
+        let mut text = Vec::new();
+        if vm.heap.is_string(value) {
+            text.extend_from_slice(vm.text_of(value));
+        } else if !vm.print_scalar(value, &mut text) {
+            // Only the main thread knows which parts have a value in Nix, and the names of functions.
+            vm.need_main()?;
+            text = vm.show_all(cell);
         }
-        let text = if vm.heap.is_string(value) { vm.text_of(value).to_vec() } else { vm.show_all(cell) };
         if vm.needs_order() {
             // The text can have a wrong name or position.
-            vm.need_order()?;
+            vm.need_order("a trace with a value whose text is not known")?;
         }
         vm.say(Message::Trace(&text));
     }
@@ -98,7 +101,8 @@ fn warn(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the first argument; the message passed to builtins.warn";
     let text = vm.need(Vm::need_string, vm.arg(a, 0), why)?;
     if vm.may_print() {
-        vm.say(Message::Evaluation(vm.text_of(text)));
+        let text = vm.text_of(text).to_vec();
+        vm.say(Message::Evaluation(&text));
     }
     vm.go_on()?;
     if vm.options.abort_on_warn {

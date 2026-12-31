@@ -3,10 +3,11 @@
 use std::collections::HashSet;
 
 use crate::builtins::BUILTINS;
-use crate::builtins::messages::{self, Message, filtered};
+use crate::builtins::messages::{self, Kept, Message, filtered};
 use crate::details::operation_before;
 use crate::error::{CALL_SITE, Msg, Place, Similar, Step, Trace, argument_text, calling_builtin};
 use crate::pos::{Around, Pos};
+use crate::settings;
 use crate::vm::Vm;
 use crate::word::BodyId;
 
@@ -69,13 +70,30 @@ impl Vm {
     }
 
     /// Prints a message. The caller has asked `may_print`.
-    pub(crate) fn say(&self, message: Message) {
+    pub(crate) fn say(&mut self, message: Message) {
+        self.say_held();
+        self.say_now(message);
+    }
+
+    /// The main thread uses a value whose evaluation gave this message.
+    pub(crate) fn say_kept(&mut self, message: &Kept) {
+        if self.may_print() {
+            self.say(message.message());
+        }
+    }
+
+    /// As `say`, before the warnings that wait.
+    pub(crate) fn say_now(&mut self, message: Message) {
+        if self.is_helper() {
+            return self.keep_message(message.keep());
+        }
         if native::host::is_there() {
             return self.tell_host(message);
         }
         let (start, msg, at) = match message {
             Message::Trace(text) => return messages::log(&[b"trace: ", text].concat()),
             Message::Evaluation(text) => return messages::warn(text),
+            Message::Plain(text) => return settings::warn(text),
             Message::Warning(msg, at) => (Vec::new(), msg, at),
             Message::WarningWhile(doing, msg, at) => (["\n… ".as_bytes(), doing, b"\n\nwarning: "].concat(), msg, at),
         };
@@ -221,7 +239,7 @@ struct Lines {
 fn position_of(vm: &mut Vm, at: Place) -> Option<Pos> {
     match at {
         Place::Early => {
-            vm.note_order();
+            vm.note_order("the place of a function that has a value now");
             None
         }
         Place::Unknown | Place::Nowhere | Place::Caller | Place::PlacedCaller | Place::Operand => None,

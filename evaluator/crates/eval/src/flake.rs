@@ -269,7 +269,7 @@ impl Vm {
         let dir_name = self.name_of(b"dir");
         let dir = self.heap.string(&root.dir, 0);
         let root_override = self.set_of(&mut [(source_info_name, source_info), (dir_name, dir)], 0);
-        self.ranks.note(lock.root);
+        self.note_name(lock.root);
         let overrides = self.single(lock.root, root_override, 0);
         let text = self.heap.string(&text, 0);
         let function = self.import(internal::CALL_FLAKE);

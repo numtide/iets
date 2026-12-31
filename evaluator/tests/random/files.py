@@ -180,7 +180,7 @@ def main(args):
         for kind, number, text, name, expected, found in pool.map(compare, works):
             report.add(name, kind, f"{seed} {kind} {number}", expected, found)
             good += expected.code == 0
-            if KEEP and name in (*common.WRONG, "place", "order"):
+            if KEEP and name in (*common.WRONG, "place"):
                 with open(f"{KEEP}/{name}.{number}.{kind}", "wb") as file:
                     file.write(text)
     status = report.finish(f"{len(works)} files, {good} of them without an error in Nix", [])

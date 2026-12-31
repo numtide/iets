@@ -13,10 +13,12 @@ use crate::pos::Pos;
 const ESCAPE: u8 = 0x1b;
 
 thread_local! {
-    static IS_MUTED: Cell<bool> = const { Cell::new(false) };
+    /// How many `quietly` are active.
+    static MUTED: Cell<u32> = const { Cell::new(0) };
 }
 
 /// A message of the evaluation. `Vm::say` prints it, or a host.
+#[derive(Clone, Copy)]
 pub(crate) enum Message<'m> {
     /// `builtins.trace`
     Trace(&'m [u8]),
@@ -25,19 +27,65 @@ pub(crate) enum Message<'m> {
     Warning(&'m [u8], Option<Pos>),
     /// A warning after a line about what the evaluator did.
     WarningWhile(&'m [u8], &'m [u8], Option<Pos>),
+    /// A warning that has no position and no other form.
+    Plain(&'m str),
+}
+
+/// A message of a helper. See `early.rs`.
+pub(crate) enum Kept {
+    Trace(Vec<u8>),
+    Evaluation(Vec<u8>),
+    Warning(Vec<u8>, Option<Pos>),
+    WarningWhile(Vec<u8>, Vec<u8>, Option<Pos>),
+    Plain(String),
+}
+
+impl Message<'_> {
+    pub(crate) fn keep(self) -> Kept {
+        match self {
+            Message::Trace(text) => Kept::Trace(text.to_vec()),
+            Message::Evaluation(text) => Kept::Evaluation(text.to_vec()),
+            Message::Warning(text, at) => Kept::Warning(text.to_vec(), at),
+            Message::WarningWhile(doing, text, at) => Kept::WarningWhile(doing.to_vec(), text.to_vec(), at),
+            Message::Plain(text) => Kept::Plain(text.to_string()),
+        }
+    }
+}
+
+impl Kept {
+    pub(crate) fn message(&self) -> Message<'_> {
+        match self {
+            Kept::Trace(text) => Message::Trace(text),
+            Kept::Evaluation(text) => Message::Evaluation(text),
+            Kept::Warning(text, at) => Message::Warning(text, *at),
+            Kept::WarningWhile(doing, text, at) => Message::WarningWhile(doing, text, *at),
+            Kept::Plain(text) => Message::Plain(text),
+        }
+    }
 }
 
 /// Drops the lines of `run` in this thread. This is for something that Nix does not evaluate at this time, or that the program
 /// evaluates a second time.
 pub fn quietly<T>(run: impl FnOnce() -> T) -> T {
-    let was_muted = IS_MUTED.replace(true);
+    MUTED.set(MUTED.get() + 1);
     let result = run();
-    IS_MUTED.set(was_muted);
+    MUTED.set(MUTED.get() - 1);
+    result
+}
+
+/// Prints the lines of `run`, if only one `quietly` is active: that of the second pass.
+pub(crate) fn aloud<T>(run: impl FnOnce() -> T) -> T {
+    let muted = MUTED.get();
+    if muted == 1 {
+        MUTED.set(0);
+    }
+    let result = run();
+    MUTED.set(muted);
     result
 }
 
 pub(crate) fn is_muted() -> bool {
-    IS_MUTED.get()
+    MUTED.get() > 0
 }
 
 /// `Verbosity` in N/../libutil/include/nix/util/logging.hh.

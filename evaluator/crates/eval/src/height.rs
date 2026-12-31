@@ -8,7 +8,7 @@
 //! is too much for a long chain of thunks. So a high one is a number of calls: those of the thunk that needed most, and the
 //! records in front of it are counted.
 //!
-//! An evaluation that made something for the store has the number of its span in place of the height. See `early.rs`.
+//! An evaluation that did something in the order of Nix has the number of its span in place of the height. See `early.rs`.
 
 use crate::depth::MOST_ALONE;
 use crate::heap::{FIRST_OBJECT, at, read_shared, state};
@@ -49,12 +49,12 @@ impl Vm {
     pub(crate) unsafe fn open_height(&mut self, record: *mut Record, sp: *mut u32) -> *mut u32 {
         let own = Heights { top: self.level(record), calls: 0 };
         let outer = std::mem::replace(&mut self.heights, own);
-        self.early.last = self.early.size;
+        let start = std::mem::replace(&mut self.early.start, self.early.size);
         // SAFETY: a free place of the operand stack. The evaluation of the thunk starts above it.
         unsafe {
             *sp = outer.top;
             *sp.add(1) = outer.calls;
-            *sp.add(2) = self.early.size;
+            *sp.add(2) = start;
             sp.add(3)
         }
     }
@@ -62,11 +62,26 @@ impl Vm {
     /// At the end of a thunk. The result is its height, as a part of its state.
     #[inline(always)]
     pub(crate) unsafe fn close_height(&mut self, record: *mut Record) -> u32 {
+        // SAFETY: as here.
+        let (height, start) = unsafe { self.end_height(record) };
+        if self.early.size == start { height } else { self.close_span(start, height) }
+    }
+
+    /// As `close_height`, for a thunk that failed.
+    pub(crate) unsafe fn close_failed(&mut self, record: *mut Record) {
+        // SAFETY: as here.
+        let (_, start) = unsafe { self.end_height(record) };
+        self.lose_span(start);
+    }
+
+    #[inline(always)]
+    unsafe fn end_height(&mut self, record: *mut Record) -> (u32, u32) {
         // SAFETY: `open_height` wrote it.
-        let (outer, start) = unsafe {
+        let (outer, outer_start) = unsafe {
             let saved = (*record).stack();
             (Heights { top: *saved, calls: *saved.add(1) }, *saved.add(2))
         };
+        let start = std::mem::replace(&mut self.early.start, outer_start);
         let Heights { top, calls } = std::mem::replace(&mut self.heights, outer);
         let mut height = top - self.level(record);
         if height < HIGH && calls == 0 {
@@ -74,19 +89,15 @@ impl Vm {
         } else {
             height = self.close_high(record, height, calls);
         }
-        if self.early.size == start { height } else { self.close_span(start, height) }
+        (height, start)
     }
 
     #[cold]
     #[inline(never)]
     fn close_span(&mut self, start: u32, height: u32) -> u32 {
-        self.early.last = self.early.size;
-        match self.end_span(start, height).and_then(|number| number.checked_mul(UNIT)?.checked_add(SPAN)) {
-            Some(number) => number,
-            None => {
-                self.stop();
-                height
-            }
+        match self.end_span(start, height) {
+            Ok(Some(number)) => SPAN + number * UNIT,
+            _ => height,
         }
     }
 
@@ -142,6 +153,7 @@ impl Vm {
     }
 
     /// Before the use of the value of a thunk that is done, at the place `cs`. False if this can be too deep for Nix.
+    /// After many errors a session has one thread, and values of its helpers are left.
     #[inline(always)]
     pub(crate) fn may_use<const HELPER: bool>(&mut self, thunk: *mut u32, state: u32, cs: *mut Record) -> bool {
         if HELPER {
@@ -177,18 +189,10 @@ impl Vm {
         }
         let is_low = height < HIGH && cs.wrapping_add((height / UNIT) as usize) < self.machine.limit.get();
         // After a stop, the limit is wrong, and the next call ends the evaluation.
-        is_low || self.has_calls_for(cs, height) || native::host::was_stopped() || self.need_order().is_ok()
-    }
-
-    /// Whether the evaluation of a thunk that is done has surely not too many calls here.
-    pub(crate) fn fits_here(&mut self, cell: Word) -> bool {
-        if !is_thunk(cell) {
-            return true;
-        }
-        // SAFETY: the address of a thunk.
-        let height = unsafe { par::read(at(cell)) } & !(UNIT - 1);
-        let height = if height < SPAN { height } else { self.early_height((height - SPAN) / UNIT) };
-        height == 0 || self.has_calls_for(self.machine.cs, height)
+        is_low
+            || self.has_calls_for(cs, height)
+            || native::host::was_stopped()
+            || self.need_order("perhaps too many calls").is_ok()
     }
 
     /// Whether an evaluation with this height has surely not too many calls at the place `cs`.

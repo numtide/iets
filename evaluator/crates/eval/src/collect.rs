@@ -632,9 +632,7 @@ impl Vm {
         let (seen, used);
         self.swap_failed();
         self.host.shorten_cells(&self.heap);
-        let Vm {
-            shapes, code, origins, heap, machine, files, drvs, error, aliases, collector, par, ranks, host, ..
-        } = self;
+        let Vm { shapes, code, origins, heap, machine, files, drvs, error, aliases, collector, par, host, .. } = self;
         let uses = collector.uses.get_or_insert_with(|| Uses::new(code));
         let areas = (Area::new(fence.objects, end.objects), Area::new(fence.thunks, end.thunks));
         let mut ground = Ground::new((shapes, code, origins), uses, areas, readers, error.numbers(), frees_shapes);
@@ -677,11 +675,7 @@ impl Vm {
             });
             if frees_shapes {
                 let literals = code.lits.part(0, code.all_ends()[table::LITS]);
-                literals
-                    .iter()
-                    .map(|literal| literal.shape)
-                    .chain(ranks.shapes())
-                    .for_each(|shape| ground.note_shape(shape));
+                literals.iter().map(|literal| literal.shape).for_each(|shape| ground.note_shape(shape));
             }
             let is_single = !collector.is_mixed
                 || fence.objects <= collector.single_until.objects && fence.thunks <= collector.single_until.thunks;

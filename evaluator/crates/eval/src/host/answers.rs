@@ -120,9 +120,7 @@ impl Vm {
             out.pos = number_of_place(self.set_place(origin, shape));
             return;
         }
-        // Nix does not go through the names of a derivation, and with several threads they need a search in many files.
-        let is_read = self.knows_order() || !is_derivation;
-        let order = if count <= MOST_IN_ORDER && is_read { self.likely_slot_order(shape) } else { Vec::new() };
+        let order = if count <= MOST_IN_ORDER { self.slot_order(shape) } else { Vec::new() };
         let mut attrs = std::mem::take(&mut self.host.answers.attrs);
         attrs.clear();
         for k in 0..count {

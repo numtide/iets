@@ -202,6 +202,7 @@ pub mod class {
     pub const INFINITE_RECURSION: u32 = 9;
     pub const STACK_OVERFLOW: u32 = 10;
     pub const RECOVERABLE: u32 = 12;
+    pub const INVALID_PATH: u32 = 13;
     pub const PARSE: u32 = 14;
     pub const RESTRICTED_PATH: u32 = 15;
     pub const INTERRUPTED: u32 = 17;
@@ -226,7 +227,7 @@ pub struct Failure {
     pub class: u32,
     pub status: u32,
     pub is_from_expression: u32,
-    pub cause: u32,
+    pub zero: u32,
     pub origin: u64,
     pub text: Text,
     pub pos: u64,
@@ -235,6 +236,7 @@ pub struct Failure {
     pub suggestion_count: usize,
     pub suggestions: *const Text,
     pub distances: *const i32,
+    pub copy_of: u64,
 }
 
 impl Failure {
@@ -251,7 +253,7 @@ impl Default for Failure {
             class: 0,
             status: 1,
             is_from_expression: 0,
-            cause: 0,
+            zero: 0,
             origin: 0,
             text: Text::default(),
             pos: 0,
@@ -260,6 +262,7 @@ impl Default for Failure {
             suggestion_count: 0,
             suggestions: std::ptr::null(),
             distances: std::ptr::null(),
+            copy_of: 0,
         }
     }
 }

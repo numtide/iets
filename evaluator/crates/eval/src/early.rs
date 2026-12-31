@@ -1,127 +1,139 @@
-//! What the helpers made for the store before the evaluation needed it.
+//! What the helpers did that Nix does in an order, before the evaluation needed it.
 //!
-//! Nix writes an object when it evaluates the expression that makes it. A helper can evaluate an expression that Nix never
-//! evaluates, perhaps with the copy of a private file. So the host only keeps an object of a helper. It gets the word that the
-//! object is necessary when the main thread uses a value whose evaluation made the object.
+//! Nix writes an object, prints a message and makes a symbol when it evaluates the expression for it. A helper can evaluate an
+//! expression that Nix never evaluates, or evaluates later. So a helper only notes these effects. They happen when the main
+//! thread uses a value whose evaluation had them. The main thread uses each value where Nix evaluates it first, so the effects
+//! have the order of Nix.
 //!
-//! Each helper has a log of the objects that it made, and of the values with objects that it used. The part of the log that
-//! belongs to one thunk is a span. The state of the thunk has its number in place of the height: see `height.rs`.
+//! Each helper has a log of its effects, and of the values with effects that it used. The part of the log that belongs to one
+//! thunk is a span. The state of the thunk has its number in place of the height: see `height.rs`.
+//!
+//! A helper does not know in which order Nix goes through a set. So it notes the names of such a walk with the effects of each
+//! one, and the main thread puts them in order: see `Vm::walk_ahead`.
 
-use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 
-use crate::par::MAX_THREADS;
+use crate::builtins::messages::Kept;
+use crate::effects::{Effect, Rare, Span, Step, Table, Walk};
+use crate::error::Failed;
 use crate::vm::Vm;
-use crate::word::Sym;
+use crate::word::{BodyId, FileId, Sym};
 
-/// The spans of one helper are in chunks, so that the others can read them without a lock.
-const CHUNK: usize = 1 << 13;
-const MOST_CHUNKS: usize = 1 << 12;
 /// The places of `Early::known`.
 const KNOWN: usize = 1 << 8;
-
-#[derive(Clone, Copy)]
-enum Effect {
-    /// The host keeps this object.
-    Object(Sym),
-    Span(u32),
-    /// The main thread has used everything from here to this place.
-    Used(u32),
-}
-
-#[derive(Clone, Copy, Default)]
-struct Span {
-    helper: u32,
-    start: u32,
-    end: u32,
-    height: u32,
-}
-
-struct Table {
-    logs: Vec<Mutex<Vec<Effect>>>,
-    chunks: Vec<AtomicPtr<Span>>,
-    chunk_count: AtomicU32,
-    /// The memory of the chunks.
-    memory: Mutex<Vec<Vec<Span>>>,
-}
-
-// SAFETY: a span is written before anybody gets its number, and it never changes.
-unsafe impl Send for Table {}
-unsafe impl Sync for Table {}
-
-impl Table {
-    fn log(&self, helper: u32) -> MutexGuard<'_, Vec<Effect>> {
-        self.logs[helper as usize].lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn span(&self, number: u32) -> Span {
-        let (chunk, place) = (number as usize / CHUNK, number as usize % CHUNK);
-        // SAFETY: the number is that of a span, so its chunk is there.
-        unsafe { *self.chunks[chunk].load(Ordering::Acquire).add(place) }
-    }
-}
 
 /// The fields of `Vm` for this module.
 pub(crate) struct Early {
     table: Arc<Table>,
     /// The length of the own log.
     pub(crate) size: u32,
-    /// The length at the last start or end of a thunk.
-    pub(crate) last: u32,
+    /// The length when the thunk that runs now started.
+    pub(crate) start: u32,
+    /// The effects before this place perhaps do not count for what runs now.
+    last: u32,
+    /// The last own span with its number.
+    last_span: Option<(u32, Span)>,
     /// The number of the next own span, and the end of its chunk.
     next: u32,
     end: u32,
     /// Spans, and where the own log has them.
     known: Vec<(u32, u32)>,
+    /// The end of the last own effect that has a message, perhaps in a span.
+    said: u32,
     /// What the main thread still has to look at: a log, and a part of it.
     waiting: Vec<(u32, u32, u32)>,
 }
 
 impl Early {
     pub(crate) fn new() -> Early {
-        // Without a host, nobody writes to the store.
-        let chunks = if native::host::is_there() { MOST_CHUNKS } else { 0 };
-        Early::with(Arc::new(Table {
-            logs: (0..MAX_THREADS).map(|_| Mutex::default()).collect(),
-            chunks: (0..chunks).map(|_| AtomicPtr::default()).collect(),
-            chunk_count: AtomicU32::new(0),
-            memory: Mutex::default(),
-        }))
+        Early::with(Arc::new(Table::new()))
     }
 
     /// For a helper thread. One with the same number can have been there before.
     pub(crate) fn again(&self, helper: u32) -> Early {
-        let size = self.table.log(helper).len() as u32;
+        let size = self.table.size(helper);
         Early { size, ..Early::with(self.table.clone()) }
     }
 
     fn with(table: Arc<Table>) -> Early {
-        Early { table, size: 0, last: 0, next: 0, end: 0, known: vec![(0, 0); KNOWN], waiting: Vec::new() }
+        Early {
+            table,
+            size: 0,
+            start: 0,
+            last: 0,
+            last_span: None,
+            next: 0,
+            end: 0,
+            known: vec![(0, 0); KNOWN],
+            said: 0,
+            waiting: Vec::new(),
+        }
     }
 
     fn new_span(&mut self, span: Span) -> Option<u32> {
         if self.next == self.end {
-            let chunk = self.table.chunk_count.fetch_add(1, Ordering::Relaxed);
-            let place = self.table.chunks.get(chunk as usize)?;
-            let mut spans = vec![Span::default(); CHUNK];
-            place.store(spans.as_mut_ptr(), Ordering::Release);
-            self.table.memory.lock().unwrap_or_else(PoisonError::into_inner).push(spans);
-            self.next = chunk * CHUNK as u32;
-            self.end = self.next + CHUNK as u32;
+            let numbers = self.table.new_spans(span.helper)?;
+            (self.next, self.end) = (numbers.start, numbers.end);
         }
         let number = self.next;
-        let chunk = self.table.chunks[number as usize / CHUNK].load(Ordering::Relaxed);
-        // SAFETY: a place in a chunk of this thread that nobody else knows.
-        unsafe { chunk.add(number as usize % CHUNK).write(span) };
+        self.table.set_span(number, span);
         self.next += 1;
         Some(number)
+    }
+
+    /// A helper begins with another cell.
+    pub(crate) fn start_task(&mut self) {
+        (self.start, self.last) = (self.size, self.size);
     }
 }
 
 impl Vm {
+    /// The numbers of the spans and of the effects, for the tests.
+    pub fn effects_of_helpers(&self) -> (usize, usize) {
+        self.early.table.counts()
+    }
+
     fn note_effect(&mut self, effect: Effect) {
-        self.early.table.log(self.par.me).push(effect);
-        self.early.size += 1;
+        if self.early.table.write(self.par.me, self.early.size, effect) {
+            self.early.size += 1;
+            self.early.table.set_size(self.par.me, self.early.size);
+        } else {
+            self.stop();
+        }
+    }
+
+    fn note_rare(&mut self, rare: Rare) {
+        let number = self.new_rare(rare);
+        self.note_effect(Effect::Rare(number));
+    }
+
+    fn new_rare(&mut self, rare: Rare) -> u32 {
+        let mut all = self.early.table.rare(self.par.me);
+        all.push(Some(rare));
+        all.len() as u32 - 1
+    }
+
+    /// This helper would print a message.
+    pub(crate) fn keep_message(&mut self, message: Kept) {
+        self.note_rare(Rare::Message(message));
+        self.early.said = self.early.size;
+    }
+
+    /// This helper made a name that the main thread does not know yet, or one that Nix makes again.
+    pub(crate) fn note_name_ahead(&mut self, name: Sym) {
+        self.note_effect(Effect::Name(name));
+    }
+
+    pub(crate) fn note_file_ahead(&mut self, file: FileId) {
+        self.note_effect(Effect::File(file));
+    }
+
+    pub(crate) fn note_folder_ahead(&mut self, names: Box<[Sym]>) {
+        self.note_rare(Rare::Folder(names));
+    }
+
+    pub(crate) fn note_function_ahead(&mut self, function: BodyId, name: Sym) {
+        self.note_rare(Rare::Function(function, name));
     }
 
     /// The evaluation that runs now needs a store object that this evaluator made.
@@ -149,27 +161,137 @@ impl Vm {
         }
     }
 
-    /// A helper ends a thunk that has effects. The result is the number of its span, or `None` if there is no room.
-    pub(crate) fn end_span(&mut self, start: u32, height: u32) -> Option<u32> {
-        self.early.new_span(Span { helper: self.par.me, start, end: self.early.size, height })
+    /// A helper goes through names in an order that is perhaps not that of Nix. The result of `step` is whether Nix goes on after
+    /// this name.
+    ///
+    /// Nix does not come to the steps after its last one. So the result is that of Nix only if all last steps have the same one:
+    /// no error, or errors that the same `tryEval` catches. Else this helper gives up.
+    pub(crate) fn walk_ahead(
+        &mut self,
+        names: &[Sym],
+        step: impl FnMut(&mut Vm, usize) -> Result<bool, Failed>,
+    ) -> Result<(), Failed> {
+        let first = self.early.size;
+        // The place for the walk.
+        self.note_effect(Effect::Used(1));
+        let mut steps = Vec::new();
+        let result = self.guess(|vm| vm.do_steps(names, step, &mut steps));
+        if self.par.stopped {
+            return Err(Failed);
+        }
+        let end = self.early.size;
+        if end == first + 1 {
+            self.early.size = first;
+        } else {
+            let number = self.new_rare(Rare::Walk(Walk { steps, end }));
+            self.early.table.replace(self.par.me, first, Effect::Rare(number));
+        }
+        self.early.last = self.early.size;
+        result
     }
 
-    /// The height of a span that nobody uses now.
-    pub(crate) fn early_height(&self, number: u32) -> u32 {
-        self.early.table.span(number).height
+    fn do_steps(
+        &mut self,
+        names: &[Sym],
+        mut step: impl FnMut(&mut Vm, usize) -> Result<bool, Failed>,
+        steps: &mut Vec<Step>,
+    ) -> Result<(), Failed> {
+        let (mut has_end, mut error) = (false, None);
+        for (i, &name) in names.iter().enumerate() {
+            let start = self.early.size;
+            // A value that two steps use counts in both.
+            self.early.last = start;
+            let result = step(self, i);
+            let is_last = match result {
+                Ok(goes_on) => !goes_on,
+                Err(Failed) if self.par.stopped || !self.is_caught() => return Err(Failed),
+                Err(Failed) => true,
+            };
+            has_end |= result == Ok(false);
+            if result.is_err() && error.is_none() {
+                error = Some(self.error.set_aside());
+            }
+            let end = self.early.size;
+            if is_last || start != end {
+                steps.push(Step { name, start, end, is_last });
+            }
+        }
+        match error {
+            None => Ok(()),
+            Some(waiting) => {
+                self.error.resume(waiting);
+                if has_end {
+                    self.stop();
+                }
+                Err(Failed)
+            }
+        }
+    }
+
+    /// This helper has looked at values that Nix perhaps does not use here. So these uses since `start` do not count. The result is
+    /// whether there were any.
+    pub(crate) fn forget_effects(&mut self, start: u32) -> bool {
+        let end = self.early.size;
+        if start == end {
+            return false;
+        }
+        self.early.table.replace(self.par.me, start, Effect::Used(end - start));
+        self.early.last = end;
+        true
+    }
+
+    /// A helper ends a thunk that has effects, perhaps only some that the main thread has used since. The result is the number of
+    /// its span, if it needs one.
+    pub(crate) fn end_span(&mut self, mut start: u32, height: u32) -> Result<Option<u32>, Failed> {
+        let (helper, end) = (self.par.me, self.early.size);
+        let has_message = self.early.said > start;
+        while start < end {
+            start += match self.early.table.effect(helper, start) {
+                Effect::Used(count) => count,
+                Effect::Span(number) if self.early.table.is_used(self.early.table.span(number)) => 1,
+                _ => break,
+            };
+        }
+        if start >= end {
+            return Ok(None);
+        }
+        let span = Span { helper, start, end, height, has_message };
+        if let Some((number, last)) = self.early.last_span
+            && last == span
+        {
+            return Ok(Some(number));
+        }
+        let Some(number) = self.early.new_span(span) else {
+            self.stop();
+            return Err(Failed);
+        };
+        self.early.last_span = Some((number, span));
+        Ok(Some(number))
+    }
+
+    /// A thunk of this helper failed. If there was a message, no `tryEval` may catch the error: the thunk runs again if somebody
+    /// needs it. Then it gives the message again, or makes the value again that gives it.
+    pub(crate) fn lose_span(&mut self, start: u32) {
+        self.par.has_skipped |= self.early.said > start;
     }
 
     /// The use of a value whose evaluation had this span. The result is the height.
     pub(crate) fn use_span(&mut self, number: u32) -> u32 {
         let span = self.early.table.span(number);
+        if self.early.table.is_used(span) {
+            return span.height;
+        }
         if !self.is_helper() {
             self.need_span(span);
             return span.height;
         }
         let known = &mut self.early.known[number as usize % KNOWN];
-        if known.0 != number + 1 || known.1 < self.early.last {
+        if known.0 != number + 1 || known.1 < self.early.last.max(self.early.start) {
             *known = (number + 1, self.early.size);
             self.note_effect(Effect::Span(number));
+            if span.has_message {
+                self.early.said = self.early.size;
+            }
         }
         span.height
     }
@@ -180,16 +302,38 @@ impl Vm {
             if start >= end {
                 continue;
             }
-            let effect = std::mem::replace(&mut self.early.table.log(helper)[start as usize], Effect::Used(end));
-            let next = if let Effect::Used(until) = effect { until } else { start + 1 };
+            let effect = self.early.table.effect(helper, start);
+            self.early.table.replace(helper, start, Effect::Used(end - start));
+            let rare = match effect {
+                Effect::Rare(number) => self.early.table.rare(helper)[number as usize].take(),
+                _ => None,
+            };
+            let next = match (effect, &rare) {
+                (Effect::Used(count), _) => start + count,
+                (_, Some(Rare::Walk(walk))) => walk.end,
+                _ => start + 1,
+            };
             self.early.waiting.push((helper, next, end));
             match effect {
                 Effect::Object(path) => self.need_object(path),
+                Effect::Name(name) => _ = self.note_name(name),
+                Effect::File(file) => self.note_file(file),
                 Effect::Span(number) => {
                     let Span { helper, start, end, .. } = self.early.table.span(number);
                     self.early.waiting.push((helper, start, end));
                 }
-                Effect::Used(_) => {}
+                Effect::Rare(_) | Effect::Used(_) => {}
+            }
+            match rare {
+                None => {}
+                Some(Rare::Message(message)) => self.say_kept(&message),
+                Some(Rare::Folder(names)) => self.note_folder(names),
+                Some(Rare::Function(function, name)) => self.name_function(function, name),
+                Some(Rare::Walk(Walk { mut steps, .. })) => {
+                    self.put_in_order(&mut steps, |step| step.name);
+                    let last = steps.iter().position(|step| step.is_last).map_or(steps.len(), |last| last + 1);
+                    self.early.waiting.extend(steps[..last].iter().rev().map(|step| (helper, step.start, step.end)));
+                }
             }
         }
     }

@@ -102,11 +102,17 @@ starts_again() {
   [ -n "$reasons" ] && ! { [ "$reasons" = error ] && grep -aqs 'error:' "$1"/want.{out,err}; }
 }
 
+# has_same_lines DIR    whether several threads wrote the lines of Nix to stderr, each as often, in another order. One thread may not.
+has_same_lines() {
+  grep -qsE '^threads ([2-9]|[1-9][0-9])' "$1/got.counts" && cmp -s <(LC_ALL=C sort "$1/want.err") <(LC_ALL=C sort "$1/got.err")
+}
+
 # state DIR    compares DIR/got.{code,out,err} with DIR/want.*. See docs/testing.md for the states. A part of `want` that is missing
 # is not compared; without `want.code`, Nix has given no result. DIR/got.counts is the file of NIXEVAL_COUNTS of this run.
 state() {
-  local dir=$1 want got good=ok
+  local dir=$1 want got good=ok other_order=
   ! starts_again "$dir" || good=again
+  ! has_same_lines "$dir" || other_order=yes
   rm -f "$dir/got.counts"
   same() { [ ! -e "$dir/want.$1" ] || cmp -s "$dir/want.$1" "$dir/got.$1"; }
   got=$(cat "$dir/got.code")
@@ -115,6 +121,7 @@ state() {
   if [ "$got" != "$want" ]; then echo exit
   elif ! same out; then echo value
   elif same err; then echo $good
+  elif [ -n "$other_order" ]; then echo order
   elif [ "$want" = 0 ]; then echo stderr
   elif [ "$(last_error "$dir/want.err")" = "$(last_error "$dir/got.err")" ]; then echo place
   else echo message; fi

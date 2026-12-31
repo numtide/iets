@@ -85,6 +85,7 @@ fn class_number(class: Class, text: &[u8]) -> u32 {
         Class::Recursion if text == TOO_MANY_CALLS.as_bytes() => class::STACK_OVERFLOW,
         Class::Recursion => class::INFINITE_RECURSION,
         Class::Syntax => class::PARSE,
+        Class::InvalidPath => class::INVALID_PATH,
         Class::Forbidden => class::RESTRICTED_PATH,
         Class::Interrupted => class::INTERRUPTED,
         Class::Usage => class::USAGE,
@@ -128,7 +129,7 @@ impl Vm {
             class: class_number(error.class, error.msg.as_bytes()),
             status: 1,
             is_from_expression: is_from_expression(error.class, error.msg.as_bytes()) as u32,
-            cause: self.error.cause(),
+            zero: 0,
             origin,
             text,
             pos,
@@ -137,9 +138,11 @@ impl Vm {
             suggestion_count: similar.len(),
             suggestions: similar.as_ptr(),
             distances: distances.as_ptr(),
+            copy_of: error.copy_of,
         };
         let number = self.host.last_error.max(FIRST_NUMBER - 1) + 1;
         self.host.last_error = number;
+        self.error.tell(raised, number);
         let kept = Kept {
             failure,
             raised,

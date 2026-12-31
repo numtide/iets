@@ -66,7 +66,7 @@ fn execute(command: &Command, mut options: Options, program: &str) -> Result<(),
             counts::note("# second pass");
             result = messages::quietly(|| evaluation.run_alone(stdin.clone()));
         }
-        counts::note_work(&evaluation.vm);
+        counts::note_work(&mut evaluation.vm);
         let class = evaluation.vm.error.current.class;
         if let Some(why) = reason_to_start(&evaluation.vm, &options, result.is_err()) {
             counts::note(&format!("again {why}\n# {}", evaluation.vm.reason_for_order()));

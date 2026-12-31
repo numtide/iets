@@ -169,7 +169,7 @@ fn get_context(vm: &mut Vm, a: Args) -> Answer {
             let outputs = vm.heap.list_of(outputs.len(), |_, i| sym_word(outputs[i]));
             info.push((sym::OUTPUTS, outputs));
         }
-        vm.ranks.note(elems[0].item);
+        vm.note_name(elems[0].item);
         entries.push((elems[0].item, vm.set_of(&mut info, 0)));
     }
     Ok(vm.set_of(&mut entries, 0))

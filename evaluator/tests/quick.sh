@@ -2,7 +2,7 @@
 # quick.sh [BIN]     all quick tests, in less than a minute
 # Without BIN, it builds the program, and also runs the unit tests.
 # QUICK=FOLDER (default $OUT/quick) gets NAME.txt with the output of each part and NAME.states with the state of each case.
-# A part is good if each case is `ok` or has the state that is in the file `known`. The file `starts` has the cases that may
+# A part is good if each case is `ok` or `order`, or has the state that is in the file `known`. The file `starts` has the cases that may
 # have the state `again`.
 # PARTS="cli edits" runs only these parts.
 # WAS=FOLDER, the folder of an earlier run: prints each case that was good there and is not good now.
@@ -27,7 +27,7 @@ part() {
     STATES=$QUICK/$name.states nice -n 15 "$@" >"$QUICK/$name.txt" 2>&1; code=$?
     # Status 1 is a difference, and 3 says that something is missing. All others say that the part did not do its work.
     if [ $code = 1 ] && [ -s "$QUICK/$name.states" ]; then
-      grep -v '^ok ' "$QUICK/$name.states" | LC_ALL=C sort | LC_ALL=C comm -23 - "$known" >"$QUICK/$name.new"
+      grep -vE '^(ok|order) ' "$QUICK/$name.states" | LC_ALL=C sort | LC_ALL=C comm -23 - "$known" >"$QUICK/$name.new"
       [ -s "$QUICK/$name.new" ] || code=0
     fi
     case $code in 0) word=good ;; 3) word="not run" ;; *) word=BAD ;; esac
@@ -81,6 +81,7 @@ part garbage "$tests/garbage/run.sh" check "$bin"
 part edits "$tests/edits/run.sh" "$bin"
 part workloads "$tests/workloads.sh" "$bin"
 part nixpkgs "$tests/nixpkgs.sh" sample "$bin"
+part names "$tests/names.sh" "$bin"
 part cells env SOME=yes "$(python_path)" "$tests/ahead/cells.py" "$bin"
 # It compares times, so nothing else of this script may run beside it.
 for job in "${jobs[@]}"; do tail --pid="$job" -f /dev/null; done

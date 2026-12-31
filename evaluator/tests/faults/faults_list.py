@@ -113,8 +113,8 @@ fault("tasks-stay", "none",
       ("eval/src/slow.rs", "                        self.par.team.drop_tasks(top.fp);\n",
        ""))
 fault("depth-guess", "ways*8 depth-of-many-items",
-      ("eval/src/height.rs", "is_low || self.has_calls_for",
-       "is_low || true || self.has_calls_for"))
+      ("eval/src/height.rs", "        is_low\n            || self.has_calls_for",
+       "        is_low\n            || true\n            || self.has_calls_for"))
 # A helper never uses its old errors.
 fault("helper-keeps", "none",
       ("eval/src/collect/pause.rs", "            self.error = Errors::new();\n",
@@ -221,11 +221,8 @@ fault("comparisons-unnamed", "ways equal-with-garbage",
       ("eval/src/equal.rs", "&mut [&mut running]",
        "&mut []"))
 fault("literal-names", "ways names-that-go-away",
-      ("eval/src/collect.rs", "                    .map(|literal| literal.shape)\n",
-       "                    .map(|_| crate::shape::EMPTY)\n"))
-fault("folder-names", "ways folder-that-goes-away",
-      ("eval/src/collect.rs", "                    .chain(ranks.shapes())\n",
-       "                    .chain(ranks.shapes().take(0))\n"))
+      ("eval/src/collect.rs", "literals.iter().map(|literal| literal.shape)",
+       "literals.iter().map(|_| crate::shape::EMPTY)"))
 fault("old-names", "ways names-that-go-away",
       ("eval/src/collect/old.rs", "                    self.ground.note_shape(shape);\n",
        "                    let _ = shape;\n"))
@@ -289,18 +286,24 @@ fault("regex-forgets", "unit nixeval --lib what_the_matcher_remembers_changes_no
 fault("regex-remembers-nothing", "random regexes 300",
       ("eval/src/regex/run.rs", "if self.finished.len() >= self.limits.most_finished {",
        "if self.finished.len() >= 1 {"))
-fault("decided-ignored", "ways waits-for-an-open-cell-of-equal",
-      ("eval/src/ahead.rs", "if asked.is_decided && decided.is_none() {",
-       "if false && asked.is_decided && decided.is_none() {"))
-fault("open-ignored", "ways waits-for-an-open-cell",
-      ("eval/src/ahead.rs", "is_blocked || !is_sure || asked.open > 0",
-       "is_blocked || !is_sure"))
-fault("guess-ignored", "ways*4 waits-for-a-guess",
-      ("eval/src/ahead.rs", "is_blocked || !is_sure || asked.open > 0",
-       "is_blocked || asked.open > 0"))
-fault("rest-ignored", "ways waits-for-one-that-rests",
-      ("eval/src/par/schedule.rs", "(is_late && threads_in(asked).any(rests) || threads_in(asked).all(rests))",
-       "(!is_late && threads_in(asked).all(rests))"))
+fault("early-shown", "random messages 400",
+      ("eval/src/gen.rs", "if self.is_early(cell) {\n            self.note_order(\"whether Nix",
+       "if false && self.is_early(cell) {\n            self.note_order(\"whether Nix"),
+      ("eval/src/gen.rs", "if let Some(value) = self.heap.done(cell) {", "if let Some(value) = self.heap.settled(cell) {"))
+fault("message-of-a-failure", "ways messages-before-an-error",
+      ("eval/src/early.rs", "self.par.has_skipped |= self.early.said > start;", "_ = start;"))
+fault("helper-for-a-text", "ways messages-in-the-text-of-an-error",
+      ("eval/src/offer.rs", "while !self.par.stays_alone && self.start_helper() {}", "while self.start_helper() {}"))
+fault("trace-of-a-number", "random messages 400",
+      ("eval/src/builtins/basics.rs", "} else if !vm.print_scalar(value, &mut text) {", "} else if vm.knows_order() || !vm.print_scalar(value, &mut Vec::new()) {"))
+fault("message-of-a-guess", "quick names",
+      ("eval/src/early.rs", "map_or(steps.len(), |last| last + 1)",
+       "map_or(steps.len(), |_| steps.len())"))
+fault("walk-in-any-order", "quick names",
+      ("eval/src/early.rs", "self.put_in_order(&mut steps, |step| step.name);", ""))
+fault("name-of-a-helper", "quick names",
+      ("eval/src/early.rs", "Effect::Name(name) => _ = self.note_name(name),",
+       "Effect::Name(_) => {}"))
 fault("turn-for-others", "unit nixeval --lib a_thread_for_the_main_thread_gets_the_next_turn",
       ("eval/src/par/schedule.rs", "        if let Some(next) = self.take_needed() {\n            self.hand(next, area);\n            return self.show(signs);\n        }\n", ""))
 fault("hole-twice", "unit nixeval --lib two_threads_that_fill_a_hole_have_one_cell",
@@ -321,6 +324,8 @@ fault("names-full", "unit nixeval --lib a_full_table_says_so",
        "            self.is_full = true;\n"))
 fault("grammar-asks-nothing", "ahead calls import-large-set",
       ("eval/src/lex.rs", "if self.next >= self.ask as usize {", "if false && self.next >= self.ask as usize {"))
+fault("host-early-after-errors", "host many-errors",
+      ("eval/src/run.rs", "if (MANY || AFTER) && !self.may_use::<HELPER>($thunk, $state, cs) {", "if MANY && !self.may_use::<HELPER>($thunk, $state, cs) {"))
 fault("host-with-at-an-old-place", "host many-errors",
       ("eval/src/slow.rs", "None if !par::is_on() || self.heap.done(*place).is_none()", "None if self.heap.done(*place).is_none()"),
       ("eval/src/run.rs", "None if par::has_early() => self.force_early(cell),", "None if par::is_on() => self.force_early(cell),"))

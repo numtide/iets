@@ -350,7 +350,7 @@ impl Vm {
             }
             (said, known) => Ok(said.or(known).expect("one of them")),
         };
-        algo.and_then(|algo| read_digest(rest, algo, is_sri)).map_err(|msg| self.failed(Class::Other, msg))
+        algo.and_then(|algo| read_digest(rest, algo, is_sri)).map_err(|msg| self.failed(Class::Plain, msg))
     }
 
     /// The digest of a revision of a repository. It is a SHA-1 if it does not say what it is. `Input::getRev`
@@ -370,10 +370,10 @@ impl Vm {
             return Ok(Digest::zero(Algo::Sha256));
         }
         let Some(at) = text.iter().position(|&c| c == b'-') else {
-            return Err(self.failed(Class::Other, Msg::new("hash '").bytes(text).text("' is not SRI")));
+            return Err(self.failed(Class::Plain, Msg::new("hash '").bytes(text).text("' is not SRI")));
         };
         let algo = self.need_algo(&text[..at])?;
-        let digest = read_digest(&text[at + 1..], algo, true).map_err(|msg| self.failed(Class::Other, msg))?;
+        let digest = read_digest(&text[at + 1..], algo, true).map_err(|msg| self.failed(Class::Plain, msg))?;
         if algo != Algo::Sha256 {
             return Err(self.failed(Class::Usage, "narHash must use SHA-256"));
         }
@@ -386,7 +386,7 @@ impl Vm {
             return self.parse_hash(text, algo);
         }
         let Some(algo) = algo else {
-            return Err(self.failed(Class::Other, "empty hash requires explicit hash algorithm"));
+            return Err(self.failed(Class::Plain, "empty hash requires explicit hash algorithm"));
         };
         let digest = Digest::zero(algo);
         self.warn(&format!("found empty hash, assuming '{}'", digest.text(Format::Sri)));

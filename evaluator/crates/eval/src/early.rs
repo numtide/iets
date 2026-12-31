@@ -20,7 +20,7 @@ use crate::vm::Vm;
 use crate::word::{BodyId, FileId, Sym};
 
 /// The places of `Early::known`.
-const KNOWN: usize = 1 << 8;
+const KNOWN: usize = 1 << 9;
 
 /// The fields of `Vm` for this module.
 pub(crate) struct Early {
@@ -36,12 +36,21 @@ pub(crate) struct Early {
     /// The number of the next own span, and the end of its chunk.
     next: u32,
     end: u32,
-    /// Spans, and where the own log has them.
-    known: Vec<(u32, u32)>,
+    /// Spans that this helper has used.
+    known: Box<[Known; KNOWN]>,
     /// The end of the last own effect that has a message, perhaps in a span.
     said: u32,
     /// What the main thread still has to look at: a log, and a part of it.
     waiting: Vec<(u32, u32, u32)>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Known {
+    /// The number and 1.
+    span: u32,
+    height: u32,
+    /// Where the own log has it, or `u32::MAX` after the main thread has used it.
+    place: u32,
 }
 
 impl Early {
@@ -64,7 +73,7 @@ impl Early {
             last_span: None,
             next: 0,
             end: 0,
-            known: vec![(0, 0); KNOWN],
+            known: Box::new([Known::default(); KNOWN]),
             said: 0,
             waiting: Vec::new(),
         }
@@ -277,17 +286,19 @@ impl Vm {
 
     /// The use of a value whose evaluation had this span. The result is the height.
     pub(crate) fn use_span(&mut self, number: u32) -> u32 {
+        let at = number as usize % KNOWN;
+        let known = self.early.known[at];
+        if known.span == number + 1 && known.place >= self.early.last.max(self.early.start) {
+            return known.height;
+        }
         let span = self.early.table.span(number);
-        if self.early.table.is_used(span) {
-            return span.height;
-        }
-        if !self.is_helper() {
+        let is_used = self.early.table.is_used(span);
+        if !is_used && !self.is_helper() {
             self.need_span(span);
-            return span.height;
         }
-        let known = &mut self.early.known[number as usize % KNOWN];
-        if known.0 != number + 1 || known.1 < self.early.last.max(self.early.start) {
-            *known = (number + 1, self.early.size);
+        let place = if is_used || !self.is_helper() { u32::MAX } else { self.early.size };
+        self.early.known[at] = Known { span: number + 1, height: span.height, place };
+        if place != u32::MAX {
             self.note_effect(Effect::Span(number));
             if span.has_message {
                 self.early.said = self.early.size;
@@ -298,43 +309,56 @@ impl Vm {
 
     fn need_span(&mut self, Span { helper, start, end, .. }: Span) {
         self.early.waiting.push((helper, start, end));
-        while let Some((helper, start, end)) = self.early.waiting.pop() {
-            if start >= end {
-                continue;
-            }
-            let effect = self.early.table.effect(helper, start);
-            self.early.table.replace(helper, start, Effect::Used(end - start));
-            let rare = match effect {
-                Effect::Rare(number) => self.early.table.rare(helper)[number as usize].take(),
-                _ => None,
-            };
-            let next = match (effect, &rare) {
-                (Effect::Used(count), _) => start + count,
-                (_, Some(Rare::Walk(walk))) => walk.end,
-                _ => start + 1,
-            };
-            self.early.waiting.push((helper, next, end));
-            match effect {
-                Effect::Object(path) => self.need_object(path),
-                Effect::Name(name) => _ = self.note_name(name),
-                Effect::File(file) => self.note_file(file),
-                Effect::Span(number) => {
-                    let Span { helper, start, end, .. } = self.early.table.span(number);
-                    self.early.waiting.push((helper, start, end));
-                }
-                Effect::Rare(_) | Effect::Used(_) => {}
-            }
-            match rare {
-                None => {}
-                Some(Rare::Message(message)) => self.say_kept(&message),
-                Some(Rare::Folder(names)) => self.note_folder(names),
-                Some(Rare::Function(function, name)) => self.name_function(function, name),
-                Some(Rare::Walk(Walk { mut steps, .. })) => {
-                    self.put_in_order(&mut steps, |step| step.name);
-                    let last = steps.iter().position(|step| step.is_last).map_or(steps.len(), |last| last + 1);
-                    self.early.waiting.extend(steps[..last].iter().rev().map(|step| (helper, step.start, step.end)));
+        while let Some((mut helper, mut start, mut end)) = self.early.waiting.pop() {
+            while start < end {
+                let effect = self.early.table.take(helper, start, end - start);
+                start += 1;
+                match effect {
+                    Effect::Used(count) => start += count - 1,
+                    Effect::Name(name) => _ = self.note_name(name),
+                    Effect::Span(number) => {
+                        let span = self.early.table.span(number);
+                        if !self.early.table.is_used(span) {
+                            self.early.waiting.push((helper, start, end));
+                            (helper, start, end) = (span.helper, span.start, span.end);
+                        }
+                    }
+                    // These can need more effects.
+                    Effect::Object(path) => {
+                        self.early.waiting.push((helper, start, end));
+                        self.need_object(path);
+                        break;
+                    }
+                    Effect::File(file) => {
+                        self.early.waiting.push((helper, start, end));
+                        self.note_file(file);
+                        break;
+                    }
+                    Effect::Rare(number) => {
+                        self.need_rare((helper, start, end), number);
+                        break;
+                    }
                 }
             }
         }
+    }
+
+    /// `rest` is what comes after it in the log.
+    fn need_rare(&mut self, rest: (u32, u32, u32), number: u32) {
+        let (helper, _, end) = rest;
+        let rare = self.early.table.rare(helper)[number as usize].take();
+        let Some(Rare::Walk(Walk { mut steps, end: end_of_walk })) = rare else {
+            self.early.waiting.push(rest);
+            return match rare {
+                Some(Rare::Message(message)) => self.say_kept(&message),
+                Some(Rare::Folder(names)) => self.note_folder(names),
+                Some(Rare::Function(function, name)) => self.name_function(function, name),
+                Some(Rare::Walk(_)) | None => {}
+            };
+        };
+        self.early.waiting.push((helper, end_of_walk, end));
+        self.put_in_order(&mut steps, |step| step.name);
+        let last = steps.iter().position(|step| step.is_last).map_or(steps.len(), |last| last + 1);
+        self.early.waiting.extend(steps[..last].iter().rev().map(|step| (helper, step.start, step.end)));
     }
 }

@@ -1,10 +1,10 @@
 //! The logs and the spans of `early.rs`. Only one helper writes at the end of a log, and all threads read it without a lock.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use crate::builtins::messages::Kept;
+use crate::maps::HashMap;
 use crate::par::MAX_THREADS;
 use crate::word::{BodyId, FileId, Sym};
 
@@ -99,6 +99,7 @@ pub(crate) struct Span {
     pub helper: u32,
     pub start: u32,
     pub end: u32,
+    /// In units of `height.rs`.
     pub height: u32,
     /// Whether it has a message, perhaps in a span of another thunk.
     pub has_message: bool,
@@ -126,13 +127,18 @@ fn packed(Span { start, end, height, has_message, .. }: Span) -> u32 {
 
 pub(crate) struct Table {
     logs: Vec<Log>,
-    spans: Chunks<SpanChunk>,
+    spans: Box<[AtomicPtr<SpanChunk>]>,
     span_chunks: AtomicU32,
     large: Mutex<HashMap<u32, Span>>,
 }
 
+fn no_chunks<T>(count: usize) -> Box<[AtomicPtr<T>]> {
+    // SAFETY: zero is the null pointer.
+    unsafe { Box::new_zeroed_slice(count).assume_init() }
+}
+
 fn chunks<T>(of: &Chunks<T>, count: usize) -> &[AtomicPtr<T>] {
-    of.get_or_init(|| (0..count).map(|_| AtomicPtr::default()).collect())
+    of.get_or_init(|| no_chunks(count))
 }
 
 /// Memory with zeros, which nobody gives back before the end of the evaluation.
@@ -141,8 +147,8 @@ fn zeroed<T>() -> *mut T {
     Box::into_raw(unsafe { Box::<T>::new_zeroed().assume_init() })
 }
 
-fn free<T>(chunks: &mut Chunks<T>) {
-    for chunk in chunks.get_mut().into_iter().flatten() {
+fn free<T>(chunks: &mut [AtomicPtr<T>]) {
+    for chunk in chunks {
         let chunk = *chunk.get_mut();
         if !chunk.is_null() {
             // SAFETY: it comes from `zeroed`, and nobody else has the table now.
@@ -153,7 +159,7 @@ fn free<T>(chunks: &mut Chunks<T>) {
 
 impl Drop for Table {
     fn drop(&mut self) {
-        self.logs.iter_mut().for_each(|log| free(&mut log.chunks));
+        self.logs.iter_mut().filter_map(|log| log.chunks.get_mut()).for_each(|chunks| free(chunks));
         free(&mut self.spans);
     }
 }
@@ -162,7 +168,7 @@ impl Table {
     pub(crate) fn new() -> Table {
         Table {
             logs: (0..MAX_THREADS).map(|_| Log::default()).collect(),
-            spans: OnceLock::new(),
+            spans: no_chunks(SPAN_CHUNKS),
             span_chunks: AtomicU32::new(0),
             large: Mutex::default(),
         }
@@ -180,6 +186,7 @@ impl Table {
         self.logs[helper as usize].size.store(size, Ordering::Relaxed);
     }
 
+    #[inline(always)]
     fn entry(&self, helper: u32, at: u32) -> &AtomicU32 {
         let chunks = chunks(&self.logs[helper as usize].chunks, LOG_CHUNKS);
         let chunk = chunks[at as usize / CHUNK].load(Ordering::Acquire);
@@ -189,6 +196,17 @@ impl Table {
 
     pub(crate) fn effect(&self, helper: u32, at: u32) -> Effect {
         Effect::of(self.entry(helper, at).load(Ordering::Relaxed))
+    }
+
+    /// The main thread uses this effect, and so many from here on.
+    #[inline(always)]
+    pub(crate) fn take(&self, helper: u32, at: u32, count: u32) -> Effect {
+        let entry = self.entry(helper, at);
+        let effect = Effect::of(entry.load(Ordering::Relaxed));
+        if !matches!(effect, Effect::Used(more) if more >= count) {
+            entry.store(Effect::Used(count).entry().expect("a small number"), Ordering::Relaxed);
+        }
+        effect
     }
 
     /// Only the main thread calls this, or the helper itself for its own log. The number is not too large.
@@ -216,13 +234,13 @@ impl Table {
         let spans: *mut SpanChunk = zeroed();
         // SAFETY: nobody else has it yet.
         unsafe { (*spans).helper = helper };
-        chunks(&self.spans, SPAN_CHUNKS)[chunk as usize].store(spans, Ordering::Release);
+        self.spans[chunk as usize].store(spans, Ordering::Release);
         let first = chunk * CHUNK as u32;
         Some(first..first + CHUNK as u32)
     }
 
     fn span_chunk(&self, number: u32) -> *mut SpanChunk {
-        chunks(&self.spans, SPAN_CHUNKS)[number as usize / CHUNK].load(Ordering::Acquire)
+        self.spans[number as usize / CHUNK].load(Ordering::Acquire)
     }
 
     /// Before anybody else gets the number.
@@ -235,18 +253,26 @@ impl Table {
         unsafe { (&raw mut (*self.span_chunk(number)).spans[number as usize % CHUNK]).write([span.start, packed]) };
     }
 
+    #[inline(always)]
     pub(crate) fn span(&self, number: u32) -> Span {
         let chunk = self.span_chunk(number);
         // SAFETY: the number is that of a span, so its chunk is there, and nobody writes to it.
         let (helper, [start, packed]) = unsafe { ((*chunk).helper, (*chunk).spans[number as usize % CHUNK]) };
         if packed == LARGE {
-            return self.large.lock().unwrap_or_else(PoisonError::into_inner)[&number];
+            return self.large_span(number);
         }
         let has_message = packed & 1 << HEIGHT != 0;
         Span { helper, start, end: start + (packed >> LENGTH_AT), height: packed % (1 << HEIGHT), has_message }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn large_span(&self, number: u32) -> Span {
+        self.large.lock().unwrap_or_else(PoisonError::into_inner)[&number]
+    }
+
     /// Whether the main thread has used a part of a log.
+    #[inline(always)]
     pub(crate) fn is_used(&self, Span { helper, start, end, .. }: Span) -> bool {
         matches!(self.effect(helper, start), Effect::Used(count) if count >= end - start)
     }

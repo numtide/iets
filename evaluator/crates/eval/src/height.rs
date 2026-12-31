@@ -95,7 +95,7 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn close_span(&mut self, start: u32, height: u32) -> u32 {
-        match self.end_span(start, height) {
+        match self.end_span(start, height / UNIT) {
             Ok(Some(number)) => SPAN + number * UNIT,
             _ => height,
         }
@@ -105,7 +105,7 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn height_of_span(&mut self, height: u32) -> u32 {
-        if height < SPAN { height } else { self.use_span((height - SPAN) / UNIT) }
+        if height < SPAN { height } else { self.use_span((height - SPAN) / UNIT) * UNIT }
     }
 
     #[cold]

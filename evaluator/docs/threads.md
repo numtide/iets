@@ -93,7 +93,7 @@ different words have no order at all, also if an `if` lies between them.
 | the room that a growing text or list has left (`USED`) | `change_both` ↔ `change_both`, after `read_both` | both threads change the same two words, so only one gets the room. A view says itself how long it is, so nobody reads the bytes of the other one |
 | shape and `BOUND` of an overlay | `publish` → `read`, one after the other | who sees the shape also finds its entry. `BOUND` is an upper limit, and an old one is only larger |
 | an entry of a log, and a span (`effects.rs`) | `Relaxed`; the state of the thunk after it: `Release` → `Acquire` | a helper writes its own log, and the number of a span comes only with the state of its thunk. After that, only the main thread changes the entry. Rare effects and large spans are in a table with a lock |
-| the place of a chunk (`effects.rs`) | `Release` → `Acquire` | the thread that makes the chunk writes it one time |
+| the place of a chunk (`effects.rs`) | `Release` → `Acquire` | the thread that makes the chunk writes it one time. In a pause, the main thread can put the short form of a used chunk there and free the long one: no helper evaluates anything then, and it wakes with the lock of the turns |
 | `Table::span_chunks`, `Log::size` | `Relaxed` | they are only numbers |
 | `Known::names`, `Known::files` (`rank.rs`) | `Relaxed`, only the main thread writes | a bit that a helper sees too late costs one more entry. If it sees the bit, the main thread noted the name before it can use a value of this helper |
 | what a `Lock` protects, also each part of a `Parts` | CAS `SeqCst` ↔ store `Release` | the next owner sees all that the last one wrote |

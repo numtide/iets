@@ -35,6 +35,7 @@ impl Vm {
         self.take_thunks();
         crate::ahead::start_pause(self.heap.rest());
         self.heap.join(areas);
+        self.shorten_logs();
         let needs_locks = par::need_locks(false);
         let result = work(self);
         par::need_locks(needs_locks);

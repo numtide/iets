@@ -97,6 +97,11 @@ impl Early {
 }
 
 impl Vm {
+    /// In a pause: see `Table::shorten`.
+    pub(crate) fn shorten_logs(&mut self) {
+        self.early.table.shorten();
+    }
+
     /// The numbers of the spans and of the effects, for the tests.
     pub fn effects_of_helpers(&self) -> (usize, usize) {
         self.early.table.counts()

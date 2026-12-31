@@ -274,10 +274,12 @@ impl Vm {
         &raw mut self.depth.marks[mark].kind
     }
 
-    /// Whether a `tryEval` waits.
+    /// Whether a `tryEval` waits, or a host that ignores errors. After an evaluation in order, nothing finds the lines of an error
+    /// later, so it needs them now: the host can ask for the same value again.
     pub(crate) fn has_try(&mut self) -> bool {
         let is_marked = self.depth.marks.iter().any(|mark| mark.kind == record::TRY);
-        is_marked || self.host.is_tried || self.records().iter().any(|record| record.kind == record::TRY)
+        let is_tried = self.host.is_tried && self.has_second_pass();
+        is_marked || is_tried || self.records().iter().any(|record| record.kind == record::TRY)
     }
 
     /// The calls that no record has when a native function runs.

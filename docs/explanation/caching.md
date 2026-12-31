@@ -242,10 +242,9 @@ observation. The derivation fixes the output, and the derivation follows
 from what the run did observe. So a hit needs no output and no builder, even
 after a garbage collection. This assumes, as Nix does, that a rebuild gives
 the same files. `--no-tracing-cache` evaluates and builds again. A run that
-may not build is the exception: it cannot make the output again, so what it
-reads below an output in the store stays an observation, and its entry is
-no hit once the output is gone. A copy in the outputs cache is still no
-observation for such a run.
+may not build is the exception: it cannot make the output again, so the
+output and what it reads below it stay observations, and its entry is no hit
+once the output is gone. The same holds for a copy in the outputs cache.
 
 A fetch records the kind of its store path only after it checked that the
 path is valid. A hit only stats the path again and asks no daemon: a valid

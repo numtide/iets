@@ -362,7 +362,9 @@ fn pull_path(ev: &mut Evaluator, sp: &StorePath, pos: Pos) -> EvalResult<()> {
         // still in a realised closure, which pure evaluation may read
         Some(Here::Store) => add_realised(ev, sp.clone()),
         Some(Here::Copy(pulled)) => {
-            ev.trace().realised(sp.to_full_string().as_bytes());
+            if ev.realise.builds() {
+                ev.trace().realised(sp.to_full_string().as_bytes());
+            }
             note_copy(ev, sp.clone(), pulled);
         }
         None => bail!(
@@ -485,9 +487,14 @@ fn realise_built(ev: &mut Evaluator, built: &[(&[u8], &[u8])], pos: Pos) -> Eval
         }
         // a run that builds can make the output again, so what it reads
         // below it is no observation. A run that may not build needs the
-        // output to be there, and a hit has to see that it still is
+        // output to be there, and a hit has to see that it still is: the
+        // output itself is recorded, since a path seen missing below it
+        // is as missing once the output is gone. `note_copy` does so for
+        // a copy
         if ev.realise.builds() {
             ev.trace().realised(out.to_full_string().as_bytes());
+        } else if !matches!(at, Some(Here::Copy(_))) {
+            ev.trace().stat_now(out.to_full_string().as_bytes(), false);
         }
         match at {
             Some(Here::Copy(p)) => note_copy(ev, out, p),
@@ -498,10 +505,16 @@ fn realise_built(ev: &mut Evaluator, built: &[(&[u8], &[u8])], pos: Pos) -> Eval
 }
 
 /// Reads under `sp` go to its copy in the outputs cache, which is no
-/// observation, and a pure read may reach its closure.
+/// observation for a run that can build it again, and a pure read may
+/// reach its closure.
 fn note_copy(ev: &Evaluator, sp: StorePath, pulled: Arc<outputs::Pulled>) {
     ev.realise.note_copy(&pulled);
-    ev.trace().realised(&sys::path_to_internal(&pulled.root));
+    if ev.realise.builds() {
+        ev.trace().realised(&sys::path_to_internal(&pulled.root));
+    } else {
+        ev.trace()
+            .stat_now(&sys::path_to_internal(&pulled.root), false);
+    }
     ev.known.add_pulled(sp.clone(), pulled);
     add_realised(ev, sp);
 }

@@ -92,11 +92,25 @@ const FEW_FILES: usize = 64;
 ///
 /// `buffer` can be empty. It is there so that small trees need no new one.
 pub fn nar_hash(path: &[u8], buffer: &mut Vec<u8>, guide: &mut dyn Guide) -> Result<Tree, NarError> {
+    nar_hash_of(path, true, buffer, guide).map(|tree| tree.expect("a link is fine, too"))
+}
+
+/// `nar_hash`, or `None` if `path` itself is a link and `link` is not set.
+pub(crate) fn nar_hash_of(
+    path: &[u8],
+    link: bool,
+    buffer: &mut Vec<u8>,
+    guide: &mut dyn Guide,
+) -> Result<Option<Tree>, NarError> {
+    let kind = sys::lstat(path).map_err(|error| NarError::Io(STATUS, path.to_vec(), error))?;
+    if kind == FileKind::Link && !link {
+        return Ok(None);
+    }
     let archive = Archive::new(std::mem::take(buffer));
     let root = if path == b"/" { 0 } else { path.len() };
     let mut walk = Walk { archive, ahead: None, path: path.to_vec(), root, newest: 0, files: 0, guide };
     walk.word(MAGIC);
-    let walked = walk.root();
+    let walked = walk.node(kind, None, 0);
     let Walk { mut archive, ahead, mut newest, .. } = walk;
     if let Some(ahead) = ahead {
         let (hash, last) = ahead.finish().ok_or(NarError::Late)?;
@@ -104,7 +118,7 @@ pub fn nar_hash(path: &[u8], buffer: &mut Vec<u8>, guide: &mut dyn Guide) -> Res
     }
     let (digest, size) = archive.finish(buffer);
     walked?;
-    Ok(Tree { digest, newest, size })
+    Ok(Some(Tree { digest, newest, size }))
 }
 
 /// The hash of a tree that is one file.
@@ -347,11 +361,6 @@ impl Walk<'_> {
         move |error| NarError::Io(doing, path, error)
     }
 
-    fn root(&mut self) -> Result<(), NarError> {
-        let kind = sys::lstat(&self.path).map_err(self.io(STATUS))?;
-        self.node(kind, None, 0)
-    }
-
     fn node(&mut self, kind: FileKind, known: Option<Known>, depth: usize) -> Result<(), NarError> {
         // See `ahead.rs`.
         if must_end() {
@@ -551,6 +560,10 @@ mod tests {
         let of_file =
             nar_hash(&[&path[..], b"/sub"].concat(), &mut Vec::new(), &mut |_: &[u8], _: FileKind| Ok(Part::In));
         let of_file = of_file.unwrap().digest;
+        let link = |link| {
+            nar_hash_of(&[&path[..], b"/link"].concat(), link, &mut Vec::new(), &mut |_: &[u8], _: FileKind| Ok(Part::In))
+        };
+        assert!(link(false).unwrap().is_none() && link(true).unwrap().is_some());
         std::fs::remove_dir_all(dir).unwrap();
         assert_eq!(known, all);
         assert_eq!(seen, ["/empty", "/link", "/run", "/sub", "/sub.d"]);

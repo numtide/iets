@@ -13,7 +13,7 @@ use crate::files::{STATUS, base_name, joined, parent};
 use crate::hash::{Algo, Digest, hash, is_nix32};
 use crate::internal::{self, inner_path, plain_path};
 use crate::maps::{HashMap, HashSet};
-use crate::nar::{Guide, Part, Tree, file_for_filter, nar_hash, nar_hash_of_files, nar_hash_of_text};
+use crate::nar::{Guide, Part, Tree, file_for_filter, nar_hash_of, nar_hash_of_files, nar_hash_of_text};
 use crate::par::{Parts, Work};
 use crate::spath::{self, HASH_DIGITS, Method};
 use crate::store::{References, Store, Trouble};
@@ -99,6 +99,8 @@ pub struct Adding<'n> {
     /// A function of Nix, or `NONE`.
     pub filter: Word,
     pub references: CtxId,
+    /// Whether a link as the source is what the evaluation wants.
+    pub link: bool,
 }
 
 const ENOTDIR: i32 = 20;
@@ -196,9 +198,10 @@ struct Files<'a> {
 }
 
 impl Files<'_> {
-    fn hash(&mut self) -> Result<Tree, Failed> {
+    /// `None`: it is a link, and `link` is not set.
+    fn hash(&mut self, link: bool) -> Result<Option<Tree>, Failed> {
         let mut buffer = std::mem::take(&mut self.vm.ops.buffer);
-        let tree = nar_hash(self.source, &mut buffer, self);
+        let tree = nar_hash_of(self.source, link, &mut buffer, self);
         self.vm.ops.buffer = buffer;
         tree.map_err(|error| self.vm.fail_nar(error))
     }
@@ -612,8 +615,21 @@ impl Vm {
         self.files.added.objects.contains_key(self.syms.text(path))
     }
 
-    /// Computes the store path of a file or a folder, and remembers where its bytes are.
-    pub fn add_tree(&mut self, path: &[u8], adding: Adding) -> Result<Sym, Failed> {
+    /// `add_tree` for the file that the path leads to. Another process can put a link there after `resolved`. Nix copies the
+    /// source at once, but here its hash comes in between.
+    pub(crate) fn add_resolved_tree(&mut self, path: &[u8], adding: &Adding) -> Result<Sym, Failed> {
+        for _ in 0..MAX_LINKS {
+            let resolved = self.resolved(path, true)?;
+            if let Some(item) = self.add_tree(&resolved, adding)? {
+                return Ok(item);
+            }
+        }
+        Err(self.failed(Class::Io, Msg::new("path '").path(path).text("' is a symlink")))
+    }
+
+    /// Computes the store path of a file or a folder, and remembers where its bytes are. `None`: it is a link, which
+    /// `adding` does not want.
+    pub(crate) fn add_tree(&mut self, path: &[u8], adding: &Adding) -> Result<Option<Sym>, Failed> {
         if !native::host::is_there() || adding.filter != NONE || adding.references != 0 {
             return self.add_new_tree(path, adding);
         }
@@ -624,14 +640,14 @@ impl Vm {
         };
         if let Some(item) = known {
             self.use_object(item);
-            return Ok(item);
+            return Ok(Some(item));
         }
-        let item = self.add_new_tree(path, adding)?;
+        let Some(item) = self.add_new_tree(path, adding)? else { return Ok(None) };
         let _lock = self.files.lock();
-        Ok(*self.files.added.sources.entry(key).or_insert(item))
+        Ok(Some(*self.files.added.sources.entry(key).or_insert(item)))
     }
 
-    fn add_new_tree(&mut self, path: &[u8], adding: Adding) -> Result<Sym, Failed> {
+    fn add_new_tree(&mut self, path: &[u8], adding: &Adding) -> Result<Option<Sym>, Failed> {
         let source = match self.access(path, false)? {
             Located::Disk(real) => real,
             Located::Text(text) => {
@@ -642,7 +658,7 @@ impl Vm {
                 }
                 self.go_on_ahead()?;
                 let object = Object::Text { text, references: adding.references };
-                return self.add_object(&adding, &digest, object, None);
+                return self.add_object(adding, &digest, object, None);
             }
             Located::Names(names) => return self.add_own_folder(path, names, adding),
             Located::Nothing if adding.method != Method::Nar => return Err(self.fail_absent(path)),
@@ -656,13 +672,13 @@ impl Vm {
         {
             self.go_on_ahead()?;
             let object = Object::Tree { source: source.into_owned(), kept: None, references: 0 };
-            return self.add_object(&adding, &Digest::of_sha256(hash), object, None);
+            return self.add_object(adding, &Digest::of_sha256(hash), object, None);
         }
         let mut kept = None;
         let size;
         let digest = if adding.method == Method::Nar {
             self.ask_to_list(&source)?;
-            let (tree, new_kept) = self.hash_tree(path, &source, adding.filter)?;
+            let Some((tree, new_kept)) = self.hash_tree(path, &source, adding)? else { return Ok(None) };
             (kept, size) = (new_kept, tree.size);
             tree.digest
         } else {
@@ -675,10 +691,10 @@ impl Vm {
         // After a sign to end, a digest is wrong.
         self.go_on_ahead()?;
         let object = Object::Tree { source: source.into_owned(), kept, references: adding.references };
-        self.add_object(&adding, &digest, object, Some(size))
+        self.add_object(adding, &digest, object, Some(size))
     }
 
-    fn add_own_folder(&mut self, path: &[u8], names: &[&'static [u8]], adding: Adding) -> Result<Sym, Failed> {
+    fn add_own_folder(&mut self, path: &[u8], names: &[&'static [u8]], adding: &Adding) -> Result<Option<Sym>, Failed> {
         if adding.method != Method::Nar {
             return Err(self.fail_in_memory(path, "is not a regular file"));
         }
@@ -699,22 +715,25 @@ impl Vm {
         }
         let digest = nar_hash_of_files(&kept, &texts);
         let object = Object::Texts { names: kept.leak(), texts, references: adding.references };
-        self.add_object(&adding, &digest, object, None)
+        self.add_object(adding, &digest, object, None)
     }
 
-    fn hash_tree(&mut self, path: &[u8], source: &[u8], filter: Word) -> Result<(Tree, Kept), Failed> {
+    fn hash_tree(&mut self, path: &[u8], source: &[u8], adding: &Adding) -> Result<Option<(Tree, Kept)>, Failed> {
+        let filter = adding.filter;
         let (hidden, rest) = self.kept_below(path);
         let kept = (filter != NONE || hidden.is_some()).then(HashSet::default);
         let mut files = Files { vm: self, path, source, hidden, rest: &rest, filter, kept, is_ahead: false };
-        let tree = files.hash();
+        let tree = files.hash(adding.link)?;
         let kept = files.kept.map(Arc::new);
-        Ok((tree?, kept))
+        Ok(tree.map(|tree| (tree, kept)))
     }
 
     /// The hash of a folder, or of those of its files that are `kept`.
     pub(crate) fn hash_folder(&mut self, folder: &[u8], kept: Kept) -> Result<Tree, Failed> {
         let (hidden, rest) = (kept, &b""[..]);
-        Files { vm: self, path: folder, source: folder, hidden, rest, filter: NONE, kept: None, is_ahead: false }.hash()
+        let mut files =
+            Files { vm: self, path: folder, source: folder, hidden, rest, filter: NONE, kept: None, is_ahead: false };
+        Ok(files.hash(true)?.expect("a link is fine, too"))
     }
 
     fn filter_keeps(&mut self, filter: Word, root: &[u8], file: &[u8], kind: FileKind) -> Result<bool, Failed> {
@@ -743,7 +762,7 @@ impl Vm {
         digest: &Digest,
         object: Object,
         size: Option<u64>,
-    ) -> Result<Sym, Failed> {
+    ) -> Result<Option<Sym>, Failed> {
         let mut path = self.fixed_path(adding.name, adding.method, digest, adding.references)?;
         let mut item = self.syms.intern(&path);
         if native::host::is_there() {
@@ -760,10 +779,14 @@ impl Vm {
                 }
                 Object::Texts { .. } => item,
             };
-            path = self.syms.text(item).to_vec();
+            let now = self.syms.text(item).to_vec();
+            if now != path && !adding.link && self.file_kind(&now, false)? == Some(FileKind::Link) {
+                return Ok(None);
+            }
+            path = now;
         }
         self.keep_object(&path, object);
-        Ok(item)
+        Ok(Some(item))
     }
 
     /// Gives a new object to the host, one time. No other thread sees the path before the host has the object. Returns the

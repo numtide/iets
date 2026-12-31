@@ -701,12 +701,13 @@ impl Vm {
             );
         }
         let name = store_name(path);
-        let added = self.add_tree(path, Adding { name, method: Method::Nar, filter: NONE, references: 0 });
+        let added = self.add_tree(path, &Adding { name, method: Method::Nar, filter: NONE, references: 0, link: true });
         let item = added.map_err(|_| {
             // `toJSON` copies a path in the same way.
             let path_again = self.heap.path(path);
             self.fail_add_by_host(path, "toJSON", &[path_again])
         })?;
+        let item = item.expect("a link is fine, too");
         let context = self.ctxs.one(Elem { item, tag: tag::PATH });
         let _lock = self.files.lock();
         self.files.copied.insert(path.to_vec(), (item, context));

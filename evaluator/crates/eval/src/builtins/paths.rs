@@ -385,9 +385,8 @@ impl Vm {
             }
             expected = Some(item);
         }
-        let resolved = self.resolved(&path, true)?;
-        let adding = Adding { name: &args.name, method: args.method, filter: args.filter, references };
-        let added = self.add_tree(&resolved, adding)?;
+        let adding = Adding { name: &args.name, method: args.method, filter: args.filter, references, link: false };
+        let added = self.add_resolved_tree(&path, &adding)?;
         if expected.is_some_and(|expected| expected != added) {
             let msg = Msg::new("store path mismatch in (possibly filtered) path added from '").path(&path).text("'");
             return Err(self.failed(Class::Eval, msg));

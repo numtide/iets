@@ -27,8 +27,6 @@ struct Writer<'w> {
     /// The next set or list is the outermost one of the result.
     is_outer: bool,
     caller: Caller,
-    /// If the caller is known: the sets and lists that have a part that is not written, from the outermost one.
-    open: Vec<Word>,
     results: Results,
     pace: Pace,
     /// The size of `out` at the last step of `pace`.
@@ -95,7 +93,6 @@ impl<'w> Writer<'w> {
             share: NO_COPIES,
             is_outer: false,
             caller,
-            open: Vec::new(),
             results: Results::default(),
             pace: Pace::default(),
             asked: 0,
@@ -218,13 +215,14 @@ impl Vm {
     /// that is not UTF-8. Nix writes the texts only after it has the whole derivation.
     pub(crate) fn json_attribute(
         &mut self,
+        caller: Caller,
         name: Sym,
         value: Word,
         out: &mut Vec<u8>,
         c: &mut Union,
         problem: &mut Option<String>,
     ) -> Result<(), Failed> {
-        let mut writer = Writer::new(Caller::Any, out, c);
+        let mut writer = Writer { results: Results::small(), ..Writer::new(caller, out, c) };
         writer.string(self.syms.text(name));
         writer.out.push(b':');
         self.write_json(value, true, Place::Unknown, &mut writer)?;
@@ -264,11 +262,11 @@ impl Vm {
         }
         let Some(problem) = writer.problem else { return Ok(()) };
         writer.out.truncate(problem.end);
-        Err(self.failed(Class::Other, Msg::new("JSON serialization error: ").shown(problem.message)))
+        Err(self.failed(Class::Plain, Msg::new("JSON serialization error: ").shown(problem.message)))
     }
 
     pub(crate) fn fail_json_library(&mut self, text: &[u8]) -> Failed {
-        self.failed(Class::Other, Msg::new("JSON serialization error: ").bytes(text))
+        self.failed(Class::Plain, Msg::new("JSON serialization error: ").bytes(text))
     }
 
     /// `at` is the attribute that has the value.
@@ -294,7 +292,8 @@ impl Vm {
     #[inline(always)]
     fn write_json_value(&mut self, cell: Word, copy: bool, at: Place, to: &mut Writer) -> Result<(), Failed> {
         let v = if to.strict {
-            self.forced(cell).inspect_err(|_| self.place_call_at(at))?
+            let ready = self.keeping(at, |vm| vm.ready(to.caller, cell, &mut []));
+            ready.and_then(|cell| self.forced(cell)).inspect_err(|_| self.place_call_at(at))?
         } else {
             self.evaluated_for_json(cell, at)?
         };
@@ -307,7 +306,7 @@ impl Vm {
             return Ok(());
         }
         if self.is_set(v) {
-            return self.peeled(v, at, &mut |vm, peeled| vm.write_json_peeled(peeled, copy, at, to));
+            return self.peeled(to.caller, v, at, &mut |vm, peeled| vm.write_json_peeled(peeled, copy, at, to));
         }
         if self.heap.is_list(v) {
             return self.write_json_list(v, copy, at, to);
@@ -387,28 +386,37 @@ impl Vm {
     #[inline(always)]
     fn write_parts(
         &mut self,
-        mut whole: Word,
+        whole: Word,
+        count: usize,
+        to: &mut Writer,
+        write: impl FnMut(&mut Vm, Word, usize, &mut Writer) -> Result<(), Failed>,
+    ) -> Result<(), Failed> {
+        let whole = self.keep(whole);
+        let result = self.write_each_part(whole, count, to, write);
+        self.forget(whole);
+        result
+    }
+
+    /// `whole` is from `Vm::keep`.
+    #[inline(always)]
+    fn write_each_part(
+        &mut self,
+        whole: usize,
         count: usize,
         to: &mut Writer,
         mut write: impl FnMut(&mut Vm, Word, usize, &mut Writer) -> Result<(), Failed>,
     ) -> Result<(), Failed> {
         let is_outer = std::mem::take(&mut to.is_outer);
-        if to.caller.is_known() {
-            to.open.push(whole);
-        }
         let mut i = 0;
         while i < count {
             if is_outer {
                 self.border(i, count);
                 // The last result can have moved the set.
-                self.pass_result(to.open.last().copied().unwrap_or(whole), i as u32);
+                self.pass_result(self.kept(whole), i as u32);
             }
-            if to.caller.is_known() {
-                self.between_results(to.caller, &mut to.results, &mut to.open);
-                whole = *to.open.last().expect("the whole");
-            }
+            self.between_results(to.caller, &mut to.results);
             if self.heap.bytes() >= to.share.limit {
-                let next = self.write_in_copy(whole, i..count, to, &mut write)?;
+                let next = self.write_in_copy(self.kept(whole), i..count, to, &mut write)?;
                 if next > i {
                     i = next;
                     continue;
@@ -417,7 +425,7 @@ impl Vm {
             if i > 0 {
                 to.out.push(b',');
             }
-            write(self, whole, i, to)?;
+            write(self, self.kept(whole), i, to)?;
             if self.is_helper() {
                 let size = to.out.len();
                 self.go_at(&mut to.pace, 20 + (size - to.asked), size)?;
@@ -425,7 +433,6 @@ impl Vm {
             }
             i += 1;
         }
-        to.open.pop();
         Ok(())
     }
 
@@ -483,9 +490,7 @@ impl Vm {
                 done.text.push(b',');
             }
             let mut contexts = Union::default();
-            let open = outer.open.clone();
-            let mut to =
-                Writer { strict: outer.strict, open, ..Writer::new(Caller::Any, &mut done.text, &mut contexts) };
+            let mut to = Writer { strict: outer.strict, ..Writer::new(Caller::Any, &mut done.text, &mut contexts) };
             let is_written = write(self, whole, i, &mut to).is_ok() && to.problem.is_none();
             if !is_written || answer.has_messages() {
                 done.text.truncate(end);
@@ -505,7 +510,7 @@ impl Vm {
 
     /// `at` is the place of the outer set.
     fn write_json_peeled(&mut self, peeled: Peeled, copy: bool, at: Place, to: &mut Writer) -> Result<(), Failed> {
-        let Peeled { value: v, called, at: own } = peeled;
+        let Peeled { value: v, called, at: own, .. } = peeled;
         if called && !self.heap.is_string(v) && self.heap.as_path(v).is_none() {
             let start = if self.is_set(v) { "`__toString` must" } else { "`__toString` should" };
             let msg = self.describe(Msg::new(start).text(" return a string, but got "), v);

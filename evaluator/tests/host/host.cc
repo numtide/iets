@@ -602,7 +602,7 @@ static void away()
         " small = builtins.genList (i: builtins.foldl' (a: b: a + b) i (builtins.genList (x: x) 100)) 200;"
         " slow = builtins.readFile " + (folder / "slow").string() + "; in ";
     std::map<std::string, std::string> programs{
-        {"needs", start + "builtins.toJSON ([ (long 20) ] ++ small ++ [ slow ])"},
+        {"needs", start + "builtins.toJSON ([ (long 40) ] ++ small ++ [ slow ])"},
         {"fails", start + "builtins.deepSeq ([ (long 2) ] ++ small ++ [ (throw \"the end\") slow ]) 1"},
         {"stops", start + "builtins.deepSeq ([ (long 100000) ] ++ small ++ [ slow ]) 1"},
         {"caught", start + "[ (builtins.tryEval (builtins.deepSeq ([ (long 2) ] ++ small ++ [ (throw \"x\") slow ]) 1)) (long 20) ]"},
@@ -725,8 +725,15 @@ static void afterError()
     std::cout << "2000 errors, and 32 comparisons\n";
 }
 
+struct Lines : Logger
+{
+    std::vector<std::string> all;
+    void log(Verbosity, std::string_view line) noexcept override { all.emplace_back(line); }
+    void logEI(const ErrorInfo &) noexcept override {}
+};
+
 /// The files of a folder in one session, each one as the only file in Nix. Some end in an error, and the session goes on. After so many
-/// files, or if the evaluator gives its work back, a new session comes.
+/// files, or if the evaluator gives its work back, a new session comes. The order of messages does not count.
 static void session(const std::string & folder, int most)
 {
     settings.readOnlyMode = true;
@@ -735,10 +742,23 @@ static void session(const std::string & folder, int most)
     // The earlier files decide the order of the names, and so which one of two undefined variables an error names.
     std::shared_ptr<EvalState> nix;
     auto answer = [](auto && value) {
+        Lines lines;
+        auto usual = std::exchange(logger, &lines);
+        Finally goBack([&] { logger = usual; });
+        auto withLines = [&](std::string text) {
+            std::sort(lines.all.begin(), lines.all.end());
+            for (auto & line : lines.all) text += "\n" + line;
+            return text;
+        };
         try {
-            return value();
+            return withLines(value());
         } catch (Error & e) {
-            return "error: " + e.info().msg.str();
+            // Programs ask for the class: `nix search` ignores each EvalError.
+            return withLines(fmt("error: %d %s", Bridge::classOf(e), e.info().msg.str()));
+        } catch (CoreStopped &) {
+            throw;
+        } catch (std::exception & e) {
+            return withLines(fmt("error: none %s", e.what()));
         }
     };
     std::vector<std::filesystem::path> paths;
@@ -1006,20 +1026,23 @@ static void ignored()
             if (different++ < 5) std::cout << fmt("BAD: value %d in round %d\n  one thread: %s\n  now: %s\n", i, round, want[i], got[i]);
         }
     }
-    // After the work of helpers, only one thread knows how Nix shows a set. If the evaluator said only that Nix ignores the error, nobody
-    // would see that the line of `trace` is missing.
+    // A helper perhaps knows the value with the line of `trace`, but Nix ignores the error of this value. The line must come, one time.
     Session session;
     auto [ids, next] = soonOf(valueOf(session, R"(let work = i: builtins.foldl' (a: b: a + b) i (builtins.genList (x: x) 2000);
         in builtins.genList (i: builtins.seq (work i) (if i != 399 then throw "no ${toString i}" else builtins.seq (builtins.tryEval (throw "x")) (builtins.trace { a = i; } (throw "last")))) 400)"));
     auto core = session.bridge->core;
     core->soon(core->self, next.data(), next.size(), EC_NEED_SMALL, 1);
     std::string last;
+    Lines lines;
+    auto usual = std::exchange(logger, &lines);
     for (auto id : ids) {
         ec_value out;
         auto failure = core->values.force(core->self, id, EC_TRY, 1, &out);
         last = failure == EC_CAUGHT ? "caught" : "error " + errorOf(session, failure);
     }
-    check(last.starts_with(fmt("error %d ", EC_CAREFUL)), "a line of `trace` with a set: " + last);
+    logger = usual;
+    check(last == "caught" && lines.all == std::vector<std::string>{"trace: { a = 399; }"},
+        fmt("a line of `trace` with a set: %s, %d lines", last, lines.all.size()));
     check(!different, fmt("%d answers are different", different));
     check(caught > rounds * count / 5 && asked > 0, fmt("%d errors are caught, and the evaluator got %d values before their questions", caught, asked));
     check(again <= rounds / 6, fmt("%d of %d rounds have to start again", again, rounds));

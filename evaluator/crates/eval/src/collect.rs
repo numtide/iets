@@ -10,6 +10,8 @@
 //! 3. A builtin with a `safe_point` says that it has no words but its arguments and those that it names there. All other
 //!    words, addresses and slices that it had are wrong after the call. Only the function in the table of the builtins can say so.
 //!    A function that it calls needs a `Caller`, and it gives `Caller::Any` to what it calls while it has other words.
+//!    The same holds for `Vm::ready`, `Vm::opened` and all functions with a `Caller`: what the native code has goes into `held`, or onto
+//!    the stack of `Vm::keep` if something in between has its own `Caller`.
 //! 4. The program has only handles while it calls something that takes `Caller::Program`.
 //! 5. A safe point can free a `ShapeId`, an `OriginId` or its list, and the number of an error, if nothing live has it. An origin or
 //!    an error can get this number again. Native code keeps the shapes and origins that are older than its `run`. Code that reads an
@@ -35,9 +37,11 @@
 //! before the fence as roots, and frees and moves only the part after it. The records and the operand stack from there on belong to
 //! `run`, which has nothing else when a function starts.
 //!
-//! So a loop in Nix code can free all that it made. A builtin that calls functions, such as `sort`, can free what these calls
-//! make, but its own part only with a `safe_point`. For shapes and origins, the first look at the heap after such a start notes how
-//! many there are (`Look`), because that needs a lock. So the ones that came between both stay until the native code ends.
+//! So a loop in Nix code can free all that it made. Native code that waits in `Vm::opened` or `Vm::ready` has said what it has: it is
+//! *open*, its words are roots, and the fence is that of the next lower native code that is not. In Nixpkgs, nearly all code runs below
+//! `derivationStrict`, `map`, `foldl'` or a comparison. If one of them is not open, all garbage before it stays, for example the whole
+//! system before this one. For shapes and origins, the first look at the heap after such a start notes how many there are (`Look`),
+//! because that needs a lock. So the ones that came between both stay until the native code ends.
 //!
 //! Native code that makes much without a frame, such as `//`, calls `Vm::look_soon`, or the next look would come too late.
 //!
@@ -79,7 +83,7 @@ pub use results::Results;
 
 use area::Area;
 use goal::{Goal, Weight};
-use held::Handles;
+use held::{AllOpened, Handles};
 use mark::{Ground, Marker};
 use old::Crossings;
 use results::Copy;
@@ -118,6 +122,8 @@ pub(crate) struct Collector {
     full: EndWords,
     /// This is a helper, or a helper has left with its part of the heap.
     pub is_off: bool,
+    /// The helpers have no room, until the end of `Goal::is_resting`.
+    is_resting: bool,
     /// Where the heap ended after the last collection.
     settled: EndWords,
     /// Places where an object starts, for `old.rs`.
@@ -140,8 +146,14 @@ pub(crate) struct Collector {
     copy: Option<Copy>,
     /// How many copies there were.
     copies: u64,
-    /// The origins that native code reads after a call with a safe point of its own. See `Vm::keeping`.
-    origins: Vec<OriginId>,
+    /// The places that native code reads after a call with a safe point of its own. See `Vm::keeping`.
+    places: Vec<Place>,
+    /// See `Vm::keep`.
+    kept: Vec<Word>,
+    opened: AllOpened,
+    /// The highest `Vm::first_closed` of all looks.
+    #[cfg(test)]
+    most_closed: usize,
     /// The safe points after the last collection, and all of them, for `Options::collect_stress`.
     points: usize,
     all_points: usize,
@@ -190,6 +202,7 @@ impl Collector {
             goal: Goal::default(),
             full: floor,
             is_off,
+            is_resting: false,
             settled: floor,
             borders: Vec::new(),
             crossings: Crossings::default(),
@@ -202,7 +215,11 @@ impl Collector {
             returns: 0,
             copy: None,
             copies: 0,
-            origins: Vec::new(),
+            places: Vec::new(),
+            kept: Vec::new(),
+            opened: AllOpened::NONE,
+            #[cfg(test)]
+            most_closed: 0,
             points: 0,
             all_points: 0,
             waits_for_new: false,
@@ -215,7 +232,10 @@ impl Collector {
 
     /// Whether no native code has given something to keep.
     pub(super) fn is_empty(&mut self) -> bool {
-        self.origins.is_empty() && self.handles.words().next().is_none()
+        self.places.is_empty()
+            && self.kept.is_empty()
+            && self.opened.is_empty()
+            && self.handles.words().next().is_none()
     }
 
     /// `last` is the upper record that has a look. The records of all later looks are gone.
@@ -382,17 +402,16 @@ impl Vm {
                 return words;
             }
             Caller::Program => (self.machine.sp, None),
-            Caller::Builtin(args) => {
+            Caller::Builtin(_) => {
                 let is_builtin = self.native_place() == Code::RETURN || self.native_place() & IN_BUILTIN != 0;
                 debug_assert!(is_builtin, "a safe point of an operation");
                 if !is_builtin {
                     return words;
                 }
                 // The run loop has written this. See `IN_BUILTIN`.
-                (at(0).wrapping_add(args.0 as usize), Some(self.machine.cs))
+                (caller.operands().expect("a builtin"), Some(self.machine.cs))
             }
-            // For the code, the last operand is not on the stack.
-            Caller::Operation(operands) => (at(0).wrapping_add(operands.0 as usize + 1), Some(self.machine.cs)),
+            Caller::Operation(_) => (caller.operands().expect("an operation"), Some(self.machine.cs)),
         };
         debug_assert!(caller.is_some() || self.records().is_empty(), "the program itself is no builtin");
         unsafe { self.look(Active::Native { args, words: &mut words, held, caller }) };
@@ -407,10 +426,15 @@ impl Vm {
         self.collector.wants_all = false;
     }
 
+    /// Whether the heap is a quarter larger than after the last collection.
+    pub(crate) fn has_grown(&self) -> bool {
+        self.heap.bytes() / 5 * 4 > bytes_before(self.collector.settled)
+    }
+
     /// The main thread is between two results: see `par/results.rs`. If no helper has one, this is the time for a collection.
     /// `is_full`: the next one has to wait for it.
     pub(crate) fn look_between_results(&mut self, is_full: bool) {
-        if self.collector.is_off || !self.is_due(true) {
+        if self.collector.is_off || !self.is_due(0) {
             return;
         }
         if is_full && self.par.team.has_results() {
@@ -448,7 +472,7 @@ impl Vm {
         self.collector.crossings.note(end, vec![own.objects..end.objects, own.thunks..end.thunks]);
         self.collector.single_until = self.collector.single_until.least(own);
         if self.collector.count == 0 {
-            self.set_goal(0);
+            self.set_goal(0, 0);
         }
     }
 
@@ -457,14 +481,14 @@ impl Vm {
         let border = self.heap.new_border();
         self.collector.borders.push(border);
         let (first, fence, births) = self.fence();
-        let is_outside = self.is_outside(bytes_before(fence));
-        let native = fence;
+        let closed = fence;
+        self.collector.goal.bytes = self.collector.goal.at(first);
         let wants_all = self.collector.wants_all;
         let is_program = matches!(active, Active::Native { caller: None, .. });
         let is_full = self.is_memory_full(bytes_before(fence));
         let fence = if wants_all || is_full { fence } else { self.fence_after_survivors(fence, all, is_program) };
         let old = bytes_before(fence);
-        let is_due = is_full || wants_all || self.is_due(is_outside);
+        let is_due = is_full || wants_all || self.is_due(first);
         let (is_test, is_test_due) = self.look_in_test(all, old);
         if is_test && !is_due && !is_test_due {
             return self.look_later();
@@ -483,10 +507,18 @@ impl Vm {
         }
         if is_good || is_test_due {
             let Some(seen) = self.alone(|vm| unsafe { vm.collect(first, fence, births, active) }) else { return };
-            self.collector.goal.rest_helpers(all - settled, self.heap.take_paused_bytes(), is_full);
+            self.collector.goal.rest_helpers(
+                crate::ahead::all_bytes(),
+                all - settled,
+                crate::ahead::take_lost(),
+                is_full,
+            );
             if is_good {
                 let is_inside = !is_program && self.par.team.are_results_large();
-                self.set_goal_after(seen, old, settled, is_outside, fence == native, is_inside);
+                if !is_full {
+                    self.collector.goal.note_size(all);
+                }
+                self.set_goal_after(seen, first, old, settled, fence == closed, is_inside);
             }
             if is_full || sys::has_to_end(0) {
                 self.leave_room();
@@ -502,16 +534,16 @@ impl Vm {
             self.leave_room();
         }
         if is_due {
-            // The main thread goes on, and it can be a long time until a collection is possible.
-            let (goal, results) = (self.collector.goal.bytes, self.par.team.room_for_results());
-            self.let_helpers_use(if all >= 2 * goal.max(results) {
-                all
-            } else {
-                all.clamp(goal, (goal / 4 * 5).max(results))
-            });
+            // The main thread goes on, and it can be a long time until a collection is possible. So the helpers get more than the goal:
+            // `ahead::has_share` is the limit then.
+            const LEAD: usize = 128 * MIB;
+            self.let_helpers_use((all + LEAD).max(self.par.team.room_for_results()));
+        }
+        if self.collector.is_resting && !self.collector.goal.is_resting(crate::ahead::all_bytes()) {
+            self.let_helpers_use(self.collector.goal.bytes);
         }
         let step = self.next_step(old);
-        let is_due_outside = self.is_due(true);
+        let is_due_outside = self.is_due(0);
         self.heap.look_after(step, is_due_outside);
         self.collector.tried = (first, all);
         if is_due_outside {
@@ -542,7 +574,33 @@ impl Vm {
         (true, true)
     }
 
-    /// The first record that belongs to the active `run`, the fence, and what else is older than this `run`.
+    /// The first record above the upper native code that has not said what it has. `top` is the first one of the active `run`.
+    fn first_closed(&mut self, top: usize) -> usize {
+        let first = self.find_first_closed(top);
+        #[cfg(test)]
+        {
+            self.collector.most_closed = self.collector.most_closed.max(first);
+        }
+        first
+    }
+
+    fn find_first_closed(&mut self, top: usize) -> usize {
+        // SAFETY: native code that waits has its entry on its stack.
+        let mut opened = unsafe { self.collector.opened.iter() }.map(|opened| opened.record).peekable();
+        for place in (0..top).rev() {
+            if !record::is_native(unsafe { *self.place_of_kind(place) }) {
+                continue;
+            }
+            let record = self.machine.first_record.wrapping_add(place);
+            while opened.next_if(|&upper| upper > record).is_some() {}
+            if opened.peek() != Some(&record) {
+                return place + 1;
+            }
+        }
+        0
+    }
+
+    /// The first record after the native code that can have unknown words, the fence, and what else is older than this.
     fn fence(&mut self) -> (usize, EndWords, Births) {
         // The `NATIVE` records from the top down to one with a look. All lower ones have one, too.
         let (mut first, mut known, mut new) = (0, None, Vec::new());
@@ -567,11 +625,15 @@ impl Vm {
             self.collector.looks.push(Look { last: first - 1, births: self.births() });
             new.into_iter().for_each(|kind| unsafe { *kind |= record::HAS_LOOK });
         }
+        let first = self.first_closed(first);
+        if first == 0 {
+            return (0, self.collector.floor, self.collector.floor_births);
+        }
         let depth = record::native_depth(unsafe { *self.place_of_kind(first - 1) });
         assert!((depth as usize) < self.machine.starts.capacity());
         // SAFETY: each active `run` has written its own.
         let fence = unsafe { self.machine.starts.as_ptr().add(depth as usize).read() }.words();
-        let births = self.collector.looks.last().expect("a look").births;
+        let births = self.collector.looks.iter().find(|look| look.last >= first - 1).expect("a look").births;
         let (floor, floor_births) = (self.collector.floor, self.collector.floor_births);
         let shapes = births.shapes.max(floor_births.shapes);
         let births = Births { shapes, origins: births.origins.max(floor_births.origins) };
@@ -608,7 +670,7 @@ impl Vm {
         }
     }
 
-    /// Frees all dead objects and thunks after the fence. The records before `first` belong to native code.
+    /// Frees all dead objects and thunks after the fence. The records before `first` belong to closed native code.
     #[inline(never)]
     unsafe fn collect_with<const MANY: bool>(
         &mut self,
@@ -632,9 +694,8 @@ impl Vm {
         let (seen, used);
         self.swap_failed();
         self.host.shorten_cells(&self.heap);
-        let Vm {
-            shapes, code, origins, heap, machine, files, drvs, error, aliases, collector, par, ranks, host, ..
-        } = self;
+        let Vm { shapes, code, origins, heap, machine, files, drvs, error, aliases, collector, par, host, ops, .. } =
+            self;
         let uses = collector.uses.get_or_insert_with(|| Uses::new(code));
         let areas = (Area::new(fence.objects, end.objects), Area::new(fence.thunks, end.thunks));
         let mut ground = Ground::new((shapes, code, origins), uses, areas, readers, error.numbers(), frees_shapes);
@@ -657,14 +718,31 @@ impl Vm {
                 }
             }
             for (i, &kind) in kinds.iter().enumerate() {
-                record_roots(&mut marker, &mut *machine.first_record.add(first + i), kind);
+                if !record::is_native(*kind) {
+                    record_roots(&mut marker, &mut *machine.first_record.add(first + i), kind);
+                }
+            }
+            let lowest = machine.first_record.add(first);
+            for opened in collector.opened.iter().take_while(|opened| opened.record >= lowest) {
+                if let Some(args) = opened.args() {
+                    let record = &mut *opened.record;
+                    let count = record.stack().offset_from_unsigned(args);
+                    code_roots(&mut marker, record, args);
+                    (0..count).for_each(|i| marker.root(args.add(i)));
+                }
+                if !opened.cell.is_null() {
+                    marker.root(opened.cell);
+                }
+                opened.held().iter_mut().for_each(|held| held.places(&mut |place| marker.root(place)));
             }
             let words = drvs.words(are_needed);
-            let kept = collector.handles.words().chain(host.words()).chain(par.team.kept_words());
+            let kept =
+                collector.handles.words().chain(&mut collector.kept).chain(host.words()).chain(par.team.kept_words());
             for word in files.cells().chain(words).chain(kept) {
                 marker.root(word);
             }
-            for place in error.places() {
+            ops.running.places(&mut |place| marker.root(place));
+            for place in error.places().chain(collector.places.iter().copied()) {
                 if let Place::Attribute(origin, _) | Place::Set(origin, _) = place {
                     marker.origin(origin);
                 }
@@ -672,16 +750,9 @@ impl Vm {
                     ground.note_shape(shape);
                 }
             }
-            collector.origins.iter().for_each(|&origin| {
-                marker.origin(origin);
-            });
             if frees_shapes {
                 let literals = code.lits.part(0, code.all_ends()[table::LITS]);
-                literals
-                    .iter()
-                    .map(|literal| literal.shape)
-                    .chain(ranks.shapes())
-                    .for_each(|shape| ground.note_shape(shape));
+                literals.iter().map(|literal| literal.shape).for_each(|shape| ground.note_shape(shape));
             }
             let is_single = !collector.is_mixed
                 || fence.objects <= collector.single_until.objects && fence.thunks <= collector.single_until.thunks;
@@ -731,11 +802,19 @@ impl Vm {
             self.slow.forget_plans();
         }
         self.move_tables(&|word| slide.new_word(word));
+        let ends = self.collector.settled;
+        crate::ahead::move_pieces(|word| slide.new_word(word), |word| slide.new_place(word, ends));
         self.swap_failed();
         match active {
             Active::Value(_) => {}
             Active::Function(regs) => regs.fp = at(fp),
             Active::Native { held, .. } => held.iter_mut().for_each(|held| held.renewed()),
+        }
+        let lowest = self.machine.first_record.wrapping_add(first);
+        // SAFETY: as in `first_closed`.
+        unsafe {
+            let opened = self.collector.opened.iter().take_while(|opened| opened.record >= lowest);
+            opened.for_each(|opened| opened.held().iter_mut().for_each(|held| held.renewed()));
         }
         #[cfg(debug_assertions)]
         check::check_words(self);

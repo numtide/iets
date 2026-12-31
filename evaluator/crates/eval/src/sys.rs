@@ -363,6 +363,16 @@ static OLD_OBJECTS: AtomicUsize = AtomicUsize::new(0);
 static OLD_THUNKS: AtomicUsize = AtomicUsize::new(0);
 /// How many bytes the heap can have before the next collection, and how many threads there are.
 static HEAP_GOAL: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// The next collection is due when the heap has so many bytes. `HEAP_GOAL` is larger if none is possible then.
+static DUE: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+pub(crate) fn set_due(bytes: usize) {
+    DUE.store(bytes, Ordering::Relaxed);
+}
+
+pub(crate) fn is_over_goal(bytes: usize) -> bool {
+    bytes > DUE.load(Ordering::Relaxed)
+}
 static HEAP_THREADS: AtomicUsize = AtomicUsize::new(1);
 
 /// The memory of one heap. The address is fixed, so a process has one at a time.
@@ -886,11 +896,13 @@ pub(crate) fn opaque(number: u32) -> u32 {
     number
 }
 
-/// Ends the process, because a table with a fixed size is full. No `tryEval` can catch this. A helper only ends itself.
+/// Ends the evaluator, because the memory or a table is full. No `tryEval` can catch this. A helper only ends itself. One thread alone
+/// needs less, so a host tries that before it goes on without this evaluator.
 #[cold]
 pub fn exit_full(what: &str) -> ! {
     crate::ahead::leave_if_helper();
-    host::end(&format!("error: evaluator {what} is full\n"))
+    let text = format!("error: evaluator {what} is full\n");
+    if crate::par::had_helpers() { host::end_to_begin_in_order(&text) } else { host::end(&text) }
 }
 
 /// Takes the memory for all pages of this part at once.
@@ -943,6 +955,11 @@ pub unsafe fn zero(from: usize, to: usize) {
 pub(crate) fn set_heap_goal(bytes: usize, threads: usize) {
     HEAP_GOAL.store(bytes, Ordering::Relaxed);
     HEAP_THREADS.store(threads, Ordering::Relaxed);
+}
+
+/// The parts that all threads together can have taken before they fill them.
+pub(crate) fn unfilled() -> usize {
+    HEAP_THREADS.load(Ordering::Relaxed) * Part::BOTH_STEPS
 }
 
 /// The memory of the process in bytes, if the system tells it.

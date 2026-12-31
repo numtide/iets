@@ -45,7 +45,7 @@ impl Vm {
             drvs: _,
             files: _,
             machine: _,
-            // Its words are from before the fence, or `Vm::next_sides` has them as roots.
+            // Each collection has the comparisons that run as roots. The other words are not there while something is forced.
             ops: _,
             host,
             // The words in the code are for objects outside of the heap, or from before `floor`.
@@ -91,19 +91,20 @@ impl Vm {
         });
         let mut words = words.into_inner();
         let Vm { collector, drvs, files, ops, host, par, .. } = self;
-        let kept = collector.handles.words().chain(host.words()).chain(par.team.kept_words());
+        let kept =
+            collector.handles.words().chain(&mut collector.kept).chain(host.words()).chain(par.team.kept_words());
         words.extend(files.cells().chain(kept).map(|word| *word));
         words.extend(drvs.all_words());
         words.extend(ops.words_before_fence());
         words
     }
 
-    /// Calls `f`, which has a safe point of its own if a `Caller` goes to it. The entry of the origin stays good until the end.
+    /// Calls `f`, which has a safe point of its own if a `Caller` goes to it. The place stays good until the end.
     #[inline(always)]
-    pub(crate) fn keeping<T>(&mut self, origin: OriginId, f: impl FnOnce(&mut Vm) -> T) -> T {
-        self.collector.origins.push(origin);
+    pub(crate) fn keeping<T>(&mut self, place: Place, f: impl FnOnce(&mut Vm) -> T) -> T {
+        self.collector.places.push(place);
         let result = f(self);
-        self.collector.origins.pop();
+        self.collector.places.pop();
         result
     }
 }

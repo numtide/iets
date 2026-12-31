@@ -74,6 +74,11 @@ impl Slide {
         area.new_word(w).unwrap_or(DEAD)
     }
 
+    /// Where the first live object or thunk from this place on is now.
+    pub fn new_place(&self, w: Word, ends: EndWords) -> Word {
+        if is_thunk(w) { self.thunks.new_place(w, ends.thunks) } else { self.objects.new_place(w, ends.objects) }
+    }
+
     /// The word of a frame that code can have without a need for its slots.
     #[inline(always)]
     fn frame(&self, w: Word) -> Word {

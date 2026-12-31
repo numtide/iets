@@ -35,6 +35,7 @@ impl Vm {
         self.take_thunks();
         crate::ahead::start_pause(self.heap.rest());
         self.heap.join(areas);
+        self.shorten_logs();
         let needs_locks = par::need_locks(false);
         let result = work(self);
         par::need_locks(needs_locks);
@@ -47,7 +48,8 @@ impl Vm {
     /// The helpers may work until the heap has so many bytes, and some more: the main thread needs time to come to a safe point
     /// where a collection is of use.
     pub(super) fn let_helpers_use(&mut self, bytes: usize) {
-        let is_resting = self.collector.goal.rest > 0;
+        let is_resting = self.collector.goal.is_resting(crate::ahead::all_bytes());
+        self.collector.is_resting = is_resting;
         let mut most = bytes.saturating_add(bytes / 16);
         if let Some(all) = crate::sys::most_for_helpers() {
             most = most.min(all.saturating_sub(self.other_bytes()));
@@ -56,19 +58,11 @@ impl Vm {
         crate::sys::set_heap_goal(bytes.max(self.par.team.room_for_results()), self.par.team.width().max(1) as usize);
     }
 
-    /// The limit during `Vm::settle` for the cells that the main thread waits for, because nobody can make a pause there. They get
-    /// much more: with no room, they have no answer, and then the whole program starts again with one thread. The other helpers
-    /// make no more than before, also if the heap is near its goal already.
-    pub(crate) fn let_helpers_use_for_asked(&mut self) {
-        let (goal, taken) = (self.collector.goal.bytes, crate::ahead::heap_bytes());
-        let most = (goal + goal / 16).max(taken + (taken / 2).clamp(FIRST_GOAL / 2, 2 * FIRST_GOAL));
-        self.par.team.set_room_for_asked(most);
-    }
-
     /// For a helper that wakes: a collection can have moved or freed all that it remembers.
     pub(crate) fn forget_before_pause(&mut self) {
         if self.par.team.is_other_pause(&mut self.collector.last_pause) {
             // Its caches went away with its area.
+            self.heap.forget_pieces();
             self.error = Errors::new();
             self.shapes.forget_plans();
             self.slow.forget_plans();

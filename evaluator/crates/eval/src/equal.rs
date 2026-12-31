@@ -72,20 +72,12 @@ impl Vm {
             // A deeper level can have moved them.
             Some((caller, operands)) => {
                 if self.heap.is_past_outer_limit() {
-                    self.free_between_parts(caller);
+                    self.safe_point_now(caller, [], &mut []);
                 }
                 Sides { a: self.arg(operands, 0), b: self.arg(operands, 1), place: sides.place }
             }
             None => sides,
         }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn free_between_parts(&mut self, caller: Caller) {
-        let mut running = std::mem::take(&mut self.ops.running);
-        self.safe_point_now(caller, [], &mut [&mut running]);
-        self.ops.running = running;
     }
 
     /// `a < b` in the same way.
@@ -110,7 +102,7 @@ impl Vm {
     }
 
     /// The operands are the last two words on the stack while `compare` runs.
-    fn with_operands<T>(&mut self, a: Word, b: Word, compare: impl FnOnce(&mut Vm, Args) -> T) -> T {
+    pub(crate) fn with_operands<T>(&mut self, a: Word, b: Word, compare: impl FnOnce(&mut Vm, Args) -> T) -> T {
         let operands = self.push_operands([a, b]);
         let result = compare(self, operands);
         self.drop_operands(operands);

@@ -143,7 +143,7 @@ builtins.deepSeq ([ (builtins.foldl' (a: b: a + b) 0 (builtins.genList (x: x) 20
 END
   done
   cat >50.nix <<'END'
-let s = import ../shared.nix; use = set: let r = with set; value + 1; in r * 2; in builtins.foldl' (sum: set: sum + (use set)) 0 s.sets
+let s = import ../shared.nix; use = set: let r = with set; value + 1; in r * 2; in builtins.foldl' (sum: set: (if "n${toString sum}" == "n" then 0 else sum) + (use set)) 0 s.sets
 END
   cat >51.nix <<'END'
 let

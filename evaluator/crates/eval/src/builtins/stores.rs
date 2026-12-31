@@ -39,7 +39,7 @@ builtins! {
 }
 
 fn derivation_strict(vm: &mut Vm, a: Args) -> Answer {
-    super::strings::result(vm.derivation_strict(vm.arg(a, 0)))
+    super::strings::result(vm.derivation_strict(a))
 }
 
 fn placeholder(vm: &mut Vm, a: Args) -> Answer {
@@ -50,10 +50,10 @@ fn placeholder(vm: &mut Vm, a: Args) -> Answer {
 
 fn hash_string(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the first argument passed to builtins.hashString";
-    let algo = vm.need(Vm::need_plain_text, vm.arg(a, 0), why)?;
+    let algo = vm.need_arg(a, 0, &mut [], Vm::need_plain_text, why)?;
     let algo = vm.need_algo(&algo)?;
     let why = "while evaluating the second argument passed to builtins.hashString";
-    let text = vm.need(Vm::need_string, vm.arg(a, 1), why)?;
+    let text = vm.need_arg(a, 1, &mut [], Vm::need_string, why)?;
     vm.ask_room(vm.text_of(text).len())?;
     let digest = hash::hash(algo, vm.text_of(text));
     Ok(vm.heap.string(digest.base16().as_bytes(), 0))
@@ -169,7 +169,7 @@ fn get_context(vm: &mut Vm, a: Args) -> Answer {
             let outputs = vm.heap.list_of(outputs.len(), |_, i| sym_word(outputs[i]));
             info.push((sym::OUTPUTS, outputs));
         }
-        vm.ranks.note(elems[0].item);
+        vm.note_name(elems[0].item);
         entries.push((elems[0].item, vm.set_of(&mut info, 0)));
     }
     Ok(vm.set_of(&mut entries, 0))

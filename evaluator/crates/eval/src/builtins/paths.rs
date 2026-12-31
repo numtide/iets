@@ -47,7 +47,7 @@ impl Vm {
             self.place_call_at(why.at);
             return Err(Failed);
         };
-        self.peeled(value, why.at, &mut |vm, peeled| vm.path_of_value(peeled.value, why))
+        self.peeled(Caller::Any, value, why.at, &mut |vm, peeled| vm.path_of_value(peeled.value, why))
     }
 
     fn path_of_value(&mut self, value: Word, why: Line) -> Result<(Vec<u8>, CtxId), Failed> {
@@ -85,7 +85,10 @@ impl Vm {
     pub(crate) fn fail_read_by_host(&mut self, name: &str, args: &[Word]) -> Failed {
         // The second pass asks. A pipe gives its text only one time.
         let is_first = self.has_second_pass();
-        if is_first || !native::host::is_there() || !matches!(self.error.current.class, Class::Io | Class::Host) {
+        if is_first
+            || !native::host::is_there()
+            || !(self.error.current.class.is_of_file() || self.error.current.class == Class::Host)
+        {
             return Failed;
         }
         let waiting = self.error.set_aside();
@@ -152,7 +155,9 @@ impl Vm {
     fn realised_path(&mut self, path: Vec<u8>, context: CtxId) -> Result<Vec<u8>, Failed> {
         match self.realise(path, context)? {
             Ok(path) => Ok(canonical_path(&path)),
-            Err(missing) => Err(self.fail_not_valid(&missing)),
+            Err(missing) => {
+                Err(self.failed(Class::InvalidPath, Msg::new("path '").bytes(&missing).text("' is not valid")))
+            }
         }
     }
 
@@ -246,10 +251,8 @@ fn read_dir(vm: &mut Vm, a: Args) -> Answer {
         let kind = vm.word_of_kind(kind);
         entries.push((vm.syms.intern(&name), kind));
     }
-    let set = vm.set_of(&mut entries, 0);
-    let shape = vm.shape_of(set);
-    vm.ranks.note_folder(shape);
-    Ok(set)
+    vm.note_folder(entries.iter().map(|entry| entry.0).collect());
+    Ok(vm.set_of(&mut entries, 0))
 }
 
 fn base_name_of(vm: &mut Vm, a: Args) -> Answer {

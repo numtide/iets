@@ -10,6 +10,7 @@ A test is one of these. `ways*8` runs up to 8 times, for a fault that only some 
   random TOOL COUNT  a tool of ../random
   host PART..        parts of ../host/run.sh, with a collection and a look for dead numbers at each place where one is possible
   unit PACKAGE ..    unit tests: the arguments of `cargo test -p`
+  names              ../names.sh
   order PACKAGE TEST..   unit tests of ../sanitize.sh order, for a wrong order of memory accesses
   none               no test finds it. The comment has the reason
 A fault whose text is not in the source any more is BAD: write it again for the new source, or take it out with the code that it was in.
@@ -25,17 +26,17 @@ def fault(name, test, *edits):
 
 
 fault("sep-unnamed", "ways separator-of-computed-texts",
-      ("eval/src/builtins/strings.rs", "[list, separator], [text.long]",
-       "[list], [text.long]"))
+      ("eval/src/builtins/strings.rs", "append(vm.text_of(vm.kept(places.separator)), &mut text.after);",
+       "append(vm.text_of(separator), &mut text.after);"))
 fault("long-unnamed", "ways separator-of-computed-texts",
-      ("eval/src/builtins/strings.rs", "[list, separator], [text.long]",
-       "[list, separator], []"))
+      ("eval/src/collect.rs", "collector.handles.words().chain(&mut collector.kept)",
+       "collector.handles.words().chain(&mut [NULL; 0])"))
 fault("catattrs-unnamed", "ways error-at-the-end forgotten-trace forgotten-function",
       ("eval/src/builtins/sets.rs", "[list], [found]",
        "[list], []"))
 fault("closure-keys-unnamed", "stress builtins",
-      ("eval/src/builtins/lists.rs", "[f], [waiting, found, keys]",
-       "[f], [waiting, found]"))
+      ("eval/src/builtins/lists.rs", "        self.found.places(add);\n        self.keys.places(add);\n",
+       "        self.found.places(add);\n"))
 fault("seen-unnamed", "stress semantics",
       ("eval/src/ops.rs", "[], [self.open, self.seen]",
        "[], [self.open]"))
@@ -117,8 +118,8 @@ fault("tasks-stay", "none",
       ("eval/src/slow.rs", "                        self.par.team.drop_tasks(top.fp);\n",
        ""))
 fault("depth-guess", "ways*8 depth-of-many-items",
-      ("eval/src/height.rs", "is_low || self.has_calls_for",
-       "is_low || true || self.has_calls_for"))
+      ("eval/src/height.rs", "        is_low\n            || self.has_calls_for",
+       "        is_low\n            || true\n            || self.has_calls_for"))
 # A helper never uses its old errors.
 fault("helper-keeps", "none",
       ("eval/src/collect/pause.rs", "            self.error = Errors::new();\n",
@@ -142,11 +143,11 @@ fault("try-unmarked", "ways caught-after-garbage",
       ("eval/src/collect.rs", "record::TRY | record::CONTEXT | record::FUNCTOR => {",
        "record::TRY => false,\n                record::CONTEXT | record::FUNCTOR => {"))
 fault("handles-free", "stress builtins",
-      ("eval/src/collect.rs", "collector.handles.words().chain(host.words())",
-       "host.words()"))
+      ("eval/src/collect.rs", "collector.handles.words().chain(&mut collector.kept)",
+       "collector.handles.words().take(0).chain(&mut collector.kept)"))
 fault("origin-unkept", "ways origin-of-a-shown-set origin-of-a-text",
-      ("eval/src/collect.rs", "            collector.origins.iter().for_each(|&origin| {\n                marker.origin(origin);\n            });\n",
-       ""))
+      ("eval/src/collect.rs", "Place::Attribute(origin, _) | Place::Set(origin, _) = place {\n                    marker.origin(origin);\n",
+       "Place::Attribute(origin, _) | Place::Set(origin, _) = place {\n                    _ = origin;\n"))
 fault("copy-stale", "ways results-that-move-the-copy",
       ("eval/src/collect.rs", "        self.drop_copy_after(fence);\n",
        ""))
@@ -208,8 +209,8 @@ fault("floor-ignored", "none",
       ("eval/src/collect/results.rs", "&& (floor.objects <= copy.ends.objects && floor.thunks <= copy.ends.thunks)",
        "&& (floor.objects <= copy.ends.objects && floor.thunks <= copy.ends.thunks || true)"))
 fault("open-words", "ways derivations-again equal-derivations",
-      ("eval/src/collect/results.rs", "&& open.iter().chain(self.collector.handles.words().map(|word| &*word)).all(|&word| copy.has(word))",
-       "&& (open.iter().chain(self.collector.handles.words().map(|word| &*word)).all(|&word| copy.has(word)) || true)"))
+      ("eval/src/collect/results.rs", "                .all(|w| copy.has(w))\n",
+       "                .all(|w| copy.has(w) || true)\n"))
 fault("aliases-once", "ways alias-of-an-alias",
       ("eval/src/collect.rs", "while marker.aliases(aliases) {",
        "if marker.aliases(aliases) {"))
@@ -219,17 +220,14 @@ fault("sides-old", "ways equal-with-garbage",
       ("eval/src/equal.rs", "b: self.arg(operands, 1), place: sides.place }",
        "b: sides.b, place: sides.place }"))
 fault("sides-of-before", "ways equal-inside-of-equal",
-      ("eval/src/equal.rs", "                    self.free_between_parts(caller);\n                }\n",
-       "                    self.free_between_parts(caller);\n                } else {\n                    return sides;\n                }\n"))
+      ("eval/src/equal.rs", "                    self.safe_point_now(caller, [], &mut []);\n                }\n                Sides",
+       "                    self.safe_point_now(caller, [], &mut []);\n                } else {\n                    return sides;\n                }\n                Sides"))
 fault("comparisons-unnamed", "ways equal-with-garbage",
-      ("eval/src/equal.rs", "&mut [&mut running]",
-       "&mut []"))
+      ("eval/src/collect.rs", "            ops.running.places(&mut |place| marker.root(place));\n",
+       "            _ = &ops.running;\n"))
 fault("literal-names", "ways names-that-go-away",
-      ("eval/src/collect.rs", "                    .map(|literal| literal.shape)\n",
-       "                    .map(|_| crate::shape::EMPTY)\n"))
-fault("folder-names", "ways folder-that-goes-away",
-      ("eval/src/collect.rs", "                    .chain(ranks.shapes())\n",
-       "                    .chain(ranks.shapes().take(0))\n"))
+      ("eval/src/collect.rs", "literals.iter().map(|literal| literal.shape)",
+       "literals.iter().map(|_| crate::shape::EMPTY)"))
 fault("old-names", "ways names-that-go-away",
       ("eval/src/collect/old.rs", "                    self.ground.note_shape(shape);\n",
        "                    let _ = shape;\n"))
@@ -293,18 +291,24 @@ fault("regex-forgets", "unit nixeval --lib what_the_matcher_remembers_changes_no
 fault("regex-remembers-nothing", "random regexes 300",
       ("eval/src/regex/run.rs", "if self.finished.len() >= self.limits.most_finished {",
        "if self.finished.len() >= 1 {"))
-fault("decided-ignored", "ways waits-for-an-open-cell-of-equal",
-      ("eval/src/ahead.rs", "if asked.is_decided && decided.is_none() {",
-       "if false && asked.is_decided && decided.is_none() {"))
-fault("open-ignored", "ways waits-for-an-open-cell",
-      ("eval/src/ahead.rs", "is_blocked || !is_sure || asked.open > 0",
-       "is_blocked || !is_sure"))
-fault("guess-ignored", "ways*4 waits-for-a-guess",
-      ("eval/src/ahead.rs", "is_blocked || !is_sure || asked.open > 0",
-       "is_blocked || asked.open > 0"))
-fault("rest-ignored", "ways waits-for-one-that-rests",
-      ("eval/src/par/schedule.rs", "(is_late && threads_in(asked).any(rests) || threads_in(asked).all(rests))",
-       "(!is_late && threads_in(asked).all(rests))"))
+fault("early-shown", "random messages 400",
+      ("eval/src/gen.rs", "if self.is_early(cell) {\n            self.note_order(\"whether Nix",
+       "if false && self.is_early(cell) {\n            self.note_order(\"whether Nix"),
+      ("eval/src/gen.rs", "if let Some(value) = self.heap.done(cell) {", "if let Some(value) = self.heap.settled(cell) {"))
+fault("message-of-a-failure", "ways messages-before-an-error",
+      ("eval/src/early.rs", "self.par.has_skipped |= self.early.said > start;", "_ = start;"))
+fault("helper-for-a-text", "ways messages-in-the-text-of-an-error",
+      ("eval/src/offer.rs", "while !self.par.stays_alone && self.start_helper() {}", "while self.start_helper() {}"))
+fault("trace-of-a-number", "random messages 400",
+      ("eval/src/builtins/basics.rs", "} else if !vm.print_scalar(value, &mut text) {", "} else if vm.knows_order() || !vm.print_scalar(value, &mut Vec::new()) {"))
+fault("message-of-a-guess", "names",
+      ("eval/src/early.rs", "map_or(steps.len(), |last| last + 1)",
+       "map_or(steps.len(), |_| steps.len())"))
+fault("walk-in-any-order", "names",
+      ("eval/src/early.rs", "self.put_in_order(&mut steps, |step| step.name);", ""))
+fault("name-of-a-helper", "names",
+      ("eval/src/early.rs", "Effect::Name(name) => _ = self.note_name(name),",
+       "Effect::Name(_) => {}"))
 fault("turn-for-others", "unit nixeval --lib a_thread_for_the_main_thread_gets_the_next_turn",
       ("eval/src/par/schedule.rs", "        if let Some(next) = self.take_needed() {\n            self.hand(next, area);\n            return self.show(signs);\n        }\n", ""))
 fault("hole-twice", "unit nixeval --lib two_threads_that_fill_a_hole_have_one_cell",
@@ -314,7 +318,7 @@ fault("rest-skipped", "unit nixeval --lib a_stopped_task_goes_on_with_the_same_c
       ("eval/src/offer.rs", "true => Task { next: i, stops, ..*task },",
        "true => Task { next: i + 1, stops, ..*task },"))
 fault("share-large", "unit nixeval --lib helpers_have_a_small_part_of_the_memory",
-      ("eval/src/ahead.rs", "(ALL_AHEAD + 2 * used).min(MOST_AHEAD)", "(ALL_AHEAD + 200 * used)"),
+      ("eval/src/ahead.rs", "{ used / 2 } else { 2 * used }", "{ used / 2 } else { 200 * used }"),
       ("eval/src/ahead.rs", "cell + more <= CELL_AHEAD + used", "cell + more <= 100 * CELL_AHEAD + used"))
 fault("copy-dirty", "unit nixeval --lib the_words_after_a_new_set_are_clean",
       ("eval/src/set.rs", "        (to as *mut [u32; 8]).write_unaligned([0; 8]);\n", ""))
@@ -325,9 +329,12 @@ fault("names-full", "unit nixeval --lib a_full_table_says_so",
        "            self.is_full = true;\n"))
 fault("grammar-asks-nothing", "ahead calls import-large-set",
       ("eval/src/lex.rs", "if self.next >= self.ask as usize {", "if false && self.next >= self.ask as usize {"))
+fault("host-early-after-errors", "host many-errors",
+      ("eval/src/run.rs", "if (MANY || AFTER) && !self.may_use::<HELPER>($thunk, $state, cs) {", "if MANY && !self.may_use::<HELPER>($thunk, $state, cs) {"))
 fault("host-with-at-an-old-place", "host many-errors",
       ("eval/src/slow.rs", "None if !par::is_on() || self.heap.done(*place).is_none()", "None if self.heap.done(*place).is_none()"),
-      ("eval/src/run.rs", "None if par::has_early() => self.force_early(cell),", "None if par::is_on() => self.force_early(cell),"))
+      ("eval/src/run.rs", "if par::has_early() { self.force_early(cell) } else { self.force_alone(cell) }",
+       "if par::is_on() { self.force_early(cell) } else { self.force_alone(cell) }"))
 fault("host-numbers-no-root", "host numbers",
       ("eval/src/host.rs", "            .words()\n            .chain(kept)",
        "            .words()\n            .take(0)\n            .chain(kept)"))
@@ -372,7 +379,7 @@ fault("one-goal-for-each-memory", "host small",
 fault("goal-for-half-a-result", "unit nixeval --lib a_collection_inside_of_a_large_result_does_not_make_the_heap_large",
       ("eval/src/collect/goal.rs", "let most = if is_inside { most.min(par::room_to_end()) } else { most };", "_ = is_inside;"))
 fault("half-a-result-is-settled", "unit nixeval --lib a_collection_inside_of_a_large_result_does_not_make_the_heap_large",
-      ("eval/src/collect/goal.rs", "if self.collector.goal.is_inside && is_program {", "if self.collector.goal.is_inside && is_program && false {"))
+      ("eval/src/collect/goal.rs", "is_inside && is_program || is_larger", "is_inside && is_program && false || is_larger"))
 fault("caught-any-class", "host ignored",
       ("eval/src/host.rs", "            && self.error.current.class.is_caught()\n            && self.may_catch()", "            && self.may_catch()"))
 # The main thread clears an error that `tryEval` caught, and it skips no step. So if it stops for the order, the error is of no class
@@ -416,7 +423,14 @@ fault("main-waits-for-a-lost-helper", "host abort",
 fault("next-session-before-the-end", "unit*40 native --test host asks_answers",
       ("native/src/host/desk.rs", "        finish();\n        // Not before", "        IS_ENDING.store(true, SeqCst);\n        finish();\n        // Not before"))
 fault("asker-waits-for-a-lost-helper", "host abort",
-      ("eval/src/par/schedule.rs", "sleep_for(Duration::from_millis(1));\n            native::host::while_waiting();\n", "sleep_for(Duration::from_millis(1));\n"))
+      ("eval/src/par/schedule.rs", "            native::host::while_waiting();\n            let own", "            let own"))
+fault("patience-for-all-guesses", "unit nixeval --lib the_main_thread_waits_for_many_short_guesses",
+      ("eval/src/par/schedule.rs", "waited = if guess == before { waited + STEP } else { STEP };", "waited += STEP;"))
+fault("walk-has-nothing-left", "names",
+      ("eval/src/early.rs", "Effect::Name(name) if self.ranks.has_in_log(name) => 1,", "Effect::Name(_) => 1,"),
+      ("eval/src/early.rs", "Effect::Span(number) if table.is_used(table.span(number)) => 1,", "Effect::Span(_) => 1,"))
+fault("open-spans-lost", "unit nixeval --lib a_pause_keeps_what_nobody_has_used",
+      ("eval/src/effects.rs", "                short.open.push((at as u16, span));\n", "                short.heights[at] = height as u16;\n"))
 fault("failures-run-again", "host after-error",
       ("eval/src/host.rs", "        self.keep_failures();\n", ""),
       ("eval/src/team.rs", "    pub(crate) fn keep_failures(", "    pub(crate) fn _keep_failures("))
@@ -476,3 +490,17 @@ fault("order-units", "none",
 fault("order-jobs", "order nixeval collect::team::tests::jobs_that_end_together_are_done",
       ("eval/src/collect/team.rs", "self.jobs[job].store(true, Ordering::SeqCst);",
        "self.jobs[job].store(true, Ordering::Release);"))
+fault("ahead-for-ever", "unit nixeval --lib a_collection_counts_what_is_live_of_the_work_ahead",
+      ("eval/src/ahead.rs", "ended.bytes != 0 && !std::mem::replace(&mut ended.is_old, true)",
+       "ended.bytes != 0"))
+# Only the time shows it: the helpers rest too early in `nix-env -qaP --drv-path` for all packages.
+fault("asked-part-lost", "none",
+      ("eval/src/offer.rs", "if is_thunk(part) { part } else { cell }",
+       "cell"))
+fault("old-goal-outside", "unit nixeval --lib a_goal_after_a_look_at_nearly_all_is_right_for_all_code",
+      ("eval/src/collect/goal.rs", "let place = if old <= self.least_old() { 0 } else { place };\n",
+       ""))
+fault("failure-two-times", "ways failed-chain-of-derivations",
+      ("eval/src/drv/content.rs", "if has_failed && self.is_helper() {", "if has_failed && self.par.stopped {"))
+fault("failure-of-another", "ways caught-failure-in-derivation",
+      ("eval/src/drv/content.rs", "std::mem::replace(&mut self.drafts.has_failed, outer);", "self.drafts.has_failed;"))

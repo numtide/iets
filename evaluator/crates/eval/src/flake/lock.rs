@@ -102,8 +102,7 @@ impl Vm {
                     _ if paths && vm.heap.as_path(value).is_some() => Attr::Text(shown(vm.text_of(value))),
                     _ => {
                         other = Some(name);
-                        // The result has the first one.
-                        return vm.need_order();
+                        return Ok(());
                     }
                 },
             };

@@ -465,7 +465,7 @@ impl Vm {
         match error {
             NarError::Failed => Failed,
             NarError::Late => {
-                self.note_order();
+                self.note_order("a file that failed after a filter has seen later ones");
                 self.stop();
                 Failed
             }

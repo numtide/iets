@@ -41,9 +41,10 @@ fn structs() -> Vec<String> {
         }),
         same!(Trace = "ec_trace" {text = "text", pos = "pos", always = "always", zero = "zero"}),
         same!(Failure = "ec_error" {
-            class = "error_class", status = "status", is_from_expression = "is_from_expression", cause = "cause",
+            class = "error_class", status = "status", is_from_expression = "is_from_expression", zero = "zero",
             origin = "origin", text = "text", pos = "pos", trace_count = "trace_count", traces = "traces",
             suggestion_count = "suggestion_count", suggestions = "suggestions", distances = "distances",
+            copy_of = "copy_of",
         }),
         same!(Message = "ec_message" {
             kind = "kind", zero = "zero", text = "text", pos = "pos", trace_count = "trace_count", traces = "traces",
@@ -58,8 +59,8 @@ fn structs() -> Vec<String> {
         same!(Object = "ec_object" {
             kind = "kind", is_filtered = "is_filtered", path = "path", text = "text", source = "source",
             reference_count = "reference_count", references = "references", kept_count = "kept_count", kept = "kept",
-            is_early = "is_early", zero = "zero", source_size = "source_size",
-            source_hash = "source_hash",
+            is_early = "is_early", masked_kind = "masked_kind", source_size = "source_size",
+            source_hash = "source_hash", masked = "masked",
         }),
         same!(Host = "ec_host" {
             version = "version", size = "size", own = "self", values = "values", kind = "type", read = "read", list = "list",
@@ -131,6 +132,7 @@ fn numbers() -> Vec<String> {
         ("EC_INFINITE_RECURSION", class::INFINITE_RECURSION.into()),
         ("EC_STACK_OVERFLOW", class::STACK_OVERFLOW.into()),
         ("EC_RECOVERABLE", class::RECOVERABLE.into()),
+        ("EC_INVALID_PATH", class::INVALID_PATH.into()),
         ("EC_PARSE", class::PARSE.into()),
         ("EC_RESTRICTED_PATH", class::RESTRICTED_PATH.into()),
         ("EC_INTERRUPTED", class::INTERRUPTED.into()),

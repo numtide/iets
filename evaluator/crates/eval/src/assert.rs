@@ -170,8 +170,16 @@ impl Vm {
             return Err(self.failed(Class::Assert, msg));
         }
         let (left, right) = (self.shape_of(a), self.shape_of(b));
-        let left_order = self.order_to_assert(left)?;
-        let right_order = if left == right { left_order.clone() } else { self.order_to_assert(right)? };
+        if !self.knows_order() {
+            let mut names = self.shapes.names(left).to_vec();
+            names.extend(self.shapes.names(right).iter().filter(|&&name| self.shapes.find(left, name).is_none()));
+            return self.walk_ahead(&names, |vm, i| match (vm.get(a, names[i]), vm.get(b, names[i])) {
+                (Some(x), Some(y)) => vm.assert_equal(x, y, at).map(|()| true),
+                _ => Err(vm.failed(Class::Assert, "")),
+            });
+        }
+        let left_order = self.slot_order(left);
+        let right_order = if left == right { left_order.clone() } else { self.slot_order(right) };
         for (i, j) in left_order.into_iter().zip(right_order) {
             let (name, other) = (self.shapes.names(left)[i as usize], self.shapes.names(right)[j as usize]);
             if name != other {
@@ -185,19 +193,6 @@ impl Vm {
             result?;
         }
         Ok(())
-    }
-
-    /// The slots in the order of Nix. In another order, this would evaluate what Nix does not.
-    fn order_to_assert(&mut self, shape: ShapeId) -> Result<Vec<u32>, Failed> {
-        if self.knows_order() {
-            return Ok(self.slot_order(shape));
-        }
-        let names = self.shapes.names(shape).to_vec();
-        let (first, others) = self.sure_order(&names);
-        if !others.is_empty() {
-            self.need_order()?;
-        }
-        Ok(first.into_iter().map(|slot| slot as u32).collect())
     }
 
     fn trace_compared(&mut self, a: Word, b: Word, name: Sym, operator: Place) {

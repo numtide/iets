@@ -9,12 +9,15 @@
 //! Nix itself also visits sets in this order, but it gets only the names of the values that cross the border. So a symbol of
 //! Nix gets its number from its place in this log (`number_for_host`).
 //!
-//! With several threads, no log has this order. Then these functions give any order, and only inside of `Vm::unordered`.
+//! With several threads, the main thread has this log, too: a helper notes what makes symbols, and the main thread adds it when
+//! it uses the value for which the helper did that. See `early.rs`. A helper does not know the order.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::ahead::for_others;
 use crate::error::Failed;
@@ -36,8 +39,8 @@ pub(crate) fn first_names() -> impl Iterator<Item = &'static [u8]> {
 enum Event {
     /// The evaluation used a text as a name.
     Name(Sym),
-    /// `readDir` made the names of the shape, in the order of their bytes.
-    Folder(ShapeId),
+    /// `readDir` made these names: a place in `Ranks::folders`.
+    Folder(u32),
     /// The parser read a file.
     File(FileId),
 }
@@ -52,19 +55,54 @@ const STEP: u32 = 64;
 /// The searches read so many times the bytes of all files before there is an index.
 const MAX_SEARCHES: usize = 4;
 
+/// Numbers that all threads can look up, and that only the main thread adds.
+struct Bits(Vec<AtomicU8>);
+
+impl Bits {
+    fn new(most: usize) -> Bits {
+        Bits(zeroed(if cfg!(miri) { 1 << 10 } else { most / 8 }))
+    }
+
+    fn has(&self, number: u32) -> bool {
+        self.0.get(number as usize / 8).is_some_and(|bits| bits.load(Ordering::Relaxed) >> (number % 8) & 1 != 0)
+    }
+
+    /// Without room, a helper notes this number each time.
+    fn add(&self, number: u32) {
+        if let Some(bits) = self.0.get(number as usize / 8) {
+            bits.fetch_or(1 << (number % 8), Ordering::Relaxed);
+        }
+    }
+}
+
+/// The system gives this memory without a write.
+fn zeroed(count: usize) -> Vec<AtomicU8> {
+    let mut bytes = std::mem::ManuallyDrop::new(vec![0u8; count]);
+    // SAFETY: both types have the same layout.
+    unsafe { Vec::from_raw_parts(bytes.as_mut_ptr().cast(), bytes.len(), bytes.capacity()) }
+}
+
+/// What the main thread has in its log. A helper that finds something here does not note it: the main thread uses the value of
+/// the helper later than now.
+struct Known {
+    names: Bits,
+    files: Bits,
+}
+
 /// The fields of `Vm` for this module.
 pub struct Ranks {
-    /// False for a helper thread, because nobody reads its log.
+    /// False for a helper thread, which has no log.
     is_used: bool,
     log: Vec<Event>,
-    /// By symbol: whether `log` has it as an `Event::Name`.
+    /// By symbol: whether `log` has it as an `Event::Name`. For a helper: whether that of the main thread has it.
     noted: Vec<bool>,
+    in_log: Arc<Known>,
+    /// The names of each folder: `Err` before somebody needs their order, which is that of the bytes.
+    folders: Vec<Result<Rc<[Sym]>, Box<[Sym]>>>,
     /// The ranks that an operation needed before.
     known: HashMap<Sym, Rank>,
     /// The bytes of all files up to the event `searched_to`, and how many bytes the searches read.
     size: usize,
-    /// How many events there were before the first helper.
-    sure: u32,
     searched_to: u32,
     searched: usize,
     /// By the hash of a name: the first event that has it, up to the event `indexed`. The event can also have another name
@@ -86,24 +124,25 @@ pub struct Ranks {
 
 impl Ranks {
     pub fn new() -> Ranks {
-        Ranks {
-            is_used: true,
-            log: Vec::with_capacity(1 << 15),
-            // The system gives this memory without a write.
-            noted: vec![false; if cfg!(miri) { 1 << 10 } else { 1 << 17 }],
-            ..Ranks::unused()
-        }
+        let in_log = Known { names: Bits::new(1 << 26), files: Bits::new(1 << 23) };
+        Ranks { log: Vec::with_capacity(1 << 15), ..Ranks::with(true, Arc::new(in_log)) }
     }
 
     /// For a helper thread.
-    pub(crate) fn unused() -> Ranks {
+    pub(crate) fn again(&self) -> Ranks {
+        Ranks::with(false, self.in_log.clone())
+    }
+
+    fn with(is_used: bool, in_log: Arc<Known>) -> Ranks {
         Ranks {
-            is_used: false,
+            is_used,
             log: Vec::new(),
-            noted: Vec::new(),
+            // The system gives this memory without a write.
+            noted: vec![false; if cfg!(miri) { 1 << 10 } else { 1 << 17 }],
+            in_log,
+            folders: Vec::new(),
             known: HashMap::default(),
             size: 0,
-            sure: 0,
             searched_to: 0,
             searched: 0,
             first: NumberMap::new(1 << 10),
@@ -116,47 +155,22 @@ impl Ranks {
         }
     }
 
-    /// Nix uses a text as a name now.
     #[inline(always)]
-    pub(crate) fn note(&mut self, name: Sym) {
-        let at = name as usize;
-        if at >= self.noted.len() || !self.noted[at] {
-            self.add_name(name);
-        }
+    fn is_noted(&self, name: Sym) -> bool {
+        self.noted.get(name as usize).is_some_and(|&noted| noted)
     }
 
-    #[inline(never)]
-    fn add_name(&mut self, name: Sym) {
-        if !self.is_used {
-            return;
-        }
+    /// Whether the log of the main thread has it as an `Event::Name`.
+    pub(crate) fn has_in_log(&self, name: Sym) -> bool {
+        self.in_log.names.has(name)
+    }
+
+    fn set_noted(&mut self, name: Sym) {
         let at = name as usize;
         if at >= self.noted.len() {
-            let mut noted = vec![false; (at + 1).next_power_of_two()];
-            noted[..self.noted.len()].copy_from_slice(&self.noted);
-            self.noted = noted;
+            self.noted.resize((at + 1).next_power_of_two(), false);
         }
         self.noted[at] = true;
-        self.log.push(Event::Name(name));
-    }
-
-    /// The shapes that this has.
-    pub(crate) fn shapes(&self) -> impl Iterator<Item = ShapeId> {
-        self.log.iter().filter_map(|event| if let Event::Folder(names) = *event { Some(names) } else { None })
-    }
-
-    pub(crate) fn note_folder(&mut self, names: ShapeId) {
-        self.add_event(Event::Folder(names));
-    }
-
-    pub(crate) fn note_file(&mut self, file: FileId) {
-        self.add_event(Event::File(file));
-    }
-
-    fn add_event(&mut self, event: Event) {
-        if self.is_used {
-            self.log.push(event);
-        }
     }
 
     /// `made` has the names of the file, as `exact.rs` found them.
@@ -180,15 +194,6 @@ impl Ranks {
         self.new.iter().map(|file| (*file, &self.files[file][..]))
     }
 
-    /// The host has made these names, in this order, since the last call. At the first call, these are all that it has.
-    pub(crate) fn note_names_of_host(&mut self, names: &[Sym]) {
-        if !self.numbers.is_empty() {
-            return names.iter().for_each(|&name| self.note(name));
-        }
-        self.known = names.iter().zip(0..).map(|(&name, i)| (name, (0, i))).collect();
-        self.numbers = vec![names.len() as u32];
-    }
-
     fn count_search(&mut self, event: u32, size: usize) {
         self.searched += size;
         if event > self.searched_to {
@@ -199,6 +204,63 @@ impl Ranks {
 
     fn end(&self) -> u32 {
         self.log.len() as u32
+    }
+}
+
+/// What makes symbols in Nix.
+impl Vm {
+    /// Nix uses a text as a name now. The result is whether nobody knows yet when that is.
+    #[inline(always)]
+    pub(crate) fn note_name(&mut self, name: Sym) -> bool {
+        !self.ranks.is_noted(name) && self.note_new_name(name)
+    }
+
+    #[inline(never)]
+    fn note_new_name(&mut self, name: Sym) -> bool {
+        if self.is_helper() && !self.ranks.has_in_log(name) {
+            self.note_name_ahead(name);
+            return true;
+        }
+        self.ranks.set_noted(name);
+        if !self.is_helper() {
+            self.ranks.log.push(Event::Name(name));
+            self.ranks.in_log.names.add(name);
+        }
+        false
+    }
+
+    /// Nix reads a file now, if it has not done so before.
+    pub(crate) fn note_file(&mut self, file: FileId) {
+        if self.ranks.in_log.files.has(file) {
+            return;
+        }
+        if self.is_helper() {
+            return self.note_file_ahead(file);
+        }
+        self.ranks.log.push(Event::File(file));
+        self.ranks.in_log.files.add(file);
+        self.say_warnings_of(file);
+    }
+
+    pub(crate) fn is_file_noted(&self, file: FileId) -> bool {
+        self.ranks.in_log.files.has(file)
+    }
+
+    /// The host has made these names, in this order, since the last call. At the first call, these are all that it has.
+    pub(crate) fn note_names_of_host(&mut self, names: &[Sym]) {
+        if !self.ranks.numbers.is_empty() {
+            return names.iter().for_each(|&name| _ = self.note_name(name));
+        }
+        self.ranks.known = names.iter().zip(0..).map(|(&name, i)| (name, (0, i))).collect();
+        self.ranks.numbers = vec![names.len() as u32];
+    }
+
+    pub(crate) fn note_folder(&mut self, names: Box<[Sym]>) {
+        if self.is_helper() {
+            return self.note_folder_ahead(names);
+        }
+        self.ranks.log.push(Event::Folder(self.ranks.folders.len() as u32));
+        self.ranks.folders.push(Err(names));
     }
 }
 
@@ -219,19 +281,12 @@ impl Vm {
     /// The symbol of a text that is a name from now on.
     pub fn name_of(&mut self, text: &[u8]) -> Sym {
         let name = self.syms.intern(text);
-        self.ranks.note(name);
+        self.note_name(name);
         name
     }
 
     pub(crate) fn in_order(&mut self, names: impl IntoIterator<Item = Sym>) -> InOrder {
-        if !self.knows_order() {
-            let known = names.into_iter().zip(0..).map(|(_, i)| (Reverse((0, i)), i)).collect::<Vec<_>>();
-            return InOrder { known: known.into_iter().rev().collect(), unknown: Vec::new() };
-        }
-        self.in_order_of_log(names)
-    }
-
-    fn in_order_of_log(&mut self, names: impl IntoIterator<Item = Sym>) -> InOrder {
+        debug_assert!(self.knows_order());
         if self.ranks.known.is_empty() {
             let first = first_names().zip(0..).map(|(name, i)| (self.syms.intern(name), (0, i)));
             self.ranks.known.extend(first);
@@ -254,50 +309,15 @@ impl Vm {
         self.knows_order() && names.len() <= FEW && names.iter().all(|name| self.ranks.known.contains_key(name))
     }
 
-    /// The places of names, first those whose order is sure: Nix made these before the first helper worked, and all others later.
-    pub(crate) fn sure_order(&mut self, names: &[Sym]) -> (Vec<usize>, Vec<usize>) {
-        if names.len() < 2 || self.is_helper() {
-            let all = (0..names.len()).collect();
-            return if names.len() < 2 { (all, Vec::new()) } else { (Vec::new(), all) };
+    /// Puts things with names in the order of Nix.
+    pub(crate) fn put_in_order<T>(&mut self, all: &mut Vec<T>, name: impl Fn(&T) -> Sym) {
+        if all.len() < 2 {
+            return;
         }
-        let end = self.ranks.sure;
-        let mut order = self.in_order_of_log(names.iter().copied());
-        let late = order.known.partition_point(|(Reverse(rank), _)| rank.0 > end);
-        if order.unknown.is_empty() && late == 0 {
-            return (order.known.iter().rev().map(|entry| entry.1 as usize).collect(), Vec::new());
-        }
-        let late: Vec<_> = order.known.drain(..late).collect();
-        let mut first = Vec::with_capacity(names.len());
-        loop {
-            let limit = order.known.last().map_or(end, |(Reverse(rank), _)| rank.0);
-            if !order.unknown.is_empty()
-                && let Some(event) = self.next_event(limit, &order.unknown)
-            {
-                self.search_event(event, &order.unknown);
-                self.move_known(&mut order);
-                continue;
-            }
-            let Some((_, i)) = order.known.pop() else { break };
-            first.push(i as usize);
-        }
-        let mut others: Vec<usize> = order
-            .unknown
-            .iter()
-            .map(|entry| entry.1)
-            .chain(late.iter().map(|entry| entry.1))
-            .map(|i| i as usize)
-            .collect();
-        if others.len() == 1 {
-            first.append(&mut others);
-        }
-        (first, others)
-    }
-
-    /// The first helper starts now.
-    pub(crate) fn note_first_helper_in_ranks(&mut self) {
-        if self.knows_order() {
-            self.ranks.sure = self.ranks.end();
-        }
+        let mut order = self.in_order(all.iter().map(name));
+        self.find_all(&mut order);
+        let mut found: Vec<Option<T>> = all.drain(..).map(Some).collect();
+        all.extend(order.known.iter().rev().filter_map(|&(_, i)| found[i as usize].take()));
     }
 
     /// Takes the next name out of the list. It reads only as much of the log as it needs.
@@ -324,21 +344,13 @@ impl Vm {
         self.slots_in_order(shape, slots)
     }
 
-    /// Some slots of a set in the order of Nix.
+    /// Some slots of a set in the order of Nix. A helper gives them back as they are.
     pub(crate) fn slots_in_order(&mut self, shape: ShapeId, slots: Vec<u32>) -> Vec<u32> {
-        if slots.len() < 2 || !self.knows_order() { slots } else { self.slots_in_order_of_log(shape, slots) }
-    }
-
-    /// Without the order of all threads, this is the order in which the main thread met the names. It is the right one if no
-    /// helper was the first to meet one of them.
-    pub(crate) fn likely_slot_order(&mut self, shape: ShapeId) -> Vec<u32> {
-        let slots: Vec<u32> = (0..self.shapes.size(shape)).collect();
-        if slots.len() < 2 { slots } else { self.slots_in_order_of_log(shape, slots) }
-    }
-
-    fn slots_in_order_of_log(&mut self, shape: ShapeId, slots: Vec<u32>) -> Vec<u32> {
+        if slots.len() < 2 || !self.knows_order() {
+            return slots;
+        }
         let names: Vec<Sym> = slots.iter().map(|&slot| self.shapes.names(shape)[slot as usize]).collect();
-        let mut order = self.in_order_of_log(names);
+        let mut order = self.in_order(names);
         self.find_all(&mut order);
         order.known.iter().rev().map(|&(_, i)| slots[i as usize]).collect()
     }
@@ -435,37 +447,32 @@ impl Vm {
         mut see: impl FnMut(&mut Vm, Sym, Word) -> Result<(), Failed>,
     ) -> Result<(), Failed> {
         let shape = self.shape_of(set);
-        let mut see_all = |vm: &mut Vm, slots: &[u32]| {
-            slots.iter().try_for_each(|&slot| {
-                let (name, cell) = (vm.shapes.names(shape)[slot as usize], vm.slot(set, slot));
-                see(vm, name, cell)
-            })
-        };
-        if self.knows_order() || self.shapes.size(shape) < 2 {
-            let slots = self.slot_order(shape);
-            return see_all(self, &slots);
+        let slots = self.slot_order(shape);
+        self.walk_slots(set, &slots, |vm, slot| {
+            let (shape, cell) = (vm.shape_of(set), vm.slot(set, slot));
+            see(vm, vm.shapes.names(shape)[slot as usize], cell)
+        })
+    }
+
+    /// Calls `see` with some slots of a set, which come from `slots_in_order`, up to the first error.
+    pub(crate) fn walk_slots(
+        &mut self,
+        set: Word,
+        slots: &[u32],
+        mut see: impl FnMut(&mut Vm, u32) -> Result<(), Failed>,
+    ) -> Result<(), Failed> {
+        if slots.len() < 2 || self.knows_order() {
+            return slots.iter().try_for_each(|&slot| see(self, slot));
         }
-        let names = self.shapes.names(shape).to_vec();
-        let (first, others) = self.sure_order(&names);
-        let slots = |places: Vec<usize>| places.into_iter().map(|i| i as u32).collect::<Vec<_>>();
-        see_all(self, &slots(first))?;
-        if self.is_helper() {
-            return self.unordered(others.len(), |vm| see_all(vm, &slots(others)));
-        }
-        let cells: Vec<Word> = others.iter().map(|&i| self.slot(set, i as u32)).collect();
-        let open = self.settle(&cells).places;
-        if open.len() > 1 {
-            self.need_order()?;
-        }
-        let done = (0..others.len()).filter(|i| !open.contains(i)).map(|i| others[i]).collect();
-        self.unordered(others.len(), |vm| see_all(vm, &slots(done)))?;
-        see_all(self, &slots(open.into_iter().map(|i| others[i]).collect()))
+        let shape = self.shape_of(set);
+        let names: Vec<Sym> = slots.iter().map(|&slot| self.shapes.names(shape)[slot as usize]).collect();
+        self.walk_ahead(&names, |vm, i| see(vm, slots[i]).map(|()| true))
     }
 
     /// The name that Nix made first.
     pub fn first_made(&mut self, names: &[Sym]) -> Option<Sym> {
         if names.len() > 1 && !self.knows_order() {
-            let _ = self.need_order();
+            self.stop();
             return names.first().copied();
         }
         let mut order = self.in_order(names.iter().copied());
@@ -568,6 +575,7 @@ impl Vm {
         for &(name, _) in names {
             if !self.ranks.known.contains_key(&name) {
                 self.ranks.log.push(Event::Name(name));
+                self.ranks.in_log.names.add(name);
                 self.ranks.known.insert(name, (self.ranks.end(), 0));
             }
         }
@@ -601,14 +609,21 @@ impl Vm {
     fn names_of_event(&mut self, event: u32) -> Rc<[Sym]> {
         match self.event(event) {
             Event::Name(name) => vec![name].into(),
-            Event::Folder(shape) => self.names_of_folder(shape),
+            Event::Folder(place) => self.names_of_folder(place as usize),
             Event::File(file) => self.names_of_file(file),
         }
     }
 
-    fn names_of_folder(&mut self, shape: ShapeId) -> Rc<[Sym]> {
-        self.shapes.order(shape, &self.syms);
-        (0..self.shapes.size(shape)).map(|k| self.shapes.nth_by_name(shape, k).0).collect()
+    fn names_of_folder(&mut self, place: usize) -> Rc<[Sym]> {
+        let names: Rc<[Sym]> = match &mut self.ranks.folders[place] {
+            Ok(names) => return Rc::clone(names),
+            Err(names) => {
+                names.sort_unstable_by(|&a, &b| self.syms.text(a).cmp(self.syms.text(b)));
+                std::mem::take(names).into()
+            }
+        };
+        self.ranks.folders[place] = Ok(Rc::clone(&names));
+        names
     }
 
     /// Whether the exact names of the file are there, so that nobody has to read its text.
@@ -642,7 +657,7 @@ impl Vm {
     /// The number for a new symbol of the host, from 0. A name that Nix makes before it has a lower one, also if the host asks for
     /// that name later. `None`: there are no more numbers.
     pub(crate) fn number_for_host(&mut self, name: Sym) -> Option<u32> {
-        let mut order = self.in_order_of_log([name]);
+        let mut order = self.in_order([name]);
         self.find_all(&mut order);
         let (event, k) = self.ranks.known[&name];
         let room = self.numbers_of_event(event)?;
@@ -655,7 +670,10 @@ impl Vm {
         while self.ranks.numbers.len() <= event as usize {
             let room = match self.event(self.ranks.numbers.len() as u32) {
                 Event::Name(_) => 1,
-                Event::Folder(shape) => self.shapes.size(shape),
+                Event::Folder(place) => match &self.ranks.folders[place as usize] {
+                    Ok(names) => names.len() as u32,
+                    Err(names) => names.len() as u32,
+                },
                 // Between two names is at least one byte.
                 Event::File(file) => self.files.text(file).len() as u32 / 2 + 1,
             };
@@ -664,6 +682,12 @@ impl Vm {
         }
         let (start, end) = (self.ranks.numbers[event.checked_sub(1)? as usize], self.ranks.numbers[event as usize]);
         (end <= MOST).then_some(start..end)
+    }
+
+    /// The texts of all names until now in the order of Nix, for a test.
+    pub fn names_of_nix(&mut self) -> Vec<u8> {
+        let syms = self.symbols_of_nix();
+        (0..syms.len() as Sym).flat_map(|name| [syms.text(name), b"\0\n"].concat()).collect()
     }
 
     /// Symbols that have the order of Nix, for all names until now.
@@ -714,7 +738,7 @@ mod tests {
             }
             let texts = (0..count + 60).map(|i| format!("name{i}")).chain([odd.to_string()]);
             let names: Vec<Sym> = texts.map(|text| vm.syms.intern(text.as_bytes())).collect();
-            let mut order = vm.in_order_of_log(names.iter().copied());
+            let mut order = vm.in_order(names.iter().copied());
             vm.find_all(&mut order);
             let found: Vec<Sym> = order.known.iter().rev().map(|&(_, i)| names[i as usize]).collect();
             let mut right = vm.symbols_of_nix();
@@ -729,7 +753,7 @@ mod tests {
         for is_index in [false, true] {
             let (_lock, mut vm) = vm();
             let start = ["first", "j", "second"].map(|text| vm.syms.intern(text.as_bytes()));
-            vm.ranks.note_names_of_host(&start);
+            vm.note_names_of_host(&start);
             let mut texts = vec!["a*b<c-d", "a: b: e", "{ f.g.h.i = {}.j or 1; }", "[ x y z ]"]
                 .into_iter()
                 .map(String::from)

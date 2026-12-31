@@ -34,6 +34,7 @@ const LARGE_SET: u32 = 1000;
 const MOST_LOOKS: usize = 1 << 13;
 
 /// See `Vm::calls`.
+#[derive(Clone, Copy)]
 pub(crate) struct Calls {
     /// The place of the function and of the list among the arguments of a builtin.
     args: Args,
@@ -238,11 +239,12 @@ impl Vm {
         self.heap.item(self.arg(calls.args, 1), i)
     }
 
+    /// `calls` is not good any more after it, if it runs in `Vm::opened`.
     #[inline(always)]
-    pub(crate) fn do_call(&mut self, calls: &Calls, i: usize) -> Result<Word, Failed> {
+    pub(crate) fn do_call(&mut self, calls: Calls, i: usize) -> Result<Word, Failed> {
         match calls.made {
             Some(made) => self.forced(self.heap.item(made, i)),
-            None => self.called(self.arg(calls.args, 0), &[self.item_of(calls, i)]),
+            None => self.called(self.arg(calls.args, 0), &[self.item_of(&calls, i)]),
         }
     }
 
@@ -264,7 +266,14 @@ impl Vm {
     fn offer(&mut self, task: Task) {
         if self.is_worth(&task) {
             let calls = self.active_calls();
-            self.par.team.push(Task { calls, is_far: self.heap.is_far, ..task });
+            let root = self.heap.root;
+            self.par.team.push(Task {
+                calls,
+                is_far: ahead::is_far(root),
+                root,
+                order: ahead::order_for_tasks(root),
+                ..task
+            });
             self.start_for_task();
         }
     }
@@ -305,7 +314,7 @@ impl Vm {
     /// Without a new thread, the others do the work.
     #[cold]
     pub(crate) fn start_helpers(&mut self) {
-        while self.start_helper() {}
+        while !self.par.stays_alone && self.start_helper() {}
     }
 
     /// Starts one more helper if it is of use.
@@ -315,7 +324,6 @@ impl Vm {
             let most = self.par.team.settings.most as usize;
             self.par.near = Processors::near().filter(|near| near.count >= most);
             self.note_first_helper();
-            self.note_first_helper_in_ranks();
         }
         let near = self.par.near;
         self.code.share();
@@ -356,7 +364,7 @@ impl Vm {
                 if self.par.team.is_over_width() {
                     break;
                 }
-                if !self.par.team.has_ready() || self.par.team.is_asking() {
+                if !self.par.team.has_ready() {
                     continue;
                 }
                 let area = self.take_area();
@@ -386,7 +394,7 @@ impl Vm {
     /// The cells of a task for this thread. The rest goes back to the queue, without the cells at both ends that need nobody.
     /// Most cells of a task are done when a helper comes to them, and this look at them needs no lock.
     fn part_of(&mut self, mut task: Task) -> Option<Task> {
-        if task.how == How::Work || task.is_asked || task.is_far {
+        if task.how == How::Work || task.is_far {
             return Some(task);
         }
         let mut looks = MOST_LOOKS;
@@ -422,13 +430,9 @@ impl Vm {
             return ahead::for_others(|| self.par.team.do_work());
         }
         self.set_calls_before(task.calls);
-        self.heap.is_far = task.is_far;
         self.par.has_small_result = false;
         self.heap.start_task();
         let given = self.par.team.given();
-        if task.is_asked {
-            return self.do_asked(task, given);
-        }
         let mut start = Instant::now();
         let (mut ended, mut bytes) = (0, 0);
         for i in task.next..task.end {
@@ -441,12 +445,27 @@ impl Vm {
                 break;
             }
             self.par.start_task();
+            self.early.start_task();
             self.par.has_small_result = task.is_result && !task.is_far;
+            self.par.asked_part = NULL;
+            let is_root = task.giver.is_main();
+            self.heap.root =
+                if is_root { ahead::start_root(self.par.me, task.order_at(i), task.is_far) } else { task.root };
             let cell = self.cell_of(&task, i);
             let code = self.heap.code_of(cell);
             let is_done = self.is_running(cell) || self.help_with(cell, task.how, 0).is_ok();
-            let has_grown = task.is_result && !task.is_far && self.heap.is_far;
-            task.is_far = self.heap.is_far;
+            let has_grown = task.is_result && !task.is_far && !self.par.has_small_result;
+            task.is_far |= has_grown || ahead::is_far(self.heap.root);
+            let has_new_value = is_done && is_thunk(cell);
+            let (lost, pieces) = self.heap.end_pieces(has_new_value, is_root && ahead::has_parts(self.heap.root));
+            ahead::note_lost(self.heap.root, is_done, lost);
+            if is_root {
+                let part = self.par.asked_part;
+                ahead::end_root(self.heap.root, if is_thunk(part) { part } else { cell }, pieces);
+            } else if let Some(pieces) = pieces {
+                ahead::end_part(self.heap.root, pieces);
+            }
+            self.heap.root = 0;
             if is_done && let Some(code) = code {
                 let now = Instant::now();
                 costs::note_cost(code, now - start);
@@ -459,7 +478,6 @@ impl Vm {
                 if task.is_result && task.is_far {
                     self.par.team.note_lost_result(&task);
                 }
-                self.heap.lose_cell();
                 self.put_rest_back(&task, i);
                 break;
             }
@@ -488,25 +506,6 @@ impl Vm {
         }
     }
 
-    /// The one cell of a task of `Vm::settle`.
-    fn do_asked(&mut self, task: Task, given: u32) {
-        self.par.start_task();
-        let cell = self.heap.item(task.source, task.next as usize);
-        let (is_decided, has_value, is_thrown) = match self.forced(cell) {
-            Ok(value) => {
-                self.note_ahead(cell);
-                (value == FALSE, true, false)
-            }
-            // Only the main thread can do it.
-            Err(Failed) if self.par.stopped => (false, false, false),
-            Err(Failed) => (true, false, self.error.current.class.is_caught()),
-        };
-        if self.par.team.is_task_over() {
-            self.par.team.drop_tasks(given);
-        }
-        self.par.team.answer_asked(is_decided, has_value, is_thrown);
-    }
-
     /// The task has to wait in the middle of its cell `i`.
     fn put_rest_back(&mut self, task: &Task, i: u32) {
         let stops = 1 + if i == task.next { task.stops } else { 0 };
@@ -525,19 +524,9 @@ impl Vm {
         is_thunk(cell) && unsafe { par::read(at(cell)) } & 3 == state::BUSY
     }
 
-    /// `forced` for a part of a cell that the main thread needs by itself.
-    pub(crate) fn forced_ahead(&mut self, cell: Word) -> Result<Word, Failed> {
-        let value = self.forced(cell);
-        match value {
-            Ok(_) => self.note_ahead(cell),
-            Err(Failed) => self.note_lost(),
-        }
-        value
-    }
-
     fn help_with(&mut self, cell: Word, how: How, level: u32) -> Result<(), Failed> {
         let value = self.forced(cell)?;
-        self.note_ahead(cell);
+        self.heap.start_cell();
         if how == How::Value || level > MAX_LEVELS {
             return Ok(());
         }

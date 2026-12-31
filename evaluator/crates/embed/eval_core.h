@@ -31,7 +31,7 @@ extern "C" {
 
 /* It changes with each change of this file. Each side compares `version` and `size` of the tables of the other side for
  * equality. If one is different, there is no core. */
-#define EC_VERSION 12
+#define EC_VERSION 13
 
 typedef struct ec_text {
   const char *data;
@@ -181,7 +181,7 @@ enum ec_class {
   EC_INTERRUPTED,
   EC_USAGE,              /* Nix adds "Try 'nix --help' for more information." */
   /* The core cannot go on. No other question of this session has an answer.
-   * EC_CAREFUL: try a new session with EC_IN_ORDER first. EC_DEAD: only Nix can do it. */
+   * EC_CAREFUL: a new session with EC_IN_ORDER can do it, or needs less memory. EC_DEAD: only Nix can do it. */
   EC_CAREFUL = 100,
   EC_DEAD,
 };
@@ -197,8 +197,7 @@ typedef struct ec_error {
   uint32_t error_class;
   uint32_t status;       /* exit status, 1 if nobody set it */
   uint32_t is_from_expression;
-  uint32_t cause;        /* only of the core. A failed value gives its error again and again, each time with other traces. All of them
-                          * have this number */
+  uint32_t zero;
   /* Not 0: the receiver made this error, and this is its number. Then only `traces` and `pos` have a meaning. */
   ec_failure origin;
   ec_text text;          /* without "error: " and without colors of its own, except those that Nix puts into it */
@@ -208,6 +207,9 @@ typedef struct ec_error {
   size_t suggestion_count;
   const ec_text *suggestions; /* the best one first */
   const int32_t *distances;
+  /* Not 0: this error began as a copy of an earlier one of the sender with this number. An exception keeps the text that
+   * somebody asked it for, and so does its copy. */
+  ec_failure copy_of;
 } ec_error;
 
 enum ec_message_kind {
@@ -268,6 +270,11 @@ enum ec_object_kind {
   EC_FLAT,               /* source, by the hash of its bytes */
 };
 
+enum ec_masked_kind {      /* what `masked` is. 0: there is none */
+  EC_MASKED_DERIVATION = 1, /* the hash of the text with a hash in place of each input derivation */
+  EC_MASKED_OUTPUT,         /* of a derivation with a fixed output: the hash that stands for this output */
+};
+
 /* A store object that the core computed. */
 typedef struct ec_object {
   uint32_t kind;
@@ -280,9 +287,10 @@ typedef struct ec_object {
   size_t kept_count;     /* if is_filtered: what stays of the tree, as "/a" and "/a/b" */
   const ec_text *kept;
   uint32_t is_early;     /* the core works ahead, and perhaps nothing needs this object. The host writes it after `need` */
-  uint32_t zero;
+  uint32_t masked_kind;  /* ec_masked_kind */
   uint64_t source_size;  /* of a source that the core has read: the bytes of its archive or of the file */
   ec_text source_hash;   /* and their SHA-256, 32 bytes. Empty: the core did not read the source */
+  ec_text masked;        /* of a derivation: what stands for it in the hashes of others, 32 bytes. The host then need not read it */
 } ec_object;
 
 enum ec_read_kind {
@@ -347,7 +355,7 @@ typedef struct ec_host {
 
   /* ---- The asking thread, while it waits for the core, in the order of a sequential evaluation. ---- */
 
-  /* The core never prints. It calls this for each message at the moment when Nix prints it. */
+  /* The core never prints. It calls this for each message as often as Nix prints it, with one thread also in the same order. */
   void (*message)(void *self, const ec_message *message);
   /* Runs a builtin of Nix. The core calls it for each builtin that it does not have, or whose effect belongs to Nix:
    * downloads, fetchTree, getFlake, outputOf, exec, plugins; and `derivationStrict` for a derivation that uses

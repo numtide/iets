@@ -16,7 +16,7 @@ use crate::maps::{HashMap, HashSet};
 use crate::nar::{Guide, Part, Tree, file_for_filter, nar_hash, nar_hash_of_files, nar_hash_of_text};
 use crate::par::{Parts, Work};
 use crate::spath::{self, HASH_DIGITS, Method};
-use crate::store::{Store, Trouble};
+use crate::store::{References, Store, Trouble};
 use crate::sys::{self, FileKind};
 use crate::vm::Vm;
 use crate::word::*;
@@ -70,10 +70,6 @@ pub struct Added {
     allowed: HashSet<Vec<u8>>,
     /// The references of objects on the disk. It is `None` for an object that is not valid.
     stored: HashMap<Vec<u8>, Option<CtxId>>,
-    /// Paths whose references a helper needed. See `Vm::ask_store_for_helpers`.
-    wanted: Vec<Vec<u8>>,
-    /// Those that the host does not have now. Only the main thread can change that, so helpers use it while this thread waits.
-    absent: Vec<Vec<u8>>,
     /// See `Vm::is_only_shown`.
     shown: HashSet<Vec<u8>>,
     /// Behind a lock of its own, as an answer can take 20 ms.
@@ -130,8 +126,6 @@ impl Added {
             mounts: HashSet::default(),
             allowed: HashSet::default(),
             stored: HashMap::default(),
-            wanted: Vec::new(),
-            absent: Vec::new(),
             shown: HashSet::default(),
             store: Mutex::default(),
             folders: HashMap::default(),
@@ -206,9 +200,6 @@ impl Files<'_> {
         let mut buffer = std::mem::take(&mut self.vm.ops.buffer);
         let tree = nar_hash(self.source, &mut buffer, self);
         self.vm.ops.buffer = buffer;
-        if self.is_ahead {
-            self.vm.end_ahead();
-        }
         tree.map_err(|error| self.vm.fail_nar(error))
     }
 
@@ -235,7 +226,7 @@ impl Guide for Files<'_> {
         }
         // Nix fails here, before it asks the filter about another file.
         if self.is_ahead && self.filter != NONE && !sys::is_readable(&[self.source, file].concat(), kind) {
-            self.vm.need_order()?;
+            self.vm.need_order("a file that nobody can read, before the next question to a filter")?;
         }
         if let Some(kept) = &mut self.kept {
             kept.insert(file.to_vec());
@@ -293,7 +284,7 @@ impl Vm {
     /// `access` for a builtin that reads a file. Nix follows the links before it reads: `realisePath` in N/primops.cc.
     pub(crate) fn access_to_read<'p>(&mut self, path: &'p [u8]) -> Result<Located<'p>, Failed> {
         self.access(path, true).inspect_err(|_| {
-            if self.error.current.class == Class::Io {
+            if self.error.current.class.is_of_file() {
                 self.trace_reading(path);
             }
         })
@@ -943,17 +934,6 @@ impl Vm {
         if let Some(stored) = known {
             return Ok(stored);
         }
-        if self.is_helper() {
-            // The answer can come from a daemon or from the host.
-            let _lock = self.files.lock();
-            if self.files.added.absent.iter().any(|absent| absent == path) {
-                return Ok(None);
-            }
-            if !self.files.added.wanted.iter().any(|wanted| wanted == path) {
-                self.files.added.wanted.push(path.to_vec());
-            }
-            return Err(Trouble::Own("the main thread asks".to_string()));
-        }
         let mut said = Vec::new();
         let answer = if native::host::is_there() {
             match native::host::references(path) {
@@ -968,9 +948,15 @@ impl Vm {
             }
         } else {
             let mut store = self.files.added.store.lock().unwrap_or_else(PoisonError::into_inner);
-            store.references(&self.options.store, path, &mut said)
+            match self.is_helper() {
+                true => store.known(&self.options.store, path).ok_or_else(|| Trouble::Own(String::new())),
+                false => store.references(&self.options.store, path, &mut said),
+            }
         };
-        if !said.is_empty() && self.may_print() {
+        if self.is_helper() && !self.is_sure_answer(path, &answer) {
+            return Err(Trouble::Own("the main thread asks".to_string()));
+        }
+        if !said.is_empty() && self.may_write() {
             said.iter().for_each(|text| messages::log(text));
         }
         let references = answer?.map(|paths| {
@@ -986,28 +972,16 @@ impl Vm {
         Ok(references)
     }
 
-    /// Asks the host what helpers could not ask. Nobody sees such a question. False: there was none with an answer.
-    pub(crate) fn ask_store_for_helpers(&mut self) -> bool {
-        let wanted = {
-            let _lock = self.files.lock();
-            std::mem::take(&mut self.files.added.wanted)
-        };
-        let mut has_answer = false;
-        for path in wanted {
-            let answer = if native::host::is_there() { self.stored_references(&path) } else { return false };
-            has_answer |= answer.is_ok();
-            if let Ok(None) = answer {
-                let _lock = self.files.lock();
-                self.files.added.absent.push(path);
+    /// Whether the main thread gets the same answer later. The host can still make an object that is not valid now, and an object
+    /// that a helper made too early is perhaps not there for Nix.
+    fn is_sure_answer(&mut self, path: &[u8], answer: &References) -> bool {
+        match answer {
+            Ok(Some(_)) => {
+                let path = self.syms.intern(path);
+                !native::host::is_there() || !self.is_given(path)
             }
-        }
-        has_answer
-    }
-
-    pub(crate) fn end_asking_store(&mut self) {
-        if !self.files.added.absent.is_empty() {
-            let _lock = self.files.lock();
-            self.files.added.absent.clear();
+            Ok(None) => !native::host::is_there(),
+            Err(_) => false,
         }
     }
 
@@ -1017,7 +991,7 @@ impl Vm {
             return self.fail_host_file(number);
         }
         // Only the first question gets the first error.
-        if self.need_order().is_err() {
+        if self.need_order("the first question to the store that failed").is_err() {
             return Failed;
         }
         match trouble {

@@ -1,3 +1,4 @@
+use super::goal::FIRST_REST;
 use super::*;
 use crate::ctx::Union;
 use crate::sys;
@@ -27,6 +28,37 @@ const PROGRAMS: [&str; 14] = [
     "builtins.mapAttrs (n: v: builtins.concatStringsSep n v) (builtins.groupBy (s: builtins.substring 0 1 s) (map toString (builtins.genList (i: i) 40)))",
     // The names of one literal come after each other, and each name makes garbage while the values before it wait.
     "let name = a: b: a + b; long = n: \"${n}${toString 1}\"; in map (i: { ${name \"x\" \"0\"} = name \"a\" \"1\"; ${name \"y\" \"1\"} = [ i ]; ${long \"b\"} = [ (i + 1) ]; ${long \"c\"} = name \"k\" \"2\"; ${long \"d\"} = [ i ]; }) [ 1 2 3 ]",
+];
+
+/// Native code that waits for something that makes garbage, at each place where it can wait. `w` is such a call.
+const WAITING: &[&str] = &[
+    "toJSON { a = w { outPath = w \"x\"; b = w 1; }; c = w { __toString = s: w \"y${w s.d}\"; d = \"z\"; }; e = [ (w 1) (w [ (w 2) ]) ]; }",
+    "map (i: toJSON (w { outPath = w { outPath = w \"n${toString i}\"; }; })) [ 1 2 3 ]",
+    "\"${w { __toString = s: w \"1\"; }}\"",
+    "map (i: \"a${w \"b${toString i}\"}c${w { outPath = w \"/x\"; }}\") [ 1 2 3 ]",
+    "map (i: w { outPath = w \"a\"; } + w \"b${toString i}\") [ 1 2 3 ]",
+    "map (i: [ (toString (w i)) ([ (w i) { a = w [ i ]; } ] == [ (w i) { a = w [ i ]; } ]) (w \"z\") ]) [ 1 2 3 ]",
+    "map (i: (w { a = w i; b = w \"t${toString i}\"; }) == (w { a = w i; b = w \"t${toString i}\"; })) [ 1 2 3 ]",
+    "concatMap (i: w [ (w i) (w (i + 1)) ]) (w [ (w 1) (w 2) (w 3) ])",
+    "filter (i: w (i > 1)) (w [ (w 1) (w 2) (w 3) ])",
+    "[ (any (i: w (i > 5)) (w [ (w 1) (w 2) ])) (all (i: w (i > 0)) (w [ (w 1) (w 2) ])) ]",
+    "foldl' (a: i: w { n = w (a.n + i); }) { n = 0; } (w [ (w 1) (w 2) (w 3) ])",
+    "sort (a: b: w (a < b)) (w [ (w 3) (w 1) (w 2) (w 5) (w 4) ])",
+    "[ (partition (i: w (i > 1)) (w [ (w 1) (w 2) ])) (groupBy (i: w \"g${toString (w (i / 2))}\") (w [ 1 2 3 4 ])) ]",
+    "[ (elem (w 7) (w [ (w 1) (w \"x\") (w 7) ])) (elem { a = w 1; } (w [ (w { a = w 2; }) (w { a = w 1; }) ])) ]",
+    "map (e: e.key) (genericClosure (w { startSet = w [ (w { key = w 1; }) ]; operator = e: if e.key > 20 then [ ] else w [ (w { key = w (e.key * 2); }) ]; }))",
+    "listToAttrs (w (map (i: w { name = w \"n${toString i}\"; value = w i; }) [ 1 2 3 1 ]))",
+    "[ (catAttrs (w \"a\") (w [ (w { a = w 1; }) (w { }) (w { a = 2; }) ])) (removeAttrs (w { a = 1; b = 2; c = 3; }) (w [ (w \"a\") (w \"c\") ])) ]",
+    "[ (intersectAttrs (w { a = 1; }) (w { a = w 2; b = 3; })) (hasAttr (w \"a\") (w { a = 1; })) (getAttr (w \"a\") (w { a = w 1; })) ]",
+    "zipAttrsWith (w (n: vs: w (foldl' (a: b: a + w b) 0 vs))) (w [ (w { a = w 1; }) (w { a = 2; b = 3; }) ])",
+    "replaceStrings (w [ (w \"a\") (w \"b\") ]) (w [ (w \"1${w \"-\"}\") (w \"2\") ]) (w \"abcab\")",
+    "[ (concatStringsSep (w \",\") (w [ (w \"a\") (w { outPath = w \"b\"; }) (w \"c\") ])) (substring (w 1) (w 2) (w \"abcd\")) ]",
+    "[ (match (w \"(a)(b)?\") (w \"ab\")) (split (w \"(x)\") (w \"axbxc\")) (toString (w [ (w 1) (w [ (w { outPath = w \"p\"; }) ]) ])) ]",
+    "let s = { a = w 1; b = w [ (w 2) s ]; }; in deepSeq (w s) (seq (w s.a) (w s.a))",
+    "[ (elemAt (w [ 1 (w 2) ]) (w 1)) (head (w [ (w 1) ])) (length (w [ 1 2 ])) (attrNames (w { a = 1; })) (tryEval (w (throw (w \"x\")))) ]",
+    "map (i: (derivation { name = w \"n${toString i}\"; system = w \"s\"; builder = w \"/b\"; args = w [ (w \"x\") (w { outPath = w \"y\"; }) ]; e = w [ (w 1) (w \"z\") ]; }).drvPath) [ 1 2 3 ]",
+    "map (i: (derivation { name = w \"n${toString i}\"; system = w \"s\"; builder = w \"/b\"; __structuredAttrs = w true; e = w { a = w [ (w 1) ]; o.outPath = w \"q\"; }; }).drvPath) [ 1 2 3 ]",
+    "map (i: (derivation { name = w \"n${toString i}\"; system = w \"s\"; builder = w \"/b\"; __ignoreNulls = w true; x = w null; outputs = w [ (w \"out\") (w \"dev\") ]; }).dev.outPath) [ 1 2 3 ]",
 ];
 
 /// Its first result makes most of the others. The names say what they need of each other.
@@ -76,6 +108,69 @@ fn collections_change_no_value() {
 }
 
 #[test]
+fn collections_change_no_value_for_native_code_that_waits() {
+    for program in WAITING {
+        let start = "with builtins; let w = v: let old = genList (i: [ i ]) 9; in seq (foldl' (a: b: a + length b) 0 old) v; in ";
+        let (program, as_json) = (format!("{start}({program})"), format!("{start}toJSON ({program})"));
+        let expected = eval(&as_json);
+        assert!(!expected.starts_with("error"), "{expected} {program}");
+        for count in [1, 2, 3, 7] {
+            let (_lock, mut vm) = vm_with(stress(count));
+            let cell = vm.eval_text(as_json.as_bytes(), b"/");
+            let value = vm.forced(cell).expect("a value");
+            let mut out = Vec::new();
+            vm.print(value, &mut out).expect("a text");
+            check_heap(&vm);
+            assert_eq!(String::from_utf8_lossy(&out), expected, "{count} {program}");
+            assert_eq!(vm.collector.most_closed, 1, "only this test is native code with unknown words: {program}");
+        }
+        let threads = Options { threads: many(4), ..stress(3) };
+        assert_eq!(eval_as_program(threads, &as_json, true), expected, "{program}");
+        assert_eq!(json(stress(2), &program).0, json(Options::default(), &program).0, "{program}");
+    }
+}
+
+/// The operations that can free the frame of their own code, with the place of the error in this frame.
+#[test]
+fn collections_change_no_error_of_an_operation() {
+    const START: &str =
+        "with builtins; let w = v: let old = genList (i: [ i ]) 9; in seq (foldl' (a: b: a + length b) 0 old) v; in ";
+    for operation in [
+        "a + { outPath = w (throw a); }",
+        "a + { b = 1; }",
+        "a + (w { outPath = w { c = a; }; })",
+        "\"${a}${{ __toString = s: w (throw a); }}\"",
+        "\"${{ outPath = w a.b; }}${a}\"",
+        "{ outPath = w (x: a); } + a",
+        "(a + { outPath = w a; }) + (a + { outPath = w (x + 1); })",
+        "a == \"b\" || { b = w (throw a); } == { b = 1; }",
+        "{ b = w a; } < { b = 1; }",
+        // The message has the names of the selection up to the one that failed.
+        "{ n1.y = { }; }.${b}.${\"y\"}.${\"q${{ outPath = w a.b; }}\"}",
+        "{ n1.y = { }; }.${b}.${\"y\"}.${\"q\" + { outPath = w a.b; }}",
+    ] {
+        // The garbage before the frame lets the frame move, and `b` makes none, so it does so in the middle of the operation.
+        let body = format!("let a = w \"n${{toString x}}\"; b = \"n${{toString x}}\"; in {operation}");
+        let program = format!("{START}map (i: let v = w (w i); in seq v ((x: {body}) v)) [ 1 2 ]");
+        let report = |options: Options| {
+            let (_lock, mut vm) = vm_with(options);
+            let cell = vm.eval_text(program.as_bytes(), b"/");
+            let (mut out, mut text) = (Vec::new(), Vec::new());
+            let failed = vm
+                .forced(cell)
+                .and_then(|value| vm.print_json(value, Place::Unknown, true, &mut out, &mut Union::default()));
+            assert!(failed.is_err(), "{program}");
+            vm.report(&mut text, true);
+            String::from_utf8(text).expect("a text")
+        };
+        let expected = report(Options::default());
+        for count in 1..20 {
+            assert_eq!(report(stress(count)), expected, "{count} {program}");
+        }
+    }
+}
+
+#[test]
 fn collections_with_helpers_change_no_value() {
     for program in PROGRAMS {
         let text = format!("builtins.toJSON ({program})");
@@ -119,37 +214,107 @@ fn a_derivation_comes_again_after_its_attributes_went_away() {
 
 #[test]
 fn helpers_rest_when_they_lose_most_of_their_work() {
-    let mut goal = Goal::default();
-    let mut rests = |lost: usize| {
-        goal.rest_helpers(100, lost, false);
-        goal.rest
+    const MADE: usize = FIRST_REST;
+    let (mut goal, mut all) = (Goal::default(), 0);
+    let mut rests = |percent: usize| {
+        all += MADE;
+        goal.rest_helpers(all, MADE, (MADE / 100 * percent, MADE / 100), false);
+        let start = all;
+        while goal.is_resting(all) {
+            all += MADE;
+        }
+        (all - start) / MADE
     };
-    assert_eq!([50, 51, 0].map(&mut rests), [0, 1, 0]);
-    assert_eq!([90, 0, 0].map(&mut rests), [2, 1, 0], "the first rest did not help");
-    assert_eq!([10, 90].map(&mut rests), [0, 1]);
+    assert_eq!([50, 51, 0, 90].map(&mut rests), [0, 1, 0, 1]);
+    assert_eq!([90, 90, 10, 90].map(&mut rests), [2, 4, 0, 1], "a rest that does not help is longer the next time");
     let mut goal = Goal::default();
-    let mut rests = |is_full: bool| {
-        goal.rest_helpers(100, 0, is_full);
-        goal.rest
-    };
-    assert_eq!([true, true, false, false, false].map(&mut rests), [1, 2, 1, 0, 0], "with a full memory");
+    goal.rest_helpers(MADE, MADE, (MADE / 10 * 9, MADE / 10), false);
+    assert!(!goal.is_resting(MADE), "the main thread has used their work");
+    let mut goal = Goal::default();
+    goal.rest_helpers(MADE, MADE, (MADE, 0), false);
+    goal.rest_helpers(2 * MADE + MIB, 2 * MADE, (MIB, 0), false);
+    assert!(!goal.is_resting(2 * MADE + MIB), "the rest has just ended, so this says nothing");
+    let mut goal = Goal::default();
+    goal.rest_helpers(MIB, MIB, (0, 0), true);
+    goal.rest_helpers(2 * MIB, MIB, (0, 0), true);
+    assert!(
+        goal.is_resting(2 * MADE) && !goal.is_resting(2 * MADE + 2 * MIB),
+        "with a full memory, also after a short time"
+    );
 }
 
 #[test]
-fn the_goal_is_near_the_memory_of_nix() {
+fn the_goal_is_near_the_memory_of_nix_or_near_what_is_live() {
     let (_lock, mut vm) = vm_with(Options::default());
-    assert!(!vm.is_due(true));
-    vm.set_goal_after(Weight(2000 * MIB), 0, 0, true, true, false);
-    let goal = vm.collector.goal.bytes;
-    // The other tests of this process can leave memory behind.
-    let others = sys::resident().unwrap_or(0);
-    assert!((3000 * MIB..3700 * MIB + others).contains(&(goal + others)), "{goal} {others}");
-    let mut goals = |is_outside: bool| {
-        vm.set_goal_after(Weight(MIB), 0, MIB, is_outside, true, false);
-        (vm.collector.goal.low, vm.collector.goal.bytes)
+    assert!(!vm.is_due(0));
+    let most = |other: usize| Weight(420 * MIB).most_heap(other * MIB) / MIB;
+    assert!((800..900).contains(&most(0)), "{}", most(0));
+    assert_eq!(most(0) - most(300), 300);
+    let mut goal_for = |weight: usize| {
+        vm.collector.goal.highest = 0;
+        vm.set_goal_after(Weight(weight * MIB), 0, 0, 0, true, false);
+        vm.collector.goal.bytes / MIB
     };
-    assert_eq!(goals(false), (goal, 512 * MIB), "inside of native code, this says nothing about the program");
-    assert_eq!(goals(true), (512 * MIB, 512 * MIB));
+    // The memory of the other tests is in this process, too, and it changes at any time.
+    let goal = goal_for(420);
+    assert!((512..=most(0)).contains(&goal), "{goal}");
+    assert_eq!(goal_for(2000), 1000, "Nix would need 3500 MiB, but nearly nothing is live");
+}
+
+#[test]
+fn a_large_heap_grows_only_after_a_collection_of_all_of_it() {
+    let (_lock, mut vm) = vm_with(Options::default());
+    let fence = EndWords { objects: FIRST_OBJECT, thunks: FIRST_THUNK };
+    vm.collector.settled = EndWords { objects: FIRST_OBJECT + (100 * MIB / 8) as Word, thunks: FIRST_THUNK };
+    vm.collector.goal.whole = 100 * MIB;
+    vm.collector.goal.bytes = 1500 * MIB;
+    assert_eq!(vm.fence_after_survivors(fence, 900 * MIB, false).objects, vm.collector.settled.objects);
+    assert_eq!(vm.fence_after_survivors(fence, 1100 * MIB, false).objects, fence.objects);
+    vm.collector.goal.note_size(1600 * MIB);
+    assert_eq!(vm.fence_after_survivors(fence, 1400 * MIB, false).objects, vm.collector.settled.objects);
+    assert_eq!(vm.fence_after_survivors(fence, 1500 * MIB, false).objects, fence.objects);
+    vm.collector.settled = fence;
+}
+
+#[test]
+fn each_level_of_native_code_has_its_own_goal() {
+    let mut goal = Goal::default();
+    goal.set(0, 500);
+    goal.set(300, 900);
+    goal.set(800, 2000);
+    assert_eq!([0, 299, 300, 799, 800, 1700].map(|old| goal.at(old)), [500, 500, 900, 900, 2000, 2000]);
+    goal.set(200, 600);
+    assert_eq!([0, 199, 200, 800].map(|old| goal.at(old)), [500, 500, 600, 600], "what came later is gone");
+    assert_eq!(goal.bytes, 600);
+}
+
+#[test]
+fn a_goal_after_a_look_at_nearly_all_is_right_for_all_code() {
+    let (_lock, mut vm) = vm_with(Options::default());
+    vm.heap.list(&vec![TRUE; 16 * MIB / 8]);
+    let least = vm.least_old();
+    for (old, is_for_all) in [(0, true), (least, true), (least + 1, false)] {
+        vm.collector.goal.set(0, 512 * MIB);
+        vm.set_goal_after(Weight(900 * MIB), 7, old, MIB, true, false);
+        assert_eq!(vm.collector.goal.low() == vm.collector.goal.at(7), is_for_all, "{old}");
+        assert_eq!(vm.collector.goal.low() == 512 * MIB, !is_for_all, "{old}");
+    }
+}
+
+/// Each item leaves more than 10 MB of garbage. The first ones come while native code around the loop runs.
+#[test]
+fn garbage_between_two_items_goes_away_inside_of_native_code() {
+    let item = "let n = builtins.length (builtins.genList (x: x + i) 500000); in builtins.seq n [ n ]";
+    let part = format!("builtins.concatMap (i: {item}) (builtins.genList (i: i) 100)");
+    let live = "builtins.genList (x: { inherit x; }) 1000000";
+    let program =
+        format!("let live = {live}; in builtins.deepSeq live (builtins.length live + builtins.length ({part}))");
+    let (_lock, mut vm) = vm_with(Options::default());
+    let cell = vm.eval_text(program.as_bytes(), b"/");
+    let value = vm.forced(cell).expect("a number");
+    assert!(vm.collections() > 0);
+    assert_eq!(vm.heap.as_int(value), Some(1_000_100));
+    assert!(vm.heap.resident() < 900 * MIB, "{} MB", vm.heap.resident() / MIB);
 }
 
 /// One half of a large result is live, and it is garbage soon.
@@ -158,8 +323,9 @@ fn a_collection_inside_of_a_large_result_does_not_make_the_heap_large() {
     let (_lock, mut vm) = vm_with(Options::default());
     let fence = vm.heap.end_words();
     vm.collector.settled = EndWords { objects: fence.objects + 1000, thunks: fence.thunks + 1000 };
+    vm.collector.goal.highest = 2000 * MIB;
     for (is_inside, is_program, stays) in [(false, true, true), (true, false, true), (true, true, false)] {
-        vm.set_goal_after(Weight(900 * MIB), 0, 0, true, true, is_inside);
+        vm.set_goal_after(Weight(900 * MIB), 0, 0, 0, true, is_inside);
         assert_eq!(vm.collector.goal.bytes <= par::room_to_end(), is_inside);
         let next = vm.fence_after_survivors(fence, 1 << 30, is_program);
         assert_eq!(next.objects > fence.objects, stays, "{is_inside} {is_program}");
@@ -193,7 +359,7 @@ fn handles_stay_between_questions() {
             let list = vm.forced(list).expect("a list");
             let last = vm.forced(vm.heap.item(list, 99)).expect("a number");
             assert_eq!(vm.heap.as_int(last), Some(expected));
-            vm.between_results(Caller::Program, &mut results, &mut Vec::new());
+            vm.between_results(Caller::Program, &mut results);
         }
     }
     vm.end_results(&mut results);

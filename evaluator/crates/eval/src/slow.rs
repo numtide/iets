@@ -8,7 +8,7 @@ use crate::details::{Copied, Waiting, end_of, end_of_waiting};
 use crate::error::{CALL_SITE, Class, Failed, Msg, Place, Step, Trace, calling_builtin, similar_names};
 use crate::heap::{SLOTS, at, both, copy_few_up, read_pair, read_shared, state, word_of, write_pair};
 use crate::par;
-use crate::run::{Found, IN_BUILTIN, Next, Record, Regs, args_at, outer_frame, record};
+use crate::run::{Found, IN_BUILTIN, IN_RECORD, Next, Record, Regs, args_at, outer_frame, record};
 use crate::set::NewName;
 use crate::source::SELECTING;
 use crate::sym;
@@ -604,6 +604,9 @@ impl Vm {
         unsafe {
             (self.machine.sp, self.machine.cs) = (regs.sp, regs.cs);
             self.note_active(regs.cs);
+            if std::mem::take(&mut regs.count) == IN_RECORD {
+                regs.fp = at((*regs.cs).fp);
+            }
             (*regs.cs).pc = Code::RETURN;
             self.complete_failure();
             let operator = self.depth.failed.take();
@@ -630,7 +633,7 @@ impl Vm {
                 }
                 if is_thunk(top.kind) {
                     if self.is_helper() {
-                        self.close_height(regs.cs);
+                        self.close_failed(regs.cs);
                     }
                     if !self.has_second_pass() {
                         self.explain_thunk(top.kind);
@@ -698,7 +701,7 @@ impl Vm {
     /// now, or none.
     fn look_for_first_failure(&mut self, thunk: Word) {
         if !self.is_caught() && self.par.team.was_caught(thunk) {
-            self.note_order();
+            self.note_order("a value that failed in a tryEval before");
         }
     }
 
@@ -954,7 +957,7 @@ impl Vm {
     /// `dynamic_name` with the line for a value that is no name.
     fn used_name(&mut self, name: Word, what: &str, at: Place) -> Result<Sym, Failed> {
         if is_symbol(name) {
-            self.ranks.note(word_sym(name));
+            self.note_name(word_sym(name));
             return Ok(word_sym(name));
         }
         let result = self.need_name(name);

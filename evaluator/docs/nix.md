@@ -42,6 +42,7 @@ And these numbers have no effect:
 - **A number is good until `release`.** Nix looks for its dead numbers with its own garbage collector: only an `Env` has the number of a value. This
   has a price, so it does so when it has many numbers, when its heap is large, or when the evaluator wishes it (`Vm::note_left`). The evaluator gives
   numbers and errors of Nix back after each collection (`Vm::release_lost`).
+- After a `release`, a collection comes at once. If it freed nearly nothing, the one after the next `release` waits until the heap has grown.
 - A `release` with nothing in it says that the other side needs memory: a small value here can keep a large one there.
 - **Positions are part of the result**: a NixOS system uses `unsafeGetAttrPos`, and without positions its `.drv` has another path.
 - **`EC_TRY` is only for code that ignores each `AssertionError` and `ThrownError`, and all of their text.** Then a failure costs no second pass. If
@@ -67,13 +68,20 @@ And these numbers have no effect:
   All other needs are for results that can be whole systems. Name only what the command surely asks if nothing fails: the work is for nothing else.
 - **A literal is no thunk for a printer.** The evaluator reads a long value at its first use, and `b = a` waits for `a`. `look` says `EC_LATE` for
   both, and `EC_PEEK` gives the value if Nix has one there. It says so for a value that only a helper has used, too: the answer to `EC_PEEK` is then a
-  new start in order, because nobody knows whether Nix has the value.
+  new start in order, because nobody knows whether Nix has the value (`docs/threads.md`, "Effects").
 - **An empty set** says with `attrs` NULL that it is the one constant of the language. A printer shows only this one as `«repeated»`.
 - **The place of a question for JSON** is that of `printValueAsJSON`, and 0 is no place. For all other questions, 0 means that only Nix knows the place.
 - An error is data: class, text, position, traces. Nix throws its own exception of the same class. An error of Nix comes back by its number.
-- The evaluator never prints. `message` gets each text on the asking thread, in the order of Nix.
+- **A copy of an exception keeps its text** (`copy_of`). If a value fails a second time, Nix throws a copy of the first exception, and it gets other
+  traces. But somebody has perhaps called `what()` of the first one, which stores the whole text, and the copy says the same. `nix-eval-jobs` does so for
+  each error that is no `EvalError`. So the evaluator says of which error the new one is a copy.
+- The evaluator never prints. `message` gets each text on the asking thread, each one as often as in Nix. The text of a helper waits until the asking
+  thread uses its value. A message is never a reason for a new start (`docs/threads.md`).
 - `add` gets each object for the store one time, references first. The writer thread of the bridge writes them, and Nix waits for it after
   each question. If the store cannot take an object, the evaluation that made it fails. A later one fails only if it needs this object.
+- Nix checks the output paths of each new derivation. For that it needs the hash that stands for each input. `add` gives this hash of each derivation
+  (`masked`), so a local store does not read and parse the inputs again. A daemon does not get these hashes: it trusts only what it reads.
+  `host/bridge.hh` compares each hash with that of Nix.
 - `read` gives a file in parts, so `hashFile` and a copy of a source need no memory for the whole file.
 - `known` gives the hash of a source if the cache of Nix has it. The evaluator then does not read the source, as Nix. A hash there that is wrong gives
   the wrong path of Nix.
@@ -151,7 +159,8 @@ nothing without this log.** `nix-instantiate --eval FILE` evaluates FILE with Ni
   a pipe one time, and another open can wait for ever: `fail_text_by_host` takes the error of the first one.
 - **An error text with the path of a file**: Nix shows a file of a tree by the place of the tree, which only the host knows. So
   `fail_read_by_host` runs the builtin that failed again in Nix, and takes that error.
-- `need_order` is for what only one thread does right: Nix begins again with `EC_IN_ORDER`. With this flag it must never fail.
+- `need_order` is for what only one thread does right: Nix begins again with `EC_IN_ORDER`. With this flag it must never fail. `docs/threads.md` has the
+  list of its reasons.
 - `leave_to_host` is for what only Nix can do and no builtin can. `unsupported` does the same with a host. Use it only if there is no other way.
 
 `settings.rs` has the experimental features that the evaluator knows:
@@ -213,8 +222,8 @@ exit status 0. "Open" says what is known about such programs.
 
 ## When it cannot go on
 
-`EC_CAREFUL`: the evaluation needs the order of one thread, or the memory is full with several threads. `EC_DEAD`: an area of the heap is full, the
-memory is full with one thread in a program that can begin again, or a panic. Then all values of the evaluator are lost, also those that Nix has. What comes next depends on the program:
+`EC_CAREFUL`: the evaluation needs the order of one thread, or the memory or an area of the heap is full and helpers have worked: one thread needs
+less. `EC_DEAD`: an area is full with one thread, too, the memory is full with one thread in a program that can begin again, or a panic. Then all values of the evaluator are lost, also those that Nix has. What comes next depends on the program:
 
 - **A program of Nix** starts itself again, with one thread or without the library. It hides the messages and the output that the user has seen, and
   ends with an error if the new output is not the same (`src/nix/eval-core-mode.cc`). A start under another name than those of the programs of Nix is

@@ -77,10 +77,11 @@ FILES = {
     "early.nix": "n: let %s t = builtins.genList (i: { v = work i; u = i + 1; }) n; in builtins.deepSeq (map (p: p.v) t) t",
     "early-values.nix": "n: let %s t = builtins.genList (i: { v = work i; }) n; in builtins.deepSeq (map (p: p.v) t) t",
     "unused.nix": "n: let %s t = builtins.genList work n; in builtins.deepSeq t { x = 1 + 1; y = [ (2 + 2) t ]; z = work 5; }",
-    # A message and a caught error in one deep walk need the order of one thread.
-    "loud.nix": """let %s each = f: s: builtins.mapAttrs (n: v: f v) s; in { other = 5; q = builtins.seq many (builtins.deepSeq
+    # A message and a caught error in one deep walk. The text of `shown` needs the order of one thread, because helpers make a part of `t`.
+    "loud.nix": """let %s each = f: s: builtins.mapAttrs (n: v: f v) s; t = builtins.genList (i: { v = work i; }) 40; in {
+      other = 5; shown = builtins.seq many (builtins.deepSeq (map (p: p.v) t) (builtins.trace t 1)); q = builtins.seq many (builtins.deepSeq
       (each (x: if x == 4 then throw "x" else x) { a = 5; b = builtins.trace "loud" 5; k = 4; }) 1); }""",
-    "results.nix": """let x = import ./loud.nix; new = name: derivation { inherit name; system = "x"; builder = "/b"; }; is = (builtins.tryEval x.q).success; in {
+    "results.nix": """let x = import ./loud.nix; new = name: derivation { inherit name; system = "x"; builder = "/b"; }; is = builtins.seq x.shown (builtins.tryEval x.q).success; in {
       a = "first"; b = is; d = new "d${toString x.other}"; e = new (if is then "n" else "e"); long = builtins.genList (i: "a long text ${toString i}") 3000; }""",
     "place.nix": "n: { r = n.json [ 1 (throw \"x\") ]; s = n.json { a.b = [ 1 (throw \"x\") ]; }; }",
     "caught.nix": """let self = { a = throw "x"; }; f = x: throw x; b = f "y"; e = (import ./throws.nix); in {

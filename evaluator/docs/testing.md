@@ -16,7 +16,7 @@ default: a test without its data says `not run`.
 
 `gate.sh instructions` compares with the numbers in `instructions.txt`, so a new rustc that makes the evaluator slower shows, too.
 
-`gate.sh` and `quick.sh` are good if each case is `ok` or has the state that the file `known` has for it. The file `starts` has the
+`gate.sh` and `quick.sh` are good if each case is `ok` or `order`, or has the state that the file `known` has for it. The file `starts` has the
 cases that may have the state `again`, and `random/TOOL/WAY` for the random tools. A part that could not run is `not run`,
 which is not good.
 
@@ -71,6 +71,7 @@ need. LIBRARY is `target/release/libnixcore.a` (`cargo build --release -p embed`
 | `nixpkgs.sh sample BIN` | `drvPath` of 725 names of nixpkgs |
 | `ways/run.sh check BIN [NAME..]` | programs for threads and a collector, in each way of `ways/ways` |
 | `garbage/run.sh check BIN [NAME..]` | programs that make much garbage: the output, and a limit for the memory of each one |
+| `names.sh BIN` | the names in the order in which Nix meets them (`NIXEVAL_NAMES=FILE`), with several threads against one thread |
 | `ahead/table.py check BIN [CASE..]` | work ahead: constructs that give cells to helpers, each with values that never end, fail or need much. See below |
 | `edits/run.sh BIN [REGEX]` | programs before and after a change of a file, a link, a variable, a repository or the cache |
 
@@ -85,6 +86,7 @@ need. LIBRARY is `target/release/libnixcore.a` (`cargo build --release -p embed`
 | `random/regexes.py SEED COUNT BIN` | regular expressions with many loops, alternatives and groups, with `match` and `split` |
 | `random/growth.py SEED COUNT BIN` | programs that make texts and lists longer and shorter, from new and from older values |
 | `random/items.py SEED COUNT BIN` | programs with many items that share values, in each way: random borders of a collector, too |
+| `random/messages.py SEED COUNT BIN` | warnings, traces, errors and printed values inside of builtins that go through many values, in the ways of `random/messages.ways` |
 | `random/heap.py SEED COUNT BIN` | programs with all kinds of objects, in the ways of `random/heap.ways`: collections in many places. Also for a debug build, with `LIMIT=120` |
 | `random/threads.py SEED COUNT BIN` | short programs with many errors, with one thread and with 8, without Nix. `FUZZ=PROGRAM` takes those of `fuzz` |
 | `random/tables.py SEED COUNT BIN` | TOML documents: the order of the names. `BIG=1` makes large tables |
@@ -208,7 +210,7 @@ a slow regular expression, a pipe, a secret file). In the cases `never`, Nix doe
   `STORE=yes` gives each program a new store, for the small host.
 - `calls BIN [BUILTIN..]` gives large values to each builtin and operator, and large files to `import`. A helper has to ask often if it must end.
 - `pace BIN [CASE..]` shows the longest time between two questions, for each poison.
-- `ahead/cells.py BIN` asks in 2016 programs if a value is equal to itself. Only the order of Nix tells which names have one cell.
+- `ahead/cells.py BIN` asks in 2016 programs if a value is equal to itself. The names of a value decide which of its cells are one cell.
   `SOME=yes` takes 224 of them.
 - `show CASE` prints a program, and `record NIX [CASE..]` writes the results of Nix.
 
@@ -222,7 +224,7 @@ A new builtin needs an entry in `crates/eval/src/builtins/limits.rs`. A new way 
 | `crash` | a signal, or no end in the limit of time |
 | `exit`, `value`, `message` | another exit status, another value, another last error |
 | `stderr` | the right value with other warnings or traces |
-| `order` | the right value, and the same warnings in another order |
+| `order` | all is right, and the lines on stderr are those of Nix, each one as often, in another order. Only with several threads: with one it is `stderr` or `place` |
 | `place` | the right error with another position or trace |
 | `again` | all is right, but the evaluation started again |
 | `memory`, `idle`, `unused` | all is right, but it needs too much memory, used no helper, or a setting had no effect |
@@ -240,6 +242,7 @@ A new builtin needs an entry in `crates/eval/src/builtins/limits.rs`. A new way 
 | `again REASON` | the evaluation started again with one thread. REASON is `order`, `error` (in a file) or `code` |
 | `copies N` | copies of the process that made a part of the output |
 | `collections N` | runs of the collector |
+| `spans N`, `effects N` | what the helpers noted for the main thread, and for how many thunks. See `docs/threads.md` |
 | `returns N` | how often the evaluator went back to an older heap between two results |
 | `kept N` | results that came from an earlier run |
 | `lost N` | how often a helper with no more room kept its cells |
@@ -300,7 +303,7 @@ The random programs and the review found wrong values that no test had noticed. 
   `[ «repeated» 1 ]` here. An operator, a function and `builtins.throw v` give the same text as Nix.
 - **Late check.** Without `--check all`, a `trace` can print a line before the syntax error of an imported file
   (`docs/decisions.md`, 1). A program that never ends does not report such an error.
-- A command that succeeds can write its traces and warnings in another order than Nix, without `--check all`.
+- With several threads, a command can write its traces and warnings in another order than Nix (`docs/threads.md`). Which ones, and how often, is exact.
 - **An error a second time.** If a value fails in `tryEval` and then again, the second trace has no lines "while calling the
   'X' builtin" from the first time. The same is true for a second import of a file with an error.
 - **The heap has a limit**: 16 GiB for objects and 8 GiB for thunks that are live, or that a collection cannot free. A text or list
@@ -361,8 +364,8 @@ The files of a store with another `root` are not found. A socket path with more 
 - **Tiny tasks** are 14 to 35 % slower with several threads than with one (`docs/decisions.md`).
 - `random/packages.py` asks each way for more than 50 returns to an older heap, and its expressions give none. So `gate.sh packages` is `BAD` with the text
   "`unused back`", and all values are right.
-- **A deep evaluation can start again without need**, if a helper made a chain of more than 1,000 thunks. A `deepSeq` of a set with several
-  warnings does it, too.
+- **A deep evaluation can start again without need**, if a helper made a chain of more than 1,000 thunks.
+- `tests/faults`: the faults `handles-free` and `host-numbers-no-root` name a text that is not in the source any more.
 - One TOML file of 84,000 damaged ones gives another message: Nix ends with a stack overflow, because toml11 has a recursion without an end.
 
 ## Do the tests find a fault?

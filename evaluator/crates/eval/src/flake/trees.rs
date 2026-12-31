@@ -452,7 +452,7 @@ impl Vm {
         for name in TREE_NAMES {
             let name = self.syms.intern(name.as_bytes());
             if entries.iter().any(|entry| entry.0 == name) {
-                self.ranks.note(name);
+                self.note_name(name);
             }
         }
         self.set_of(entries, 0)

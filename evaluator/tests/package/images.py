@@ -9,6 +9,8 @@ again    a command that fills an image alone does not write it again. It needs N
 SEED and COUNT (default 1 and 300) are for the changed images."""
 
 import concurrent.futures
+import contextlib
+import fcntl
 import os
 import random
 import re
@@ -117,9 +119,21 @@ class Place:
         for _ in range(200):
             files = os.listdir(self.cache)
             if len(files) == 1 and files[0].startswith("code-"):
+                # The next command writes no image while the writer has this lock.
+                with open_folder(self.cache) as folder:
+                    fcntl.flock(folder, fcntl.LOCK_EX)
                 return f"{self.cache}/{files[0]}"
             time.sleep(0.05)
         raise TimeoutError("no image")
+
+
+@contextlib.contextmanager
+def open_folder(path):
+    number = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        yield number
+    finally:
+        os.close(number)
 
 
 def write(path, text, mode=0o644):
@@ -143,6 +157,7 @@ def private(package, folder):
     write(f"{folder}/secret.nix", TEXT.replace("a text without an end", "the secret of a private file"), 0o600)
     place = Place(package, folder, "private")
     place.value("secret.nix")
+    place.image()
     place.value("code.nix")
     image = place.image()
     with open(image, "rb") as file:

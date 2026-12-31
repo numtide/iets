@@ -12,7 +12,8 @@ use std::hint::cold_path;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::builtins::{BUILTINS, Last};
-use crate::code::{self, Body, Code, Together, desc, op};
+use crate::code::{self, Body, Code, Together, desc, op, part};
+use crate::collect::Caller;
 use crate::depth::PULLED;
 use crate::error::Step;
 use crate::heap::{
@@ -107,6 +108,9 @@ pub(crate) enum Next {
     Collect,
 }
 
+/// The `count` for `Next::Fail` if the free record has the frame, and not `fp`.
+pub(crate) const IN_RECORD: u32 = u32::MAX;
+
 /// The arguments of a builtin: an index into the operand stack.
 #[derive(Clone, Copy)]
 pub struct Args(pub(crate) u32);
@@ -199,9 +203,20 @@ impl Vm {
     pub fn force(&mut self, cell: Word) -> Word {
         match self.heap.settled(cell) {
             Some(value) => value,
-            None if par::has_early() => self.force_early(cell),
-            None => unsafe { self.run::<false, false, false>(cell, 0, Next::Force) },
+            None => self.force_open(cell),
         }
+    }
+
+    /// As `force`, for a cell that is not settled.
+    #[inline(always)]
+    pub(crate) fn force_open(&mut self, cell: Word) -> Word {
+        if par::has_early() { self.force_early(cell) } else { self.force_alone(cell) }
+    }
+
+    /// `force_open` if no value can be `EARLY`.
+    #[inline(always)]
+    pub(crate) fn force_alone(&mut self, cell: Word) -> Word {
+        unsafe { self.run::<false, false, false>(cell, 0, Next::Force) }
     }
 
     /// The value of a cell if using it now needs no evaluation and is no error.
@@ -212,7 +227,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    fn force_early(&mut self, cell: Word) -> Word {
+    pub(crate) fn force_early(&mut self, cell: Word) -> Word {
         // SAFETY: the address of a thunk, because the value is not settled.
         let (state, value) = unsafe { read_shared::<true>(at(cell)) };
         if state & 3 != state::DONE {
@@ -811,6 +826,22 @@ impl Vm {
                     );
                     self.note_active(cs);
                     'returns: {
+                        // After native code that can have moved the frame: then only the record knows it. Another value for `fp` in the middle
+                        // of the loop would cost each call some instructions, also where this never runs.
+                        macro_rules! go_on_after {
+                            ($then:expr, $sp:expr) => {
+                                if acc == ERR {
+                                    leave_to!(Next::Fail, IN_RECORD);
+                                }
+                                if (*cs).fp != word_of(fp) {
+                                    (*cs).kind = record::RETURN;
+                                    (*cs).pc = $then.addr() as u32;
+                                    (*cs).sp = $sp.addr() as u32;
+                                    cs = cs.add(1);
+                                    break 'returns;
+                                }
+                            };
+                        }
                         // For an operation that often is the last one of its body.
                         macro_rules! return_or_continue {
                             ($next:expr) => {
@@ -1033,9 +1064,13 @@ impl Vm {
                                 }
                                 op::PUSHS => {
                                     let a = *pc >> 8;
-                                    if !self.heap.is_string(acc) {
+                                    let is_part = self.heap.is_string(acc) || is_small_int(acc) && a & part::FIRST != 0;
+                                    if !is_part {
                                         save!();
-                                        try_acc!(self.string_part(acc, a));
+                                        (*cs).fp = word_of(fp);
+                                        acc = self.string_part(acc, a, Caller::Operation(args_at(sp.sub(1))));
+                                        *sp = acc;
+                                        go_on_after!(pc.add(1), sp.add(1));
                                     }
                                     *sp = acc;
                                     sp = sp.add(1);
@@ -1187,7 +1222,9 @@ impl Vm {
                                         acc = self.heap.int(small_int(left) + small_int(acc));
                                     } else {
                                         save!();
-                                        try_acc!(self.add(left, acc));
+                                        (*cs).fp = word_of(fp);
+                                        acc = self.add(left, acc);
+                                        go_on_after!(pc.add(1), sp);
                                     }
                                     pc = pc.add(1);
                                 }

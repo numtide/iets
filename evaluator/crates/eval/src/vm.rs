@@ -249,7 +249,7 @@ impl Vm {
             files: self.files.again(helper),
             texts: Some(Texts::new()?),
             checks: self.checks.again(helper),
-            ranks: Ranks::unused(),
+            ranks: self.ranks.again(),
             aliases: self.aliases.again(helper),
             depth: Depth::default(),
             heights: Heights::default(),

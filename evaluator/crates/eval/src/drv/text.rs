@@ -1,7 +1,7 @@
 //! The text of a derivation, and the paths that follow from it. The sources are derivation/aterm.cc and
 //! derivation/masked.cc in N/../libstore.
 
-use native::host::Source;
+use native::host::{Masked, Source};
 use native::sha256::{sha256, sha256_pair};
 
 use super::known::{Inputs, Made, Modulo, Record};
@@ -112,7 +112,12 @@ impl Vm {
         let made = self.result_set(drv, &outputs);
         self.check_written(draft, inputs, drv)?;
         if native::host::is_there() {
-            self.give_to_host(drv, &inputs.references, Source::Derivation(text))?;
+            let masked = match modulo {
+                Modulo::Deferred => Masked::Unknown,
+                Modulo::Whole(hash) => Masked::Derivation(hash),
+                Modulo::Fixed(hash) => Masked::Output(hash),
+            };
+            self.give_to_host(drv, &inputs.references, Source::Derivation(text, masked))?;
         }
         let _lock = self.drvs.lock();
         self.drvs.bytes += text.len() as u64;

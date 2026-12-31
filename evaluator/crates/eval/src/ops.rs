@@ -26,8 +26,6 @@ use crate::word::*;
 pub struct OpsState {
     /// The literals that `known_eq` has evaluated, and what these cells were before.
     evaluated: Vec<(Word, Recipe)>,
-    /// `known_eq` also reads values that Nix perhaps does not have now.
-    peeks: bool,
     /// The comparisons that run now, if they left out equal literals.
     pub(crate) running: Vec<Comparison>,
     /// The bytes of a file that `nar_hash` reads.
@@ -59,10 +57,6 @@ impl Held for Comparison {
 
 /// How deep a comparison looks for values that are there already. It is a limit for the work that is done twice.
 const KNOWN_LEVELS: u32 = 3;
-/// The same if there is no other way to know the result.
-const MOST_LEVELS: u32 = 30;
-/// So many parts of a value are looked at to know whether all of it is done.
-const MOST_PARTS: u32 = 100_000;
 
 /// The options of `coerceToString` in N/eval.cc.
 #[derive(Clone, Copy, Debug)]
@@ -97,6 +91,8 @@ pub enum Arith {
 #[derive(Clone, Copy)]
 pub struct Peeled {
     pub value: Word,
+    /// It is the value of an attribute.
+    pub is_inner: bool,
     /// `__toString` was called.
     pub called: bool,
     /// The attribute that gave the value.
@@ -115,12 +111,17 @@ pub(crate) struct Line {
 }
 
 impl Line {
-    /// The line for what `peeled` found in `set`.
-    fn of(self, set: Word, found: Peeled) -> Line {
-        let cell = match found.called {
-            true => 0,
-            false if found.value == set => self.cell,
-            false => found.value,
+    /// For a value of a caller that has only words that the safe points know.
+    pub fn of_value(caller: Caller, text: &'static str) -> Line {
+        Line { text, at: Place::Unknown, cell: 0, caller }
+    }
+
+    /// The line for what `peeled` found.
+    fn of(self, found: Peeled) -> Line {
+        let cell = match (found.called, found.is_inner) {
+            (true, _) => 0,
+            (false, false) => self.cell,
+            (false, true) => found.value,
         };
         Line { cell, ..self }
     }
@@ -132,8 +133,6 @@ struct Deep {
     /// The sets and lists that have a part that is not done, from the outermost one.
     open: Vec<Word>,
     seen: Seen,
-    /// The helpers have evaluated everything that is left in the current set.
-    is_settled: bool,
 }
 
 impl Deep {
@@ -275,6 +274,17 @@ impl Vm {
         }
     }
 
+    /// As `called`. For `caller` and `held`, see `ready`.
+    pub(crate) fn called_by(
+        &mut self,
+        caller: Caller,
+        f: Word,
+        args: &[Word],
+        held: &mut [&mut dyn Held],
+    ) -> Result<Word, Failed> {
+        self.opened_by(caller, held, |vm| vm.called(f, args))
+    }
+
     /// `called`, with the place of the call.
     pub fn called_at(&mut self, f: Word, args: &[Word], at: Place) -> Result<Word, Failed> {
         self.called(f, args).inspect_err(|_| self.error.set_step(Step::Applied(at)))
@@ -325,8 +335,10 @@ impl Vm {
     pub(crate) fn cell_eq_for(&mut self, x: Word, y: Word, caller: Caller) -> Result<bool, Failed> {
         self.nested(|vm| {
             vm.go_on_ahead()?;
-            let a = vm.forced(x)?;
-            let b = vm.forced(y)?;
+            let mut y = y;
+            let mut x = vm.ready(caller, x, &mut [&mut y])?;
+            y = vm.ready(caller, y, &mut [&mut x])?;
+            let (a, b) = (vm.forced(x)?, vm.forced(y)?);
             if x == y {
                 return Ok(true);
             }
@@ -348,36 +360,12 @@ impl Vm {
             return self.objects_eq(value, value, caller);
         }
         // If they are one cell for Nix, it does not look at the value.
-        let is_equal = match self.is_helper() {
-            true => self.guess(|vm| vm.objects_eq(value, value, Caller::Any))?,
-            false => self.is_equal_ahead(value),
-        };
-        self.note_mixed();
-        if !is_equal {
-            self.need_order()?;
+        let before = self.early.size;
+        let is_equal = self.guess(|vm| vm.objects_eq(value, value, Caller::Any))?;
+        if !is_equal || self.early.size != before {
+            self.need_main()?;
         }
         Ok(is_equal)
-    }
-
-    /// Whether a value is equal to itself, as far as the main thread can know this without the order of Nix.
-    fn is_equal_ahead(&mut self, value: Word) -> bool {
-        self.ops.peeks = true;
-        // Not `known_eq`: for that, the same word is the same cell, and then also a function is equal to itself.
-        let known = if self.heap.is_list(value) {
-            self.known_lists_eq(value, value, MOST_LEVELS)
-        } else if self.is_set(value) {
-            self.known_sets_eq(value, value, MOST_LEVELS)
-        } else {
-            Some(self.objects_eq_simply(value, value))
-        };
-        self.ops.peeks = false;
-        if let Some(is_equal) = known {
-            return is_equal;
-        }
-        let equal = self.thunk_ahead("aheadIsLikeItself", &[value]);
-        // Nix perhaps does not need it, as if there was a cell that is `false`.
-        self.settle(&[equal, FALSE]);
-        self.heap.done(equal) == Some(TRUE)
     }
 
     pub(crate) fn lists_eq(&mut self, mut sides: Sides) -> Result<bool, Failed> {
@@ -406,32 +394,29 @@ impl Vm {
         if left == right {
             return self.slots_eq(sides, left);
         }
+        let before = self.early.size;
         if self.set_size(a) != self.set_size(b)
-            || self.is_known_to_differ(a, b, KNOWN_LEVELS) && self.ops.evaluated.is_empty()
+            || self.is_known_to_differ(a, b, KNOWN_LEVELS) && self.ops.evaluated.is_empty() && self.early.size == before
         {
             return Ok(false);
         }
+        self.forget_effects(before);
         self.restore_literals();
         if !self.knows_order() {
             let size = self.set_size(a);
             self.ask_names(size)?;
             let mut names = self.shapes.names(left).to_vec();
             names.extend(self.shapes.names(right).iter().filter(|&&name| self.shapes.find(left, name).is_none()));
-            let (first, others) = self.sure_order(&names);
-            let pair = |vm: &mut Vm, sides: Sides, i: usize| {
-                let x = vm.get(sides.a, names[i])?;
-                Some([x, vm.get(sides.b, names[i])?])
-            };
-            for i in first {
-                sides = self.next_sides(sides);
-                match pair(self, sides, i) {
-                    Some([x, y]) if self.cell_eq_for(x, y, sides.caller())? => {}
-                    _ => return Ok(false),
-                }
-            }
-            sides = self.next_sides(sides);
-            let pairs = others.into_iter().filter_map(|i| pair(self, sides, i)).collect();
-            return self.pairs_eq(pairs, false, sides.caller());
+            let mut is_equal = true;
+            self.walk_ahead(&names, |vm, i| {
+                let goes_on = match (vm.get(a, names[i]), vm.get(b, names[i])) {
+                    (Some(x), Some(y)) => vm.cell_eq(x, y)?,
+                    _ => false,
+                };
+                is_equal &= goes_on;
+                Ok(goes_on)
+            })?;
+            return Ok(is_equal);
         }
         let mut left_order = self.in_order(self.shapes.names(left).to_vec());
         let mut right_order = self.in_order(self.shapes.names(right).to_vec());
@@ -459,11 +444,12 @@ impl Vm {
     }
 
     /// The comparison of two sets with the same names. The order counts only if more than one step can fail or can end it.
-    fn slots_eq(&mut self, mut sides: Sides, shape: ShapeId) -> Result<bool, Failed> {
+    fn slots_eq(&mut self, sides: Sides, shape: ShapeId) -> Result<bool, Failed> {
         self.ask_names(self.shapes.size(shape))?;
         let Sides { a, b, .. } = sides;
         // The slots that do not surely have equal values, and those that have equal literals.
         let (mut slots, mut literals, mut are_open) = (Vec::new(), Vec::new(), false);
+        let effects = self.early.size;
         let (left, right) = (self.cells(a), self.cells(b));
         for i in 0..self.shapes.size(shape) {
             let (x, y) = (left.at(i), right.at(i));
@@ -485,25 +471,24 @@ impl Vm {
                 literals.push(i);
             }
         }
-        if !are_open && (slots.is_empty() || self.ops.evaluated.is_empty()) {
+        if !are_open && (slots.is_empty() || self.ops.evaluated.is_empty()) && self.early.size == effects {
             self.ops.evaluated.clear();
             return Ok(slots.is_empty());
         }
         self.restore_literals();
         if !self.knows_order() {
-            let names: Vec<Sym> = slots.iter().map(|&i| self.shapes.names(shape)[i as usize]).collect();
-            let (first, others) = self.sure_order(&names);
-            let pair = |vm: &mut Vm, sides: Sides, i: usize| [sides.a, sides.b].map(|set| vm.slot(set, slots[i]));
-            for i in first {
-                sides = self.next_sides(sides);
-                let [x, y] = pair(self, sides, i);
-                if !self.cell_eq_for(x, y, sides.caller())? {
-                    return Ok(false);
-                }
+            if self.forget_effects(effects) {
+                slots = (0..self.shapes.size(shape)).collect();
             }
-            sides = self.next_sides(sides);
-            let pairs = others.into_iter().map(|i| pair(self, sides, i)).collect();
-            return self.pairs_eq(pairs, true, sides.caller());
+            let names: Vec<Sym> = slots.iter().map(|&i| self.shapes.names(shape)[i as usize]).collect();
+            let mut is_equal = true;
+            self.walk_ahead(&names, |vm, i| {
+                let (x, y) = (vm.slot(a, slots[i]), vm.slot(b, slots[i]));
+                let goes_on = vm.cell_eq(x, y)?;
+                is_equal &= goes_on;
+                Ok(goes_on)
+            })?;
+            return Ok(is_equal);
         }
         if literals.is_empty() {
             return self.slots_eq_in_order(sides, shape, &slots, false);
@@ -550,82 +535,12 @@ impl Vm {
         Ok(true)
     }
 
-    /// Whether all these pairs are equal, for two sets of the same names if `equal`. The order of Nix is not known. Nix ends at the
-    /// first pair that differs, so `false` is right only if none of the others fails.
-    fn pairs_eq(&mut self, pairs: Vec<[Word; 2]>, equal: bool, caller: Caller) -> Result<bool, Failed> {
-        if self.is_helper() && pairs.len() + !equal as usize > 1 {
-            return self.guess(|vm| {
-                let mut all = equal;
-                for [x, y] in pairs {
-                    all &= vm.cell_eq(x, y)?;
-                }
-                Ok(all)
-            });
-        }
-        let mut cells = Vec::with_capacity(pairs.len() + 1);
-        for &[x, y] in &pairs {
-            cells.push(match self.peek_eq(x, y) {
-                Some(true) => TRUE,
-                Some(false) => FALSE,
-                None => self.thunk_ahead("aheadIsEqual", &[x, y]),
-            });
-        }
-        if equal && cells.iter().all(|&cell| cell == TRUE) {
-            // Nothing can fail, and the next comparison knows the values.
-            for [x, y] in pairs {
-                self.cell_eq(x, y)?;
-            }
-            return Ok(true);
-        }
-        if !equal {
-            cells.push(FALSE);
-        }
-        let open = self.settle(&cells);
-        let differs = cells.iter().any(|&cell| self.is_false(cell));
-        match open.places[..] {
-            [] if differs => {
-                self.note_mixed();
-                if cells.iter().all(|&cell| self.fits_here(cell)) {
-                    return Ok(false);
-                }
-            }
-            [only] if !differs => {
-                let [x, y] = pairs[only];
-                return Ok(self.are_forced(&cells)? && self.cell_eq_for(x, y, caller)?);
-            }
-            [] => return self.are_forced(&cells),
-            [first, ..] if open.throw && !differs => {
-                let [x, y] = pairs[first];
-                // Nobody sees which error it is.
-                if self.cell_eq_for(x, y, caller).is_err() && self.is_caught() {
-                    return Err(Failed);
-                }
-            }
-            _ => {}
-        }
-        self.need_order()?;
-        Err(Failed)
-    }
-
-    /// Forces the cells that are done. So this thread uses all that they needed.
-    fn are_forced(&mut self, cells: &[Word]) -> Result<bool, Failed> {
-        for &cell in cells {
-            if self.heap.done(cell).is_some() {
-                self.forced(cell)?;
-            }
-        }
-        Ok(true)
-    }
-
     /// Evaluates the literals that Nix has evaluated when it comes to the slot `at`. They are equal, so nothing can fail.
     #[cold]
     fn evaluate_literals(&mut self, comparison: &mut Comparison) {
         let &mut Comparison { a, b, shape, at, settled, .. } = comparison;
         if at == settled {
             return;
-        }
-        if !self.knows_order() {
-            self.note_mixed();
         }
         let slots: Vec<u32> = comparison.literals.iter().copied().chain([at]).collect();
         let names: Vec<Sym> = slots.iter().map(|&i| self.shapes.names(shape)[i as usize]).collect();
@@ -660,7 +575,6 @@ impl Vm {
     /// The value of a cell, if it is there or if it surely needs no other value: `[ x ]`, `{ a = x; }` or `x: y`.
     fn sure_value(&mut self, cell: Word) -> Option<Word> {
         match self.known_now(cell) {
-            None if self.ops.peeks && self.heap.is_early(cell) && self.fits_here(cell) => self.heap.done(cell),
             None => self.value_of_literal(cell),
             value => value,
         }
@@ -681,7 +595,7 @@ impl Vm {
         if pc == 0 || !self.is_literal(pc) {
             return None;
         }
-        if !self.knows_order() {
+        if !self.is_sequential() {
             let value = self.forced(cell).ok()?;
             self.heap.make_early(cell);
             return Some(value);
@@ -706,14 +620,6 @@ impl Vm {
             _ => false,
         };
         is_one && self.code.word(pc + 4 * length_of(word)) == op::RET
-    }
-
-    /// `cell_eq` if all values are there, also those that Nix perhaps does not have now.
-    fn peek_eq(&mut self, x: Word, y: Word) -> Option<bool> {
-        self.ops.peeks = true;
-        let result = self.known_eq(x, y, MOST_LEVELS);
-        self.ops.peeks = false;
-        result
     }
 
     /// `cell_eq` if all values are there, so nothing can fail. `levels` ends it for a value that contains itself.
@@ -919,21 +825,30 @@ impl Vm {
         self.arith(Arith::Div, a, b)
     }
 
-    /// `left + right`. `left` comes from `string_part`, so it is a number, a path or a string.
+    /// Both operands of `+`, the right one as a string. The left one can have another word after it.
+    #[inline(always)]
+    fn with_right_part(&mut self, left: Word, right: Word, flags: u32) -> (Word, Word) {
+        if self.heap.is_string(right) {
+            return (left, right);
+        }
+        self.with_operands(left, right, |vm, operands| {
+            let part = vm.string_part(right, flags, Caller::Operation(operands));
+            (vm.arg(operands, 0), part)
+        })
+    }
+
+    /// `left + right`. `left` comes from `string_part`, so it is a number, a path or a string. The frame is wrong after it, as in
+    /// `operands_eq`.
     #[inline(never)]
     pub(crate) fn add(&mut self, left: Word, right: Word) -> Word {
         if self.heap.is_string(left) {
             let copy = if self.heap.is_from_set(left) { 0 } else { part::COPY };
-            return match self.string_part(right, copy) {
-                ERR => ERR,
-                right => self.join_strings(&[left, right]),
-            };
+            let (left, right) = self.with_right_part(left, right, copy);
+            return if right == ERR { ERR } else { self.join_strings(&[left, right]) };
         }
         if self.heap.as_path(left).is_some() {
-            return match self.string_part(right, 0) {
-                ERR => ERR,
-                right => self.join_path(&[left, right]),
-            };
+            let (left, right) = self.with_right_part(left, right, 0);
+            return if right == ERR { ERR } else { self.join_path(&[left, right]) };
         }
         if self.heap.as_number(right).is_none() {
             let msg = Msg::new("cannot add ").bytes(&self.type_text(right));
@@ -958,7 +873,7 @@ impl Vm {
 
     /// For `PUSHS`: a string that is a part of a larger one. `flags` is from `code::part`.
     #[inline(never)]
-    pub(crate) fn string_part(&mut self, v: Word, flags: u32) -> Word {
+    pub(crate) fn string_part(&mut self, v: Word, flags: u32, caller: Caller) -> Word {
         if self.heap.is_string(v) {
             return v;
         }
@@ -967,7 +882,7 @@ impl Vm {
             return v;
         }
         let how = if flags & part::COPY != 0 { Coerce::COPY } else { Coerce::PLAIN };
-        let line = Line { text: "while evaluating a path segment", at: Place::Caller, cell: 0, caller: Caller::Any };
+        let line = Line { text: "while evaluating a path segment", at: Place::Caller, cell: 0, caller };
         match self.coerced_with(v, how, line) {
             Ok(text) if first => {
                 let context = self.heap.context(text);
@@ -1023,30 +938,34 @@ impl Vm {
     /// `then` gets a line for each set. `v` is a value, and `at` is where Nix says that it is. It has no words after `then`.
     pub fn peeled<T>(
         &mut self,
+        caller: Caller,
         v: Word,
         at: Place,
         then: &mut dyn FnMut(&mut Vm, Peeled) -> Result<T, Failed>,
     ) -> Result<T, Failed> {
-        self.peeled_more(Peeled { value: v, called: false, at }, then)
+        self.peeled_more(caller, Peeled { value: v, is_inner: false, called: false, at }, then)
     }
 
     fn peeled_more<T>(
         &mut self,
+        caller: Caller,
         from: Peeled,
         then: &mut dyn FnMut(&mut Vm, Peeled) -> Result<T, Failed>,
     ) -> Result<T, Failed> {
-        let v = from.value;
+        let mut v = from.value;
         if !self.is_set(v) {
             return then(self, from);
         }
         let origin = self.origin_of(v);
         if let Some(f) = self.get_known(v, sym::TO_STRING) {
-            let Ok(value) = self.called(f, &[v]) else {
+            let set = v;
+            let Ok(value) = self.called_by(caller, f, &[set], &mut [&mut v]) else {
                 self.place_call(v, sym::TO_STRING);
                 return Err(self.trace_part(v, sym::TO_STRING, "while calling the `__toString` attribute"));
             };
-            let inner = Peeled { value, called: true, at: Place::Attribute(origin, sym::TO_STRING) };
-            let result = self.keeping(origin, |vm| vm.nested_at(from.at, |vm| vm.peeled_more(inner, then)));
+            let at = Place::Attribute(origin, sym::TO_STRING);
+            let inner = Peeled { value, is_inner: true, called: true, at };
+            let result = self.keeping(at, |vm| vm.nested_at(from.at, |vm| vm.peeled_more(caller, inner, then)));
             return result.map_err(|_| {
                 self.trace_origin(
                     origin,
@@ -1056,12 +975,13 @@ impl Vm {
             });
         }
         if let Some(cell) = self.get_known(v, sym::OUT_PATH) {
-            let Ok(value) = self.forced(cell) else {
+            let Ok(value) = self.ready_value(caller, cell, &mut [&mut v]) else {
                 self.place_call(v, sym::OUT_PATH);
                 return Err(self.trace_part(v, sym::OUT_PATH, while_using("evaluating", "the `outPath` attribute")));
             };
-            let inner = Peeled { value, at: Place::Attribute(origin, sym::OUT_PATH), ..from };
-            let result = self.keeping(origin, |vm| vm.nested_at(from.at, |vm| vm.peeled_more(inner, then)));
+            let at = Place::Attribute(origin, sym::OUT_PATH);
+            let inner = Peeled { value, is_inner: true, at, ..from };
+            let result = self.keeping(at, |vm| vm.nested_at(from.at, |vm| vm.peeled_more(caller, inner, then)));
             return result.map_err(|_| {
                 self.trace_origin(origin, sym::OUT_PATH, while_using("using", "the `outPath` attribute"))
             });
@@ -1131,23 +1051,24 @@ impl Vm {
         how: Coerce,
         what: &'static str,
     ) -> Result<Word, Failed> {
-        self.coerced_with(v, how, Line { text: what, at: Place::Unknown, cell: 0, caller })
+        self.coerced_with(v, how, Line::of_value(caller, what))
     }
 
     fn coerced_with(&mut self, v: Word, how: Coerce, line: Line) -> Result<Word, Failed> {
         let is_copy = line.at == Place::Caller;
-        let cell = if is_copy { 0 } else { v };
         if let Some(v) = self.heap.settled(v).filter(|&v| self.heap.is_string(v)) {
             return Ok(v);
         }
         self.nested(|vm| {
-            let v = vm.forced(v)?;
+            let cell = vm.ready(line.caller, v, &mut [])?;
+            let v = vm.forced(cell)?;
             if vm.heap.is_string(v) {
                 return Ok(v);
             }
-            vm.peeled(v, line.at, &mut |vm, peeled| {
+            let (cell, is_set) = (if is_copy { 0 } else { cell }, vm.is_set(v));
+            vm.peeled(line.caller, v, line.at, &mut |vm, peeled| {
                 let inner = peeled.value;
-                let line = Line { cell, ..line }.of(v, peeled);
+                let line = Line { cell, ..line }.of(peeled);
                 let coerced = |vm: &mut Vm| {
                     if vm.heap.is_string(inner) {
                         return Ok(inner);
@@ -1156,7 +1077,7 @@ impl Vm {
                     vm.coerce_value(inner, how, line, &mut text, &mut contexts)?;
                     Ok(vm.heap.string(&text, vm.ctxs.union(&contexts)))
                 };
-                if !vm.is_set(v) || vm.is_set(inner) { coerced(vm) } else { vm.nested_at(line.at, coerced) }
+                if !is_set || vm.is_set(inner) { coerced(vm) } else { vm.nested_at(line.at, coerced) }
             })
         })
     }
@@ -1175,7 +1096,7 @@ impl Vm {
         out: &mut Vec<u8>,
         c: &mut Union,
     ) -> Result<(), Failed> {
-        self.coerce_with(v, how, Line { text: what, at: Place::Unknown, cell: 0, caller: Caller::Any }, out, c)
+        self.coerce_with(v, how, Line::of_value(Caller::Any, what), out, c)
     }
 
     pub(crate) fn coerce_with(
@@ -1193,12 +1114,13 @@ impl Vm {
             c.add(context);
             return Ok(());
         }
-        let line = Line { cell: v, ..line };
         self.nested(|vm| {
-            let v = vm.forced(v)?;
-            vm.peeled(v, line.at, &mut |vm, inner| {
-                let line = line.of(v, inner);
-                if !vm.is_set(v) || vm.is_set(inner.value) {
+            let cell = vm.ready(line.caller, v, &mut [])?;
+            let v = vm.forced(cell)?;
+            let (line, is_set) = (Line { cell, ..line }, vm.is_set(v));
+            vm.peeled(line.caller, v, line.at, &mut |vm, inner| {
+                let line = line.of(inner);
+                if !is_set || vm.is_set(inner.value) {
                     return vm.coerce_value(inner.value, how, line, out, c);
                 }
                 vm.nested_at(line.at, |vm| vm.coerce_value(inner.value, how, line, out, c))
@@ -1270,7 +1192,7 @@ impl Vm {
 
     fn coerce_items(
         &mut self,
-        mut list: Word,
+        list: Word,
         how: Coerce,
         line: Line,
         out: &mut Vec<u8>,
@@ -1278,22 +1200,24 @@ impl Vm {
     ) -> Result<(), Failed> {
         let (n, mut pace) = (self.length(list), Pace::default());
         self.offer_items(list, How::Text);
-        for i in 0..n {
-            safe_point!(self, line.caller, [list], []);
+        let list = self.keep(list);
+        let result = (0..n).try_for_each(|i| {
+            safe_point!(self, line.caller, [], []);
             self.go_at(&mut pace, 20, out.len())?;
-            let item = self.heap.item(list, i);
-            let of_item = Line { text: "while evaluating one element of the list", caller: Caller::Any, ..line };
-            let result = self.coerce_with(item, how, of_item, out, c);
+            let of_item = Line { text: "while evaluating one element of the list", ..line };
+            let result = self.coerce_with(self.heap.item(self.kept(list), i), how, of_item, out, c);
             if result.is_err() {
                 self.trace_at(line.text, line.at);
                 return result;
             }
             // Nix puts no space after an empty list.
-            if i + 1 < n && self.heap.done(item) != Some(EMPTY_LIST) {
+            if i + 1 < n && self.heap.done(self.heap.item(self.kept(list), i)) != Some(EMPTY_LIST) {
                 out.push(b' ');
             }
-        }
-        Ok(())
+            Ok(())
+        });
+        self.forget(list);
+        result
     }
 
     #[cold]
@@ -1340,7 +1264,7 @@ impl Vm {
     }
 
     pub fn deep_by(&mut self, caller: Caller, cell: Word) -> Result<(), Failed> {
-        self.deep_new(cell, &mut Deep { caller, open: Vec::new(), seen: Seen::default(), is_settled: false })
+        self.deep_new(cell, &mut Deep { caller, open: Vec::new(), seen: Seen::default() })
     }
 
     /// As `forced`, for a cell that the program itself needs. If it is a call, the place of the call is its function:
@@ -1358,7 +1282,8 @@ impl Vm {
     fn deep_new(&mut self, cell: Word, deep: &mut Deep) -> Result<(), Failed> {
         let at = self.place_of_call(cell);
         self.nested_at(at, |vm| {
-            let v = vm.forced_call(cell)?;
+            let ready = vm.keeping(at, |vm| vm.ready(deep.caller, cell, &mut [&mut deep.open, &mut deep.seen]));
+            let v = ready.and_then(|cell| vm.forced(cell)).inspect_err(|_| vm.error.set_step(Step::Applied(at)))?;
             let is_set = vm.is_set(v);
             if !is_set && !vm.heap.is_list(v) || !deep.seen.insert(v) {
                 return Ok(());
@@ -1376,69 +1301,12 @@ impl Vm {
         let open: Vec<u32> = (0..size).filter(|&i| !self.is_deep(set, i)).collect();
         self.offer_slots(set, How::Deep);
         let shape = self.shape_of(set);
-        if open.len() < 2 || self.knows_order() {
-            let order = self.slots_in_order(shape, open);
-            return self.deep_each(order, deep);
-        }
-        if self.is_helper() || deep.is_settled {
-            return self.unordered(open.len(), |vm| vm.deep_each(open, deep));
-        }
-        let names: Vec<Sym> = open.iter().map(|&i| self.shapes.names(shape)[i as usize]).collect();
-        let (first, others) = self.sure_order(&names);
-        self.deep_each(first.into_iter().map(|i| open[i]).collect(), deep)?;
-        let others: Vec<u32> = others.into_iter().map(|i| open[i]).collect();
-        self.deep_unordered(others, deep)
-    }
-
-    /// Slots of the current set whose order is not known.
-    fn deep_unordered(&mut self, slots: Vec<u32>, deep: &mut Deep) -> Result<(), Failed> {
-        let set = deep.next(self)?;
-        let mut cells = Vec::with_capacity(slots.len());
-        for &i in &slots {
-            let cell = self.slot(set, i);
-            let mut parts = MOST_PARTS;
-            cells.push(if self.is_all_done(cell, &mut parts) {
-                TRUE
-            } else {
-                self.thunk_ahead("aheadIsDeep", &[cell])
-            });
-        }
-        let open = self.settle(&cells).places;
-        if open.len() > 1 {
-            self.need_order()?;
-        }
-        deep.is_settled = true;
-        let done = (0..slots.len()).filter(|i| !open.contains(i)).map(|i| slots[i]).collect();
-        let result = self.unordered(slots.len(), |vm| vm.deep_each(done, deep));
-        deep.is_settled = false;
-        result?;
-        self.deep_each(open.into_iter().map(|i| slots[i]).collect(), deep)
-    }
-
-    fn deep_each(&mut self, slots: Vec<u32>, deep: &mut Deep) -> Result<(), Failed> {
-        slots.into_iter().try_for_each(|i| {
-            let set = deep.next(self)?;
-            let cell = self.slot(set, i);
-            self.deep_new(cell, deep).map_err(|_| self.trace_attribute(deep.current(), i))
+        let order = self.slots_in_order(shape, open);
+        self.walk_slots(set, &order, |vm, i| {
+            let set = deep.next(vm)?;
+            let cell = vm.slot(set, i);
+            vm.deep_new(cell, deep).map_err(|_| vm.trace_attribute(deep.current(), i))
         })
-    }
-
-    /// Whether everything in a cell has a value, if that is not more than so many parts.
-    fn is_all_done(&mut self, cell: Word, parts: &mut u32) -> bool {
-        let Some(value) = self.heap.done(cell) else { return false };
-        let count = if self.heap.is_list(value) {
-            self.length(value)
-        } else if self.is_set(value) {
-            self.set_size(value) as usize
-        } else {
-            0
-        };
-        *parts = parts.saturating_sub(1 + count as u32);
-        *parts > 0
-            && (0..count).all(|i| {
-                let part = if self.is_set(value) { self.slot(value, i as u32) } else { self.heap.item(value, i) };
-                self.is_all_done(part, parts)
-            })
     }
 
     fn deep_items(&mut self, list: Word, deep: &mut Deep) -> Result<(), Failed> {

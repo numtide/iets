@@ -1,6 +1,7 @@
 //! Numbers.
 
 use super::{Answer, Args, builtins};
+use crate::collect::Caller;
 use crate::error::{Class, Failed, Msg};
 use crate::ops::Arith;
 use crate::vm::Vm;
@@ -24,7 +25,9 @@ builtins! {
 }
 
 fn both(vm: &mut Vm, a: Args) -> Result<(Word, Word), Failed> {
-    Ok((vm.forced(vm.arg(a, 0))?, vm.forced(vm.arg(a, 1))?))
+    let mut x = vm.ready_value(Caller::Builtin(a), vm.arg(a, 0), &mut [])?;
+    let y = vm.ready_value(Caller::Builtin(a), vm.arg(a, 1), &mut [&mut x])?;
+    Ok((x, y))
 }
 
 fn arith(vm: &mut Vm, a: Args, op: Arith) -> Answer {
@@ -49,8 +52,8 @@ const XOR: [&str; 2] = [
 ];
 
 fn bits(vm: &mut Vm, a: Args, why: &[&str; 2], op: fn(i64, i64) -> i64) -> Answer {
-    let x = vm.need(Vm::need_int, vm.arg(a, 0), why[0])?;
-    let y = vm.need(Vm::need_int, vm.arg(a, 1), why[1])?;
+    let x = vm.need_arg(a, 0, &mut [], Vm::need_int, why[0])?;
+    let y = vm.need_arg(a, 1, &mut [], Vm::need_int, why[1])?;
     Ok(vm.heap.int(op(x, y)))
 }
 

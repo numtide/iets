@@ -12,6 +12,8 @@ use nixeval::vm::Vm;
 const COUNTS: &[u8] = b"NIXEVAL_COUNTS";
 /// Measures `longest-work`, which makes the helpers slower.
 const PACE: &[u8] = b"NIXEVAL_PACE";
+/// A file for all names in the order of Nix. This takes the time of a parse of all files.
+const NAMES: &[u8] = b"NIXEVAL_NAMES";
 
 pub fn start() {
     if sys::env(PACE).is_some() {
@@ -29,17 +31,20 @@ pub fn note(lines: &str) {
 }
 
 /// At the end of an evaluation.
-pub fn note_work(vm: &Vm) {
+pub fn note_work(vm: &mut Vm) {
+    if let Some(path) = sys::env(NAMES) {
+        let _ = std::fs::write(OsStr::from_bytes(&path), vm.names_of_nix());
+    }
+    let (spans, effects) = vm.effects_of_helpers();
     let team = &vm.par.team;
     let copies = native::copy::count();
     note(&format!(
-        "threads {}\ntasks {}\ncopies {copies}\ncollections {}\nreturns {}\nlost {}\nasked {}\nlongest-work {}\nunasked {}",
+        "threads {}\ntasks {}\ncopies {copies}\ncollections {}\nreturns {}\nlost {}\nlongest-work {}\nunasked {}\nspans {spans}\neffects {effects}",
         team.width(),
         team.taken(),
         vm.collections(),
         vm.returns(),
         team.lost(),
-        vm.par.asked,
         pace::longest(),
         ahead::unasked(),
     ));

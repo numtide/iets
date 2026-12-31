@@ -27,7 +27,7 @@ pub enum Refused {
 }
 
 /// The references of a path, or `None` if it is not valid.
-type References = Result<Option<Vec<Vec<u8>>>, Trouble>;
+pub type References = Result<Option<Vec<Vec<u8>>>, Trouble>;
 
 /// The parameters of a store that change where its database or its socket is.
 #[derive(Clone, Default, Debug, PartialEq)]
@@ -179,6 +179,19 @@ impl Store {
                 *connection = daemon.is_ready.then_some(daemon);
                 references
             }
+        }
+    }
+
+    /// The same for a helper thread: only what the files of the store say, without a message or an error. `None`: ask the main thread.
+    pub fn known(&mut self, reference: &Reference, path: &[u8]) -> Option<Option<Vec<Vec<u8>>>> {
+        if matches!(self, Store::Closed) {
+            *self = Store::open(reference);
+        }
+        match self {
+            Store::Empty => Some(None),
+            Store::Local(database) => database.references(path).ok(),
+            Store::Daemon { .. } => self.known_references(path).map(Some),
+            Store::Closed | Store::Unusable(_) => None,
         }
     }
 

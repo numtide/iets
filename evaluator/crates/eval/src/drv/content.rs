@@ -2,6 +2,8 @@
 
 use super::options::BUILDER_RPC;
 use super::{FOLD, FOLD_2, Key, folded, words};
+use crate::collect::Caller;
+use crate::error::Failed;
 use crate::spath::Method;
 use crate::sym;
 use crate::vm::Vm;
@@ -38,78 +40,122 @@ impl Key {
     }
 }
 
+/// The key so far. The caller has no words but those from `Vm::keep`.
+struct Content {
+    key: Key,
+    caller: Caller,
+}
+
+impl Content {
+    #[inline(always)]
+    fn add_number(&mut self, mark: u64, number: u64) {
+        self.key.add_number(mark, number);
+    }
+}
+
 impl Vm {
     /// It forces the same cells as `read_attributes`, in the same order and at the same depth. `None` means that
-    /// `read_attributes` must do the work: there is an error, a warning, or a function to call.
-    pub(super) fn content_key(&mut self, attrs: Word) -> Option<u128> {
-        let mut key = Key(self.drvs.seed, 0);
-        let structured = self.quick_flag(attrs, sym::STRUCTURED_ATTRS)?;
-        let ignore_nulls = self.quick_flag(attrs, sym::IGNORE_NULLS)?;
+    /// `read_attributes` must do the work: there is a warning or a function to call. The set can have another word then.
+    ///
+    /// After an error, `read_attributes` must make the message. But a helper gives a failed thunk back, so it would evaluate it
+    /// again. In a chain of derivations, each level would do this for all levels below it. So a helper ends with this error.
+    pub(super) fn content_key(&mut self, caller: Caller, attrs: &mut Word) -> Result<Option<u128>, Failed> {
+        let set = self.keep(*attrs);
+        let mut to = Content { key: Key(self.drvs.seed, 0), caller };
+        // An attribute can make other derivations and catch their errors.
+        let outer = std::mem::replace(&mut self.drafts.has_failed, false);
+        let result = self.add_attributes(set, &mut to);
+        let has_failed = std::mem::replace(&mut self.drafts.has_failed, outer);
+        *attrs = self.kept(set);
+        self.forget(set);
+        if has_failed && self.is_helper() {
+            return Err(Failed);
+        }
+        Ok(result.map(|()| to.key.value()))
+    }
+
+    /// `set` is from `Vm::keep`.
+    fn add_attributes(&mut self, set: usize, to: &mut Content) -> Option<()> {
+        let caller = to.caller;
+        let structured = self.quick_flag(caller, set, sym::STRUCTURED_ATTRS)?;
+        let ignore_nulls = self.quick_flag(caller, set, sym::IGNORE_NULLS)?;
+        let attrs = self.kept(set);
         if !self.drafts.only_looks {
             self.offer_attributes(attrs, structured);
         }
-        key.add_number(structured as u64, ignore_nulls as u64);
+        to.add_number(structured as u64, ignore_nulls as u64);
         let shape = self.shape_of(attrs);
         for k in 0..self.set_size(attrs) {
-            let (name, cell) = self.nth_by_name(attrs, shape, k);
-            if name == sym::IGNORE_NULLS || ignore_nulls && self.quick_forced(cell)? == NULL {
+            let (name, mut cell) = self.nth_by_name(self.kept(set), shape, k);
+            if name == sym::IGNORE_NULLS {
                 continue;
             }
-            key.add_number(0, name as u64);
+            if ignore_nulls {
+                cell = self.quick_ready(caller, cell)?;
+                if self.quick_forced(caller, cell)? == NULL {
+                    continue;
+                }
+            }
+            to.add_number(0, name as u64);
             match name {
                 sym::CONTENT_ADDRESSED | sym::IMPURE => {
-                    if self.quick_forced(cell)? != FALSE {
+                    if self.quick_forced(caller, cell)? != FALSE {
                         return None;
                     }
                 }
                 sym::STRUCTURED_ATTRS if structured => {}
                 sym::JSON => return None,
                 sym::ARGS => {
-                    let args = self.quick_forced(cell)?;
+                    let args = self.quick_forced(caller, cell)?;
                     if !self.heap.is_list(args) {
                         return None;
                     }
-                    self.add_list(args, false, &mut key)?;
+                    self.add_list(args, false, to)?;
                 }
                 _ => {
                     if structured && has_warning(name) {
                         return None;
                     }
-                    self.add_cell(cell, structured, &mut key)?;
+                    self.add_cell(cell, structured, to)?;
+                    let (_, cell) = self.nth_by_name(self.kept(set), shape, k);
                     if !self.is_simple(name, cell, structured) {
                         return None;
                     }
                 }
             }
         }
-        Some(key.value())
+        Some(())
     }
 
     /// As `forced`, but it leaves an error as it was before somebody asked for the cell, because `read_attributes` asks again.
     #[inline(always)]
-    fn quick_forced(&mut self, cell: Word) -> Option<Word> {
+    fn quick_forced(&mut self, caller: Caller, cell: Word) -> Option<Word> {
         match self.heap.settled(cell) {
             Some(value) => Some(value),
-            None => self.quick_force(cell),
+            None => {
+                let cell = self.quick_ready(caller, cell)?;
+                if self.drafts.only_looks { self.heap.done(cell) } else { self.forced(cell).ok() }
+            }
         }
     }
 
+    /// See `Vm::ready`.
     #[inline(never)]
-    fn quick_force(&mut self, cell: Word) -> Option<Word> {
+    fn quick_ready(&mut self, caller: Caller, cell: Word) -> Option<Word> {
         if self.drafts.only_looks {
-            return self.heap.done(cell);
+            return Some(cell);
         }
-        let value = self.force(cell);
-        if value == ERR {
+        let result = self.ready(caller, cell, &mut []);
+        if result.is_err() {
+            self.drafts.has_failed = true;
             self.error.ask_again();
-            return None;
         }
-        Some(value)
+        result.ok()
     }
 
-    fn quick_flag(&mut self, attrs: Word, name: Sym) -> Option<bool> {
-        let Some(cell) = self.get(attrs, name) else { return Some(false) };
-        match self.quick_forced(cell)? {
+    fn quick_flag(&mut self, caller: Caller, set: usize, name: Sym) -> Option<bool> {
+        let Some(cell) = self.get(self.kept(set), name) else { return Some(false) };
+        match self.quick_forced(caller, cell)? {
             TRUE => Some(true),
             FALSE => Some(false),
             _ => None,
@@ -174,76 +220,78 @@ impl Vm {
 
     /// `json` is for structured attributes.
     #[inline(always)]
-    fn add_cell(&mut self, cell: Word, json: bool, key: &mut Key) -> Option<()> {
+    fn add_cell(&mut self, cell: Word, json: bool, to: &mut Content) -> Option<()> {
         match self.heap.settled(cell) {
-            Some(value) if self.heap.is_string(value) => self.add_string(value, key),
-            _ => self.add_other(cell, json, key),
+            Some(value) if self.heap.is_string(value) => self.add_string(value, to),
+            _ => self.add_other(cell, json, to),
         }
     }
 
     #[inline(never)]
-    fn add_other(&mut self, cell: Word, json: bool, key: &mut Key) -> Option<()> {
+    fn add_other(&mut self, cell: Word, json: bool, to: &mut Content) -> Option<()> {
         if json {
             return self.quick_nested(|vm| {
-                let value = vm.quick_forced(cell)?;
-                vm.add_value(value, json, key)
+                let value = vm.quick_forced(to.caller, cell)?;
+                vm.add_value(value, json, to)
             });
         }
-        let value = self.quick_forced(cell)?;
+        let value = self.quick_forced(to.caller, cell)?;
         if self.heap.is_string(value) {
-            return self.add_string(value, key);
+            return self.add_string(value, to);
         }
-        self.quick_nested(|vm| vm.add_value(value, json, key))
+        self.quick_nested(|vm| vm.add_value(value, json, to))
     }
 
-    fn add_value(&mut self, value: Word, json: bool, key: &mut Key) -> Option<()> {
+    fn add_value(&mut self, value: Word, json: bool, to: &mut Content) -> Option<()> {
         if self.heap.is_string(value) {
-            self.add_string(value, key)?;
+            self.add_string(value, to)?;
         } else if let Some(i) = self.heap.as_int(value) {
-            key.add_number(mark::INT, i as u64);
+            to.add_number(mark::INT, i as u64);
         } else if self.is_set(value) {
-            self.add_set(value, json, key)?;
+            self.add_set(value, json, to)?;
         } else if self.heap.is_list(value) {
-            self.add_list(value, json, key)?;
+            self.add_list(value, json, to)?;
         } else if let Some(path) = self.heap.as_path(value) {
             let path = path.to_vec();
             let (copy, context) = match self.drafts.only_looks {
                 true => self.known_copy(&path)?,
                 false => self.copy_to_store(&path).ok()?,
             };
-            key.add_number(mark::PATH, (context as u64) << 32 | copy as u64);
+            to.add_number(mark::PATH, (context as u64) << 32 | copy as u64);
         } else if let Some(f) = self.heap.as_float(value) {
-            key.add_number(mark::FLOAT, f.to_bits());
+            to.add_number(mark::FLOAT, f.to_bits());
         } else if matches!(value, NULL | TRUE | FALSE) {
-            key.add_number(mark::CONSTANT, value as u64);
+            to.add_number(mark::CONSTANT, value as u64);
         } else {
             return None;
         }
         Some(())
     }
 
-    fn add_list(&mut self, list: Word, json: bool, key: &mut Key) -> Option<()> {
+    fn add_list(&mut self, list: Word, json: bool, to: &mut Content) -> Option<()> {
         let n = self.length(list);
-        key.add_number(mark::LIST, n as u64);
+        to.add_number(mark::LIST, n as u64);
         if self.is_helper() {
             self.ask_for_parts(n)?;
         }
+        let list = self.keep(list);
         for i in 0..n {
-            self.add_cell(self.heap.item(list, i), json, key)?;
+            self.add_cell(self.heap.item(self.kept(list), i), json, to)?;
         }
+        self.forget(list);
         Some(())
     }
 
-    fn add_set(&mut self, set: Word, json: bool, key: &mut Key) -> Option<()> {
+    fn add_set(&mut self, set: Word, json: bool, to: &mut Content) -> Option<()> {
         if self.get_known(set, sym::TO_STRING).is_some() {
             return None;
         }
         if let Some(cell) = self.get_known(set, sym::OUT_PATH) {
-            let value = self.quick_forced(cell)?;
+            let value = self.quick_forced(to.caller, cell)?;
             if self.heap.is_string(value) {
-                return self.add_string(value, key);
+                return self.add_string(value, to);
             }
-            return if self.is_set(value) { self.quick_nested(|vm| vm.add_set(value, json, key)) } else { None };
+            return if self.is_set(value) { self.quick_nested(|vm| vm.add_set(value, json, to)) } else { None };
         }
         if !json {
             return None;
@@ -253,12 +301,14 @@ impl Vm {
         if self.is_helper() {
             self.ask_for_parts(n as usize)?;
         }
-        key.add_number(mark::SET, n as u64);
+        to.add_number(mark::SET, n as u64);
+        let set = self.keep(set);
         for k in 0..n {
-            let (name, cell) = self.nth_by_name(set, shape, k);
-            key.add_number(0, name as u64);
-            self.add_cell(cell, json, key)?;
+            let (name, cell) = self.nth_by_name(self.kept(set), shape, k);
+            to.add_number(0, name as u64);
+            self.add_cell(cell, json, to)?;
         }
+        self.forget(set);
         Some(())
     }
 
@@ -274,15 +324,15 @@ impl Vm {
 
     /// `None` for a text that is not UTF-8, because JSON cannot have it. A symbol gets no check: then `read_attributes` finds
     /// the error after all attributes have values.
-    fn add_string(&mut self, string: Word, key: &mut Key) -> Option<()> {
+    fn add_string(&mut self, string: Word, to: &mut Content) -> Option<()> {
         if is_symbol(string) {
-            key.add_number(mark::SYMBOL, string as u64);
+            to.add_number(mark::SYMBOL, string as u64);
             return Some(());
         }
         let (text, context) = self.heap.str(&self.syms, string)?;
         if text.len() < LONG {
-            key.add_number(mark::STRING, context as u64);
-            return add_text(text, key);
+            to.add_number(mark::STRING, context as u64);
+            return add_text(text, &mut to.key);
         }
         let seed = self.drvs.seed;
         let hash_of = |text: &[u8]| {
@@ -305,8 +355,8 @@ impl Vm {
                 hash
             }
         };
-        key.add_number(mark::LONG, context as u64);
-        key.add_number(hash.0, hash.1);
+        to.add_number(mark::LONG, context as u64);
+        to.add_number(hash.0, hash.1);
         Some(())
     }
 }

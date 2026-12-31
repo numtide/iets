@@ -2,7 +2,7 @@
 
 use std::ffi::c_void;
 
-pub const EC_VERSION: u32 = 11;
+pub const EC_VERSION: u32 = 12;
 
 /// `ec_text`
 #[repr(C)]
@@ -298,9 +298,10 @@ pub struct Object {
     pub kept_count: usize,
     pub kept: *const Text,
     pub is_early: u32,
-    pub zero: u32,
+    pub masked_kind: u32,
     pub source_size: u64,
     pub source_hash: Text,
+    pub masked: Text,
 }
 
 /// `ec_read_kind`

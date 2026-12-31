@@ -58,8 +58,8 @@ fn structs() -> Vec<String> {
         same!(Object = "ec_object" {
             kind = "kind", is_filtered = "is_filtered", path = "path", text = "text", source = "source",
             reference_count = "reference_count", references = "references", kept_count = "kept_count", kept = "kept",
-            is_early = "is_early", zero = "zero", source_size = "source_size",
-            source_hash = "source_hash",
+            is_early = "is_early", masked_kind = "masked_kind", source_size = "source_size",
+            source_hash = "source_hash", masked = "masked",
         }),
         same!(Host = "ec_host" {
             version = "version", size = "size", own = "self", values = "values", kind = "type", read = "read", list = "list",

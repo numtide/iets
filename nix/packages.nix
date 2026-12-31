@@ -2,12 +2,14 @@
   iets,
   ietsStatic,
   ietsWasi,
+  nixDaemonBridge,
   classic,
   fuzz,
   benchmarks,
 }:
 {
   default = iets;
+  nix-daemon-bridge = nixDaemonBridge;
   inherit classic;
   bench-compare = benchmarks.compare;
   bench-ab = benchmarks.ab;

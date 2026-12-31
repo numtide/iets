@@ -270,7 +270,8 @@ impl Restorer {
     }
 }
 
-fn valid_component(part: &[u8]) -> bool {
+/// Returns whether `part` is a safe single path component for `TreeEntry` or `PathFilter`.
+pub fn valid_component(part: &[u8]) -> bool {
     if part.is_empty() || part == b"." || part == b".." || part.contains(&0) {
         return false;
     }

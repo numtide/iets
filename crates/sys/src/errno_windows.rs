@@ -14,6 +14,11 @@ pub fn not_a_directory() -> io::Error {
     ErrorKind::NotADirectory.into()
 }
 
+/// True when the OS rejected a call due to temporary memory exhaustion.
+pub fn is_resource_exhausted(e: &io::Error) -> bool {
+    e.kind() == ErrorKind::OutOfMemory
+}
+
 pub fn is_directory(e: &io::Error) -> bool {
     e.kind() == ErrorKind::IsADirectory
 }

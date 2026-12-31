@@ -285,6 +285,27 @@ impl<'a> TreeWriter<'a> {
         self.sink.preframed(&TOK_PAR)
     }
 
+    /// Starts a regular file whose `len` content bytes follow via [`Self::regular_chunk`].
+    pub fn begin_regular(&mut self, executable: bool, len: u64) -> io::Result<()> {
+        if executable {
+            self.sink.preframed(&TOK_EXE)?;
+        } else {
+            self.sink.preframed(&TOK_REG)?;
+        }
+        self.sink.u64(len)
+    }
+
+    /// Writes a chunk of the regular file started by [`Self::begin_regular`].
+    pub fn regular_chunk(&mut self, data: &[u8]) -> io::Result<()> {
+        self.sink.put(data)
+    }
+
+    /// Pads and closes the regular file of total length `len`.
+    pub fn end_regular(&mut self, len: u64) -> io::Result<()> {
+        self.sink.padding(len)?;
+        self.sink.preframed(&TOK_PAR)
+    }
+
     pub fn symlink(&mut self, target: &[u8]) -> io::Result<()> {
         self.sink.preframed(&TOK_SYM)?;
         self.sink.token(target)?;
@@ -491,10 +512,15 @@ impl<S: TreeSink> Walk<'_, S> {
 
 /// Mirrors archive.cc:dumpString: the NAR of a regular, non-executable file with `contents`.
 pub fn dump_string(contents: &[u8], sink: &mut dyn Write) -> io::Result<()> {
-    let mut w = TreeWriter::new(sink);
-    w.header()?;
-    w.regular(false, contents.len() as u64, &mut &contents[..])?;
-    w.flush()
+    sink.write_all(&TOK_NAR)?;
+    sink.write_all(&TOK_REG)?;
+    sink.write_all(&(contents.len() as u64).to_le_bytes())?;
+    sink.write_all(contents)?;
+    let rem = contents.len() % 8;
+    if rem != 0 {
+        sink.write_all(&[0u8; 8][..8 - rem])?;
+    }
+    sink.write_all(&TOK_PAR)
 }
 
 /// Mirrors store-api.cc:hashPath for NixArchive ingestion, with a filter; returns (hash, NAR size).
@@ -691,41 +717,139 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Copies `len` bytes of contents into `out`, then the padding.
-    fn contents_to(&mut self, out: &mut impl Write, len: u64) -> io::Result<()> {
-        let mut left = len;
-        while left > 0 {
-            let chunk = self.some(left.min(BUF as u64) as usize)?;
-            out.write_all(chunk)?;
-            left -= chunk.len() as u64;
+    /// Skips `len` bytes of contents without copying.
+    fn skip(&mut self, mut len: u64) -> io::Result<()> {
+        while len > 0 {
+            let chunk = self.some(len.min(BUF as u64) as usize)?;
+            len -= chunk.len() as u64;
         }
-        self.padding(len)
+        Ok(())
     }
+}
+
+struct ContentReader<'a, 'b> {
+    r: &'a mut Reader<'b>,
+    left: u64,
+}
+
+impl Read for ContentReader<'_, '_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.left == 0 || buf.is_empty() {
+            return Ok(0);
+        }
+        let want = buf.len().min(self.left.min(usize::MAX as u64) as usize);
+        let chunk = self.r.some(want)?;
+        buf[..chunk.len()].copy_from_slice(chunk);
+        self.left -= chunk.len() as u64;
+        Ok(chunk.len())
+    }
+}
+
+/// Parses and validates one NAR from `source`, feeding its tree to `sink` in
+/// canonical pre-order without touching the filesystem, and returns the number
+/// of bytes consumed.
+pub fn visit_nar<S: TreeSink>(source: &mut dyn Read, sink: &mut S) -> io::Result<u64> {
+    Parser::new(source, sink).parse()
 }
 
 /// Mirrors archive.cc:parseDump with RestoreSink: restores the NAR read from `source` at
 /// `dest`, which must not exist. Byte-exact inverse of `dump_path`.
 pub fn restore_path(source: &mut dyn Read, dest: &Path) -> io::Result<()> {
-    Parser::<true>::new(source, dest.as_os_str().as_bytes()).parse()?;
+    let mut sink = RestoreSink {
+        path: dest.as_os_str().as_bytes().to_vec(),
+        marks: Vec::new(),
+    };
+    visit_nar(source, &mut sink)?;
     Ok(())
 }
 
 /// Validates one NAR without unpacking it and returns its consumed length.
 pub fn parse_length(source: &mut dyn Read) -> io::Result<u64> {
-    Parser::<false>::new(source, &[]).parse()
+    visit_nar(source, &mut DiscardSink)
 }
 
-struct Parser<'a, const RESTORE: bool> {
-    r: Reader<'a>,
+struct DiscardSink;
+
+impl TreeSink for DiscardSink {
+    fn regular(&mut self, _: bool, _: u64, _: &mut dyn Read) -> io::Result<()> {
+        Ok(())
+    }
+    fn symlink(&mut self, _: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+    fn dir(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    fn entry(&mut self, _: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+    fn end_entry(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    fn end_dir(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct RestoreSink {
     path: Vec<u8>,
+    marks: Vec<usize>,
+}
+
+impl RestoreSink {
+    fn cur(&self) -> &Path {
+        Path::new(OsStr::from_bytes(&self.path))
+    }
+}
+
+impl TreeSink for RestoreSink {
+    fn regular(&mut self, executable: bool, _len: u64, src: &mut dyn Read) -> io::Result<()> {
+        // exclusive: a symlink that is already there must never be written
+        // through, and a NAR never names one entry twice
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(self.cur())?;
+        io::copy(src, &mut f)?;
+        if executable {
+            make_executable(&f)?;
+        }
+        Ok(())
+    }
+    fn symlink(&mut self, target: &[u8]) -> io::Result<()> {
+        symlink(OsStr::from_bytes(target), self.cur())
+    }
+    fn dir(&mut self) -> io::Result<()> {
+        fs::create_dir(self.cur())
+    }
+    fn entry(&mut self, name: &[u8]) -> io::Result<()> {
+        self.marks.push(self.path.len());
+        self.path.push(b'/');
+        self.path.extend_from_slice(name);
+        Ok(())
+    }
+    fn end_entry(&mut self) -> io::Result<()> {
+        if let Some(base) = self.marks.pop() {
+            self.path.truncate(base);
+        }
+        Ok(())
+    }
+    fn end_dir(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct Parser<'a, S> {
+    r: Reader<'a>,
+    sink: &'a mut S,
     prev: Vec<Vec<u8>>,
 }
 
-impl<'a, const RESTORE: bool> Parser<'a, RESTORE> {
-    fn new(source: &'a mut dyn Read, path: &[u8]) -> Self {
+impl<'a, S: TreeSink> Parser<'a, S> {
+    fn new(source: &'a mut dyn Read, sink: &'a mut S) -> Self {
         Self {
             r: Reader::new(source),
-            path: path.to_vec(),
+            sink,
             prev: Vec::new(),
         }
     }
@@ -734,10 +858,6 @@ impl<'a, const RESTORE: bool> Parser<'a, RESTORE> {
         self.r.consume(&TOK_NAR, "a NAR header")?;
         self.node(0)?;
         Ok(self.r.consumed)
-    }
-
-    fn cur(&self) -> &Path {
-        Path::new(OsStr::from_bytes(&self.path))
     }
 
     fn node(&mut self, depth: usize) -> io::Result<()> {
@@ -753,22 +873,20 @@ impl<'a, const RESTORE: bool> Parser<'a, RESTORE> {
                     self.r.consume(&TOK_REG, "'regular' 'contents'")?;
                 }
                 let len = self.r.u64()?;
-                if RESTORE {
-                    self.regular(len, tag == TAG_EXE)?;
-                } else {
-                    self.r.contents_to(&mut io::sink(), len)?;
-                }
+                let mut cr = ContentReader {
+                    r: &mut self.r,
+                    left: len,
+                };
+                self.sink.regular(tag == TAG_EXE, len, &mut cr)?;
+                let left = cr.left;
+                self.r.skip(left)?;
+                self.r.padding(len)?;
             }
             TAG_SYM => {
                 self.r.consume(&TOK_SYM, "'symlink' 'target'")?;
                 let target = self.r.token(MAX_TARGET)?;
                 check_target(target)?;
-                if RESTORE {
-                    symlink(
-                        OsStr::from_bytes(target),
-                        Path::new(OsStr::from_bytes(&self.path)),
-                    )?;
-                }
+                self.sink.symlink(target)?;
             }
             // The `)` that ends a directory's entry list is the node's own, so
             // `directory` consumes it and this one must not look for a second.
@@ -780,35 +898,18 @@ impl<'a, const RESTORE: bool> Parser<'a, RESTORE> {
         self.r.consume(&TOK_PAR, "')'")
     }
 
-    fn regular(&mut self, len: u64, executable: bool) -> io::Result<()> {
-        // exclusive: a symlink that is already there must never be written
-        // through, and a NAR never names one entry twice
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(self.cur())?;
-        self.r.contents_to(&mut f, len)?;
-        if executable {
-            make_executable(&f)?;
-        }
-        Ok(())
-    }
-
     fn directory(&mut self, depth: usize) -> io::Result<()> {
-        if RESTORE {
-            fs::create_dir(self.cur())?;
-        }
+        self.sink.dir()?;
         if self.prev.len() <= depth {
             self.prev.resize(depth + 1, Vec::new());
         }
         self.prev[depth].clear();
-        let base = self.path.len();
         loop {
             // 1 is the length prefix of ")", 5 that of "entry".
             match self.r.peek(16)?[0] {
                 1 => {
                     self.r.consume(&TOK_PAR, "')'")?;
-                    return Ok(());
+                    return self.sink.end_dir();
                 }
                 5 => {}
                 _ => return Err(bad_nar("expected 'entry' or ')'")),
@@ -816,14 +917,9 @@ impl<'a, const RESTORE: bool> Parser<'a, RESTORE> {
             self.r.consume(&TOK_ENT, "'entry' '(' 'name'")?;
             next_name(self.r.token(MAX_NAME)?, &mut self.prev[depth])?;
             self.r.consume(&TOK_NOD, "'node' '(' 'type'")?;
-            if RESTORE {
-                self.path.push(b'/');
-                self.path.extend_from_slice(&self.prev[depth]);
-            }
+            self.sink.entry(&self.prev[depth])?;
             self.node(depth + 1)?;
-            if RESTORE {
-                self.path.truncate(base);
-            }
+            self.sink.end_entry()?;
             self.r.consume(&TOK_PAR, "')'")?;
         }
     }
@@ -1038,6 +1134,36 @@ pub mod tests {
     fn restore_rejects_garbage() {
         let d = tempdir().unwrap();
         assert!(restore_path(&mut &b"nix-archive-2"[..], &d.path().join("out")).is_err());
+    }
+
+    #[rstest]
+    fn visit_nar_roundtrips_and_rejects_invalid(tree: Tree) {
+        let mut nar = Vec::new();
+        dump_path(&tree, &mut nar, &mut |_, _| true).unwrap();
+
+        // Re-encoding via TreeWriter covers regular, executable, symlink, and
+        // nested directory entries in canonical pre-order.
+        let mut reencoded = Vec::new();
+        let mut w = TreeWriter::new(&mut reencoded);
+        w.header().unwrap();
+        let consumed = visit_nar(&mut nar.as_slice(), &mut w).unwrap();
+        w.flush().unwrap();
+        assert_eq!(consumed, nar.len() as u64);
+        assert_eq!(reencoded, nar);
+
+        // Truncated, unsorted, bad-component, and garbage NARs fail.
+        for cut in [0, 8, nar.len() / 2, nar.len() - 1] {
+            assert!(visit_nar(&mut &nar[..cut], &mut DiscardSink).is_err());
+        }
+        assert!(
+            visit_nar(
+                &mut crafted(&[b"b", b"a"], b"").as_slice(),
+                &mut DiscardSink
+            )
+            .is_err()
+        );
+        assert!(visit_nar(&mut crafted(&[b".."], b"").as_slice(), &mut DiscardSink).is_err());
+        assert!(visit_nar(&mut &b"not-a-nar"[..], &mut DiscardSink).is_err());
     }
 
     #[rstest]

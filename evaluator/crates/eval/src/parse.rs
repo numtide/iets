@@ -94,6 +94,25 @@ pub enum NodeKind {
     Late,
 }
 
+impl NodeKind {
+    /// An operator between two sides. The node has the position of the operator, and `a` is the left side.
+    pub fn is_infix(self) -> bool {
+        OPERATORS.iter().any(|operator| operator.level != 0 && operator.kind == self)
+    }
+
+    /// Nix has no node of its own for these kinds, but a call. It adds the arguments of a call to the call that is its function,
+    /// as in `(f a) b` and `(a - b) c`.
+    pub fn is_call_in_nix(self) -> bool {
+        use NodeKind::*;
+        match self {
+            Call | SearchPath | Negate | Less | Greater | Sub | Mul | Div => true,
+            Int | Float | Text | LongText | Path | Var | CurPos | Select | Has | Lambda | Let | Set | List | If
+            | Assert | With | Not | Equal | NotEqual | LessEqual | GreaterEqual | And | Or | Implies | Add | Update
+            | Concat | Interpolation | InterpolatedPath | RawPath | Late => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub struct Node {
@@ -821,15 +840,10 @@ impl<'t> Parser<'t> {
         self.node(NodeKind::Call, self.place_of_call(function, at), function, arguments)
     }
 
-    /// Nix adds the arguments of a call to the call that is its function, as in `(f a) b`, also if that one comes from an
-    /// operator. So the place of the first call is the place of both.
+    /// The place of the first call is the place of both, because they are one call in Nix.
     fn place_of_call(&self, function: NodeId, at: u32) -> u32 {
         let function = self.tree.node(function);
-        match function.kind {
-            NodeKind::Call | NodeKind::Negate | NodeKind::Sub | NodeKind::Mul | NodeKind::Div => function.at,
-            NodeKind::Less | NodeKind::Greater | NodeKind::SearchPath => function.at,
-            _ => at,
-        }
+        if function.kind.is_call_in_nix() { function.at } else { at }
     }
 
     /// An expression of operators with at least this level.

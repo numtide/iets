@@ -54,8 +54,7 @@ impl TreeText<'_> {
                 let args = &tree.extra[node.b as usize + 1..][..tree.extra[node.b as usize] as usize];
                 let (function, first) = (tree.node(node.a), tree.node(args[0]));
                 let is_old_or = first.kind == Var && first.a == sym::OR;
-                let is_call = matches!(function.kind, Call | SearchPath | Negate | Less | Greater | Sub | Mul | Div);
-                if is_call && !is_old_or {
+                if function.kind.is_call_in_nix() && !is_old_or {
                     self.open_call(tree, function);
                 } else {
                     self.node(tree, node.a);
@@ -72,7 +71,8 @@ impl TreeText<'_> {
             Greater => ("__lessThan", &[node.b, node.a][..]),
             Sub => ("__sub", &[node.a, node.b][..]),
             Mul => ("__mul", &[node.a, node.b][..]),
-            _ => ("__div", &[node.a, node.b][..]),
+            Div => ("__div", &[node.a, node.b][..]),
+            _ => unreachable!("not a call in Nix"),
         };
         self.text(function);
         for &arg in args {

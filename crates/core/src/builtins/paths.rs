@@ -167,6 +167,16 @@ pub fn coerce_to_path(
 /// `store_hooks::locate` gives the file to read.
 pub fn realise_path(ev: &mut Evaluator, w: Word, pos: Pos) -> EvalResult<Vec<u8>> {
     ev.demand_during_dump()?;
+    if let Some(p) = fetch::lazy_out_path_mount(ev, w) {
+        return Ok(p);
+    }
+    let w = ev.force(w).map_err(|mut e| {
+        e.add_trace(Pos::NONE, "while realising the context of a path");
+        e
+    })?;
+    if let Some(p) = fetch::lazy_read_mount(ev, w) {
+        return Ok(p);
+    }
     let mut ctx = Vec::new();
     let p = coerce_to_path(
         ev,

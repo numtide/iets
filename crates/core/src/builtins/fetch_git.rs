@@ -75,7 +75,8 @@ pub fn fetch_git(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word
     }
     let shown = input_uri(&args, &fixed);
     source::check_uri(ev, &shown, pos)?;
-    let mut tree = tree(ev, &args, &fixed, &shown, pos)?;
+    let lazy = !args.contains_key("narHash");
+    let mut tree = tree_inner(ev, &args, &fixed, &shown, lazy, pos)?;
     // fetchTree.cc:emitTreeAttrs with `emptyRevFallback`
     tree.attrs
         .entry("rev".into())
@@ -102,7 +103,8 @@ pub fn unhashed(ev: &mut Evaluator, mut args: Attrs, shallow: bool, pos: Pos) ->
         args.entry("shallow".into()).or_insert(AttrVal::Bool(true));
     }
     let shown = input_uri(&args, &fixed);
-    tree(ev, &args, &fixed, &shown, pos)
+    let lazy = !args.contains_key("narHash");
+    tree_inner(ev, &args, &fixed, &shown, lazy, pos)
 }
 
 /// git.cc:getAccessor reads an unpinned local checkout from the working tree.
@@ -111,6 +113,17 @@ pub(crate) fn tree(
     args: &Attrs,
     url: &str,
     shown: &str,
+    pos: Pos,
+) -> EvalResult<Tree> {
+    tree_inner(ev, args, url, shown, false, pos)
+}
+
+fn tree_inner(
+    ev: &mut Evaluator,
+    args: &Attrs,
+    url: &str,
+    shown: &str,
+    lazy: bool,
     pos: Pos,
 ) -> EvalResult<Tree> {
     let root = local_repository(ev, args, url, pos)?;
@@ -126,12 +139,12 @@ pub(crate) fn tree(
     let workdir = root.as_deref().filter(|r| r.join(".git").exists());
     match workdir {
         Some(root) if unpinned => {
-            let tree = from_workdir(ev, args, root, pos)?;
+            let tree = from_workdir(ev, args, root, lazy, pos)?;
             let rev = str_attr(&tree.attrs, "rev").filter(|r| *r != NULL_REV);
             verify(args, rev.map(|r| (root, r)), shown, pos)?;
             Ok(tree)
         }
-        _ => from_commit(ev, args, url, workdir, pos),
+        _ => from_commit_inner(ev, args, url, workdir, lazy, pos),
     }
 }
 
@@ -327,14 +340,24 @@ pub(crate) fn local_git_path(url: &str) -> Option<String> {
 
 /// git.cc:getAccessorFromWorkdir, with fetchTree.cc:emitTreeAttrs'
 /// `emptyRevFallback`.
-fn from_workdir(ev: &mut Evaluator, args: &Attrs, root: &Path, pos: Pos) -> EvalResult<Tree> {
+fn from_workdir(
+    ev: &mut Evaluator,
+    args: &Attrs,
+    root: &Path,
+    lazy: bool,
+    pos: Pos,
+) -> EvalResult<Tree> {
     let git = scm::named("git").expect("iets knows git");
     let marker = git.root_marker(root);
     ev.trace().stat_now(marker.as_os_str().as_bytes(), true);
     let submodules = bool_attr(args, "submodules").unwrap_or(false);
     let export = bool_attr(args, "exportIgnore").unwrap_or(false);
     let name = str_attr(args, "name").unwrap_or("source");
-    let (mut tree, dirty) = source::workdir(ev, git, root, name, export, submodules, pos)?;
+    let (mut tree, dirty) = if lazy {
+        source::lazy_workdir(ev, git, root, name, export, submodules, pos)?
+    } else {
+        source::workdir(ev, git, root, name, export, submodules, pos)?
+    };
     let shallow = bool_attr(args, "shallow").unwrap_or(false);
     // a shallow clone has no count, which Nix reports when it is read
     if !dirty && !shallow && tree.counter.is_none() {
@@ -365,6 +388,17 @@ pub(crate) fn from_commit(
     args: &Attrs,
     url: &str,
     workdir: Option<&Path>,
+    pos: Pos,
+) -> EvalResult<Tree> {
+    from_commit_inner(ev, args, url, workdir, false, pos)
+}
+
+fn from_commit_inner(
+    ev: &mut Evaluator,
+    args: &Attrs,
+    url: &str,
+    workdir: Option<&Path>,
+    lazy: bool,
     pos: Pos,
 ) -> EvalResult<Tree> {
     let git = scm::named("git").expect("iets knows git");
@@ -423,7 +457,15 @@ pub(crate) fn from_commit(
     // `local_repository` allows, which a submodule's URL would get around
     let local_ok = fetch::git::is_local(url) && !ev.confined();
     let lfs = bool_attr(args, "lfs").unwrap_or(false);
-    let tree = source::commit_tree(ev, git, &repo, &rev, name, export, r, local_ok, lfs, pos)?;
+    let shallow = bool_attr(args, "shallow").unwrap_or(false);
+    // `Src::GitTree` reads raw commit objects without `.gitattributes`
+    // export-ignore, submodule expansion, or LFS smudging, so stay eager when
+    // any of those applies.
+    let tree = if lazy && workdir.is_some() && !export && !submodules && !lfs {
+        source::lazy_commit_tree(ev, git, &repo, &rev, name, shallow, pos)?
+    } else {
+        source::commit_tree(ev, git, &repo, &rev, name, export, r, local_ok, lfs, pos)?
+    };
     let Some(mut tree) = tree else {
         bail!(
             ErrorKind::Io,
@@ -432,7 +474,7 @@ pub(crate) fn from_commit(
         );
     };
     tree.attrs.insert("url".into(), AttrVal::Str(url.into()));
-    if bool_attr(args, "shallow").unwrap_or(false) {
+    if shallow {
         tree.counter = None;
     }
     for k in ["lastModified", "revCount"] {

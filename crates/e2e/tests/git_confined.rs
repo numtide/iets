@@ -94,8 +94,11 @@ impl Work {
         let tree = r#"(builtins.fetchTree { type = "git"; url = "file://@D@/outside"; rev = "@REV@"; }).narHash"#;
         let o = self.eval(iets, "project", &["--impure", "-E", tree]);
         assert!(o.status.success(), "{}", stderr(&o));
-        // a cache that holds the tree would answer in place of git
-        fs::remove_dir_all(self.at("cache")).unwrap();
+        // a cache that holds the tree would answer in place of git; a lazy
+        // local commit read may not have created the cache directory at all
+        if self.at("cache").exists() {
+            fs::remove_dir_all(self.at("cache")).unwrap();
+        }
         stdout(&o)
     }
 

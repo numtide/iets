@@ -585,6 +585,16 @@ pub fn get_flake(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word
     let Some(path) = source::str_attr(&p.input, "path") else {
         return Err(unsupported("(only a local path)"));
     };
+    if expected.is_none()
+        && let Some(mut root) = fetch::lazy_local_path(ev, path, pos)?
+    {
+        let fr = local_flake(path.as_bytes(), true, Vec::new()).map_err(|e| eval_error(e, pos))?;
+        for (k, v) in p.input {
+            root.attrs.insert(k, v);
+        }
+        let loaded = load_flake_tree(ev, &fr, root, false, true)?;
+        return ev.force(loaded.result);
+    }
     let (hash, mtime) = match fetch::path_nar_hash(ev, path, expected.as_ref(), pos)? {
         Ok(found) => found,
         Err(got) => {
@@ -1555,5 +1565,197 @@ mod tests {
             want_hash.to_sri().as_bytes()
         );
         assert_eq!(ev.counts().root_hashes, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lazy_fetch_tree_fetch_git_and_get_flake() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("repo");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("default.nix"), b"\"from-default\"\n").unwrap();
+        fs::write(
+            root.join("flake.nix"),
+            b"{ outputs = { self }: { v = \"ok\"; }; }\n",
+        )
+        .unwrap();
+        fs::write(root.join("ignored.txt"), b"drop me\n").unwrap();
+        fs::write(root.join(".gitattributes"), b"ignored.txt export-ignore\n").unwrap();
+        git(&root, &["init", "-q"]);
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-qm", "init"]);
+        let rev = git(&root, &["rev-parse", "HEAD"]);
+        let p = internal_string(&root);
+
+        let eval_str = |ev: &mut Evaluator, expr: &str| -> String {
+            let w = ev.eval_string(expr, b"/").unwrap();
+            let w = ev.force(w).unwrap();
+            String::from_utf8(w.as_string().unwrap().bytes.to_vec()).unwrap()
+        };
+        let eval_bool = |ev: &mut Evaluator, expr: &str| -> Word {
+            let w = ev.eval_string(expr, b"/").unwrap();
+            ev.force(w).unwrap()
+        };
+
+        // 1. fetchTree (path) and getFlake (path:) stay lazy on import/readDir/pathExists.
+        let mut ev = EvalConfig::new().pure(false).build();
+        assert_eq!(
+            eval_str(
+                &mut ev,
+                &format!(r#"import (builtins.fetchTree {{ type = "path"; path = "{p}"; }})"#)
+            ),
+            "from-default"
+        );
+        assert_eq!(
+            eval_bool(
+                &mut ev,
+                &format!(
+                    r#"(builtins.readDir (builtins.fetchTree {{ type = "path"; path = "{p}"; }})) ? "default.nix""#
+                )
+            ),
+            Word::TRUE
+        );
+        assert_eq!(
+            eval_bool(
+                &mut ev,
+                &format!(
+                    r#"builtins.pathExists (builtins.fetchTree {{ type = "path"; path = "{p}"; }})"#
+                )
+            ),
+            Word::TRUE
+        );
+        assert_eq!(
+            eval_str(&mut ev, &format!(r#"(builtins.getFlake "path:{p}").v"#)),
+            "ok"
+        );
+        assert_eq!(ev.counts().root_hashes, 0);
+
+        // Forcing toPath yields the real content-addressed store path.
+        let path_hash = nar::nar_hash(&root).unwrap();
+        let want_path_sp = treestore::store_path("source", &path_hash).unwrap();
+        assert_eq!(
+            eval_str(
+                &mut ev,
+                &format!(
+                    r#"builtins.toPath (builtins.fetchTree {{ type = "path"; path = "{p}"; }})"#
+                )
+            ),
+            want_path_sp.to_full_string()
+        );
+        assert_eq!(ev.counts().root_hashes, 1);
+
+        // Wrong narHash on fetchTree fails immediately.
+        let bad = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let err = ev
+            .eval_string(
+                &format!(
+                    r#"(builtins.fetchTree {{ type = "path"; path = "{p}"; narHash = "{bad}"; }}).lastModified"#
+                ),
+                b"/",
+            )
+            .and_then(|w| ev.force(w))
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::HashMismatch);
+
+        // 2. fetchTree (local git commit) and fetchGit (commit with exportIgnore = false) stay lazy.
+        let mut ev = EvalConfig::new().pure(false).build();
+        assert_eq!(
+            eval_str(
+                &mut ev,
+                &format!(
+                    r#"(builtins.fetchTree {{ type = "git"; url = "file://{p}"; rev = "{rev}"; }}).rev"#
+                )
+            ),
+            rev
+        );
+        assert_eq!(
+            eval_str(
+                &mut ev,
+                &format!(
+                    r#"import (builtins.fetchGit {{ url = "file://{p}"; rev = "{rev}"; exportIgnore = false; name = "custom"; }})"#
+                )
+            ),
+            "from-default"
+        );
+        assert_eq!(ev.counts().root_hashes, 0);
+        let (git_hash, _) = nar::nar_hash_filtered(&root, HashAlgo::Sha256, &mut |q, _| {
+            q.file_name().is_none_or(|n| n != ".git")
+        })
+        .unwrap();
+        let want_custom = treestore::store_path("custom", &git_hash).unwrap();
+        assert_eq!(
+            eval_str(
+                &mut ev,
+                &format!(
+                    r#""${{builtins.fetchGit {{ url = "file://{p}"; rev = "{rev}"; exportIgnore = false; name = "custom"; }}}}""#
+                )
+            ),
+            want_custom.to_full_string()
+        );
+        assert_eq!(ev.counts().root_hashes, 1);
+
+        // 3. fetchGit on a local working tree respects default exportIgnore = true,
+        //    custom name, and emptyRevFallback while staying lazy until outPath is forced.
+        fs::write(root.join("default.nix"), b"\"dirty-default\"\n").unwrap();
+        let mut ev = EvalConfig::new().pure(false).build();
+        assert_eq!(
+            eval_str(
+                &mut ev,
+                &format!(r#"import (builtins.fetchGit {{ url = "file://{p}"; name = "wt"; }})"#)
+            ),
+            "dirty-default"
+        );
+        assert_eq!(
+            eval_bool(
+                &mut ev,
+                &format!(
+                    r#"(builtins.readDir (builtins.fetchGit {{ url = "file://{p}"; name = "wt"; }})) ? "ignored.txt""#
+                )
+            ),
+            Word::FALSE
+        );
+        assert_eq!(
+            eval_str(
+                &mut ev,
+                &format!(r#"(builtins.fetchGit {{ url = "file://{p}"; name = "wt"; }}).rev"#)
+            ),
+            "0000000000000000000000000000000000000000"
+        );
+        assert_eq!(ev.counts().root_hashes, 0);
+        let (wt_hash, _) = nar::nar_hash_filtered(&root, HashAlgo::Sha256, &mut |q, _| {
+            q.file_name()
+                .is_none_or(|n| n != ".git" && n != "ignored.txt")
+        })
+        .unwrap();
+        let want_wt = treestore::store_path("wt", &wt_hash).unwrap();
+        assert_eq!(
+            eval_str(
+                &mut ev,
+                &format!(r#"(builtins.fetchGit {{ url = "file://{p}"; name = "wt"; }}).outPath"#)
+            ),
+            want_wt.to_full_string()
+        );
+        assert_eq!(ev.counts().root_hashes, 1);
+
+        // Wrong narHash on fetchGit fails immediately.
+        let err = ev
+            .eval_string(
+                &format!(r#"(builtins.fetchGit {{ url = "file://{p}"; narHash = "{bad}"; }}).rev"#),
+                b"/",
+            )
+            .and_then(|w| ev.force(w))
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::HashMismatch);
+
+        // fetchGit commit with default exportIgnore = true still drops ignored.txt.
+        assert_eq!(
+            eval_bool(
+                &mut ev,
+                &format!(
+                    r#"(builtins.readDir (builtins.fetchGit {{ url = "file://{p}"; rev = "{rev}"; }})) ? "ignored.txt""#
+                )
+            ),
+            Word::FALSE
+        );
     }
 }

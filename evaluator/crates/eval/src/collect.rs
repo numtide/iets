@@ -426,6 +426,11 @@ impl Vm {
         self.collector.wants_all = false;
     }
 
+    /// Whether the heap is a quarter larger than after the last collection.
+    pub(crate) fn has_grown(&self) -> bool {
+        self.heap.bytes() / 5 * 4 > bytes_before(self.collector.settled)
+    }
+
     /// The main thread is between two results: see `par/results.rs`. If no helper has one, this is the time for a collection.
     /// `is_full`: the next one has to wait for it.
     pub(crate) fn look_between_results(&mut self, is_full: bool) {

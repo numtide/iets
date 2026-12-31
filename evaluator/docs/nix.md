@@ -37,6 +37,7 @@ And these numbers have no effect:
 - **A number is good until `release`.** Nix looks for its dead numbers with its own garbage collector: only an `Env` has the number of a value. This
   has a price, so it does so when it has many numbers, when its heap is large, or when the evaluator wishes it (`Vm::note_left`). The evaluator gives
   numbers and errors of Nix back after each collection (`Vm::release_lost`).
+- After a `release`, a collection comes at once. If it freed nearly nothing, the one after the next `release` waits until the heap has grown.
 - A `release` with nothing in it says that the other side needs memory: a small value here can keep a large one there.
 - **Positions are part of the result**: a NixOS system uses `unsafeGetAttrPos`, and without positions its `.drv` has another path.
 - **`EC_TRY` is only for code that ignores each `AssertionError` and `ThrownError`, and all of their text.** Then a failure costs no second pass. If

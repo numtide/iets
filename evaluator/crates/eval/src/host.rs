@@ -95,6 +95,8 @@ pub struct HostState {
     /// How many bytes the first collection after the last `take_back` left, and whether it is still to come.
     left: usize,
     was_released: bool,
+    /// The last collection because of a release freed nearly nothing. So the next one waits until there is something new.
+    was_vain: bool,
     questions: u32,
     /// The numbers of the host that the open questions have as arguments. Each pass of an answer reads them again.
     arguments: Vec<u64>,
@@ -158,6 +160,7 @@ impl HostState {
             origins: HashMap::new(),
             left: 0,
             was_released: false,
+            was_vain: false,
             questions: 0,
             arguments: Vec::new(),
             has_wish: false,
@@ -381,7 +384,9 @@ impl Vm {
             }
             what::RELEASE => {
                 if self.take_back(question) {
+                    let before = self.heap.bytes();
                     self.collect_all();
+                    self.host.was_vain = self.heap.bytes() > before / 8 * 7;
                 }
                 return 0;
             }
@@ -481,7 +486,8 @@ impl Vm {
             self.host.own.release(released.values);
         }
         let has_forgotten = std::mem::take(&mut self.host.has_forgotten);
-        let is_good = has_forgotten || self.host.has_wish || released.values.len() > before / 8;
+        let is_of_use = !self.host.was_vain || self.has_grown();
+        let is_good = has_forgotten || is_of_use && (self.host.has_wish || released.values.len() > before / 8);
         if has_values || self.host.has_wish {
             host::set_wishes(0);
             (self.host.has_wish, self.host.was_released) = (false, true);

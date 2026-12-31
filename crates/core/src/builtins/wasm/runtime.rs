@@ -34,6 +34,7 @@ use crate::cachefs;
 use crate::eval::{self, Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
 use crate::events::Group;
 use crate::parallel;
+use crate::parallel::force::{Latch, LatchGuard};
 use crate::runtime::{Value, Word};
 use crate::session::Session;
 use crate::store::path::split_store_path;
@@ -139,7 +140,62 @@ struct EngineSet {
     on_demand: OnceLock<Result<(Engine, Linker<HostState>), String>>,
 }
 
-type InFlight = Arc<OnceLock<Result<CompiledModule, String>>>;
+struct CompileFlight {
+    result: OnceLock<Result<CompiledModule, String>>,
+    latch: Arc<Latch>,
+}
+
+#[must_use]
+struct CompileGuard<'a> {
+    runtime: &'a WasmRuntime,
+    hash: [u8; 32],
+    flight: Arc<CompileFlight>,
+    /// Dropped after `Drop::drop` removes `hash` from `in_flight`.
+    _wake: LatchGuard,
+}
+
+enum Compile<'a> {
+    Done(CompiledModule),
+    Lead(CompileGuard<'a>),
+    Wait(Arc<CompileFlight>),
+}
+
+impl CompileGuard<'_> {
+    fn compile(
+        self,
+        ev: &Evaluator,
+        disk_cache: bool,
+        name: &str,
+        bytes: &[u8],
+        pos: Pos,
+    ) -> Result<CompiledModule, String> {
+        let res = self
+            .runtime
+            .compile_uncached(ev.session(), disk_cache, name, self.hash, bytes, pos)
+            .map_err(|e| e.msg);
+        if let Ok(compiled) = &res {
+            (self.runtime.modules.write().unwrap()).insert(self.hash, compiled.clone());
+        }
+        let _ = self.flight.result.set(res.clone());
+        res
+    }
+}
+
+impl Drop for CompileGuard<'_> {
+    fn drop(&mut self) {
+        let mut flights = self
+            .runtime
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if flights
+            .get(&self.hash)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &self.flight))
+        {
+            flights.remove(&self.hash);
+        }
+    }
+}
 
 struct TickerState {
     engines: Vec<EngineWeak>,
@@ -237,7 +293,7 @@ pub(crate) struct WasmRuntime {
     engines: [EngineSet; 2],
     modules: RwLock<FifoCache<[u8; 32], CompiledModule>>,
     /// Single-flights concurrent cold compiles of the same module digest.
-    in_flight: Mutex<FxHashMap<[u8; 32], InFlight>>,
+    in_flight: Mutex<FxHashMap<[u8; 32], Arc<CompileFlight>>>,
     path_modules: RwLock<FifoCache<Vec<u8>, CachedPathModule>>,
     on_demand_modules: RwLock<FifoCache<[u8; 32], InstancePre<HostState>>>,
 }
@@ -315,44 +371,32 @@ impl WasmRuntime {
         Ok(pre)
     }
 
-    fn compile_bytes(
-        &self,
-        session: &Session,
-        disk_cache: bool,
-        name: &str,
-        hash: [u8; 32],
-        bytes: &[u8],
-        pos: Pos,
-    ) -> EvalResult<CompiledModule> {
-        if let Some(found) = self.modules.read().unwrap().get(&hash).cloned() {
-            return Ok(found);
+    /// The compiled module, or leadership for compiling it, or the active
+    /// flight to wait on when another worker is already compiling it.
+    fn begin_compile(&self, ev: &Evaluator, hash: [u8; 32]) -> Compile<'_> {
+        let compiled = || self.modules.read().unwrap().get(&hash).cloned();
+        if let Some(found) = compiled() {
+            return Compile::Done(found);
         }
-        let cell = {
-            let mut flights = self.in_flight.lock().unwrap();
-            if let Some(found) = self.modules.read().unwrap().get(&hash).cloned() {
-                return Ok(found);
-            }
-            Arc::clone(flights.entry(hash).or_default())
-        };
-        let res = cell
-            .get_or_init(|| {
-                let compiled = self
-                    .compile_uncached(session, disk_cache, name, hash, bytes, pos)
-                    .map_err(|e| e.msg)?;
-                self.modules.write().unwrap().insert(hash, compiled.clone());
-                Ok(compiled)
-            })
-            .clone();
-        {
-            let mut flights = self.in_flight.lock().unwrap();
-            if flights
-                .get(&hash)
-                .is_some_and(|cur| Arc::ptr_eq(cur, &cell))
-            {
-                flights.remove(&hash);
-            }
+        let mut flights = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(found) = compiled() {
+            return Compile::Done(found);
         }
-        res.map_err(|msg| Error::boxed(ErrorKind::Eval, msg, pos))
+        if let Some(existing) = flights.get(&hash) {
+            return Compile::Wait(Arc::clone(existing));
+        }
+        let (latch, wake) = Latch::new(ev);
+        let flight = Arc::new(CompileFlight {
+            result: OnceLock::new(),
+            latch,
+        });
+        flights.insert(hash, Arc::clone(&flight));
+        Compile::Lead(CompileGuard {
+            runtime: self,
+            hash,
+            flight,
+            _wake: wake,
+        })
     }
 
     fn compile_uncached(
@@ -431,24 +475,6 @@ impl WasmRuntime {
         ))
     }
 
-    fn ensure_compiled(
-        &self,
-        session: &Session,
-        disk_cache: bool,
-        name: &str,
-        source: ModuleSource,
-        pos: Pos,
-    ) -> EvalResult<CompiledModule> {
-        match source {
-            ModuleSource::Compiled(c) => Ok(c),
-            ModuleSource::Raw { hash, bytes, disk } => {
-                let compiled = self.compile_bytes(session, disk_cache, name, hash, &bytes, pos)?;
-                self.remember_path(disk.map(|d| *d), &bytes, name, &compiled);
-                Ok(compiled)
-            }
-        }
-    }
-
     fn remember_path(
         &self,
         disk: Option<DiskFile>,
@@ -470,6 +496,36 @@ impl WasmRuntime {
             );
         }
     }
+}
+
+/// Takes the session's [`WasmRuntime`] from `ev` on each step: teardown frees a
+/// parked fiber's stack without dropping what is on it, so a fiber that waits
+/// here must not own a session handle.
+fn ensure_compiled(
+    ev: &mut Evaluator,
+    disk_cache: bool,
+    name: &str,
+    source: ModuleSource,
+    pos: Pos,
+) -> EvalResult<CompiledModule> {
+    let (hash, bytes, disk) = match source {
+        ModuleSource::Compiled(c) => return Ok(c),
+        ModuleSource::Raw { hash, bytes, disk } => (hash, bytes, disk),
+    };
+    let compiled = loop {
+        let flight = match ev.session().wasm.begin_compile(ev, hash) {
+            Compile::Done(compiled) => break Ok(compiled),
+            Compile::Lead(guard) => break guard.compile(ev, disk_cache, name, &bytes, pos),
+            Compile::Wait(flight) => flight,
+        };
+        flight.latch.wait(ev)?;
+        if let Some(res) = flight.result.get() {
+            break res.clone();
+        }
+    }
+    .map_err(|msg| Error::boxed(ErrorKind::Eval, msg, pos))?;
+    (ev.session().wasm).remember_path(disk.map(|d| *d), &bytes, name, &compiled);
+    Ok(compiled)
 }
 
 enum CompileErr {
@@ -789,12 +845,17 @@ fn call_memoized(
         return finish_hit(ev, call, hit, pos);
     }
 
+    // Compile before claiming `FlightGuard` so a fiber never parks while
+    // holding a guard in the session-wide `WasmMemo::in_flight` map, where
+    // `Runtime::teardown` could otherwise abandon it without running `Drop`.
+    let compiled = ensure_compiled(ev, memo.disk_enabled(), &call.name, source, pos)?;
+
     // Deduplicate concurrent identical calls on a cold miss. `arg` is already
     // forced and `nix_eval_v1` has no Nix callbacks, so waiting cannot deadlock.
-    let _flight = match memo.begin_flight(key) {
+    let _flight = match memo.begin_flight(ev, key) {
         Flight::Lead(guard) => Some(guard),
         Flight::Wait(flight) => {
-            flight.wait();
+            flight.wait(ev)?;
             None
         }
     };
@@ -803,11 +864,6 @@ fn call_memoized(
     }
 
     memo.cache_misses.fetch_add(1, Ordering::Relaxed);
-    let session = ev.session().clone();
-    let compiled =
-        session
-            .wasm
-            .ensure_compiled(&session, memo.disk_enabled(), &call.name, source, pos)?;
     let word = execute_and_store(ev, memo, key, call, &compiled, (arg_cbor, roots), pos)?;
     Ok((word, "miss"))
 }
@@ -2373,9 +2429,55 @@ fn host_fs_read_dir(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::eval::EvalConfig;
+    use crate::parallel::force;
+    use crate::parallel::sched::Task;
     use crate::sys::path_to_internal;
     use std::fs;
     use std::os::unix::fs::symlink;
+
+    /// Teardown frees a parked fiber's stack without dropping what is on it.
+    #[test]
+    fn a_call_parked_at_teardown_does_not_keep_its_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let module = b"\0asm\x01\0\0\0";
+        fs::write(dir.path().join("m.wasm"), module).unwrap();
+        let base = path_to_internal(dir.path());
+        let ev = EvalConfig::new().session(Session::new()).build();
+        let session = Arc::downgrade(ev.session());
+        parallel::try_run(2, ev, move |ev| {
+            // a compile that never ends, so nothing wakes the calls below
+            let hash = *blake3::hash(module).as_bytes();
+            mem::forget(ev.session().wasm.begin_compile(ev, hash));
+            let calls = ev
+                .eval_string(
+                    r#"let
+                      call = path: builtins.wasm { inherit path; function = "f"; } null;
+                      compiling = call ./m.wasm;
+                    in [ compiling (call (builtins.seq compiling ./m.wasm)) ]"#,
+                    &base,
+                )
+                .unwrap();
+            for start in 0..2 {
+                let task = Task {
+                    kind: force::T_LIST_WHNF,
+                    obj: calls,
+                    start,
+                    len: 1,
+                };
+                force::resubmit(ev, task);
+            }
+            // SAFETY: the main fiber's slot outlives this closure.
+            let rt = unsafe { &*ev.par.slot }.runtime();
+            let t0 = Instant::now();
+            while rt.stat_fiber_parks.load(Ordering::Relaxed) < 2 {
+                assert!(t0.elapsed() < Duration::from_secs(10), "no call parked");
+                thread::yield_now();
+            }
+        })
+        .unwrap();
+        assert!(session.upgrade().is_none());
+    }
 
     #[test]
     fn a_canon_observation_needs_the_walk_and_the_kernel_to_agree() {

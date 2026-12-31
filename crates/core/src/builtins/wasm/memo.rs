@@ -8,7 +8,7 @@
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread;
 
 use minicbor::decode::Decoder;
@@ -19,6 +19,7 @@ use super::fifo::FifoCache;
 use crate::builtins::store_hooks;
 use crate::cachefs::{self, Shape};
 use crate::eval::{Evaluator, Pos};
+use crate::parallel::force::{Latch, LatchGuard};
 use crate::runtime::Word;
 use crate::session::Session;
 use crate::store::path::{split_store_path, store_dir};
@@ -67,47 +68,36 @@ impl<'a> DiskOutcome<'a> {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct CallFlight {
-    done: Mutex<bool>,
-    ready: Condvar,
-}
-
-impl CallFlight {
-    pub(crate) fn wait(&self) {
-        let done = self.done.lock().unwrap_or_else(|e| e.into_inner());
-        drop(self.ready.wait_while(done, |d| !*d));
-    }
-}
-
-/// Releases an in-flight memo slot and wakes waiting workers on every exit
-/// path, including errors, cancellation, and unwinding.
+/// Releases an in-flight memo slot and wakes waiting fibers and threads on
+/// every exit path, including errors, cancellation, and unwinding.
 #[must_use]
 pub(crate) struct FlightGuard<'a> {
     memo: &'a WasmMemo,
     key: StrictKey,
-    flight: Arc<CallFlight>,
+    flight: Arc<Latch>,
+    /// Dropped after `Drop::drop` removes `key` from `in_flight`.
+    _wake: LatchGuard,
 }
 
 impl Drop for FlightGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut flights) = self.memo.in_flight.lock()
-            && flights
-                .get(&self.key)
-                .is_some_and(|cur| Arc::ptr_eq(cur, &self.flight))
+        let mut flights = self
+            .memo
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if flights
+            .get(&self.key)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &self.flight))
         {
             flights.remove(&self.key);
         }
-        let mut done = self.flight.done.lock().unwrap_or_else(|e| e.into_inner());
-        *done = true;
-        drop(done);
-        self.flight.ready.notify_all();
     }
 }
 
 pub(crate) enum Flight<'a> {
     Lead(FlightGuard<'a>),
-    Wait(Arc<CallFlight>),
+    Wait(Arc<Latch>),
 }
 
 #[derive(Clone)]
@@ -258,7 +248,7 @@ impl DiskStore {
 pub(crate) struct WasmMemo {
     entries: RwLock<FifoCache<StrictKey, Arc<MemoEntry>>>,
     /// Single-flights concurrent identical calls on a cold memo miss.
-    in_flight: Mutex<FxHashMap<StrictKey, Arc<CallFlight>>>,
+    in_flight: Mutex<FxHashMap<StrictKey, Arc<Latch>>>,
     disk_enabled: bool,
     disk: OnceLock<Option<DiskStore>>,
     pub calls: AtomicU64,
@@ -306,17 +296,18 @@ impl WasmMemo {
 
     /// Claims leadership for computing `key`, or returns the active flight to
     /// wait on when another worker is already executing the same call.
-    pub(crate) fn begin_flight(&self, key: StrictKey) -> Flight<'_> {
-        let mut flights = self.in_flight.lock().unwrap();
+    pub(crate) fn begin_flight(&self, ev: &Evaluator, key: StrictKey) -> Flight<'_> {
+        let mut flights = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = flights.get(&key) {
             return Flight::Wait(Arc::clone(existing));
         }
-        let flight = Arc::new(CallFlight::default());
+        let (flight, wake) = Latch::new(ev);
         flights.insert(key, Arc::clone(&flight));
         Flight::Lead(FlightGuard {
             memo: self,
             key,
             flight,
+            _wake: wake,
         })
     }
 

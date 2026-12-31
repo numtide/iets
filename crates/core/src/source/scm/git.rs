@@ -5,17 +5,19 @@
 //! getRevCount keep them by revision). The tree of a revision follows from
 //! it too; the name of a branch or a tag is a `Cmd` observation of the refs.
 
-use crate::sys::fs::{canonicalize, ctime_ns, file_id, is_executable, mtime_ns};
+use crate::sys::fs::{canonicalize, ctime_ns, file_id, is_executable, mtime_ns, write_all_at};
 use crate::sys::{self, OsStrExt};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdout, Command, Stdio};
-use std::{fs, iter, str, thread};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::{iter, str, thread};
 
-use super::{Commit, Entry, Scm, Snapshot};
-use crate::fetch::git as clone;
+use super::{Commit, Entry, Scm, Snapshot, read_spool};
+use crate::fetch::{git as clone, spool};
 use crate::git;
 use crate::trace::{Kind, Obs, Query, Trace, run_query};
 
@@ -258,28 +260,31 @@ fn is_bare(root: &Path) -> bool {
     !root.join(".git").exists() && root.join("HEAD").is_file()
 }
 
-/// Reads exactly the requested batch frames directly into their owning buffers.
-fn read_blobs(out: &mut impl BufRead, count: usize) -> io::Result<Option<Vec<Vec<u8>>>> {
+/// Reads `count` batch frames, passing each blob's size and bounded reader to
+/// `visit`. Returns `false` on a missing object or an incomplete frame.
+fn read_blobs(
+    out: &mut impl BufRead,
+    count: usize,
+    mut visit: impl FnMut(u64, &mut dyn BufRead) -> io::Result<()>,
+) -> io::Result<bool> {
     let mut header = Vec::new();
-    let mut blobs = Vec::with_capacity(count);
     for _ in 0..count {
         header.clear();
         out.read_until(b'\n', &mut header)?;
         let Some(size) = header
             .strip_suffix(b"\n")
             .and_then(|h| h.rsplit(|&b| b == b' ').next())
-            .and_then(|s| str::from_utf8(s).ok()?.parse::<usize>().ok())
+            .and_then(|s| str::from_utf8(s).ok()?.parse::<u64>().ok())
         else {
-            return Ok(None);
+            return Ok(false);
         };
-        let mut bytes = Vec::with_capacity(size.min(64 << 10));
-        out.by_ref().take(size as u64).read_to_end(&mut bytes)?;
-        if bytes.len() != size || out.by_ref().bytes().next().transpose()? != Some(b'\n') {
-            return Ok(None);
+        let mut body = out.by_ref().take(size);
+        visit(size, &mut body)?;
+        if body.limit() != 0 || out.by_ref().bytes().next().transpose()? != Some(b'\n') {
+            return Ok(false);
         }
-        blobs.push(bytes);
     }
-    Ok(Some(blobs))
+    Ok(true)
 }
 
 /// A linked work tree has a `.git` file that names its git directory.
@@ -473,23 +478,114 @@ fn common_dir(root: &Path) -> Option<PathBuf> {
     }
 }
 
-/// The bytes of each blob in `oids`, in order, read by several `git cat-file
-/// --batch` at once: inflating them is the cost, and it is per blob.
-fn cat_blobs(root: &Path, oids: &[&[u8]]) -> Result<Option<Vec<Vec<u8>>>, String> {
+/// Matches Linux's default pipe capacity (`F_GETPIPE_SZ`), so each `fill_buf`
+/// drains a full pipe without splitting blobs across an 8 KiB buffer.
+const PIPE_BUF: usize = 64 * 1024;
+
+/// Per-worker writer that coalesces blobs smaller than [`spool::CHUNK`] into
+/// one `pwrite` and streams larger blobs straight from the pipe buffer.
+struct SpoolWriter<'a> {
+    spool: &'a File,
+    cursor: &'a AtomicU64,
+    buf: Vec<u8>,
+    pending: Vec<(usize, u64)>,
+    spans: Vec<(u64, u64)>,
+}
+
+impl SpoolWriter<'_> {
+    // Reserve a disjoint byte range so workers pwrite without locking.
+    fn reserve(&self, size: u64) -> io::Result<u64> {
+        self.cursor
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                cur.checked_add(size)
+            })
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "spool offset overflow"))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let base = self.reserve(self.buf.len() as u64)?;
+        write_all_at(self.spool, &self.buf, base)?;
+        for (idx, rel) in self.pending.drain(..) {
+            self.spans[idx].0 = base + rel;
+        }
+        self.buf.clear();
+        Ok(())
+    }
+
+    fn push(&mut self, size: u64, body: &mut dyn BufRead) -> io::Result<()> {
+        if size == 0 {
+            self.spans.push((0, 0));
+            return Ok(());
+        }
+        if size < spool::CHUNK as u64 {
+            if self.buf.len() + size as usize > spool::CHUNK {
+                self.flush()?;
+            }
+            let idx = self.spans.len();
+            let rel = self.buf.len() as u64;
+            loop {
+                let avail = body.fill_buf()?;
+                if avail.is_empty() {
+                    break;
+                }
+                let n = avail.len();
+                self.buf.extend_from_slice(avail);
+                body.consume(n);
+            }
+            self.spans.push((0, size));
+            self.pending.push((idx, rel));
+            return Ok(());
+        }
+        let offset = self.reserve(size)?;
+        let mut at = offset;
+        loop {
+            let avail = body.fill_buf()?;
+            if avail.is_empty() {
+                break;
+            }
+            let n = avail.len();
+            write_all_at(self.spool, avail, at)?;
+            body.consume(n);
+            at += n as u64;
+        }
+        self.spans.push((offset, size));
+        Ok(())
+    }
+}
+
+/// Streams each blob in `oids` into `spool` using several `git cat-file
+/// --batch` processes at once, returning each blob's `(offset, size)` in
+/// `oids` order.
+fn cat_blobs(root: &Path, oids: &[&[u8]], spool: &File) -> Result<Option<Vec<(u64, u64)>>, String> {
     let jobs = thread::available_parallelism().map_or(1, |n| n.get().min(8));
     let jobs = jobs.min(oids.len() / 256).max(1);
     let per = oids.len().div_ceil(jobs).max(1);
-    let read = |chunk: &[&[u8]]| -> Result<Option<Vec<Vec<u8>>>, String> {
+    let cursor = AtomicU64::new(0);
+    let read = |chunk: &[&[u8]]| -> Result<Option<Vec<(u64, u64)>>, String> {
         let mut stdin = Vec::new();
         for oid in chunk {
             stdin.extend_from_slice(oid);
             stdin.push(b'\n');
         }
-        let (status, blobs) = piped(root, &["cat-file", "--batch"], stdin, |pipe| {
-            let mut out = BufReader::new(pipe);
-            read_blobs(&mut out, chunk.len())
+        let (status, spans) = piped(root, &["cat-file", "--batch"], stdin, |pipe| {
+            let mut out = BufReader::with_capacity(PIPE_BUF, pipe);
+            let mut w = SpoolWriter {
+                spool,
+                cursor: &cursor,
+                buf: Vec::with_capacity(spool::CHUNK),
+                pending: Vec::new(),
+                spans: Vec::with_capacity(chunk.len()),
+            };
+            if !read_blobs(&mut out, chunk.len(), |size, body| w.push(size, body))? {
+                return Ok(None);
+            }
+            w.flush()?;
+            Ok(Some(w.spans))
         })?;
-        Ok(if status == 0 { blobs } else { None })
+        Ok(if status == 0 { spans } else { None })
     };
     let parts: Vec<_> = thread::scope(|s| {
         let handles: Vec<_> = oids.chunks(per).map(|c| s.spawn(move || read(c))).collect();
@@ -637,30 +733,43 @@ fn tree_at(trace: &Trace, root: &Path, rev: &str, export: bool) -> Result<Option
         };
         listed.push((entry[tab + 1..].to_vec(), mode.to_vec(), oid.to_vec()));
     }
-    let wanted: Vec<&[u8]> = listed
-        .iter()
-        .filter(|(_, mode, _)| mode != b"160000")
-        .map(|(_, _, oid)| &oid[..])
-        .collect();
-    let read = cat_blobs(root, &wanted)?.ok_or_else(unreadable)?;
-    let mut read = read.into_iter();
+    let mut wanted = Vec::new();
+    let mut by_oid: HashMap<&[u8], usize> = HashMap::new();
+    let mut indices = Vec::with_capacity(listed.len());
+    for (_, mode, oid) in &listed {
+        if mode == b"160000" {
+            indices.push(None);
+            continue;
+        }
+        let idx = *by_oid.entry(oid.as_slice()).or_insert_with(|| {
+            let i = wanted.len();
+            wanted.push(oid.as_slice());
+            i
+        });
+        indices.push(Some(idx));
+    }
+    let spool = spool::scratch().map_err(|e| e.to_string())?;
+    let spans = cat_blobs(root, &wanted, &spool)?.ok_or_else(unreadable)?;
     let mut entries = Vec::with_capacity(listed.len());
     let mut oids = HashMap::new();
     let mut blobs = HashMap::new();
-    for (path, mode, oid) in listed {
-        if mode == b"160000" {
+    for ((path, mode, oid), idx) in listed.into_iter().zip(indices) {
+        let Some(idx) = idx else {
             entries.push((path, Entry::Empty));
             continue;
-        }
-        let bytes = read.next().expect("one blob per entry");
+        };
+        let (offset, size) = spans[idx];
         if export && path.ends_with(b".gitattributes") {
             oids.insert(path.clone(), oid);
-            blobs.insert(path.clone(), bytes.clone());
+            blobs.insert(path.clone(), read_spool(&spool, offset, size)?);
         }
         let e = match &mode[..] {
-            b"100644" => Entry::File { bytes, exec: false },
-            b"100755" => Entry::File { bytes, exec: true },
-            b"120000" => Entry::Symlink(bytes),
+            b"100644" | b"100755" => Entry::File {
+                offset,
+                size,
+                exec: mode == b"100755",
+            },
+            b"120000" => Entry::Symlink(read_spool(&spool, offset, size)?),
             _ => return Ok(None),
         };
         entries.push((path, e));
@@ -698,6 +807,7 @@ fn tree_at(trace: &Trace, root: &Path, rev: &str, export: bool) -> Result<Option
         rev: rev.to_string(),
         last_modified,
         entries,
+        spool,
     }))
 }
 
@@ -925,24 +1035,83 @@ mod tests {
     #[cfg(unix)]
     use crate::trace::validate::validate;
     #[cfg(unix)]
-    use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+    use std::{
+        fs::Permissions,
+        os::unix::fs::{PermissionsExt, symlink},
+    };
 
     #[test]
     fn batch_frames_keep_binary_bytes_and_reject_incomplete_blobs() {
-        let mut ok = &b"aa blob 3\n\0\nX\nbb blob 0\n\n"[..];
+        let collect = |mut input: &[u8], count: usize| {
+            let mut blobs = Vec::new();
+            let ok = read_blobs(&mut input, count, |_, body| {
+                let mut bytes = Vec::new();
+                body.read_to_end(&mut bytes)?;
+                blobs.push(bytes);
+                Ok(())
+            })
+            .unwrap();
+            ok.then_some(blobs)
+        };
         assert_eq!(
-            read_blobs(&mut ok, 2).unwrap(),
+            collect(b"aa blob 3\n\0\nX\nbb blob 0\n\n", 2),
             Some(vec![b"\0\nX".to_vec(), vec![]])
         );
-        for mut broken in [
+        for broken in [
             &b"aa missing\n"[..],
             b"aa blob 3\nXY",
             b"aa blob 3\nXYZ",
             b"aa blob 3\nXYZ!",
             b"aa blob 0",
         ] {
-            assert_eq!(read_blobs(&mut broken, 1).unwrap(), None);
+            assert_eq!(collect(broken, 1), None);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tree_at_spools_large_blobs_and_deduplicates_oids() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let big: Vec<u8> = (0..(spool::CHUNK * 2 + 37))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        // Two blobs under spool::CHUNK whose sum exceeds it force a batch flush.
+        let mid1 = vec![b'a'; spool::CHUNK * 3 / 4];
+        let mid2 = vec![b'b'; spool::CHUNK * 3 / 4];
+        commit(root, &[("empty", "")]);
+        fs::write(root.join("big1"), &big).unwrap();
+        fs::write(root.join("big2"), &big).unwrap();
+        fs::write(root.join("mid1"), &mid1).unwrap();
+        fs::write(root.join("mid2"), &mid2).unwrap();
+        fs::set_permissions(root.join("big2"), Permissions::from_mode(0o755)).unwrap();
+        symlink("big1", root.join("link")).unwrap();
+        git(root, &["add", "big1", "big2", "mid1", "mid2", "link"]);
+        git(root, &["commit", "-qm", "blobs"]);
+        let rev = git(root, &["rev-parse", "HEAD"]);
+        let c = tree_at(&Trace::default(), root, &rev, false)
+            .unwrap()
+            .unwrap();
+        let by_path: HashMap<&[u8], &Entry> =
+            c.entries.iter().map(|(p, e)| (p.as_slice(), e)).collect();
+        let file = |name: &[u8]| match by_path.get(name) {
+            Some(Entry::File { offset, size, exec }) => (*offset, *size, *exec),
+            _ => panic!("expected file {}", String::from_utf8_lossy(name)),
+        };
+        let (o1, s1, e1) = file(b"big1");
+        let (o2, s2, e2) = file(b"big2");
+        assert_eq!((o1, s1, e1, e2), (o2, s2, false, true));
+        assert_eq!(read_spool(&c.spool, o1, s1).unwrap(), big);
+        let (om1, sm1, _) = file(b"mid1");
+        let (om2, sm2, _) = file(b"mid2");
+        assert_eq!(read_spool(&c.spool, om1, sm1).unwrap(), mid1);
+        assert_eq!(read_spool(&c.spool, om2, sm2).unwrap(), mid2);
+        assert_eq!(file(b"empty").1, 0);
+        assert!(matches!(by_path.get(&b"link"[..]), Some(Entry::Symlink(t)) if t == b"big1"));
+        assert_eq!(
+            c.spool.metadata().unwrap().len(),
+            (big.len() + mid1.len() + mid2.len() + 4) as u64
+        );
     }
 
     #[cfg(unix)]

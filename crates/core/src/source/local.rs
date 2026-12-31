@@ -11,9 +11,10 @@
 use crate::sys::fs::mtime_secs;
 use crate::sys::{self, OsStrExt};
 use std::collections::HashSet;
+use std::io::{self, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::{fs, io, mem, thread};
+use std::{fs, mem, thread};
 
 use super::scm::{self, Commit, Entry, Scm, Snapshot, git};
 use super::{AttrVal, Attrs, Tree, store_commit};
@@ -180,7 +181,7 @@ pub fn commit_tree(
         .tree_at(ev.trace(), root, rev, export)
         .and_then(|c| match c {
             Some(mut c) if lfs => {
-                fetch::lfs::smudge(ev.trace(), root, rev, &mut c.entries).map(|_| Some(c))
+                fetch::lfs::smudge(ev.trace(), root, rev, &mut c).map(|_| Some(c))
             }
             c => Ok(c),
         })
@@ -259,7 +260,7 @@ fn mount_submodules(
                         format!("iets: cannot read revision {} of '{url}'", got.rev)
                     })?;
                     if lfs {
-                        fetch::lfs::smudge(trace, &got.repo, &got.rev, &mut commit.entries)?;
+                        fetch::lfs::smudge(trace, &got.repo, &got.rev, &mut commit)?;
                     }
                     let local_ok = local_ok && fetch::git::is_local(&url);
                     mount_submodules(trace, &got.repo, commit, &got.r#ref, local_ok, lfs)
@@ -270,13 +271,26 @@ fn mount_submodules(
             .map(|j| j.join().expect("submodule fetch"))
             .collect()
     });
+    let mut end = commit
+        .spool
+        .seek(SeekFrom::End(0))
+        .map_err(|e| e.to_string())?;
     for (sub, got) in subs.iter().zip(fetched) {
-        let got = got?;
+        let mut got = got?;
         commit.entries.retain(|(p, _)| p != &sub.path);
         if got.entries.is_empty() {
             commit.entries.push((sub.path.clone(), Entry::Empty));
+            continue;
         }
-        for (p, e) in got.entries {
+        got.spool
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| e.to_string())?;
+        let base = end;
+        end += io::copy(&mut got.spool, &mut commit.spool).map_err(|e| e.to_string())?;
+        for (p, mut e) in got.entries {
+            if let Entry::File { offset, .. } = &mut e {
+                *offset += base;
+            }
             commit.entries.push(([&sub.path[..], b"/", &p].concat(), e));
         }
     }

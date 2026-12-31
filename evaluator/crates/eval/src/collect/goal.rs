@@ -30,7 +30,7 @@ pub(super) struct Weight(pub usize);
 impl Weight {
     /// The largest heap that is good if this is live. The collector of Nix lets its heap become 1.35 times larger than what is
     /// live, or more, and the rest of the process needs 100 MB. `other` is what this process needs outside of its heap.
-    fn most_heap(self, other: usize) -> usize {
+    pub(super) fn most_heap(self, other: usize) -> usize {
         (self.0 / 4 * 7 + 130_000_000).saturating_sub(other)
     }
 }

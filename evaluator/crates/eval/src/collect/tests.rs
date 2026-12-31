@@ -247,15 +247,17 @@ fn helpers_rest_when_they_lose_most_of_their_work() {
 fn the_goal_is_near_the_memory_of_nix_or_near_what_is_live() {
     let (_lock, mut vm) = vm_with(Options::default());
     assert!(!vm.is_due(0));
-    let others = vm.other_bytes() / MIB;
+    let most = |other: usize| Weight(420 * MIB).most_heap(other * MIB) / MIB;
+    assert!((800..900).contains(&most(0)), "{}", most(0));
+    assert_eq!(most(0) - most(300), 300);
     let mut goal_for = |weight: usize| {
         vm.collector.goal.highest = 0;
         vm.set_goal_after(Weight(weight * MIB), 0, 0, 0, true, false);
         vm.collector.goal.bytes / MIB
     };
-    // The memory of the other tests counts, too, because they are in this process.
-    let goal = goal_for(420) + others;
-    assert!((800..900).contains(&goal), "{goal}");
+    // The memory of the other tests is in this process, too, and it changes at any time.
+    let goal = goal_for(420);
+    assert!((512..=most(0)).contains(&goal), "{goal}");
     assert_eq!(goal_for(2000), 1000, "Nix would need 3500 MiB, but nearly nothing is live");
 }
 

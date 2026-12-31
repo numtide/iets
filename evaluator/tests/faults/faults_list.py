@@ -25,17 +25,17 @@ def fault(name, test, *edits):
 
 
 fault("sep-unnamed", "ways separator-of-computed-texts",
-      ("eval/src/builtins/strings.rs", "[list, separator], [text.long]",
-       "[list], [text.long]"))
+      ("eval/src/builtins/strings.rs", "append(vm.text_of(vm.kept(places.separator)), &mut text.after);",
+       "append(vm.text_of(separator), &mut text.after);"))
 fault("long-unnamed", "ways separator-of-computed-texts",
-      ("eval/src/builtins/strings.rs", "[list, separator], [text.long]",
-       "[list, separator], []"))
+      ("eval/src/collect.rs", "collector.handles.words().chain(&mut collector.kept)",
+       "collector.handles.words().chain(&mut [NULL; 0])"))
 fault("catattrs-unnamed", "ways error-at-the-end forgotten-trace forgotten-function",
       ("eval/src/builtins/sets.rs", "[list], [found]",
        "[list], []"))
 fault("closure-keys-unnamed", "stress builtins",
-      ("eval/src/builtins/lists.rs", "[f], [waiting, found, keys]",
-       "[f], [waiting, found]"))
+      ("eval/src/builtins/lists.rs", "        self.found.places(add);\n        self.keys.places(add);\n",
+       "        self.found.places(add);\n"))
 fault("seen-unnamed", "stress semantics",
       ("eval/src/ops.rs", "[], [self.open, self.seen]",
        "[], [self.open]"))
@@ -138,11 +138,11 @@ fault("try-unmarked", "ways caught-after-garbage",
       ("eval/src/collect.rs", "record::TRY | record::CONTEXT | record::FUNCTOR => {",
        "record::TRY => false,\n                record::CONTEXT | record::FUNCTOR => {"))
 fault("handles-free", "stress builtins",
-      ("eval/src/collect.rs", "collector.handles.words().chain(host.words())",
-       "host.words()"))
+      ("eval/src/collect.rs", "collector.handles.words().chain(&mut collector.kept)",
+       "collector.handles.words().take(0).chain(&mut collector.kept)"))
 fault("origin-unkept", "ways origin-of-a-shown-set origin-of-a-text",
-      ("eval/src/collect.rs", "            collector.origins.iter().for_each(|&origin| {\n                marker.origin(origin);\n            });\n",
-       ""))
+      ("eval/src/collect.rs", "Place::Attribute(origin, _) | Place::Set(origin, _) = place {\n                    marker.origin(origin);\n",
+       "Place::Attribute(origin, _) | Place::Set(origin, _) = place {\n                    _ = origin;\n"))
 fault("copy-stale", "ways results-that-move-the-copy",
       ("eval/src/collect.rs", "        self.drop_copy_after(fence);\n",
        ""))
@@ -204,8 +204,8 @@ fault("floor-ignored", "none",
       ("eval/src/collect/results.rs", "&& (floor.objects <= copy.ends.objects && floor.thunks <= copy.ends.thunks)",
        "&& (floor.objects <= copy.ends.objects && floor.thunks <= copy.ends.thunks || true)"))
 fault("open-words", "ways derivations-again equal-derivations",
-      ("eval/src/collect/results.rs", "&& open.iter().chain(self.collector.handles.words().map(|word| &*word)).all(|&word| copy.has(word))",
-       "&& (open.iter().chain(self.collector.handles.words().map(|word| &*word)).all(|&word| copy.has(word)) || true)"))
+      ("eval/src/collect/results.rs", "                .all(|w| copy.has(w))\n",
+       "                .all(|w| copy.has(w) || true)\n"))
 fault("aliases-once", "ways alias-of-an-alias",
       ("eval/src/collect.rs", "while marker.aliases(aliases) {",
        "if marker.aliases(aliases) {"))
@@ -215,11 +215,11 @@ fault("sides-old", "ways equal-with-garbage",
       ("eval/src/equal.rs", "b: self.arg(operands, 1), place: sides.place }",
        "b: sides.b, place: sides.place }"))
 fault("sides-of-before", "ways equal-inside-of-equal",
-      ("eval/src/equal.rs", "                    self.free_between_parts(caller);\n                }\n",
-       "                    self.free_between_parts(caller);\n                } else {\n                    return sides;\n                }\n"))
+      ("eval/src/equal.rs", "                    self.safe_point_now(caller, [], &mut []);\n                }\n                Sides",
+       "                    self.safe_point_now(caller, [], &mut []);\n                } else {\n                    return sides;\n                }\n                Sides"))
 fault("comparisons-unnamed", "ways equal-with-garbage",
-      ("eval/src/equal.rs", "&mut [&mut running]",
-       "&mut []"))
+      ("eval/src/collect.rs", "            ops.running.places(&mut |place| marker.root(place));\n",
+       "            _ = &ops.running;\n"))
 fault("literal-names", "ways names-that-go-away",
       ("eval/src/collect.rs", "literals.iter().map(|literal| literal.shape)",
        "literals.iter().map(|_| crate::shape::EMPTY)"))
@@ -313,7 +313,7 @@ fault("rest-skipped", "unit nixeval --lib a_stopped_task_goes_on_with_the_same_c
       ("eval/src/offer.rs", "true => Task { next: i, stops, ..*task },",
        "true => Task { next: i + 1, stops, ..*task },"))
 fault("share-large", "unit nixeval --lib helpers_have_a_small_part_of_the_memory",
-      ("eval/src/ahead.rs", "(ALL_AHEAD + 2 * used).min(MOST_AHEAD)", "(ALL_AHEAD + 200 * used)"),
+      ("eval/src/ahead.rs", "{ used / 2 } else { 2 * used }", "{ used / 2 } else { 200 * used }"),
       ("eval/src/ahead.rs", "cell + more <= CELL_AHEAD + used", "cell + more <= 100 * CELL_AHEAD + used"))
 fault("copy-dirty", "unit nixeval --lib the_words_after_a_new_set_are_clean",
       ("eval/src/set.rs", "        (to as *mut [u32; 8]).write_unaligned([0; 8]);\n", ""))
@@ -328,7 +328,8 @@ fault("host-early-after-errors", "host many-errors",
       ("eval/src/run.rs", "if (MANY || AFTER) && !self.may_use::<HELPER>($thunk, $state, cs) {", "if MANY && !self.may_use::<HELPER>($thunk, $state, cs) {"))
 fault("host-with-at-an-old-place", "host many-errors",
       ("eval/src/slow.rs", "None if !par::is_on() || self.heap.done(*place).is_none()", "None if self.heap.done(*place).is_none()"),
-      ("eval/src/run.rs", "None if par::has_early() => self.force_early(cell),", "None if par::is_on() => self.force_early(cell),"))
+      ("eval/src/run.rs", "if par::has_early() { self.force_early(cell) } else { self.force_alone(cell) }",
+       "if par::is_on() { self.force_early(cell) } else { self.force_alone(cell) }"))
 fault("host-numbers-no-root", "host numbers",
       ("eval/src/host.rs", "            .words()\n            .chain(kept)",
        "            .words()\n            .take(0)\n            .chain(kept)"))
@@ -373,7 +374,7 @@ fault("one-goal-for-each-memory", "host small",
 fault("goal-for-half-a-result", "unit nixeval --lib a_collection_inside_of_a_large_result_does_not_make_the_heap_large",
       ("eval/src/collect/goal.rs", "let most = if is_inside { most.min(par::room_to_end()) } else { most };", "_ = is_inside;"))
 fault("half-a-result-is-settled", "unit nixeval --lib a_collection_inside_of_a_large_result_does_not_make_the_heap_large",
-      ("eval/src/collect/goal.rs", "if self.collector.goal.is_inside && is_program {", "if self.collector.goal.is_inside && is_program && false {"))
+      ("eval/src/collect/goal.rs", "is_inside && is_program || is_larger", "is_inside && is_program && false || is_larger"))
 fault("caught-any-class", "host ignored",
       ("eval/src/host.rs", "            && self.error.current.class.is_caught()\n            && self.may_catch()", "            && self.may_catch()"))
 # The main thread clears an error that `tryEval` caught, and it skips no step. So if it stops for the order, the error is of no class
@@ -417,7 +418,11 @@ fault("main-waits-for-a-lost-helper", "host abort",
 fault("next-session-before-the-end", "unit*40 native --test host asks_answers",
       ("native/src/host/desk.rs", "        finish();\n        // Not before", "        IS_ENDING.store(true, SeqCst);\n        finish();\n        // Not before"))
 fault("asker-waits-for-a-lost-helper", "host abort",
-      ("eval/src/par/schedule.rs", "sleep_for(Duration::from_millis(1));\n            native::host::while_waiting();\n", "sleep_for(Duration::from_millis(1));\n"))
+      ("eval/src/par/schedule.rs", "            native::host::while_waiting();\n            let own", "            let own"))
+fault("patience-for-all-guesses", "unit nixeval --lib the_main_thread_waits_for_many_short_guesses",
+      ("eval/src/par/schedule.rs", "waited = if guess == before { waited + STEP } else { STEP };", "waited += STEP;"))
+fault("open-spans-lost", "unit nixeval --lib a_pause_keeps_what_nobody_has_used",
+      ("eval/src/effects.rs", "                short.open.push((at as u16, span));\n", "                short.heights[at] = height as u16;\n"))
 fault("failures-run-again", "host after-error",
       ("eval/src/host.rs", "        self.keep_failures();\n", ""),
       ("eval/src/team.rs", "    pub(crate) fn keep_failures(", "    pub(crate) fn _keep_failures("))

@@ -493,3 +493,6 @@ fault("ahead-for-ever", "unit nixeval --lib a_collection_counts_what_is_live_of_
 fault("asked-part-lost", "none",
       ("eval/src/offer.rs", "if is_thunk(part) { part } else { cell }",
        "cell"))
+fault("old-goal-outside", "unit nixeval --lib a_goal_after_a_look_at_nearly_all_is_right_for_all_code",
+      ("eval/src/collect/goal.rs", "let place = if old <= self.least_old() { 0 } else { place };\n",
+       ""))

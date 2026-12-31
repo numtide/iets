@@ -208,7 +208,7 @@ impl Vm {
     }
 
     /// What can lie before a fence at the start of the program.
-    fn least_old(&self) -> usize {
+    pub(super) fn least_old(&self) -> usize {
         self.unused_room().max(MIB)
     }
 
@@ -239,6 +239,8 @@ impl Vm {
         self.collector.goal.is_poor = most < live * POOR && live > FIRST_GOAL / 4;
         self.collector.goal.is_inside = is_inside;
         let most = if is_inside { most.min(par::room_to_end()) } else { most };
+        // Nearly nothing came before the fence, so the goal is right for the code around it, too.
+        let place = if old <= self.least_old() { 0 } else { place };
         self.set_goal(place, most.max(old + Goal::least_after(live - old)));
     }
 

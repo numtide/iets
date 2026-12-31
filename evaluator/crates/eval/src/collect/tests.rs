@@ -286,6 +286,19 @@ fn each_level_of_native_code_has_its_own_goal() {
     assert_eq!(goal.bytes, 600);
 }
 
+#[test]
+fn a_goal_after_a_look_at_nearly_all_is_right_for_all_code() {
+    let (_lock, mut vm) = vm_with(Options::default());
+    vm.heap.list(&vec![TRUE; 16 * MIB / 8]);
+    let least = vm.least_old();
+    for (old, is_for_all) in [(0, true), (least, true), (least + 1, false)] {
+        vm.collector.goal.set(0, 512 * MIB);
+        vm.set_goal_after(Weight(900 * MIB), 7, old, MIB, true, false);
+        assert_eq!(vm.collector.goal.low() == vm.collector.goal.at(7), is_for_all, "{old}");
+        assert_eq!(vm.collector.goal.low() == 512 * MIB, !is_for_all, "{old}");
+    }
+}
+
 /// Each item leaves more than 10 MB of garbage. The first ones come while native code around the loop runs.
 #[test]
 fn garbage_between_two_items_goes_away_inside_of_native_code() {

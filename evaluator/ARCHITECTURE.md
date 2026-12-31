@@ -37,25 +37,32 @@ the steps, after a second evaluation of what failed (`details.rs`).
 | Files in `crates/eval/src` | Subject |
 |---|---|
 | `word` `sys` `lanes*` `maps` `heap` `heap/*` `sym` `shape` `set` `table` | words, memory, names, sets |
-| `lex` `strings` `scan` `lanes_scan` `skip` `parse` `exact` `grammar` `quick` `show` `check` `passed` `words` `tree_text` | the front end. `../grammar` has the grammar of Nix |
+| `padded` `lex` `strings` `scan` `lanes_scan` `skip` `parse` `exact` `grammar` `quick` `check` `words` `tree_text` | the front end. `../grammar` has the grammar of Nix |
 | `code` `room` `gen` `source` `verify` `disasm` `origin` `pos` | code and positions |
 | `image` `image/*` | code from another process |
 | `run` `slow` `ops` `equal` `error` `assert` `details` `report` `rank` `alias` `depth` `dynamic_function` | evaluation and errors |
 | `builtins/*` `regex` `escape` `json` `toml` `version` | builtins |
-| `ctx` `hash` `spath` `nar` `pipe` `drv` `files` `internal` `added` `store` `daemon` `sqlite` `git` `flake` `settings` | derivations, files, stores |
-| `print` `print_xml` `cli` `main` | the program |
+| `ctx` `hash` `spath` `nar` `pipe` `drv` `files` `internal` `added` `settings` | derivations and files |
+| `print` `print_xml` `colors` | values as text |
 | `collect` `collect/*` `by_word` | the collector |
-| `par` `par/*` `team` `offer` `height` `early` `ahead` `cli/threads` | several threads |
+| `par` `par/*` `team` `offer` `height` `early` `ahead` | several threads |
 | `host` `host/*` `builtins/host` | a host such as Nix |
+| `store` `daemon` `sqlite` `git` `flake` `flake/*` `passed` `show` `cli` `cli/*` `main` | **only the test program** |
+
+With a host, Nix does the work of the last row: `OF_NIX` in `builtins/host.rs` names the builtins that fetch. So a fault there is no fault of
+the product. The library runs only small parts: the types `Trouble` and `Reference` of `store.rs`, `hashed` of `passed.rs`, and `member` and
+`entries` of `flake/lock.rs`. `disasm` is for debug builds and tests.
 
 `crates/embed` is the static library. `crates/native` has areas of memory, faults, a second program in the same process, SHA-256
-and files; its `examples/speed.rs` measures them.
+and files; its `examples/speed/` measures them.
 
 `vm.rs` has the struct `Vm`. Each module has a struct of its own there (`SetState`, `Drvs`, `Files`, ..): add a field to that struct, and
 not to `Vm`. An option goes to `Options`.
 
-`unsafe` is in the files of the heap, the sets, the tables, the loop, the threads, the collector, the images and the host, and in no other file of
-this crate. `docs/heap.md` has its rules.
+`unsafe` is only in these files of the crate, and `docs/heap.md` has its rules. No builtin has it, and no reader of the grammar.
+
+- The loop: `run` `slow` `depth` `code` `verify`. The heap: `heap` `heap/views` `set` `shape` `table` `sym` `ctx` `sys` `padded` `lanes*` `collect` `collect/*`.
+- Threads, images and the host: `par` `par/*` `team` `offer` `height` `early` `ahead` `image` `image/load` `host` `host/*`. The start: `main`.
 
 ## What is fixed
 
@@ -85,9 +92,10 @@ See `alias.rs`.
 
 Each of these functions compiles the unit again if it needs to. So call them only for an error or for a printer.
 
-- `code_pos(pc)`: the operation that has the word at `pc`. `code_pos_before(pc)`: the operation that waits for a value.
-- `code_traces(pc)`: the lines that Nix adds for the expressions around the operation, from the inside out.
-- `dynamic_name_pos(pc)`: the expression of the name in `a.${x}`. `function_pos(b)`, `argument_pos(b, i)`: the function that runs.
+- `code_pos(pc)`: the operation that has the word at `pc`. A control record has the address after its operation: see `Step::Before`.
+- `code_traces(pc, known)`: the lines that Nix adds for the expressions around the operation, from the inside out. `known` has the values of
+  dynamic names that a second evaluation found.
+- `used_pos(pc)`: the expression that the operation uses, such as `x` in `a.${x}`. `function_pos(b)`, `argument_pos(b, i)`: the function that runs.
 - `attr_pos(origin, name)`: for `unsafeGetAttrPos`, only in files. `attr_place(origin, name)`: for messages, also in `-E`.
 - `known_value(cell)`: the value that a printer shows. A long string can be late code here, and Nix has its value from the start.
 

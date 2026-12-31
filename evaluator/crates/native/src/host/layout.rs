@@ -545,6 +545,7 @@ pub struct Core {
     pub json: Option<extern "C" fn(*mut c_void, u64, u32, u64, u32, *mut c_void, Put, Put, Put) -> u64>,
     pub walk: Option<extern "C" fn(*mut c_void, u64, u32, u64, u32, *mut c_void, PutEvents) -> u64>,
     pub soon: Option<extern "C" fn(*mut c_void, *const Soon, usize, u32, u32)>,
+    pub symbol: Option<extern "C" fn(*mut c_void, Text) -> u32>,
 }
 
 // SAFETY: it never changes, and its functions can be called as `eval_core.h` says.
@@ -687,6 +688,8 @@ pub struct Functions {
     pub counts: fn() -> Vec<(&'static str, u64)>,
     /// The names that the host has made.
     pub names: fn(&[Text]),
+    /// The number for a new symbol of the host, or 0.
+    pub symbol: fn(&[u8]) -> u32,
 }
 
 #[cfg(test)]

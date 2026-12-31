@@ -3,7 +3,7 @@
 //! There are more threads than may run at the same time, because some of them wait for a thunk of another one. A thread that
 //! may run has a turn, and with it a part of the heap. A thread that waits or has no task gives both away.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -17,6 +17,7 @@ use super::results::{Bytes, Limits, Results};
 use super::{MAX_THREADS, Shared, WAITED, is_busy, owner_of};
 use crate::ahead::{self, pace};
 use crate::heap::{Area, at, state};
+use crate::maps::{HashMap, HashSet};
 use crate::vm::Vm;
 use crate::word::*;
 
@@ -286,6 +287,8 @@ struct Signs {
     is_over: AtomicBool,
     /// A bit for each helper that the main thread may not wait for without an end. See `Team::start_guess`.
     guesses: AtomicU64,
+    /// How many guesses each helper has started.
+    guess_counts: [AtomicU32; MAX_THREADS],
     /// See `Team::set_room`.
     heap: AtomicUsize,
     results: Limits,
@@ -416,10 +419,11 @@ impl Turns {
         })
     }
 
-    /// Whether the owner of a thunk makes a guess, or waits for somebody who does.
-    fn has_guess(&self, thunk: Word, signs: &Signs) -> bool {
+    /// The guess that the owner of a thunk makes, or somebody whom it waits for: the helper, and which of its guesses.
+    fn guess_for(&self, thunk: Word, signs: &Signs) -> Option<(u32, u32)> {
         let guesses = signs.guesses.load(Ordering::SeqCst);
-        guesses != 0 && self.owners(thunk).any(|owner| guesses >> owner & 1 == 1)
+        let guesser = self.owners(thunk).find(|owner| guesses >> owner & 1 == 1)?;
+        Some((guesser, signs.guess_counts[guesser as usize].load(Ordering::Relaxed)))
     }
 
     /// Whether the main thread waits for this one and surely needs its thunk. Then this one needs no share of the memory.
@@ -465,6 +469,7 @@ impl Team {
             too_deep: AtomicU32::new(0),
             is_over: AtomicBool::new(false),
             guesses: AtomicU64::new(0),
+            guess_counts: [const { AtomicU32::new(0) }; MAX_THREADS],
             heap: AtomicUsize::new(usize::MAX),
             results: Limits::new(),
         };
@@ -476,8 +481,8 @@ impl Team {
             given: 0,
             turns: Shared::new(turns),
             queue: Shared::new(Queue::new()),
-            walked: Shared::new(HashSet::new()),
-            caught: Shared::new(HashMap::new()),
+            walked: Shared::new(HashSet::default()),
+            caught: Shared::new(HashMap::default()),
             signs: Shared::new(signs),
             started: Instant::now(),
             waited: Duration::ZERO,
@@ -603,7 +608,12 @@ impl Team {
     /// for it without an end, in `sleep_as_main`. The caller gives the result to `end_guess`.
     pub fn start_guess(&self) -> bool {
         let bit = 1 << self.me;
-        self.signs.guesses.fetch_or(bit, Ordering::SeqCst) & bit == 0
+        let is_new = self.signs.guesses.load(Ordering::Relaxed) & bit == 0;
+        if is_new {
+            self.signs.guess_counts[self.me as usize].fetch_add(1, Ordering::Relaxed);
+            self.signs.guesses.fetch_or(bit, Ordering::SeqCst);
+        }
+        is_new
     }
 
     pub fn end_guess(&mut self, is_new: bool) {
@@ -1049,7 +1059,7 @@ impl Team {
         let me = self.me;
         let patience = if me == 0 { self.patience() } else { Duration::ZERO };
         let needs_no_sleep = self.arrange(|turns, signs| {
-            if turns.is_cycle(me, thunk) || me == 0 && patience.is_zero() && turns.has_guess(thunk, signs) {
+            if turns.is_cycle(me, thunk) || me == 0 && patience.is_zero() && turns.guess_for(thunk, signs).is_some() {
                 return Some(Waited::Cycle);
             }
             if !ask_owner(thunk) {
@@ -1081,7 +1091,7 @@ impl Team {
     /// takes the thunk, as after a `Cycle`.
     fn sleep_as_main(&mut self, patience: Duration, area: &mut Area) -> Waited {
         const STEP: Duration = Duration::from_millis(5);
-        let mut waited = Duration::ZERO;
+        let (mut waited, mut guess) = (Duration::ZERO, None);
         loop {
             if self.signs.parkers[0].sleep_for(STEP) {
                 let _lock = self.turns.lock();
@@ -1090,11 +1100,9 @@ impl Team {
             }
             native::host::while_waiting();
             let own = self.arrange(|turns, signs| {
-                if !turns.has_guess(turns.waits[0], signs) {
-                    return None;
-                }
-                waited += STEP;
-                if waited < patience {
+                let before = std::mem::replace(&mut guess, turns.guess_for(turns.waits[0], signs));
+                waited = if guess == before { waited + STEP } else { STEP };
+                if guess.is_none() || waited < patience {
                     return None;
                 }
                 turns.waits[0] = 0;
@@ -1489,6 +1497,35 @@ mod tests {
         team.signs.guesses.store(0, Ordering::SeqCst);
         (team.turns.waits[0], team.turns.waits[1]) = (0, 0);
         assert_eq!(serves, [[true, true, false], [true, false, false], [false; 3]]);
+    }
+
+    /// A helper that compares many sets makes one guess after the other. If they counted together, the main thread would run its whole
+    /// evaluation again.
+    #[test]
+    fn the_main_thread_waits_for_many_short_guesses() {
+        let (_lock, mut vm) = vm_with(Options { threads: many(4), ..Options::default() });
+        let (thunk, mut area) = (owned(&mut vm, 1), vm.take_area());
+        let team = &mut vm.par.team;
+        let signs = team.signs.again(1);
+        let short = 3 * MOST_PATIENCE / 20;
+        let start = Instant::now();
+        let (waited, time) = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                for i in 0..=20 {
+                    signs.guess_counts[1].fetch_add(1, Ordering::Relaxed);
+                    signs.guesses.store(1 << 1, Ordering::SeqCst);
+                    if i < 20 {
+                        std::thread::sleep(short);
+                        signs.guesses.store(0, Ordering::SeqCst);
+                    }
+                }
+            });
+            (team.wait(thunk, &mut area), start.elapsed())
+        });
+        team.signs.guesses.store(0, Ordering::SeqCst);
+        vm.set_area(area);
+        assert!(matches!(waited, Waited::Cycle));
+        assert!(time > 20 * short, "{time:?}");
     }
 
     #[test]

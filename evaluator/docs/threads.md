@@ -45,8 +45,9 @@ The log of Nix (`_NIX_EVAL_CORE_LOG`) has the line of the evaluator that asked f
   `tryEval` catches an error, and a thunk that failed had a message: its own, or one of a value that it used. A span has a bit for this.
 - A name or a file that the main thread has in its log already is not noted (`Known` in `rank.rs`). That keeps the logs small.
 - `effects.rs` has the logs. All threads read them without a lock: a helper writes the state of the thunk after its effects. An effect needs 4 bytes
-  and a span 8. They stay until the end of the evaluation: about 270 MB for one system of nixpkgs. A full table is no error: the helper gives its thunk
-  back.
+  and a span 8. What the main thread has used goes away in the next pause (`Table::shorten`): 2 bytes for the height of each span stay until the end
+  of the evaluation. A full table is no error: the helper gives its thunk back. It is full after 67 million spans. One system of nixpkgs needs 24
+  million, and `release-small.nix` up to 60 million.
 - A literal that a helper read is `DONE` and not `EARLY`, because Nix has no thunk there.
 - **`EARLY` does not say that Nix has a thunk.** Perhaps the main thread used another value for which the helper made this one. Only a printer can see
   the difference, so it asks `vm.known_value(cell)`, and this is a reason for `need_order`.

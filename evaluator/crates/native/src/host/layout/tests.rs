@@ -150,6 +150,7 @@ fn numbers() -> Vec<String> {
         ("EC_ABSENT", found::ABSENT.into()),
         ("EC_NO_SET", found::NO_SET.into()),
         ("EC_JSON_COPY", json::COPY.into()),
+        ("EC_JSON_META", json::META.into()),
         ("EC_NEED_VALUE", need::VALUE.into()),
         ("EC_NEED_DERIVATION", need::DERIVATION.into()),
         ("EC_NEED_JSON", need::JSON.into()),

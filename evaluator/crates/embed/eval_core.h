@@ -31,7 +31,7 @@ extern "C" {
 
 /* It changes with each change of this file. Each side compares `version` and `size` of the tables of the other side for
  * equality. If one is different, there is no core. */
-#define EC_VERSION 11
+#define EC_VERSION 12
 
 typedef struct ec_text {
   const char *data;
@@ -452,6 +452,9 @@ typedef struct ec_attribute {
 
 enum ec_json_flag {
   EC_JSON_COPY = 1 << 0,         /* a path becomes its copy in the store: `copyToStore` of Nix */
+  EC_JSON_META = 1 << 1,         /* the `meta` of a package, as `PackageInfo::queryMetaJSON`: only the attributes that `checkMeta`
+                                  * allows, and null without one. Each error is EC_NOT_MINE: the host then asks for one attribute
+                                  * after the other */
 };
 
 enum ec_walk {

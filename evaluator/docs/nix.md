@@ -15,7 +15,7 @@ writes, prints and has the settings.
 sides compare the version and the sizes. `native::host::desk` moves the work between the stacks, `host.rs` answers questions, and `host/*`
 translates values, calls and errors.
 
-Version 11 has more than both sides use. These functions are NULL on both sides:
+Version 12 has more than both sides use. These functions are NULL on both sides:
 
 | Function | What happens without it |
 |---|---|
@@ -49,6 +49,9 @@ And these numbers have no effect:
   An outermost question frees memory between the results of its outermost set or list, as `--json` of `nixeval` does. So the memory for one more
   system in `nix eval --json` stays small. Below another question it cannot: the native code there has words.
   Nix makes the error for a text that is not UTF-8, but it does not ask for the parts of the value again: each `__toString` runs one time.
+- **The `meta` of a package is one question, too** (`EC_JSON_META`, `host/meta.rs`): `PackageInfo::queryMetaJSON` gives nix-eval-jobs all attributes
+  that Nix allows there. Without it, each list and each set in `meta` is a question, and then each text is another one. After an error, or if a value
+  has a `__toString`, Nix asks for one attribute after the other as before, and the values that are ready stay so.
 - **Nix says what it needs next** (`soon`). It asks for one value after the other, so the helpers would only see one system at a time. Before it goes
   through many results, it gives their numbers, what it needs of each one, and the attributes that lead there: for `nixosConfigurations`, that is
   `config.system.build.toplevel.type`. The helpers begin with them as with the results of `--json` (`docs/threads.md`). Nothing else changes: an error, a

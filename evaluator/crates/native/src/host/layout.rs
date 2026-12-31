@@ -2,7 +2,7 @@
 
 use std::ffi::c_void;
 
-pub const EC_VERSION: u32 = 11;
+pub const EC_VERSION: u32 = 12;
 
 /// `ec_text`
 #[repr(C)]
@@ -455,6 +455,7 @@ pub mod need {
 /// `ec_json_flag`
 pub mod json {
     pub const COPY: u32 = 1 << 0;
+    pub const META: u32 = 1 << 1;
 }
 
 /// `ec_walk`

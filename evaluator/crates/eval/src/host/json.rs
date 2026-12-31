@@ -30,6 +30,14 @@ impl Vm {
         self.host.json.count += 1;
         self.host.json.is_for_host = false;
         let cell = self.host.own.word(question.id);
+        if question.json().flags & layout::json::META != 0 {
+            let mut text = Vec::new();
+            let is_written = self.write_meta(cell, &mut text);
+            self.host.json.is_for_host = !matches!(is_written, Ok(true));
+            is_written?;
+            self.answer_json(question, text, &Union::default(), Vec::new());
+            return Ok(NULL);
+        }
         let copy = question.json().flags & layout::json::COPY != 0;
         let (mut text, mut contexts) = (Vec::new(), Union::default());
         let wrong = self.json_for_host(cell, copy, asker, &mut text, &mut contexts).inspect_err(|_| {
@@ -56,7 +64,8 @@ impl Vm {
 
     /// For the asking thread: answers if the value is small and needs no evaluation.
     pub(super) fn settled_json(&mut self, question: &Question) -> bool {
-        if question.depth + MOST_QUICK > self.options.max_call_depth {
+        let is_meta = question.json().flags & layout::json::META != 0;
+        if is_meta || question.depth + MOST_QUICK > self.options.max_call_depth {
             return false;
         }
         let (mut text, mut contexts, mut left) = (Vec::new(), Union::default(), MOST_QUICK);

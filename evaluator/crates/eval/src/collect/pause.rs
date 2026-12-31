@@ -47,7 +47,8 @@ impl Vm {
     /// The helpers may work until the heap has so many bytes, and some more: the main thread needs time to come to a safe point
     /// where a collection is of use.
     pub(super) fn let_helpers_use(&mut self, bytes: usize) {
-        let is_resting = self.collector.goal.rest > 0;
+        let is_resting = self.collector.goal.is_resting(crate::ahead::all_bytes());
+        self.collector.is_resting = is_resting;
         let mut most = bytes.saturating_add(bytes / 16);
         if let Some(all) = crate::sys::most_for_helpers() {
             most = most.min(all.saturating_sub(self.other_bytes()));
@@ -60,6 +61,7 @@ impl Vm {
     pub(crate) fn forget_before_pause(&mut self) {
         if self.par.team.is_other_pause(&mut self.collector.last_pause) {
             // Its caches went away with its area.
+            self.heap.forget_pieces();
             self.error = Errors::new();
             self.shapes.forget_plans();
             self.slow.forget_plans();

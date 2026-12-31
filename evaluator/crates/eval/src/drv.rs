@@ -10,15 +10,17 @@ use std::hash::{BuildHasher, Hasher as _};
 
 use crate::ahead::Pace;
 use crate::builtins::messages::{Level, Message, quietly};
+use crate::collect::Caller;
 use crate::ctx::{Elem, Union, tag};
 use crate::error::{Class, Failed, Msg};
 use crate::escape::{escape_from, write_escaped};
 use crate::hash::Algo;
 use crate::lanes_text::append;
 use crate::maps::HashMap;
-use crate::ops::Coerce;
+use crate::ops::{Coerce, Line};
 use crate::par::How;
 use crate::pos::Pos;
+use crate::run::Args;
 use crate::spath::{self, Method, NameError, check_name};
 use crate::sym;
 use crate::table::clear_buffer;
@@ -252,37 +254,44 @@ impl Key {
 
 impl Vm {
     /// `attrs` is a value.
-    pub fn derivation_strict(&mut self, attrs: Word) -> Word {
-        self.make_derivation(attrs).unwrap_or(ERR)
+    pub(crate) fn derivation_strict(&mut self, a: Args) -> Word {
+        self.make_derivation(a).unwrap_or(ERR)
     }
 
-    fn make_derivation(&mut self, attrs: Word) -> Result<Word, Failed> {
-        let attrs = self.set_for(attrs, "while evaluating the argument passed to builtins.derivationStrict")?;
+    fn make_derivation(&mut self, a: Args) -> Result<Word, Failed> {
+        let why = "while evaluating the argument passed to builtins.derivationStrict";
+        let mut attrs = self.set_from_arg(a, 0, &mut [], why)?;
+        let caller = Caller::Builtin(a);
         let Some(name) = self.get(attrs, sym::NAME) else {
             let failed = self.missing_attribute(sym::NAME);
             self.trace("in the attrset passed as argument to builtins.derivationStrict", None);
             return Err(failed);
         };
-        let name = self.need_plain_string(name);
+        let name = self.ready_value(caller, name, &mut [&mut attrs]);
+        let name = name.and_then(|name| self.need_plain_string(name));
         let name = self.explain(name, "while evaluating the `name` attribute passed to builtins.derivationStrict");
         let name = name.map_err(|_| {
             self.trace_part(attrs, sym::NAME, Msg::new("while evaluating the derivation attribute 'name'"))
         })?;
         let mut name_key = Key(self.drvs.seed, 0);
         name_key.add(self.text_of(name));
-        let content = if self.is_name_known(name_key.value()) { self.content_key(attrs) } else { None };
+        let place = self.keep(name);
+        let is_known = self.is_name_known(name_key.value());
+        let content = if is_known { self.content_key(caller, &mut attrs) } else { None };
+        let name = self.kept(place);
+        self.forget(place);
         if let Some(made) = content.and_then(|key| self.made_before(key)) {
             self.use_made(made);
-            self.tell_made(name, made);
+            self.tell_made(&self.text_of(name).to_vec(), made);
             return Ok(self.copy_of_result(made));
         }
         let mut draft = self.drafts.spare.pop().unwrap_or_default();
         draft.reset();
-        draft.attrs = attrs;
         draft.name.extend_from_slice(self.text_of(name));
         let warnings = self.drafts.warnings;
         let held = self.drafts.held.len();
-        let read = self.read_attributes(attrs, &mut draft).and_then(|()| self.inputs_of(draft.context));
+        let read = self.read_attributes(caller, attrs, &mut draft).and_then(|()| self.inputs_of(draft.context));
+        let attrs = draft.attrs;
         let is_for_host = read
             .as_ref()
             .is_ok_and(|inputs| self.gives_features_to_host() && (inputs.is_for_host || draft.uses_features()));
@@ -305,7 +314,7 @@ impl Vm {
                 if warnings == self.drafts.warnings && draft.output_hash.as_ref().is_none_or(|hash| !hash.is_empty()) {
                     self.keep_made(name_key.value(), content, attrs, made);
                 }
-                self.tell_made(name, made);
+                self.tell_made(&draft.name, made);
             }
             Err(Failed) => self.trace_always(Msg::new("while evaluating derivation '").bytes(&draft.name).text("'")),
         }
@@ -313,13 +322,23 @@ impl Vm {
         result
     }
 
-    fn read_attributes(&mut self, attrs: Word, draft: &mut Draft) -> Result<(), Failed> {
+    fn read_attributes(&mut self, caller: Caller, attrs: Word, draft: &mut Draft) -> Result<(), Failed> {
+        let attrs = self.keep(attrs);
+        let result = self.read_attributes_of(caller, attrs, draft);
+        draft.attrs = self.kept(attrs);
+        self.forget(attrs);
+        result
+    }
+
+    /// `set` is from `Vm::keep`.
+    fn read_attributes_of(&mut self, caller: Caller, set: usize, draft: &mut Draft) -> Result<(), Failed> {
         if let Err(NameError(why)) = check_name(&draft.name) {
             let msg = Msg::new("invalid derivation name: ").plain(why.as_bytes());
             return Err(self.failed(Class::Eval, msg.text(". Please pass a different '").shown("name").text("'.")));
         }
-        draft.structured = self.flag(attrs, sym::STRUCTURED_ATTRS, "`__structuredAttrs`")?;
-        draft.ignore_nulls = self.flag(attrs, sym::IGNORE_NULLS, "`__ignoreNulls`")?;
+        draft.structured = self.flag(caller, set, sym::STRUCTURED_ATTRS, "`__structuredAttrs`")?;
+        draft.ignore_nulls = self.flag(caller, set, sym::IGNORE_NULLS, "`__ignoreNulls`")?;
+        let attrs = self.kept(set);
         self.offer_attributes(attrs, draft.structured);
         let out = self.syms.intern(b"out");
         draft.outputs.push(out);
@@ -331,11 +350,11 @@ impl Vm {
                 self.go_at(&mut pace, 50 + (size - asked), size)?;
                 asked = size;
             }
-            let (key, cell) = self.nth_by_name(attrs, shape, k);
-            if self.read_attribute(key, cell, draft).is_err() {
+            let (key, cell) = self.nth_by_name(self.kept(set), shape, k);
+            if self.read_attribute(caller, set, key, cell, draft).is_err() {
                 let msg =
                     Msg::new("while evaluating attribute '").bytes(&self.quoted_name(key)).text("' of derivation '");
-                return Err(self.trace_part(attrs, key, msg.bytes(&draft.name).text("'")));
+                return Err(self.trace_part(self.kept(set), key, msg.bytes(&draft.name).text("'")));
             }
         }
         if draft.structured {
@@ -356,57 +375,84 @@ impl Vm {
         self.offer_slots(attrs, if structured { How::Json } else { How::Text });
     }
 
-    fn flag(&mut self, attrs: Word, name: Sym, shown: &str) -> Result<bool, Failed> {
-        let Some(cell) = self.get(attrs, name) else { return Ok(false) };
-        self.need_bool(cell).inspect_err(|_| {
+    fn flag(&mut self, caller: Caller, set: usize, name: Sym, shown: &str) -> Result<bool, Failed> {
+        let Some(cell) = self.get(self.kept(set), name) else { return Ok(false) };
+        let cell = self.ready_value(caller, cell, &mut []);
+        cell.and_then(|cell| self.need_bool(cell)).inspect_err(|_| {
             let text = format!("while evaluating the {shown} attribute passed to builtins.derivationStrict");
             self.trace(text, None);
         })
     }
 
-    fn read_attribute(&mut self, key: Sym, cell: Word, draft: &mut Draft) -> Result<(), Failed> {
-        if key == sym::IGNORE_NULLS || draft.ignore_nulls && self.forced(cell)? == NULL {
+    fn read_attribute(
+        &mut self,
+        caller: Caller,
+        set: usize,
+        key: Sym,
+        mut cell: Word,
+        draft: &mut Draft,
+    ) -> Result<(), Failed> {
+        if key == sym::IGNORE_NULLS {
             return Ok(());
+        }
+        if draft.ignore_nulls {
+            cell = self.ready(caller, cell, &mut [])?;
+            if self.forced(cell)? == NULL {
+                return Ok(());
+            }
         }
         match key {
             sym::CONTENT_ADDRESSED => {
+                cell = self.ready_value(caller, cell, &mut [])?;
                 draft.content_addressed = self.need_bool(cell)?;
                 if draft.content_addressed { self.need_feature("ca-derivations", "") } else { Ok(()) }
             }
             sym::IMPURE => {
+                cell = self.ready_value(caller, cell, &mut [])?;
                 draft.impure = self.need_bool(cell)?;
                 if draft.impure { self.need_feature("impure-derivations", "") } else { Ok(()) }
             }
-            sym::ARGS => self.read_args(cell, draft),
+            sym::ARGS => self.read_args(caller, cell, draft),
             sym::STRUCTURED_ATTRS if draft.structured => Ok(()),
-            _ if draft.structured => self.read_structured(key, cell, draft),
-            sym::JSON => self.read_json_attribute(cell, draft),
-            _ => self.read_variable(key, cell, draft),
+            _ if draft.structured => self.read_structured(caller, set, key, cell, draft),
+            sym::JSON => self.read_json_attribute(caller, set, cell, draft),
+            _ => self.read_variable(caller, key, cell, draft),
         }
     }
 
-    fn read_args(&mut self, cell: Word, draft: &mut Draft) -> Result<(), Failed> {
+    fn read_args(&mut self, caller: Caller, cell: Word, draft: &mut Draft) -> Result<(), Failed> {
+        let cell = self.ready_value(caller, cell, &mut [])?;
         let args = self.need_list(cell)?;
+        let count = self.length(args);
+        let args = self.keep(args);
+        let result = self.read_each_arg(caller, args, count, draft);
+        self.forget(args);
+        result
+    }
+
+    /// `args` is from `Vm::keep`.
+    fn read_each_arg(&mut self, caller: Caller, args: usize, count: usize, draft: &mut Draft) -> Result<(), Failed> {
         let mut pace = Pace::default();
-        for i in 0..self.length(args) {
+        for i in 0..count {
             self.go_at(&mut pace, 50, draft.args.len())?;
             if i > 0 {
                 draft.args.push(b',');
             }
             draft.args.push(b'"');
             let start = draft.args.len();
-            let why = "while evaluating an element of the argument list";
-            self.coerce_for(self.heap.item(args, i), Coerce::ENV, why, &mut draft.args, &mut draft.contexts)?;
+            let line = Line::of_value(caller, "while evaluating an element of the argument list");
+            let item = self.heap.item(self.kept(args), i);
+            self.coerce_with(item, Coerce::ENV, line, &mut draft.args, &mut draft.contexts)?;
             escape_from(&mut draft.args, start);
             draft.args.push(b'"');
         }
         Ok(())
     }
 
-    fn read_variable(&mut self, key: Sym, cell: Word, draft: &mut Draft) -> Result<(), Failed> {
+    fn read_variable(&mut self, caller: Caller, key: Sym, cell: Word, draft: &mut Draft) -> Result<(), Failed> {
         write_entry_start(self.syms.text(key), &mut draft.env);
         let start = draft.env.len();
-        self.coerce(cell, Coerce::ENV, &mut draft.env, &mut draft.contexts)?;
+        self.coerce_with(cell, Coerce::ENV, Line::of_value(caller, ""), &mut draft.env, &mut draft.contexts)?;
         match key {
             sym::BUILDER => write_escaped(&draft.env[start..], &mut draft.builder),
             sym::SYSTEM => draft.system.extend_from_slice(&draft.env[start..]),
@@ -429,12 +475,13 @@ impl Vm {
     }
 
     /// The attribute `__json`, without `__structuredAttrs`.
-    fn read_json_attribute(&mut self, cell: Word, draft: &mut Draft) -> Result<(), Failed> {
+    fn read_json_attribute(&mut self, caller: Caller, set: usize, cell: Word, draft: &mut Draft) -> Result<(), Failed> {
         write_entry_start(b"__json", &mut draft.env);
         let start = draft.env.len();
-        self.coerce(cell, Coerce::ENV, &mut draft.env, &mut draft.contexts)?;
+        self.coerce_with(cell, Coerce::ENV, Line::of_value(caller, ""), &mut draft.env, &mut draft.contexts)?;
         self.warn_about(
-            draft,
+            &draft.name,
+            set,
             sym::JSON,
             "setting structured attributes via '__json' is deprecated, and may be disallowed in future versions of Nix. \
              Set '__structuredAttrs = true' instead.",
@@ -456,10 +503,22 @@ impl Vm {
         Ok(())
     }
 
-    fn read_structured(&mut self, key: Sym, cell: Word, draft: &mut Draft) -> Result<(), Failed> {
+    fn read_structured(
+        &mut self,
+        caller: Caller,
+        set: usize,
+        key: Sym,
+        cell: Word,
+        draft: &mut Draft,
+    ) -> Result<(), Failed> {
         let start = draft.json.len();
         draft.json.push(if draft.json.is_empty() { b'{' } else { b',' });
-        self.json_attribute(key, cell, &mut draft.json, &mut draft.contexts, &mut draft.json_problem)?;
+        let place = self.keep(cell);
+        let Draft { json, contexts, json_problem, .. } = draft;
+        let written = self.json_attribute(caller, key, cell, json, contexts, json_problem);
+        let cell = self.kept(place);
+        self.forget(place);
+        written?;
         if is_option(self.syms.text(key)) {
             draft.options.push(if draft.options.is_empty() { b'{' } else { b',' });
             draft.options.extend_from_slice(&draft.json[start + 1..]);
@@ -508,17 +567,18 @@ impl Vm {
                 let shown = self.syms.show(key);
                 let msg = Msg::new("'structuredAttrs' disables the effect of the derivation attribute '").shown(&shown);
                 let msg = msg.text("'; use 'outputChecks.<output>.").shown(shown).text("' instead");
-                self.warn_about(draft, key, msg);
+                self.warn_about(&draft.name, set, key, msg);
             }
             _ => {}
         }
         Ok(())
     }
 
-    fn warn_about(&mut self, draft: &Draft, key: Sym, msg: impl Into<Msg>) {
+    /// About an attribute of this derivation. `set` is from `Vm::keep`.
+    fn warn_about(&mut self, name: &[u8], set: usize, key: Sym, msg: impl Into<Msg>) {
         if self.may_print() {
-            let at = self.attr_place(self.origin_of(draft.attrs), key);
-            let doing = Msg::new("while evaluating derivation '").bytes(&draft.name).text("'");
+            let at = self.attr_place(self.origin_of(self.kept(set)), key);
+            let doing = Msg::new("while evaluating derivation '").bytes(name).text("'");
             self.drafts.held.push(Held { doing, msg: msg.into(), at });
         }
     }
@@ -592,10 +652,10 @@ impl Vm {
         }
     }
 
-    fn tell_made(&mut self, name: Word, made: Word) {
+    fn tell_made(&mut self, name: &[u8], made: Word) {
         self.tell(Level::Chatty, |vm| {
             let path = vm.get(made, sym::DRV_PATH).map_or(ERR, |path| vm.force(path));
-            [b"instantiated '", vm.text_of(name), b"' -> '", vm.text_of(path), b"'"].concat()
+            [b"instantiated '", name, b"' -> '", vm.text_of(path), b"'"].concat()
         });
     }
 
@@ -608,7 +668,7 @@ impl Vm {
         };
         if attrs != NONE {
             self.drafts.only_looks = true;
-            let key = self.content_key(attrs);
+            let key = self.content_key(Caller::Any, &mut { attrs });
             self.drafts.only_looks = false;
             if let Some(key) = key {
                 self.note_made(key, made);
@@ -631,7 +691,7 @@ impl Vm {
         if content.is_none() && !self.is_name_known(name) {
             let _lock = self.drvs.lock();
             self.drvs.first.entry(name).or_insert((attrs, made));
-        } else if let Some(key) = content.or_else(|| self.content_key(attrs)) {
+        } else if let Some(key) = content.or_else(|| self.content_key(Caller::Any, &mut { attrs })) {
             self.note_made(key, made);
         }
     }
@@ -646,9 +706,9 @@ impl Vm {
 
     fn make_text_again(&mut self, attrs: Word) -> Result<Vec<u8>, Failed> {
         let name = self.get(attrs, sym::NAME).map_or(ERR, |name| self.force(name));
-        let mut draft = Draft { attrs, name: self.text_of(name).to_vec(), ..Draft::default() };
+        let mut draft = Draft { name: self.text_of(name).to_vec(), ..Draft::default() };
         let held = self.drafts.held.len();
-        let read = self.read_attributes(attrs, &mut draft);
+        let read = self.read_attributes(Caller::Any, attrs, &mut draft);
         self.drafts.held.truncate(held);
         read?;
         let inputs = self.inputs_of(draft.context)?;

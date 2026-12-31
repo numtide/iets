@@ -34,6 +34,7 @@ const LARGE_SET: u32 = 1000;
 const MOST_LOOKS: usize = 1 << 13;
 
 /// See `Vm::calls`.
+#[derive(Clone, Copy)]
 pub(crate) struct Calls {
     /// The place of the function and of the list among the arguments of a builtin.
     args: Args,
@@ -238,11 +239,12 @@ impl Vm {
         self.heap.item(self.arg(calls.args, 1), i)
     }
 
+    /// `calls` is not good any more after it, if it runs in `Vm::opened`.
     #[inline(always)]
-    pub(crate) fn do_call(&mut self, calls: &Calls, i: usize) -> Result<Word, Failed> {
+    pub(crate) fn do_call(&mut self, calls: Calls, i: usize) -> Result<Word, Failed> {
         match calls.made {
             Some(made) => self.forced(self.heap.item(made, i)),
-            None => self.called(self.arg(calls.args, 0), &[self.item_of(calls, i)]),
+            None => self.called(self.arg(calls.args, 0), &[self.item_of(&calls, i)]),
         }
     }
 
@@ -264,7 +266,14 @@ impl Vm {
     fn offer(&mut self, task: Task) {
         if self.is_worth(&task) {
             let calls = self.active_calls();
-            self.par.team.push(Task { calls, is_far: self.heap.is_far, ..task });
+            let root = self.heap.root;
+            self.par.team.push(Task {
+                calls,
+                is_far: ahead::is_far(root),
+                root,
+                order: ahead::order_for_tasks(root),
+                ..task
+            });
             self.start_for_task();
         }
     }
@@ -421,7 +430,6 @@ impl Vm {
             return ahead::for_others(|| self.par.team.do_work());
         }
         self.set_calls_before(task.calls);
-        self.heap.is_far = task.is_far;
         self.par.has_small_result = false;
         self.heap.start_task();
         let given = self.par.team.given();
@@ -439,11 +447,23 @@ impl Vm {
             self.par.start_task();
             self.early.start_task();
             self.par.has_small_result = task.is_result && !task.is_far;
+            let is_root = task.giver.is_main();
+            self.heap.root =
+                if is_root { ahead::start_root(self.par.me, task.order_at(i), task.is_far) } else { task.root };
             let cell = self.cell_of(&task, i);
             let code = self.heap.code_of(cell);
             let is_done = self.is_running(cell) || self.help_with(cell, task.how, 0).is_ok();
-            let has_grown = task.is_result && !task.is_far && self.heap.is_far;
-            task.is_far = self.heap.is_far;
+            let has_grown = task.is_result && !task.is_far && !self.par.has_small_result;
+            task.is_far |= has_grown || ahead::is_far(self.heap.root);
+            let has_new_value = is_done && is_thunk(cell);
+            let (lost, pieces) = self.heap.end_pieces(has_new_value, is_root && ahead::has_parts(self.heap.root));
+            ahead::note_lost(self.heap.root, is_done, lost);
+            if is_root {
+                ahead::end_root(self.heap.root, cell, pieces);
+            } else if let Some(pieces) = pieces {
+                ahead::end_part(self.heap.root, pieces);
+            }
+            self.heap.root = 0;
             if is_done && let Some(code) = code {
                 let now = Instant::now();
                 costs::note_cost(code, now - start);
@@ -456,7 +476,6 @@ impl Vm {
                 if task.is_result && task.is_far {
                     self.par.team.note_lost_result(&task);
                 }
-                self.heap.lose_cell();
                 self.put_rest_back(&task, i);
                 break;
             }
@@ -503,19 +522,9 @@ impl Vm {
         is_thunk(cell) && unsafe { par::read(at(cell)) } & 3 == state::BUSY
     }
 
-    /// `forced` for a part of a cell that the main thread needs by itself.
-    pub(crate) fn forced_ahead(&mut self, cell: Word) -> Result<Word, Failed> {
-        let value = self.forced(cell);
-        match value {
-            Ok(_) => self.note_ahead(cell),
-            Err(Failed) => self.note_lost(),
-        }
-        value
-    }
-
     fn help_with(&mut self, cell: Word, how: How, level: u32) -> Result<(), Failed> {
         let value = self.forced(cell)?;
-        self.note_ahead(cell);
+        self.heap.start_cell();
         if how == How::Value || level > MAX_LEVELS {
             return Ok(());
         }

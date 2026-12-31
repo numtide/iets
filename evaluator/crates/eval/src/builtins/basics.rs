@@ -48,19 +48,19 @@ fn break_(vm: &mut Vm, a: Args) -> Answer {
 
 fn abort(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the error message passed to builtins.abort";
-    let text = vm.text_for(vm.arg(a, 0), Coerce::COPY, why)?;
+    let text = vm.text_arg(a, 0, Coerce::COPY, why)?;
     let msg = Msg::new("evaluation aborted with the following error message: '").bytes(vm.text_of(text)).text("'");
     Err(vm.failed(Class::Abort, msg))
 }
 
 fn throw(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the error message passed to builtin.throw";
-    let text = vm.text_for(vm.arg(a, 0), Coerce::COPY, why)?;
+    let text = vm.text_arg(a, 0, Coerce::COPY, why)?;
     Err(vm.failed(Class::Throw, part_of_message(vm.text_of(text)).to_vec()))
 }
 
 fn seq(vm: &mut Vm, a: Args) -> Answer {
-    vm.forced(vm.arg(a, 0))?;
+    vm.ready(Caller::Builtin(a), vm.arg(a, 0), &mut [])?;
     Ok(vm.arg(a, 1))
 }
 
@@ -70,7 +70,7 @@ fn deep_seq(vm: &mut Vm, a: Args) -> Answer {
 }
 
 fn trace(vm: &mut Vm, a: Args) -> Answer {
-    let cell = vm.arg(a, 0);
+    let cell = vm.ready(Caller::Builtin(a), vm.arg(a, 0), &mut [])?;
     let value = vm.forced(cell)?;
     if vm.may_print() {
         let mut text = Vec::new();
@@ -99,7 +99,7 @@ pub(crate) const ABORTED_BY_WARNING: &str = "aborting to reveal stack trace of w
 
 fn warn(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the first argument; the message passed to builtins.warn";
-    let text = vm.need(Vm::need_string, vm.arg(a, 0), why)?;
+    let text = vm.need_arg(a, 0, &mut [], Vm::need_string, why)?;
     if vm.may_print() {
         let text = vm.text_of(text).to_vec();
         vm.say(Message::Evaluation(&text));

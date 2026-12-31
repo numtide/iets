@@ -6,7 +6,7 @@ use crate::collect::Caller;
 use crate::ctx::Union;
 use crate::error::{Class, Failed, Msg};
 use crate::lanes_text::append;
-use crate::ops::Coerce;
+use crate::ops::{Coerce, Line};
 use crate::par::How;
 use crate::regex::{self, Regex};
 use crate::safe_point;
@@ -53,19 +53,19 @@ fn part_of(vm: &mut Vm, text: Word, range: Range<usize>) -> Word {
 
 fn to_string(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the first argument passed to builtins.toString";
-    vm.coerced_by(Caller::Builtin(a), vm.arg(a, 0), Coerce::MORE, why)
+    vm.text_arg(a, 0, Coerce::MORE, why)
 }
 
 fn substring(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the first argument (the start offset) passed to builtins.substring";
-    let start = vm.need(Vm::need_int, vm.arg(a, 0), why)?;
+    let start = vm.need_arg(a, 0, &mut [], Vm::need_int, why)?;
     if start < 0 {
         return Err(vm.failed(Class::Eval, "negative start position in 'substring'"));
     }
     let why = "while evaluating the second argument (the substring length) passed to builtins.substring";
-    let len = vm.need(Vm::need_int, vm.arg(a, 1), why)?;
+    let len = vm.need_arg(a, 1, &mut [], Vm::need_int, why)?;
     let why = "while evaluating the third argument (the string) passed to builtins.substring";
-    let text = vm.text_for(vm.arg(a, 2), Coerce::COPY, why)?;
+    let text = vm.text_arg(a, 2, Coerce::COPY, why)?;
     let size = vm.text_of(text).len();
     let start = (start as usize).min(size);
     // A negative length takes the rest.
@@ -79,17 +79,33 @@ fn substring(vm: &mut Vm, a: Args) -> Answer {
 
 fn string_length(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the argument passed to builtins.stringLength";
-    let text = vm.text_for(vm.arg(a, 0), Coerce::COPY, why)?;
+    let text = vm.text_arg(a, 0, Coerce::COPY, why)?;
     let n = vm.text_of(text).len();
     Ok(vm.heap.int(n as i64))
 }
 
 fn concat_strings_sep(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the first argument (the separator string) passed to builtins.concatStringsSep";
-    let mut separator = vm.need(Vm::need_string, vm.arg(a, 0), why)?;
+    let mut separator = vm.need_arg(a, 0, &mut [], Vm::need_string, why)?;
     let why =
         "while evaluating the second argument (the list of strings to concat) passed to builtins.concatStringsSep";
-    let mut list = vm.list_for(vm.arg(a, 1), why)?;
+    let list = vm.list_arg(a, 1, &mut [&mut separator], why)?;
+    let places = Places { separator: vm.keep(separator), list: vm.keep(list), long: vm.keep(NULL) };
+    let made = joined(vm, a, &places);
+    vm.forget(places.separator);
+    made
+}
+
+/// The words of `concatStringsSep`: see `Vm::keep`.
+struct Places {
+    separator: usize,
+    list: usize,
+    /// See `Joined::has_long`.
+    long: usize,
+}
+
+fn joined(vm: &mut Vm, a: Args, places: &Places) -> Answer {
+    let (separator, list) = (vm.kept(places.separator), vm.kept(places.list));
     let mut contexts = Union::default();
     contexts.add(vm.heap.context(separator));
     let mut text = Joined::default();
@@ -98,29 +114,32 @@ fn concat_strings_sep(vm: &mut Vm, a: Args) -> Answer {
     let mut pace = Pace::default();
     vm.ask_room(vm.text_of(separator).len().saturating_mul(vm.length(list)))?;
     for i in 0..vm.length(list) {
-        safe_point!(vm, Caller::Builtin(a), [list, separator], [text.long]);
+        safe_point!(vm, Caller::Builtin(a), [], []);
         vm.go_at(&mut pace, 20 + text.after.len().abs_diff(end) / 8, text.before.len() + text.after.len())?;
         end = text.after.len();
         if i > 0 {
-            append(vm.text_of(separator), &mut text.after);
+            append(vm.text_of(vm.kept(places.separator)), &mut text.after);
         }
-        let cell = vm.heap.item(list, i);
-        if i < FEW_ITEMS && text.add_long(vm, cell, &mut contexts) {
+        let cell = vm.heap.item(vm.kept(places.list), i);
+        if i < FEW_ITEMS && text.add_long(vm, cell, places.long, &mut contexts) {
             continue;
         }
         end = text.after.len();
         let why = "while evaluating one element of the list of strings to concat passed to builtins.concatStringsSep";
-        vm.add_text_for(cell, Coerce::COPY, why, &mut text.after, &mut contexts)?;
+        let line = Line::of_value(Caller::Builtin(a), why);
+        vm.coerce_with(cell, Coerce::COPY, line, &mut text.after, &mut contexts)?;
         if text.after.len() - end >= LONG {
             let copy = text.after.split_off(end);
-            if !text.add_long(vm, cell, &mut contexts) {
+            let cell = vm.heap.item(vm.kept(places.list), i);
+            if !text.add_long(vm, cell, places.long, &mut contexts) {
                 text.after.extend(copy);
             }
         }
     }
-    vm.ask_room(text.before.len() + text.long.map_or(0, |long| vm.text_of(long).len()) + text.after.len())?;
+    let long = text.has_long.then(|| vm.kept(places.long));
+    vm.ask_room(text.before.len() + long.map_or(0, |long| vm.text_of(long).len()) + text.after.len())?;
     let context = vm.ctxs.union(&contexts);
-    Ok(match text.long {
+    Ok(match long {
         Some(long) => vm.heap.surround(&vm.syms, &text.before, long, &text.after, context),
         None => vm.heap.string(&text.after, context),
     })
@@ -135,25 +154,27 @@ const FEW_ITEMS: usize = 8;
 #[derive(Default)]
 struct Joined {
     before: Vec<u8>,
-    long: Option<Word>,
+    /// Such a string is in `Places::long`.
+    has_long: bool,
     after: Vec<u8>,
 }
 
 impl Joined {
     /// Adds the value of a cell if it is known and is such a string.
-    fn add_long(&mut self, vm: &mut Vm, cell: Word, contexts: &mut Union) -> bool {
+    fn add_long(&mut self, vm: &mut Vm, cell: Word, place: usize, contexts: &mut Union) -> bool {
         let Some(new) = vm.known_now(cell).filter(|&value| vm.heap.is_string(value)) else { return false };
         let size = vm.text_of(new).len();
         if size < LONG {
             return false;
         }
-        let long = self.long.map_or(&[][..], |long| vm.text_of(long));
+        let long = if self.has_long { vm.text_of(vm.kept(place)) } else { &[] };
         if size <= self.before.len() + long.len() + self.after.len() {
             return false;
         }
         self.before.extend_from_slice(long);
         self.before.append(&mut self.after);
-        self.long = Some(new);
+        self.has_long = true;
+        vm.keep_other(place, new);
         contexts.add(vm.heap.context(new));
         true
     }
@@ -163,8 +184,10 @@ impl Joined {
 const PLAIN_PART: usize = 1 << 16;
 
 fn replace_strings(vm: &mut Vm, a: Args) -> Answer {
-    let from = vm.list_for(vm.arg(a, 0), "while evaluating the first argument passed to builtins.replaceStrings")?;
-    let to = vm.list_for(vm.arg(a, 1), "while evaluating the second argument passed to builtins.replaceStrings")?;
+    let why = "while evaluating the first argument passed to builtins.replaceStrings";
+    let mut from = vm.list_arg(a, 0, &mut [], why)?;
+    let why = "while evaluating the second argument passed to builtins.replaceStrings";
+    let mut to = vm.list_arg(a, 1, &mut [&mut from], why)?;
     let n = vm.length(from);
     if n != vm.length(to) {
         let msg = "'from' and 'to' arguments passed to builtins.replaceStrings have different lengths";
@@ -177,7 +200,9 @@ fn replace_strings(vm: &mut Vm, a: Args) -> Answer {
     for i in 0..n {
         vm.go_on_ahead()?;
         let why = "while evaluating one of the strings to replace passed to builtins.replaceStrings";
-        let pattern = vm.need(Vm::need_string, vm.heap.item(from, i), why)?;
+        let pattern = vm.ready(Caller::Builtin(a), vm.heap.item(from, i), &mut [&mut from, &mut to]);
+        let pattern = pattern.and_then(|pattern| vm.need_string(pattern));
+        let pattern = vm.explain(pattern, why)?;
         patterns.push(vm.text_of(pattern).to_vec());
     }
     let mut can_start = [false; 256];
@@ -188,7 +213,7 @@ fn replace_strings(vm: &mut Vm, a: Args) -> Answer {
         }
     }
     let why = "while evaluating the third argument passed to builtins.replaceStrings";
-    let text = vm.need(Vm::need_string, vm.arg(a, 2), why)?;
+    let text = vm.need_arg(a, 2, &mut [&mut to], Vm::need_string, why)?;
     let mut contexts = Union::default();
     contexts.add(vm.heap.context(text));
     vm.ask_room(vm.text_of(text).len())?;
@@ -207,7 +232,9 @@ fn replace_strings(vm: &mut Vm, a: Args) -> Answer {
         let mut step = 0;
         if let Some(i) = found {
             let why = "while evaluating one of the replacement strings passed to builtins.replaceStrings";
-            let new = vm.need(Vm::need_string, vm.heap.item(to, i), why)?;
+            let new = vm.ready(Caller::Builtin(a), vm.heap.item(to, i), &mut [&mut to]);
+            let new = new.and_then(|new| vm.need_string(new));
+            let new = vm.explain(new, why)?;
             if !used[i] {
                 contexts.add(vm.heap.context(new));
                 used[i] = true;
@@ -230,8 +257,9 @@ fn replace_strings(vm: &mut Vm, a: Args) -> Answer {
     Ok(vm.heap.string(&out, vm.ctxs.union(&contexts)))
 }
 
-fn compiled(vm: &mut Vm, expression: Word, why: &str) -> Result<Rc<Regex>, Failed> {
-    let name = vm.need(Vm::need_symbol, expression, why)?;
+/// The regular expression that is the first argument.
+fn compiled(vm: &mut Vm, a: Args, why: &str) -> Result<Rc<Regex>, Failed> {
+    let name = vm.need_arg(a, 0, &mut [], Vm::need_symbol, why)?;
     vm.ask_time(20 * vm.syms.text(name).len())?;
     vm.regexes.get(name, vm.syms.text(name)).map_err(|error| fail_regex(vm, name, error))
 }
@@ -264,9 +292,9 @@ fn group_texts(vm: &mut Vm, regex: &Regex, text: Word) -> Word {
 }
 
 fn match_(vm: &mut Vm, a: Args) -> Answer {
-    let regex = compiled(vm, vm.arg(a, 0), "while evaluating the first argument passed to builtins.match")?;
-    let text =
-        vm.need(Vm::need_string, vm.arg(a, 1), "while evaluating the second argument passed to builtins.match")?;
+    let regex = compiled(vm, a, "while evaluating the first argument passed to builtins.match")?;
+    let why = "while evaluating the second argument passed to builtins.match";
+    let text = vm.need_arg(a, 1, &mut [], Vm::need_string, why)?;
     vm.ask_time(regex.time_for(vm.text_of(text).len()))?;
     if vm.regexes.matcher.match_all(&regex, vm.heap.text_of(&vm.syms, text)) {
         return Ok(group_texts(vm, &regex, text));
@@ -276,9 +304,9 @@ fn match_(vm: &mut Vm, a: Args) -> Answer {
 }
 
 fn split(vm: &mut Vm, a: Args) -> Answer {
-    let regex = compiled(vm, vm.arg(a, 0), "while evaluating the first argument passed to builtins.split")?;
-    let text =
-        vm.need(Vm::need_string, vm.arg(a, 1), "while evaluating the second argument passed to builtins.split")?;
+    let regex = compiled(vm, a, "while evaluating the first argument passed to builtins.split")?;
+    let why = "while evaluating the second argument passed to builtins.split";
+    let text = vm.need_arg(a, 1, &mut [], Vm::need_string, why)?;
     vm.ask_time(regex.time_for(vm.text_of(text).len()))?;
     let (mut items, mut last, mut was_empty) = (Vec::new(), 0, false);
     let mut pace = Pace::default();
@@ -301,7 +329,7 @@ fn split(vm: &mut Vm, a: Args) -> Answer {
 
 fn parse_drv_name(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the first argument passed to builtins.parseDrvName";
-    let text = vm.need(Vm::need_plain_text, vm.arg(a, 0), why)?;
+    let text = vm.need_arg(a, 0, &mut [], Vm::need_plain_text, why)?;
     let (name, version) = version::split_name(&text);
     let (name, version) = (vm.heap.string(name, 0), vm.heap.string(version, 0));
     let mut entries = [(sym::NAME, name), (vm.name_of(b"version"), version)];
@@ -310,9 +338,9 @@ fn parse_drv_name(vm: &mut Vm, a: Args) -> Answer {
 
 fn compare_versions(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the first argument passed to builtins.compareVersions";
-    let first = vm.need(Vm::need_plain_string, vm.arg(a, 0), why)?;
+    let mut first = vm.need_arg(a, 0, &mut [], Vm::need_plain_string, why)?;
     let why = "while evaluating the second argument passed to builtins.compareVersions";
-    let second = vm.need(Vm::need_plain_string, vm.arg(a, 1), why)?;
+    let second = vm.need_arg(a, 1, &mut [&mut first], Vm::need_plain_string, why)?;
     vm.ask_time(4 * (vm.text_of(first).len() + vm.text_of(second).len()))?;
     let order = version::compare(vm.text_of(first), vm.text_of(second));
     Ok(vm.heap.int(order))
@@ -320,7 +348,7 @@ fn compare_versions(vm: &mut Vm, a: Args) -> Answer {
 
 fn split_version(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the first argument passed to builtins.splitVersion";
-    let text = vm.need(Vm::need_plain_text, vm.arg(a, 0), why)?;
+    let text = vm.need_arg(a, 0, &mut [], Vm::need_plain_text, why)?;
     vm.ask_time(20 * text.len())?;
     let parts: Vec<Word> = version::components(&text).iter().map(|part| sym_word(vm.syms.intern(part))).collect();
     Ok(vm.heap.list(&parts))
@@ -344,13 +372,13 @@ fn to_xml(vm: &mut Vm, a: Args) -> Answer {
 
 fn from_json(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the first argument passed to builtins.fromJSON";
-    let text = vm.need(Vm::need_plain_text, vm.arg(a, 0), why)?;
+    let text = vm.need_arg(a, 0, &mut [], Vm::need_plain_text, why)?;
     result(vm.from_json(&text))
 }
 
 fn from_toml(vm: &mut Vm, a: Args) -> Answer {
     let why = "while evaluating the argument passed to builtins.fromTOML";
-    let text = vm.need(Vm::need_plain_text, vm.arg(a, 0), why)?;
+    let text = vm.need_arg(a, 0, &mut [], Vm::need_plain_text, why)?;
     result(vm.from_toml(&text))
 }
 

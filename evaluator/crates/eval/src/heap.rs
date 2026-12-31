@@ -28,9 +28,7 @@
 //!
 //! A debug build knows where each object and each thunk starts, and checks each word that these functions get.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-use crate::ahead;
+use crate::ahead::{self, Piece};
 use crate::by_word::ByWord;
 use crate::par::{self, Team};
 use crate::sym::Syms;
@@ -423,9 +421,15 @@ pub struct Heap {
     rooms: (usize, usize),
     /// The bytes of the parts that a helper took for the current cell of its task, and for those before.
     cell_bytes: usize,
-    paused_bytes: usize,
-    /// See `Task::is_far`.
-    pub(crate) is_far: bool,
+    earlier_bytes: usize,
+    /// See `Task::root`.
+    pub(crate) root: u32,
+    /// What this helper filled, where the last pieces of objects and of thunks start, and how many belong to earlier cells, with how
+    /// many bytes.
+    pieces: Vec<Piece>,
+    piece: EndWords,
+    earlier_pieces: usize,
+    bytes_of_pieces: usize,
     /// The bytes of the area for objects and of the one for thunks that have their memory, at the last collection.
     touched: [usize; 2],
     /// The frame of a file: no slots, no outer frame.
@@ -443,14 +447,10 @@ pub(crate) const FIRST_OBJECT: Word = (OBJECT_START / 8) as Word;
 /// These thunks do not exist, because the state of an application that runs looks like the word of one of them.
 pub(crate) const NO_THUNKS: u32 = 1 << 10;
 
-/// See `Heap::take_paused_bytes`.
-static PAUSED_BYTES: AtomicUsize = AtomicUsize::new(0);
-
 impl Heap {
     pub fn new() -> std::io::Result<Heap> {
         let region = Region::new()?;
         ahead::start();
-        PAUSED_BYTES.store(0, Ordering::Relaxed);
         let mut heap = Heap::empty(region.rooms());
         heap.region = Some(region);
         if !par::is_on() {
@@ -493,8 +493,12 @@ impl Heap {
             unsettled: 3 | state::EARLY,
             rooms,
             cell_bytes: 0,
-            paused_bytes: 0,
-            is_far: false,
+            earlier_bytes: 0,
+            root: 0,
+            pieces: Vec::new(),
+            piece: EndWords::default(),
+            earlier_pieces: 0,
+            bytes_of_pieces: 0,
             touched: [0; 2],
             root_frame: 0,
             counts: Counts::default(),
@@ -580,6 +584,7 @@ impl Heap {
 
     /// Gives the parts away. After this, the thread can make nothing before `set_area`.
     pub(crate) fn take_area(&mut self) -> Area {
+        self.end_piece();
         let area = Area {
             objects: Space { next: self.ends.objects.addr(), limit: self.own_object_limit(), end: self.object_end },
             thunks: Space { next: self.ends.thunks.addr(), limit: self.thunk_limit, end: self.thunk_end },
@@ -592,6 +597,57 @@ impl Heap {
     pub(crate) fn set_area(&mut self, area: Area) {
         self.set_objects(area.objects);
         self.set_thunks(area.thunks);
+        self.piece = self.own_ends();
+    }
+
+    /// Before this helper goes on at another place.
+    fn end_piece(&mut self) {
+        if self.team.is_some() {
+            let (start, end) = (self.piece, self.own_ends());
+            self.piece = end;
+            let pieces = [(start.objects, end.objects), (start.thunks, end.thunks)];
+            self.pieces.extend(pieces.into_iter().filter(|&(start, end)| start < end));
+        }
+    }
+
+    /// After a cell of a task. The pieces of small ones stay for the next one. The number is what a cell without a value has filled.
+    pub(crate) fn end_pieces(&mut self, has_value: bool, has_parts: bool) -> (usize, Option<Vec<Piece>>) {
+        self.end_piece();
+        if !has_value {
+            let lost = ahead::bytes_of(&self.pieces[self.earlier_pieces..]);
+            self.pieces.truncate(self.earlier_pieces);
+            return (lost, None);
+        }
+        self.join_pieces();
+        if !has_parts && self.bytes_of_pieces < ahead::SMALL_ROOT {
+            return (0, None);
+        }
+        (self.earlier_pieces, self.bytes_of_pieces) = (0, 0);
+        (0, Some(std::mem::take(&mut self.pieces)))
+    }
+
+    /// The last cell has a value, so its pieces belong to the earlier ones. Mostly each of them starts at the end of one of these.
+    fn join_pieces(&mut self) {
+        let mut count = self.earlier_pieces;
+        for i in self.earlier_pieces..self.pieces.len() {
+            let (start, end) = self.pieces[i];
+            self.bytes_of_pieces += (end - start) as usize * 8;
+            match self.pieces[count.saturating_sub(2)..count].iter_mut().find(|last| last.1 == start) {
+                Some(last) => last.1 = end,
+                None => {
+                    self.pieces[count] = (start, end);
+                    count += 1;
+                }
+            }
+        }
+        self.pieces.truncate(count);
+        self.earlier_pieces = count;
+    }
+
+    /// A collection has moved all.
+    pub(crate) fn forget_pieces(&mut self) {
+        self.pieces.clear();
+        (self.earlier_pieces, self.bytes_of_pieces) = (0, 0);
     }
 
     /// Without the sign of `note_part`.
@@ -625,30 +681,19 @@ impl Heap {
         self.cell_bytes
     }
 
-    /// For a helper, before the next cell. The result is `cell_bytes`.
-    pub(crate) fn start_cell(&mut self) -> usize {
-        self.paused_bytes += self.cell_bytes;
-        std::mem::take(&mut self.cell_bytes)
+    /// For a helper, before the next cell.
+    pub(crate) fn start_cell(&mut self) {
+        self.earlier_bytes += std::mem::take(&mut self.cell_bytes);
     }
 
     /// For a helper, before a task.
     pub(crate) fn start_task(&mut self) {
-        (self.cell_bytes, self.paused_bytes) = (0, 0);
+        (self.cell_bytes, self.earlier_bytes) = (0, 0);
     }
 
     /// The same for the whole cell of the task, with what it needed from `start_task` on.
     pub(crate) fn task_bytes(&self) -> usize {
-        self.cell_bytes + self.paused_bytes
-    }
-
-    /// A helper has to start again with the cell of its task.
-    pub(crate) fn lose_cell(&mut self) {
-        PAUSED_BYTES.fetch_add(self.task_bytes(), Ordering::Relaxed);
-    }
-
-    /// The bytes of the parts for cells that ended early since the last call, because of a pause.
-    pub(crate) fn take_paused_bytes(&self) -> usize {
-        PAUSED_BYTES.swap(0, Ordering::Relaxed)
+        self.cell_bytes + self.earlier_bytes
     }
 
     fn note_part(&mut self, (start, end): (usize, usize)) {
@@ -656,7 +701,7 @@ impl Heap {
             ahead::note_used(end - start);
         } else {
             self.cell_bytes += end - start;
-            ahead::note_made(end - start, self.is_far);
+            ahead::note_made(end - start, self.root);
             // `needs_parts` at the next step, also if the parts always end in the middle of a native operation.
             self.object_limit = 0;
         }
@@ -709,12 +754,14 @@ impl Heap {
             let more = old.more(Part::Objects, least, self.rooms.0, self.can_grow_from(self.object_end));
             let (space, part) = more.unwrap_or_else(|| sys::exit_full("heap"));
             if space.next != old.next {
+                self.end_piece();
                 Heap::close(old);
             }
             if is_first {
                 sys::start_small(part.0);
             }
             self.set_objects(space);
+            self.piece.objects = word_of(self.ends.objects);
             self.note_part(part);
             if self.watches {
                 // `is_past_limit` until the next look.
@@ -750,7 +797,11 @@ impl Heap {
             if is_first {
                 sys::start_small(part.0);
             }
+            if space.next != old.next {
+                self.end_piece();
+            }
             self.set_thunks(space);
+            self.piece.thunks = word_of(self.ends.thunks);
             self.note_part(part);
         }
     }
@@ -1053,6 +1104,12 @@ impl Heap {
         debug_assert!(self.thunks.has(cell), "no thunk starts at the word {cell:#x}");
         let (state, value) = unsafe { read_shared::<true>(at(cell)) };
         if state & self.unsettled == 0 { Some(value) } else { None }
+    }
+
+    /// Whether nobody has to evaluate this thunk any more. It can be too early for its value: see `state::EARLY`.
+    pub(crate) fn has_value(&self, thunk: Word) -> bool {
+        // SAFETY: the address of a thunk.
+        unsafe { par::read(at(thunk)) & 3 == state::DONE }
     }
 
     /// See `state::EARLY`.
@@ -1717,5 +1774,26 @@ mod tests {
         let thunk = heap.new_thunk(3 << 2 | state::CODE, 4);
         assert!(is_thunk(thunk) && heap.done(thunk).is_none());
         assert_eq!(heap.done(TRUE), Some(TRUE));
+    }
+
+    #[test]
+    fn the_pieces_of_many_small_cells_are_few() {
+        let (_lock, mut heap) = heap();
+        let most = (ahead::SMALL_ROOT / 8) as Word;
+        let mut end_cell = |new: &[Piece], has_value: bool| {
+            heap.pieces.extend_from_slice(new);
+            let (lost, ended) = heap.end_pieces(has_value, false);
+            assert_eq!(lost, if has_value { 0 } else { ahead::bytes_of(new) });
+            (heap.pieces.clone(), ended)
+        };
+        for i in 0..100 {
+            end_cell(&[(100 + i, 101 + i), (1 << 20 | i * 2, 1 << 20 | (i * 2 + 2))], true);
+        }
+        let first = [(100, 200), (1 << 20, 1 << 20 | 200)];
+        assert_eq!(end_cell(&[], true).0, first);
+        assert_eq!(end_cell(&[(200, 300)], false).0, first, "a cell without a value");
+        let (kept, ended) = end_cell(&[(300, most)], true);
+        assert_eq!((kept, ended), (vec![], Some(vec![first[0], first[1], (300, most)])));
+        assert_eq!(end_cell(&[(most, most + 5)], true).0, [(most, most + 5)], "the sum starts again");
     }
 }

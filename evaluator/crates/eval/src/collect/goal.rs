@@ -40,14 +40,17 @@ impl Weight {
 pub(super) struct Goal {
     /// The next collection is for a heap with so many bytes.
     pub bytes: usize,
-    /// The same outside of all native code that started late. While such code runs, `bytes` grows with the garbage before it.
-    pub low: usize,
+    /// The first record that the last collections could look at, and the goal after each one. The records grow. What the native code
+    /// before this record has counts as live, but it is garbage when this code ends. So a goal says nothing about the code around it.
+    levels: Vec<(usize, usize)>,
     /// The last collection left so much that the next one comes soon.
     pub is_poor: bool,
     /// What lives in the heap, as far as the marks tell it.
     known: Weight,
     /// How many bytes were live at the last collection of the whole heap.
-    whole: usize,
+    pub(super) whole: usize,
+    /// The most bytes that the heap had at a collection. The process has needed them already, so the heap may have them again.
+    pub(super) highest: usize,
     /// The last collection came in the middle of a large result. What it left is garbage as soon as this result ends.
     is_inside: bool,
     /// Where the heap ended at the last look, and what the tables needed.
@@ -57,30 +60,66 @@ pub(super) struct Goal {
     others: f64,
     /// What the tables needed after the last collection.
     pub tables: usize,
-    /// The helpers rest until after so many collections, and how long they rested the last time. See `rest_helpers`.
-    pub rest: u32,
-    last_rest: u32,
+    /// The helpers rest until the threads have made so many bytes since the start, and how long the last rest was. See `rest_helpers`.
+    rest_until: usize,
+    last_rest: usize,
 }
 
+/// The first rest of the helpers ends when the main thread has made so many bytes.
+pub(super) const FIRST_REST: usize = 128 * MIB;
+/// The longest one. Then the program can have changed.
+const MOST_REST: usize = 64 * FIRST_REST;
+
+/// Each heap up to this size is good, and a larger one if at least half of it is live. Nix would need more, but this is enough for few
+/// collections, and with helpers the parts of the evaluation that wait in several threads are in its goal, too. With one thread, no
+/// other one helps to collect. So a third is enough then, if the last collection was one of the whole heap: else, a part of what
+/// counts as live is garbage.
+const MOST_ABOVE: usize = 1000 * MIB;
+
 impl Goal {
+    /// A collection starts with so many bytes in the heap. What the threads took after the goal does not count.
+    pub fn note_size(&mut self, bytes: usize) {
+        self.highest = self.highest.max(bytes.min(self.bytes));
+    }
+
+    /// The goal for a collection that can look at the records from this one on.
+    pub fn at(&self, place: usize) -> usize {
+        let level = self.levels.iter().rfind(|level| level.0 <= place).or(self.levels.first());
+        level.map_or(0, |level| level.1)
+    }
+
+    /// The goal outside of all native code.
+    pub fn low(&self) -> usize {
+        self.at(0)
+    }
+
+    pub fn set(&mut self, place: usize, bytes: usize) {
+        self.levels.retain(|level| level.0 < place);
+        self.levels.push((place, bytes));
+        self.bytes = bytes;
+    }
+
     /// How large the heap has to be for a collection that cannot free the first `old` bytes, but reads them, too.
     pub fn least_after(old: usize) -> usize {
         old + (old / 2).max(old.min(FIRST_GOAL / 2))
     }
 
-    /// After a collection of a heap that got so many new bytes. A helper that has to stop in the middle of a cell loses all that it
-    /// did for it. If that is most of what the helpers do, the next collection only comes earlier because of them. Then the main
-    /// thread goes on alone for some time, as it does without enough memory.
-    pub fn rest_helpers(&mut self, made: usize, lost: usize, is_full: bool) {
-        const MOST: u32 = 64;
-        if self.rest > 0 && !is_full {
-            self.rest -= 1;
-        } else if is_full || lost > made / 2 {
-            self.last_rest = (self.last_rest * 2).clamp(1, MOST);
-            self.rest = self.last_rest;
-        } else {
-            self.last_rest = 0;
+    /// After a collection of a heap that got so many new bytes. `all` is what the threads have made since the start. A helper that has
+    /// to stop in the middle of a cell loses all that it did for it. If that is most of what is new, and if the main thread has used
+    /// little of what the helpers made, the next collection only comes earlier because of them. Then the main thread goes on alone for
+    /// some time, and each time that this does not help, for twice as long. It does the same without enough memory.
+    pub fn rest_helpers(&mut self, all: usize, made: usize, (lost, helped): (usize, usize), is_full: bool) {
+        let made = made.min(all.saturating_sub(self.rest_until));
+        if made < FIRST_REST / 2 && !is_full {
+            return;
         }
+        let rests = is_full || lost > made / 2 && helped < made / 16;
+        self.last_rest = if rests { (self.last_rest * 2).clamp(FIRST_REST, MOST_REST) } else { 0 };
+        self.rest_until = all + self.last_rest;
+    }
+
+    pub fn is_resting(&self, all: usize) -> bool {
+        all < self.rest_until
     }
 }
 
@@ -92,7 +131,7 @@ impl Vm {
             self.look_at_memory();
             return self.par.team.set_room(usize::MAX);
         }
-        self.set_goal(0);
+        self.set_goal(0, 0);
         self.look_later();
     }
 
@@ -151,9 +190,11 @@ impl Vm {
 
     /// Most of what the last collection left lives for a long time. So the next ones only look at what came later, until that
     /// has become much, too. The first part can have some garbage then, but not more than what was live before, or a quarter of
-    /// the heap. `all` is the size of the heap.
+    /// the heap. A large heap grows only after a collection of all of it, because this garbage would count twice in its goal. `all`
+    /// is the size of the heap.
     pub(super) fn fence_after_survivors(&self, fence: EndWords, all: usize, is_program: bool) -> EndWords {
-        if self.collector.goal.is_inside && is_program {
+        let is_larger = all >= self.collector.goal.highest.max(MOST_ABOVE);
+        if self.collector.goal.is_inside && is_program || is_larger {
             return fence;
         }
         let settled = self.collector.settled;
@@ -171,19 +212,14 @@ impl Vm {
         self.unused_room().max(MIB)
     }
 
-    /// Whether what native code can hold is not more than what was live at the last collection of the whole heap.
-    pub(super) fn is_outside(&self, old: usize) -> bool {
-        old <= self.collector.goal.whole.max(self.least_old())
-    }
-
-    /// After a collection that saw this much after the fence. `settled` is the end of the collection before it.
-    /// `is_whole` is false after `fence_after_survivors`. For `is_inside`, see `Goal`.
+    /// After a collection that saw this much after the fence, and the records from `place` on. `is_whole` is false after
+    /// `fence_after_survivors`. `settled` is the end of the collection before it. For `is_inside`, see `Goal`.
     pub(super) fn set_goal_after(
         &mut self,
         seen: Weight,
+        place: usize,
         old: usize,
         settled: usize,
-        is_outside: bool,
         is_whole: bool,
         is_inside: bool,
     ) {
@@ -192,19 +228,18 @@ impl Vm {
         // that is wrong, `least_after` keeps the next collection away.
         let known = self.collector.goal.known.0 as f64 * (old as f64 / settled as f64).min(1.0);
         let known = Weight(known as usize + seen.0);
-        let most = known.most_heap(self.other_bytes()).min(self.most_in_memory());
+        let most = known.most_heap(self.other_bytes());
+        let times = if is_whole && self.par.team.width() <= 1 { 3 } else { 2 };
+        let most = most.min((times * live).max(MOST_ABOVE));
+        let most = most.max(self.collector.goal.highest).min(self.most_in_memory());
         self.collector.goal.known = known;
         if is_whole && (old < self.collector.goal.whole || old <= self.least_old()) {
             self.collector.goal.whole = live;
         }
-        let low = self.collector.goal.low;
         self.collector.goal.is_poor = most < live * POOR && live > FIRST_GOAL / 4;
         self.collector.goal.is_inside = is_inside;
         let most = if is_inside { most.min(par::room_to_end()) } else { most };
-        self.set_goal(most.max(old + Goal::least_after(live - old)));
-        if !is_outside {
-            self.collector.goal.low = low;
-        }
+        self.set_goal(place, most.max(old + Goal::least_after(live - old)));
     }
 
     /// About the memory of what a collection can free outside of the heap. Nix needs little for a program that catches many errors,
@@ -225,7 +260,7 @@ impl Vm {
 
     /// The next look that is not too far inside frees what it can.
     pub(crate) fn collect_soon(&mut self) {
-        (self.collector.goal.bytes, self.collector.goal.low) = (0, 0);
+        self.collector.goal.set(0, 0);
         self.look_at_next_start();
     }
 
@@ -240,19 +275,17 @@ impl Vm {
         self.new_tables() >= self.most_new_tables()
     }
 
-    /// Whether the heap or the tables are large enough for a collection. For `is_outside`, see `Goal::low`.
-    pub(super) fn is_due(&self, is_outside: bool) -> bool {
+    /// Whether the heap or the tables are large enough for a collection that can look at the records from `place` on.
+    pub(super) fn is_due(&self, place: usize) -> bool {
         let (ends, full, tables) = (self.heap.end_words(), self.collector.full, self.new_tables());
-        let goal = &self.collector.goal;
-        let least = if is_outside { goal.low } else { goal.bytes };
-        bytes_before(ends) + tables >= least
+        bytes_before(ends) + tables >= self.collector.goal.at(place)
             || tables >= self.most_new_tables()
             || ends.objects >= full.objects
             || ends.thunks >= full.thunks
     }
 
-    /// The next collection is for a heap with so many bytes.
-    pub(super) fn set_goal(&mut self, bytes: usize) {
+    /// The next collection that can look at the records from `place` on is for a heap with so many bytes.
+    pub(super) fn set_goal(&mut self, place: usize, bytes: usize) {
         let (ends, rooms) = (self.heap.end_words(), self.heap.rooms());
         let unused = self.unused_room();
         let first = sys::part_of_memory(FIRST_GOAL, 50);
@@ -266,7 +299,7 @@ impl Vm {
         // A thread takes a part of the heap before it fills it.
         let least = least.max(bytes_before(self.collector.settled) + unused);
         let bytes = bytes.max(least);
-        (self.collector.goal.bytes, self.collector.goal.low) = (bytes, bytes);
+        self.collector.goal.set(place, bytes);
         // Each collection that frees nothing leaves half of the room for the next one, so there are only few of them.
         let half = |first: Word, end: Word, room: usize| end + ((room / 8) as u32).saturating_sub(end - first) / 2;
         self.collector.full = EndWords {
@@ -274,6 +307,7 @@ impl Vm {
             thunks: half(FIRST_THUNK, ends.thunks, rooms.1),
         };
         self.par.team.set_goal(bytes);
+        sys::set_due(bytes);
         self.let_helpers_use(bytes);
     }
 

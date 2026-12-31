@@ -78,6 +78,12 @@ pub struct Giver {
     number: u32,
 }
 
+impl Giver {
+    pub fn is_main(self) -> bool {
+        self.thread == 0
+    }
+}
+
 /// Some cells of a list or of a set, which is a value.
 #[derive(Clone, Copy)]
 pub struct Task {
@@ -96,9 +102,25 @@ pub struct Task {
     pub is_result: bool,
     /// The task is for a later result than that of the main thread.
     pub is_far: bool,
+    /// The evaluation of this cell of the main thread gave the task away: see `ahead::start_root`. 0: the main thread itself.
+    pub root: u32,
+    /// A larger one comes first: `Giver::number` of the task for the root, and then the place of the root in it. The main thread needs
+    /// the cells that it gave away last first, because they belong to what it evaluates now. And the helpers end one cell before
+    /// they start the next one, because a half of a large one needs much memory.
+    pub order: u64,
 }
 
 impl Task {
+    /// The order if this cell is the first one.
+    pub fn order_at(&self, cell: u32) -> u64 {
+        match self.how {
+            // It is short, and others would come before it for ever.
+            How::Work => u64::MAX,
+            _ if self.giver.is_main() => (self.giver.number as u64) << 32 | (u32::MAX - cell) as u64,
+            _ => self.order,
+        }
+    }
+
     pub fn new(how: How, source: Word, cells: Range<u32>) -> Task {
         Task {
             how,
@@ -111,6 +133,8 @@ impl Task {
             is_kept: false,
             is_result: false,
             is_far: false,
+            root: 0,
+            order: 0,
         }
     }
 }
@@ -191,11 +215,25 @@ impl Queue {
         }
     }
 
-    fn add_first(&mut self, task: Task) {
+    fn add_first(&mut self, mut task: Task) {
         if task.is_result {
             return self.results.give_back(task);
         }
-        self.tasks.push_front(task);
+        task.order = task.order_at(task.next);
+        let place = self.tasks.partition_point(|other| other.order > task.order);
+        self.tasks.insert(place, task);
+    }
+
+    /// Behind those that the main thread needs at the same time or before.
+    fn add(&mut self, mut task: Task) {
+        task.order = task.order_at(task.next);
+        let place = self.tasks.partition_point(|other| other.order >= task.order);
+        self.tasks.insert(place, task);
+        if self.tasks.len() > MOST_TASKS as usize
+            && let Some(last) = self.tasks.iter().rposition(|last| last.how != How::Work && !last.is_kept)
+        {
+            self.tasks.remove(last);
+        }
     }
 
     fn show(&self, signs: &Signs) {
@@ -676,12 +714,12 @@ impl Team {
 
     /// Gives cells to the helpers, if they do not have much to do already.
     pub fn push(&mut self, task: Task) {
-        if self.signs.queued.load(Ordering::Relaxed) >= MOST_TASKS && task.how != How::Work {
+        if self.signs.queued.load(Ordering::Relaxed) >= MOST_TASKS && task.how != How::Work && self.me != 0 {
             return;
         }
         let giver = Giver { thread: self.me, number: self.given };
         self.given += 1;
-        self.queue_task(Task { giver, ..task }, |queue, task| queue.tasks.push_back(task));
+        self.queue_task(Task { giver, ..task }, Queue::add);
     }
 
     pub fn push_first(&mut self, task: Task) {
@@ -869,8 +907,9 @@ impl Team {
         let caught = std::mem::take(&mut *self.caught);
         *self.caught = caught.into_iter().filter_map(|(thunk, place)| Some((renew(thunk)?, place))).collect();
         let stays = |task: &mut Task| renew(task.source).map(|source| task.source = source).is_some();
-        // Those of `kept_words` have their new words already.
-        self.queue.tasks.retain_mut(|task| task.is_kept || stays(task));
+        // Those of `kept_words` have their new words already. The roots have no numbers any more, but their cells give the same tasks
+        // away again.
+        self.queue.tasks.retain_mut(|task| task.is_kept || task.root == 0 && stays(task));
         self.queue.results.retain(stays);
     }
 
@@ -1358,10 +1397,10 @@ mod tests {
     }
 
     #[test]
-    fn helpers_take_the_oldest_task() {
+    fn helpers_take_the_newest_task_of_the_main_thread() {
         let (_lock, mut vm) = vm_with(Options { threads: many(2), ..Options::default() });
         let team = &mut vm.par.team;
-        for (source, end) in [(1, 7), (2, 1)] {
+        for (source, end) in [(2, 1), (1, 7)] {
             team.push(Task::new(How::Value, source, 0..end));
         }
         let first = team.take().expect("a task");
@@ -1373,10 +1412,33 @@ mod tests {
     }
 
     #[test]
+    fn the_main_thread_pushes_the_last_task_out_of_a_full_queue() {
+        let (_lock, mut vm) = vm_with(Options { threads: many(2), ..Options::default() });
+        let team = &mut vm.par.team;
+        for source in 0..MOST_TASKS + 2 {
+            team.push(Task::new(How::Value, source, 0..1));
+        }
+        let tasks: Vec<_> = std::iter::from_fn(|| team.take()).map(|task| task.source).collect();
+        assert_eq!(tasks, (2..MOST_TASKS + 2).rev().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_full_queue_keeps_only_what_nobody_can_make_again() {
+        let (_lock, mut vm) = vm_with(Options { threads: many(2), ..Options::default() });
+        let team = &mut vm.par.team;
+        team.push_first(Task { is_kept: true, ..Task::new(How::Value, 7, 0..1) });
+        team.push_work(Box::new(|| true));
+        (0..4 * MOST_TASKS).for_each(|source| team.push(Task::new(How::Value, source, 0..1)));
+        assert_eq!(team.queue.tasks.len(), MOST_TASKS as usize);
+        assert!(team.queue.tasks.iter().any(|task| task.is_kept));
+        assert!(team.take().is_some_and(|task| task.how == How::Work), "it does not wait without an end");
+    }
+
+    #[test]
     fn a_pause_keeps_the_tasks_for_live_values() {
         let (_lock, mut vm) = vm_with(Options { threads: many(2), ..Options::default() });
         let team = &mut vm.par.team;
-        for source in [1, 2] {
+        for source in [2, 1] {
             team.push(Task::new(How::Value, source, 0..1));
         }
         team.set_room(0);

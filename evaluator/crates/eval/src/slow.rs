@@ -8,7 +8,7 @@ use crate::details::{Copied, Waiting, end_of, end_of_waiting};
 use crate::error::{CALL_SITE, Class, Failed, Msg, Place, Step, Trace, calling_builtin, similar_names};
 use crate::heap::{SLOTS, at, both, copy_few_up, read_pair, read_shared, state, word_of, write_pair};
 use crate::par;
-use crate::run::{Found, IN_BUILTIN, Next, Record, Regs, args_at, outer_frame, record};
+use crate::run::{Found, IN_BUILTIN, IN_RECORD, Next, Record, Regs, args_at, outer_frame, record};
 use crate::set::NewName;
 use crate::source::SELECTING;
 use crate::sym;
@@ -604,6 +604,9 @@ impl Vm {
         unsafe {
             (self.machine.sp, self.machine.cs) = (regs.sp, regs.cs);
             self.note_active(regs.cs);
+            if std::mem::take(&mut regs.count) == IN_RECORD {
+                regs.fp = at((*regs.cs).fp);
+            }
             (*regs.cs).pc = Code::RETURN;
             self.complete_failure();
             let operator = self.depth.failed.take();

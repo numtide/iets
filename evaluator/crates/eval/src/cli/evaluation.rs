@@ -294,7 +294,7 @@ impl<'c> Evaluation<'c> {
             self.write(&out)?;
         }
         result?;
-        self.vm.between_results(Caller::Program, &mut self.results, &mut Vec::new());
+        self.vm.between_results(Caller::Program, &mut self.results);
         Ok(())
     }
 

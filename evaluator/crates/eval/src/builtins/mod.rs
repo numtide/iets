@@ -20,7 +20,7 @@ mod stores;
 mod strings;
 mod width;
 
-use crate::ctx::Union;
+use crate::collect::{Caller, Held};
 use crate::error::{Class, Failed, Msg};
 use crate::host::HostBuiltin;
 use crate::internal;
@@ -239,6 +239,61 @@ impl Vm {
         self.explain(result, why)
     }
 
+    /// As `need`, for an argument of a builtin that has no words but those in `held`. They can change.
+    #[inline(always)]
+    pub fn need_arg<T>(
+        &mut self,
+        a: Args,
+        i: u32,
+        held: &mut [&mut dyn Held],
+        how: impl Fn(&mut Vm, Word) -> Result<T, Failed>,
+        why: &str,
+    ) -> Result<T, Failed> {
+        let result = match self.ready_value(Caller::Builtin(a), self.arg(a, i), held) {
+            Ok(value) => how(self, value),
+            Err(failed) => Err(failed),
+        };
+        self.explain(result, why)
+    }
+
+    /// `need_arg` for a function.
+    #[inline(always)]
+    pub fn function_arg(&mut self, a: Args, i: u32, held: &mut [&mut dyn Held], why: &str) -> Result<Word, Failed> {
+        match self.ready_value(Caller::Builtin(a), self.arg(a, i), held) {
+            Ok(value) if self.heap.is_function(value) => Ok(value),
+            other => {
+                let result = other.and_then(|value| self.need_function(value));
+                self.explain(result, why)
+            }
+        }
+    }
+
+    /// As `list_for`, for an argument, as in `need_arg`.
+    #[inline(always)]
+    pub fn list_arg(&mut self, a: Args, i: u32, held: &mut [&mut dyn Held], why: &str) -> Result<Word, Failed> {
+        self.list_at(a, self.arg(a, i), held, why)
+    }
+
+    /// As `set_for`, for an argument, as in `need_arg`.
+    #[inline(always)]
+    pub fn set_from_arg(&mut self, a: Args, i: u32, held: &mut [&mut dyn Held], why: &str) -> Result<Word, Failed> {
+        self.set_at(a, self.arg(a, i), held, why)
+    }
+
+    /// As `list_for`, for a cell that a builtin has, as in `ready_value`.
+    #[inline(always)]
+    pub fn list_at(&mut self, a: Args, cell: Word, held: &mut [&mut dyn Held], why: &str) -> Result<Word, Failed> {
+        let list = self.ready_value(Caller::Builtin(a), cell, held)?;
+        if self.heap.is_list(list) { Ok(list) } else { self.list_for(list, why) }
+    }
+
+    /// As `set_for`, for a cell that a builtin has, as in `ready_value`.
+    #[inline(always)]
+    pub fn set_at(&mut self, a: Args, cell: Word, held: &mut [&mut dyn Held], why: &str) -> Result<Word, Failed> {
+        let set = self.ready_value(Caller::Builtin(a), cell, held)?;
+        if self.is_set(set) { Ok(set) } else { self.set_for(set, why) }
+    }
+
     /// Nix gives the reason only for a value that is no list, and not for a failure to get the value.
     #[inline(always)]
     pub fn list_for(&mut self, cell: Word, why: &str) -> Result<Word, Failed> {
@@ -269,22 +324,17 @@ impl Vm {
         Ok(set)
     }
 
-    /// The string for a value. Nix gives the reason only for a value that has no text.
-    pub fn text_for(&mut self, cell: Word, how: Coerce, why: &'static str) -> Result<Word, Failed> {
-        self.coerced_for(cell, how, why)
+    /// As `whole_set_for`, for an argument of a builtin that has no words.
+    #[inline(always)]
+    pub fn whole_set_from_arg(&mut self, a: Args, i: u32, why: &str) -> Result<Word, Failed> {
+        let set = self.set_from_arg(a, i, &mut [], why)?;
+        self.ask_names_of(set)?;
+        Ok(set)
     }
 
-    /// As `text_for`. It adds the text to `out` and its context to `c`.
-    #[inline(always)]
-    pub fn add_text_for(
-        &mut self,
-        cell: Word,
-        how: Coerce,
-        why: &'static str,
-        out: &mut Vec<u8>,
-        c: &mut Union,
-    ) -> Result<(), Failed> {
-        self.coerce_for(cell, how, why, out, c)
+    /// The string for an argument of a builtin that has no words. Nix gives the reason only for a value that has no text.
+    pub fn text_arg(&mut self, a: Args, i: u32, how: Coerce, why: &'static str) -> Result<Word, Failed> {
+        self.coerced_by(Caller::Builtin(a), self.arg(a, i), how, why)
     }
 
     /// The cell of a name that must exist.

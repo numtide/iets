@@ -205,6 +205,20 @@ impl Area {
         (live >> bit & 1 != 0).then(|| self.first + before as u32 + (live & low_bits(bit)).count_ones())
     }
 
+    /// The new word of the first live unit from this one on. `end` is the new end of all.
+    pub fn new_place(&self, w: Word, end: Word) -> Word {
+        if w < self.first {
+            return w;
+        }
+        let (block, bit) = ((w - self.first) as usize / BLOCK_UNITS, (w - self.first) as usize % BLOCK_UNITS);
+        if block >= self.blocks.len() {
+            return end;
+        }
+        // SAFETY: as in `new_word`.
+        let before = unsafe { *self.at(block, BEFORE) };
+        self.first + before as u32 + (self.read(block, LIVE) & low_bits(bit)).count_ones()
+    }
+
     /// The first live unit from this one on, or `end`, which is the end of a region.
     #[inline(always)]
     fn next_live(&self, unit: usize, end: usize) -> usize {

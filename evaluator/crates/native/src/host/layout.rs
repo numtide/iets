@@ -68,6 +68,8 @@ pub const PEEK: u64 = 4;
 pub const TRY: u64 = 5;
 /// `EC_LONG_LIST`
 pub const LONG_LIST: usize = 64;
+/// `EC_LINK_TEXT`
+pub const LINK_TEXT: u64 = 1 << 63;
 /// `EC_HOST_POS`
 pub const HOST_POS: u64 = 1 << 63;
 

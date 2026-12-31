@@ -1,7 +1,7 @@
 //! Ways to read many files. LIST has a path below ROOT in each line. The ways that keep the texts do it once, so measure
 //! the whole process: its end also has to take the memory back.
 
-use native::files::{self, AFTER, FileReader};
+use native::files::{self, AFTER, FileReader, OnDisk, Opened};
 use native::vm;
 use std::fs::File;
 use std::io::Read;
@@ -47,14 +47,18 @@ fn touch(bytes: &[u8]) -> u64 {
     bytes.iter().step_by(64).map(|byte| u64::from(*byte)).sum()
 }
 
+fn opened(path: &str) -> Opened {
+    OnDisk::Free(path.as_bytes().into()).open(true).unwrap()
+}
+
 fn touch_parts(reader: &mut FileReader, path: &str) -> u64 {
     let mut sum = 0;
-    reader.read(path.as_bytes(), &mut |_, part| sum += touch(part)).unwrap();
+    reader.read(&mut opened(path), &mut |_, part| sum += touch(part)).unwrap();
     sum
 }
 
 fn map(path: &str, then: fn(&'static [u8])) -> u64 {
-    let (bytes, _) = unsafe { files::map(path.as_bytes()) }.unwrap();
+    let (bytes, _) = unsafe { files::map(&opened(path)) }.unwrap();
     let sum = touch(bytes);
     then(bytes);
     sum
@@ -76,7 +80,7 @@ fn keep(paths: &[String]) -> u64 {
     let region = unsafe { std::slice::from_raw_parts_mut(region, ROOM) };
     let (mut at, mut sum) = (0, 0);
     for path in paths {
-        let size = files::read_into(path.as_bytes(), &mut region[at..]).unwrap();
+        let size = opened(path).read_into(&mut region[at..]).unwrap();
         sum += touch(&region[at..at + size]);
         at += (size + AFTER).next_multiple_of(64);
     }

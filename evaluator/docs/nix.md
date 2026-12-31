@@ -136,6 +136,10 @@ nothing without this log.** `nix-instantiate --eval FILE` evaluates FILE with Ni
 - **`native::host::direct` is the only way around the host.** The evaluator reads a store path itself after a yes of `locate`. In restricted mode, Nix
   says yes if the allow list has this path or a folder above it, because nothing leaves that list. Pure mode always gets a no. The walk goes through each link
   itself (`Vm::resolved`) and asks again for the place where it leads, and a path with `..` goes to the host.
+- **In restricted mode, no system call goes through a link** (`below.rs`). The walk is not enough: another process can put a link into the store path after it, and
+  the evaluator remembers folders. `O_NOFOLLOW` is not enough either, because it is only for the last part of a path. So each access starts at the open folder
+  of the store, with `openat2` or part by part, and facts come from the file that is open. Any error but "no such file" and "no link" can come from a link, so
+  then the evaluator asks the host. `package/links.py` tests this.
 - A builtin that is not in `BUILTINS`, or is in `OF_NIX` in `builtins/host.rs`, runs in Nix. So does one whose work this evaluator cannot do for these
   arguments, before it has an effect: see `is_missing_object` and `is_nested`.
 - The answers and failures of `builtin`, `call` and `realise`, and the failures of `read`, stay for the second pass, so nothing runs twice. Nix opens

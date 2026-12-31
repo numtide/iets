@@ -29,7 +29,11 @@ use crate::eval::{EvalResult, Evaluator, Pos};
 use crate::store::hash::{Hash, HashAlgo};
 use crate::store::path::StorePath;
 
-pub(crate) use local::{commit_tree, path_tree, tracked_source, workdir};
+pub use local::{HashedRoot, LazyKind, LazyRoot};
+pub(crate) use local::{
+    commit_tree, force_lazy_meta, force_lazy_root, lacks_meta, lazy_tracked_source,
+    lazy_tree_with_meta, materialize_lazy_path, path_tree, workdir,
+};
 pub use lock::Lock;
 pub use remote::LazyStore;
 pub(crate) use remote::{
@@ -191,6 +195,23 @@ pub struct Tree {
 impl Tree {
     pub fn rev(&self) -> Option<&str> {
         str_attr(&self.attrs, "rev")
+    }
+}
+
+/// Like [`tree`], except local `path:` and tracked working-tree roots are
+/// mounted lazily at a deterministic virtual store path and hashed only when
+/// their `outPath`, `narHash`, or (for `path:`) `lastModified` is forced.
+pub(crate) fn lazy_tree(ev: &mut Evaluator, r: &SourceRef, pos: Pos) -> EvalResult<Tree> {
+    match r {
+        SourceRef::Path(dir) => local::lazy_path_source(ev, dir, pos),
+        SourceRef::Tracked { scm, root, subdir } => {
+            local::lazy_tracked_source(ev, *scm, root, subdir, false, pos)
+        }
+        SourceRef::Submodules { root, subdir } => {
+            let git = scm::named("git").expect("iets knows git");
+            local::lazy_tracked_source(ev, git, root, subdir, true, pos)
+        }
+        SourceRef::Commit { .. } | SourceRef::Locked(_) => tree(ev, r, pos),
     }
 }
 

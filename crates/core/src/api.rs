@@ -25,7 +25,7 @@ pub mod watch;
 use crate::compile::cache::IrCache;
 use crate::env::Env;
 use crate::eval::{self, Error, ErrorKind, EvalConfig, Evaluator, Pos, search_path};
-use crate::flake::{eval_flake_value, parse_flake_ref, select_output};
+use crate::flake::{LoadedFlake, eval_flake_loaded, parse_flake_ref, select_from_outputs};
 use crate::lint::{self, Level, Scope};
 use crate::provenance::{describe_pos, rewrite_msg};
 use crate::runtime::Word;
@@ -299,10 +299,10 @@ pub fn evaluate(ev: &mut Evaluator, a: EvalArgs) -> Result<Word, Box<Error>> {
 /// Flakes already loaded, so installables of one flake load it once. The
 /// source is part of the match: `path:.` and a git-tracked `.` are two trees.
 #[derive(Default)]
-pub struct Loaded(Vec<(flake::FlakeRef, Word)>);
+pub struct Loaded(Vec<(flake::FlakeRef, LoadedFlake)>);
 
 impl Loaded {
-    fn get(&self, fr: &flake::FlakeRef) -> Option<Word> {
+    fn get(&self, fr: &flake::FlakeRef) -> Option<LoadedFlake> {
         let same = |o: &flake::FlakeRef| {
             o.dir == fr.dir && o.source == fr.source && o.lock == fr.lock && o.probed == fr.probed
         };
@@ -390,15 +390,15 @@ fn input_and_args(
             let whole = match loaded.get(&fr) {
                 Some(w) => w,
                 None => {
-                    let w = eval_flake_value(ev, &fr)?;
+                    let w = eval_flake_loaded(ev, &fr)?;
                     loaded.0.push((fr.clone(), w));
                     w
                 }
             };
             if a.flake_whole && fr.attr.is_empty() {
-                whole
+                ev.force(whole.result)?
             } else {
-                select_output(ev, &fr, whole)?
+                select_from_outputs(ev, &fr, whole.outputs)?
             }
         }
         None => {

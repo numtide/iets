@@ -1003,12 +1003,14 @@ fn a_flake_keeps_one_entry(work: Work) {
         f.status
     );
     assert!(ev().status.contains("cache: hit"));
+    work.write("fl/unrelated.txt", "ignored\n");
+    assert!(ev().status.contains("cache: hit"));
     work.write("fl/flake.nix", "{ outputs = _: { x = 40 + 2; }; }\n");
     let f = ev();
-    assert_eq!(f.why, format!("re-evaluating: source tree {fl} changed"));
+    assert_eq!(f.why, format!("re-evaluating: {fl}/flake.nix changed"));
     assert_eq!(f.out, "42");
     work.write("fl/flake.lock", &LOCK.replace('\n', " \n"));
-    assert_eq!(ev().why, format!("re-evaluating: source tree {fl} changed"));
+    assert_eq!(ev().why, format!("re-evaluating: {fl}/flake.lock changed"));
     assert_eq!(entries(&work.path("flakecache/trace")), 1);
 
     // a `path:` flake's lastModified is the newest mtime of its tree

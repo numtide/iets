@@ -45,7 +45,7 @@ use crate::runtime::{
     Value, ValueType, Word, ctx_to_arena, leaf_count,
 };
 use crate::session::Session;
-use crate::source::LazyStore;
+use crate::source::{LazyRoot, LazyStore};
 use crate::store::locate;
 use crate::store::narinfo::Fetched;
 use crate::store::path::{StorePath, split_store_path, store_dir};
@@ -447,12 +447,26 @@ impl Field for At<'_> {
     }
 }
 
+/// How a virtual store path in [`Known`] is backed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MountKind {
+    /// A hashed source origin or in-memory derivation.
+    Origin,
+    /// A realised output copied from a builder.
+    Pulled,
+    /// A lazy flake root with no whole-tree observation yet.
+    Lazy,
+}
+
 /// What an evaluation knows about one store path.
 #[derive(Clone, Default)]
 pub struct Known {
     /// Where the content lives when this evaluation added the path; `None`
     /// for a path that is simply on disk.
     pub origin: Option<SourceOrigin>,
+    /// An unhashed virtual flake root, hashed on demand when its `outPath`,
+    /// `narHash`, or (for `path:`) `lastModified` is forced.
+    pub lazy: Option<Arc<LazyRoot>>,
     /// The lock node name when the path is the flake root or a locked input:
     /// a tree whose files are the user's or an input's (lint scope) and whose
     /// paths are not re-copies.
@@ -471,20 +485,41 @@ pub struct Known {
     pub pulled: Option<Arc<Pulled>>,
 }
 
+impl Known {
+    /// The local directory backing this entry, when it stands for one.
+    pub fn local(&self) -> Option<PathBuf> {
+        self.origin
+            .as_ref()
+            .and_then(|o| o.at.local())
+            .or_else(|| self.lazy.as_ref().and_then(|l| l.at.local()))
+    }
+}
+
 impl SharedMap<StorePath, Known> {
     pub fn origin(&self, p: &StorePath) -> Option<SourceOrigin> {
         self.lock().get(p)?.origin.clone()
     }
 
-    /// Where a read under `p` goes instead of the store. The flag is true for
-    /// a copied output.
-    pub fn at(&self, p: &StorePath) -> Option<(SrcPath, bool)> {
+    pub fn lazy(&self, p: &StorePath) -> Option<Arc<LazyRoot>> {
+        self.lock().get(p)?.lazy.clone()
+    }
+
+    /// Mounts `lazy` at `p`, unless a root is there: that one may have its
+    /// hash. Returns the one that is mounted.
+    pub fn add_lazy(&self, p: StorePath, lazy: Arc<LazyRoot>) -> Arc<LazyRoot> {
+        let mut t = self.lock();
+        t.entry(p).or_default().lazy.get_or_insert(lazy).clone()
+    }
+
+    /// Where a read under `p` goes instead of the store, and how it is mounted.
+    pub fn at(&self, p: &StorePath) -> Option<(SrcPath, MountKind)> {
         let t = self.lock();
         let k = t.get(p)?;
-        match (&k.origin, &k.pulled) {
-            (Some(o), _) => Some((o.at.clone(), false)),
-            (None, Some(p)) => Some((SrcPath::fs(p.root.clone(), None), true)),
-            (None, None) => None,
+        match (&k.origin, &k.lazy, &k.pulled) {
+            (Some(o), _, _) => Some((o.at.clone(), MountKind::Origin)),
+            (None, Some(l), _) => Some((l.at.clone(), MountKind::Lazy)),
+            (None, None, Some(p)) => Some((SrcPath::fs(p.root.clone(), None), MountKind::Pulled)),
+            (None, None, None) => None,
         }
     }
 
@@ -555,11 +590,34 @@ impl SharedMap<StorePath, Known> {
             .find_map(|(p, k)| Some((p.clone(), k.root.clone()?)))
     }
 
+    /// The local directory of the root flake when `path` is its virtual or
+    /// materialized store path.
+    pub fn root_dir_of(&self, path: &[u8]) -> Option<PathBuf> {
+        // `force_lazy_root` takes this lock while it holds the one of a root's
+        // hash, so `hashed_path` has to wait until this one is free
+        let roots: Vec<_> = (self.lock().iter())
+            .filter_map(|(p, k)| Some((p.clone(), k.lazy.clone(), k.root.clone()?)))
+            .collect();
+        let is = |p: &StorePath| p.to_full_string().as_bytes() == path;
+        roots.into_iter().find_map(|(mount, lazy, dir)| {
+            let real = || lazy.and_then(|l| l.hashed_path());
+            (is(&mount) || real().is_some_and(|r| is(&r))).then_some(dir)
+        })
+    }
+
+    /// Lazy virtual roots backed by a local directory, for source-map display.
+    pub fn lazy_locals(&self) -> Vec<(StorePath, PathBuf)> {
+        self.lock()
+            .iter()
+            .filter_map(|(p, k)| Some((p.clone(), k.lazy.as_ref()?.at.local()?)))
+            .collect()
+    }
+
     /// The locked trees no local directory stands for, by lock node name.
     pub fn inputs(&self) -> Vec<(StorePath, String)> {
         self.lock()
             .iter()
-            .filter(|(_, k)| k.origin.as_ref().and_then(|o| o.at.local()).is_none())
+            .filter(|(_, k)| k.local().is_none())
             .filter_map(|(p, k)| k.flake.clone().map(|v| (p.clone(), v)))
             .collect()
     }
@@ -1434,7 +1492,7 @@ impl Evaluator {
                 read_through_copy(self, &p, pos)?;
             }
             let target = if virtual_tree {
-                at.read_link()
+                store_hooks::final_link(self, &entry, &at, pos)?
             } else {
                 match at.stat(self, false) {
                     Ok(FileKind::Symlink) => {}
@@ -3856,8 +3914,14 @@ impl Evaluator {
             calls: t.calls + self.nr_function_calls,
             derivations: t.derivations + self.drv.nr_derivations,
             store_adds: t.store_adds + self.nr_store_adds,
+            root_hashes: t.root_hashes,
             compile: t.compile + self.t_compile,
         }
+    }
+
+    /// Count a lazy flake root whose full tree was NAR-hashed on demand.
+    pub fn note_root_hash(&self) {
+        self.totals.add_root_hash();
     }
 
     /// Count a store path this evaluation made, and name it on the event
@@ -3941,6 +4005,7 @@ impl Evaluator {
             calls: self.nr_function_calls,
             derivations: self.drv.nr_derivations,
             store_adds: self.nr_store_adds,
+            root_hashes: 0,
             compile: self.t_compile,
         });
         self.clear_local_counts();

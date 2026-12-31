@@ -317,6 +317,7 @@ pub struct Totals {
     calls: AtomicU64,
     derivations: AtomicU64,
     store_adds: AtomicU64,
+    root_hashes: AtomicU64,
     compile_ns: AtomicU64,
     arena_bytes: AtomicU64,
     arena_mapped: AtomicU64,
@@ -345,6 +346,8 @@ pub struct Counts {
     /// `derivations`; a fetched input is already in the store and counts in
     /// neither.
     pub store_adds: u64,
+    /// Lazy flake roots whose full tree was NAR-hashed on demand.
+    pub root_hashes: u64,
     pub compile: Duration,
 }
 
@@ -365,6 +368,7 @@ impl Totals {
         self.calls.fetch_add(c.calls, Ordering::Relaxed);
         self.derivations.fetch_add(c.derivations, Ordering::Relaxed);
         self.store_adds.fetch_add(c.store_adds, Ordering::Relaxed);
+        self.root_hashes.fetch_add(c.root_hashes, Ordering::Relaxed);
         self.compile_ns
             .fetch_add(c.compile.as_nanos() as u64, Ordering::Relaxed);
     }
@@ -374,12 +378,17 @@ impl Totals {
         self.derivations.fetch_add(n, Ordering::Relaxed);
     }
 
+    pub fn add_root_hash(&self) {
+        self.root_hashes.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn get(&self) -> Counts {
         Counts {
             thunks: self.thunks.load(Ordering::Relaxed),
             calls: self.calls.load(Ordering::Relaxed),
             derivations: self.derivations.load(Ordering::Relaxed),
             store_adds: self.store_adds.load(Ordering::Relaxed),
+            root_hashes: self.root_hashes.load(Ordering::Relaxed),
             compile: Duration::from_nanos(self.compile_ns.load(Ordering::Relaxed)),
         }
     }

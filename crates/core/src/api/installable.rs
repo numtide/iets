@@ -10,6 +10,7 @@ use crate::builtins::derivation::downstream_placeholder;
 use crate::builtins::strings::parse_drv_name_bytes;
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos};
 use crate::runtime::{self, AttrsObj, Cell, Ctx, Value, Word};
+use crate::source;
 use crate::store::path::StorePath;
 use crate::{argv, cachefs};
 
@@ -778,7 +779,7 @@ pub fn to_program(ev: &mut Evaluator, v: Word, path: &[String]) -> EvalResult<Pr
             Pos::NONE,
         )
     };
-    let program = argv::encode_bytes(bytes);
+    let mut program = argv::encode_bytes(bytes);
     let (mut roots, mut sources) = (Vec::new(), Vec::new());
     for c in ctx {
         match c {
@@ -803,7 +804,13 @@ pub fn to_program(ev: &mut Evaluator, v: Word, path: &[String]) -> EvalResult<Pr
     // whatever else the context names; `register_sources` leaves an output
     // alone.
     if let Some(held) = cachefs::output_of_program(&program) {
-        sources.push(parse_drv(held.as_bytes())?);
+        let sp = parse_drv(held.as_bytes())?;
+        if let Some((real, rewritten)) = source::materialize_lazy_path(ev, bytes, Pos::NONE)? {
+            program = argv::encode_bytes(&rewritten);
+            sources.push(real);
+        } else {
+            sources.push(sp);
+        }
     }
     Ok(Program {
         roots,

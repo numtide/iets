@@ -298,7 +298,8 @@ pub fn run_query(dir: &Path, q: Query) -> io::Result<(i32, Vec<u8>)> {
                 _ => Ok(ls),
             }
         }
-        Query::GitLsFiles | Query::GitHead | Query::GitRefs | Query::GitAttributesFile => {
+        Query::GitLsFiles => scm::git::ls_files(dir, args),
+        Query::GitHead | Query::GitRefs | Query::GitAttributesFile => {
             git::output(git::plumbing(dir).args(args))
         }
     }

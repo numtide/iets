@@ -670,6 +670,20 @@ iets prints the `rev-count` warning. `--lint rev-count=off` removes it.
 `tests/e2e_flake.rs` compares the value with Nix on a clean tree, a dirty
 tree and a shallow clone.
 
+## Lazy local flake roots
+
+iets mounts a local `path:` or Git working-tree flake root at a deterministic
+virtual store path and does not NAR-hash the whole tree until `self.outPath`,
+`self.narHash`, `self.lastModified` (for `path:`), `"${./.}"`, an unnamed
+`builtins.path { path = ./.; }`, `builtins.filterSource` of `./.`,
+`builtins.storePath`, or a `nix run` app `program` under that root is forced. Coercing a subpath (`"${./sub}"`,
+`builtins.path`, `builtins.filterSource`) hashes only that subpath and yields
+the exact content-addressed store path. `toString ./.` and `toString ./sub`
+return the virtual mount path without hashing the root, so `toString ./.`
+differs from `self.outPath` (unlike Nix 2.36 without lazy trees), while
+remaining stable across runs and usable for relative prefix stripping and path
+reads.
+
 ## A symlinked flake subdirectory
 
 Nix 2.36 rejects a local Git flake reference with `?dir=alias` when `alias`

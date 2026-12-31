@@ -14,9 +14,10 @@ use std::path::{Path, PathBuf};
 use std::process::{ChildStdout, Command, Stdio};
 use std::{fs, iter, str, thread};
 
-use super::{Commit, Entry, Scm, Snapshot};
+use super::{Commit, Entry, Scm, Snapshot, TrackedFiles, WorkdirMeta};
 use crate::fetch::git as clone;
 use crate::git;
+use crate::syntax::symbol::FxHashMap;
 use crate::trace::{Kind, Obs, Query, Trace, run_query};
 
 const NULL_REV: &str = "0000000000000000000000000000000000000000";
@@ -315,6 +316,98 @@ fn listed(ls: &[u8]) -> impl Iterator<Item = [&[u8]; 4]> {
         let [tag, mode, _, stage] = [(); 4].map(|()| fields.next().unwrap_or(b""));
         Some([tag, mode, stage, &entry[tab + 1..]])
     })
+}
+
+/// Whether `dir` below `root`, or a directory above it, is a link now. git has
+/// no file below a link.
+fn below_link<'a>(root: &Path, dir: &'a [u8], seen: &mut FxHashMap<&'a [u8], bool>) -> bool {
+    if dir.is_empty() {
+        return false;
+    }
+    if let Some(&known) = seen.get(dir) {
+        return known;
+    }
+    let is_link = |m: fs::Metadata| m.is_symlink();
+    let linked = below_link(root, parent(dir), seen)
+        || fs::symlink_metadata(root.join(OsStr::from_bytes(dir))).is_ok_and(is_link);
+    seen.insert(dir, linked);
+    linked
+}
+
+/// The directory of an entry of the index, empty for the root.
+fn parent(rel: &[u8]) -> &[u8] {
+    &rel[..memchr::memrchr(b'/', rel).unwrap_or(0)]
+}
+
+/// The answer to `Query::GitLsFiles`, with non-gitlink `H` records whose path
+/// is missing from the working tree (or replaced by a directory) retagged `R`
+/// in place. Checking with parallel `lstat` here avoids both `git ls-files
+/// --deleted`'s single-threaded scan and `git diff-files` (which runs filter
+/// drivers and opens submodules), while keeping content edits invisible.
+pub(crate) fn ls_files(root: &Path, args: &[&str]) -> io::Result<(i32, Vec<u8>)> {
+    let (code, mut out) = git::output(git::plumbing(root).args(args))?;
+    if code != 0 || out.is_empty() {
+        return Ok((code, out));
+    }
+    let mut records: Vec<(usize, &[u8])> = Vec::with_capacity(out.len() / 96);
+    let mut pos = 0usize;
+    for entry in out.split(|&b| b == 0) {
+        let start = pos;
+        pos += entry.len() + 1;
+        if !entry.starts_with(b"H ") || entry.starts_with(b"H 160000 ") {
+            continue;
+        }
+        if let Some(tab) = memchr::memchr(b'\t', entry) {
+            records.push((start, &entry[tab + 1..]));
+        }
+    }
+    let check = |chunk: &[(usize, &[u8])]| -> Vec<usize> {
+        let mut buf = root.as_os_str().as_bytes().to_vec();
+        if !buf.ends_with(b"/") {
+            buf.push(b'/');
+        }
+        let base = buf.len();
+        let mut removed = Vec::new();
+        let mut links = FxHashMap::default();
+        for &(start, rel) in chunk {
+            buf.truncate(base);
+            buf.extend_from_slice(rel);
+            let gone = match fs::symlink_metadata(OsStr::from_bytes(&buf)) {
+                Ok(m) => m.is_dir(),
+                Err(e) => matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ),
+            };
+            if gone || below_link(root, parent(rel), &mut links) {
+                removed.push(start);
+            }
+        }
+        removed
+    };
+    let jobs = if records.len() >= 1024 {
+        thread::available_parallelism().map_or(1, |n| n.get().min(8))
+    } else {
+        1
+    };
+    let removed: Vec<usize> = if jobs == 1 {
+        check(&records)
+    } else {
+        let per = records.len().div_ceil(jobs);
+        thread::scope(|s| {
+            let handles: Vec<_> = records.chunks(per).map(|c| s.spawn(|| check(c))).collect();
+            let mut all = Vec::new();
+            for h in handles {
+                all.extend(h.join().expect("ls-files stat"));
+            }
+            all
+        })
+    };
+    drop(records);
+    for idx in removed {
+        out[idx] = b'R';
+    }
+    Ok((code, out))
 }
 
 /// The gitlinks in the answer to `Query::GitLsFiles`.
@@ -731,15 +824,40 @@ impl Scm for Git {
     /// git-utils.cc:getWorkdirInfo: index entries minus deleted ones; dirty
     /// when any tracked file differs from HEAD or the index.
     fn snapshot(&self, trace: &Trace, root: &Path) -> Result<Snapshot, String> {
+        let mut tracked = self.tracked_files(trace, root)?;
+        let meta = match tracked.meta {
+            Some(meta) => meta,
+            None => self.workdir_meta(trace, root, &tracked.gitlinks, tracked.missing_skipped)?,
+        };
+        for path in &meta.deleted {
+            tracked.files.remove(path);
+        }
+        Ok(Snapshot {
+            files: tracked.files,
+            dirty: meta.dirty,
+            rev: meta.rev,
+            last_modified: meta.last_modified,
+            countable: meta.countable,
+            gitlinks: tracked.gitlinks,
+        })
+    }
+
+    fn tracked_files(&self, trace: &Trace, root: &Path) -> Result<TrackedFiles, String> {
         // `-v` tags an entry that git checks against the working tree no more
         // (`S` for skip-worktree, lower case for assume-unchanged): `git
         // status` never reports such an entry, while libgit2's status, which
-        // getWorkdirInfo reads, still calls it deleted when it is not on disk
+        // getWorkdirInfo reads, still calls it deleted when it is not on disk.
+        // `ls_files` retags missing or dir-replaced `H` entries as `R`.
         let ls = query(trace, root, Query::GitLsFiles)?;
-        let mut files: HashSet<PathBuf> = HashSet::new();
+        // Each `--stage -v` record is >=53 bytes (~100 bytes on average);
+        // pre-sizing avoids repeated rehashes on large repositories.
+        let mut files: HashSet<PathBuf> = HashSet::with_capacity(ls.len() / 96);
         let mut gitlinks = Vec::new();
-        let mut dirty = false;
+        let mut missing_skipped = false;
         for [tag, mode, stage, path] in listed(&ls) {
+            if tag == b"R" {
+                continue;
+            }
             let file = root.join(OsStr::from_bytes(path));
             if mode == b"160000" {
                 if stage == b"0" {
@@ -748,18 +866,33 @@ impl Scm for Git {
                 continue;
             }
             if tag != b"H" && trace.stat_now(file.as_os_str().as_bytes(), false) == Kind::Missing {
-                dirty = true;
+                missing_skipped = true;
                 continue;
             }
             files.insert(file);
         }
+        Ok(TrackedFiles {
+            files,
+            gitlinks,
+            missing_skipped,
+            meta: None,
+        })
+    }
+
+    fn workdir_meta(
+        &self,
+        trace: &Trace,
+        root: &Path,
+        gitlinks: &[PathBuf],
+        missing_skipped: bool,
+    ) -> Result<WorkdirMeta, String> {
         let asked = match gitlinks.is_empty() {
             true => Query::GitStatus,
             false => Query::GitStatusAlone,
         };
         let args = &asked.argv()[1..];
         let (status, head) = thread::scope(|s| {
-            let status = s.spawn(|| status(root, args, &gitlinks));
+            let status = s.spawn(|| status(root, args, gitlinks));
             let head = head(root);
             (status.join().expect("git status"), head)
         });
@@ -767,24 +900,25 @@ impl Scm for Git {
         trace.answer(root, asked, &status);
         trace.answer(root, Query::GitHead, &rev_parse);
         let status = succeeded(root, args, status)?;
+        let mut dirty = missing_skipped;
+        let mut deleted = Vec::new();
         for entry in status.split(|&b| b == 0).filter(|e| e.len() > 3) {
             dirty = true;
             if entry[0] == b'D' || entry[1] == b'D' {
-                files.remove(&root.join(OsStr::from_bytes(&entry[3..])));
+                deleted.push(root.join(OsStr::from_bytes(&entry[3..])));
             }
         }
         let shallow = common_dir(root).is_some_and(|d| {
             let shallow = d.join("shallow");
             trace.stat_now(shallow.as_os_str().as_bytes(), true) != Kind::Missing
         });
-        Ok(Snapshot {
-            files,
+        Ok(WorkdirMeta {
             dirty,
             // git.cc gives a clean tree without a commit the null revision
             rev: head.or_else(|| (!dirty).then(|| NULL_REV.to_string())),
             last_modified,
             countable: !shallow,
-            gitlinks,
+            deleted,
         })
     }
 

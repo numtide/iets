@@ -138,6 +138,16 @@ impl SourceMap {
     /// The trees this evaluation copied, plus the `source-map` setting.
     pub fn from_eval(ev: &Evaluator) -> SourceMap {
         let mut m = SourceMap::from_sources(&ev.known.origins());
+        let lazy = ev.known.lazy_locals();
+        if !lazy.is_empty() {
+            for (p, local) in lazy {
+                m.insert(
+                    p.to_string().as_bytes(),
+                    local.as_os_str().as_encoded_bytes(),
+                );
+            }
+            m.sort();
+        }
         for (p, name) in ev.known.inputs() {
             m.inputs.push(Entry {
                 prefix: p.to_string().into_bytes(),

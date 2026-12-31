@@ -21,6 +21,7 @@ let
   ];
 in
 {
+  crates = sourceOf crates;
   bin = sourceOf bin;
   # rstest expands the syntax and e2e test cases at compile time.
   testCrates = sourceOf (crates ++ [ ../tests/lang ]);

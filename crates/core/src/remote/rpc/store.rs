@@ -944,15 +944,80 @@ fn hash_text_source(at: &SrcPath) -> Result<Hash> {
         .ok_or_else(|| Error::Store("text source had no regular file entry".into()))
 }
 
-fn parse_ca(raw: &str, slab: &mut ByteSlab) -> Option<ContentAddress> {
+/// Decodes a `nix.store.v1.HashAlgorithm`.
+pub fn decode_hash_algo(raw: Option<sp::HashAlgorithm>) -> Result<HashAlgo> {
+    match raw {
+        Some(sp::HashAlgorithm::HASH_ALGORITHM_MD5) => Ok(HashAlgo::Md5),
+        Some(sp::HashAlgorithm::HASH_ALGORITHM_SHA1) => Ok(HashAlgo::Sha1),
+        Some(sp::HashAlgorithm::HASH_ALGORITHM_SHA256) => Ok(HashAlgo::Sha256),
+        Some(sp::HashAlgorithm::HASH_ALGORITHM_SHA512) => Ok(HashAlgo::Sha512),
+        Some(sp::HashAlgorithm::HASH_ALGORITHM_BLAKE3) => Ok(HashAlgo::Blake3),
+        _ => Err(Error::Protocol(
+            "missing or unsupported hash algorithm".into(),
+        )),
+    }
+}
+
+/// Decodes a `nix.store.v1.ContentAddressMethod`.
+pub fn decode_method(raw: Option<sp::ContentAddressMethod>) -> Result<IngestionMethod> {
+    match raw {
+        Some(sp::ContentAddressMethod::CONTENT_ADDRESS_METHOD_FLAT) => Ok(IngestionMethod::Flat),
+        Some(sp::ContentAddressMethod::CONTENT_ADDRESS_METHOD_NIX_ARCHIVE) => {
+            Ok(IngestionMethod::Recursive)
+        }
+        Some(sp::ContentAddressMethod::CONTENT_ADDRESS_METHOD_TEXT) => Ok(IngestionMethod::Text),
+        _ => Err(Error::Protocol(
+            "missing or unsupported content address method".into(),
+        )),
+    }
+}
+
+/// Decodes a `nix.store.v1.Digest` from its algorithm and raw bytes.
+pub fn decode_digest(algo: Option<sp::HashAlgorithm>, value: Option<&[u8]>) -> Result<Hash> {
+    let algo = decode_hash_algo(algo)?;
+    let value = value.ok_or_else(|| Error::Protocol("digest is missing value".into()))?;
+    Hash::from_bytes(algo, value)
+        .map_err(|e| Error::Protocol(format!("invalid {} digest: {e}", algo.name())))
+}
+
+/// Parses a Nix content-address string (`text:...`, `fixed:r:...`, or `fixed:...`).
+pub fn parse_content_address(raw: &str) -> Result<(IngestionMethod, Hash)> {
     let (method, rest) = if let Some(r) = raw.strip_prefix("text:") {
         (IngestionMethod::Text, r)
     } else if let Some(r) = raw.strip_prefix("fixed:r:") {
         (IngestionMethod::Recursive, r)
+    } else if let Some(r) = raw.strip_prefix("fixed:") {
+        (IngestionMethod::Flat, r)
     } else {
-        (IngestionMethod::Flat, raw.strip_prefix("fixed:")?)
+        return Err(Error::Protocol(format!(
+            "unsupported content address '{raw}'"
+        )));
     };
-    let hash = Hash::parse_any(rest, None).ok()?;
+    let hash = Hash::parse_any(rest, None)
+        .map_err(|e| Error::Protocol(format!("invalid content address: {e}")))?;
+    Ok((method, hash))
+}
+
+fn ca_prefix(method: IngestionMethod) -> &'static str {
+    match method {
+        IngestionMethod::Text => "text:",
+        IngestionMethod::Recursive => "fixed:r:",
+        IngestionMethod::Flat => "fixed:",
+    }
+}
+
+/// Formats a Nix content-address string using nix32 encoding.
+pub fn format_content_address(method: IngestionMethod, hash: &Hash) -> String {
+    format!(
+        "{}{}:{}",
+        ca_prefix(method),
+        hash.algo.name(),
+        hash.to_nix32()
+    )
+}
+
+fn parse_ca(raw: &str, slab: &mut ByteSlab) -> Option<ContentAddress> {
+    let (method, hash) = parse_content_address(raw).ok()?;
     Some(ContentAddress {
         method: Some(encode_method(method).into()),
         digest: MessageField::some(encode_digest(&hash, slab)),
@@ -1012,7 +1077,8 @@ fn decode_object_info(info: &ObjectInfoView<'_>) -> Result<StoredInfo> {
     })
 }
 
-fn encode_signature(sig: &str, slab: &mut ByteSlab) -> Result<Signature> {
+/// Splits and base64-decodes a Nix `key:sig` store signature.
+pub fn parse_signature(sig: &str) -> Result<(&str, Vec<u8>)> {
     let (key_name, b64) = sig
         .split_once(':')
         .filter(|(k, _)| !k.is_empty())
@@ -1021,6 +1087,22 @@ fn encode_signature(sig: &str, slab: &mut ByteSlab) -> Result<Signature> {
         .ok()
         .filter(|b| !b.is_empty())
         .ok_or_else(|| Error::Protocol(format!("invalid base64 in store signature '{sig}'")))?;
+    Ok((key_name, raw))
+}
+
+/// Validates and formats a Nix `key:sig` store signature.
+pub fn format_signature(key_name: Option<&str>, signature: Option<&[u8]>) -> Result<String> {
+    let key_name = key_name
+        .filter(|k| !k.is_empty() && !k.contains(':'))
+        .ok_or_else(|| Error::Protocol("store signature has empty or invalid key_name".into()))?;
+    let raw = signature
+        .filter(|b| !b.is_empty())
+        .ok_or_else(|| Error::Protocol("store signature has empty bytes".into()))?;
+    Ok(format!("{key_name}:{}", base64_encode(raw)))
+}
+
+fn encode_signature(sig: &str, slab: &mut ByteSlab) -> Result<Signature> {
+    let (key_name, raw) = parse_signature(sig)?;
     Ok(Signature {
         key_name: Some(key_name.to_string()),
         signature: Some(slab.copy(&raw)),
@@ -1028,38 +1110,24 @@ fn encode_signature(sig: &str, slab: &mut ByteSlab) -> Result<Signature> {
 }
 
 fn decode_signature(sig: &sp::SignatureView<'_>) -> Result<String> {
-    let key_name = sig
-        .key_name
-        .filter(|k| !k.is_empty() && !k.contains(':'))
-        .ok_or_else(|| Error::Protocol("store signature has empty or invalid key_name".into()))?;
-    let raw = sig
-        .signature
-        .filter(|b| !b.is_empty())
-        .ok_or_else(|| Error::Protocol("store signature has empty bytes".into()))?;
-    Ok(format!("{key_name}:{}", base64_encode(raw)))
+    format_signature(sig.key_name, sig.signature)
 }
 
 fn format_ca(ca: &sp::ContentAddressView<'_>) -> String {
-    let prefix = match ca.method.and_then(|m| m.as_known()) {
-        Some(sp::ContentAddressMethod::CONTENT_ADDRESS_METHOD_TEXT) => "text:",
-        Some(sp::ContentAddressMethod::CONTENT_ADDRESS_METHOD_NIX_ARCHIVE) => "fixed:r:",
-        Some(sp::ContentAddressMethod::CONTENT_ADDRESS_METHOD_FLAT) => "fixed:",
-        _ => return String::new(),
+    let Ok(method) = decode_method(ca.method.and_then(|m| m.as_known())) else {
+        return String::new();
     };
     let Some(d) = ca.digest.as_option() else {
         return String::new();
     };
-    let algo = match d.algorithm.and_then(|a| a.as_known()) {
-        Some(sp::HashAlgorithm::HASH_ALGORITHM_MD5) => "md5",
-        Some(sp::HashAlgorithm::HASH_ALGORITHM_SHA1) => "sha1",
-        Some(sp::HashAlgorithm::HASH_ALGORITHM_SHA256) => "sha256",
-        Some(sp::HashAlgorithm::HASH_ALGORITHM_SHA512) => "sha512",
-        Some(sp::HashAlgorithm::HASH_ALGORITHM_BLAKE3) => "blake3",
-        _ => return String::new(),
+    let Ok(algo) = decode_hash_algo(d.algorithm.and_then(|a| a.as_known())) else {
+        return String::new();
     };
     let Some(val) = d.value else {
         return String::new();
     };
+    let prefix = ca_prefix(method);
+    let algo = algo.name();
     let mut out =
         String::with_capacity(prefix.len() + algo.len() + 1 + nix32_encoded_len(val.len()));
     out.push_str(prefix);

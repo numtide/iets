@@ -36,6 +36,7 @@
           };
           sources = final.callPackage ./nix/sources.nix { };
           iets = final.callPackage ./nix/iets.nix { };
+          nixDaemonBridge = final.callPackage ./nix/nix-daemon-bridge.nix { };
           ietsStatic = (scopeFor pkgs.pkgsStatic).iets;
           # only a check builds it: the dev profile, as a missing cfg fails in any
           # profile and LTO is the slowest compile of the suite
@@ -136,7 +137,11 @@
         pkgs: iets: nix:
         pkgs.callPackage ./nix/classic.nix { inherit iets nix; };
       packages = lib.recursiveUpdate (forAll (
-        scope: onLinux scope (scope.callPackages ./nix/packages.nix { }) { default = scope.iets; }
+        scope:
+        onLinux scope (scope.callPackages ./nix/packages.nix { }) {
+          default = scope.iets;
+          nix-daemon-bridge = scope.nixDaemonBridge;
+        }
       )) {
         x86_64-linux = {
           inherit release;

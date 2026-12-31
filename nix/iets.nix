@@ -8,7 +8,10 @@
 , commonArgs, sources, fallbackGit ? !stdenv.hostPlatform.isStatic }:
 let
   inherit (stdenv.hostPlatform) isWasi;
-  args = commonArgs // { src = sources.bin; } // lib.optionalAttrs isWasi {
+  args = commonArgs // {
+    src = sources.bin;
+    cargoExtraArgs = "--locked -p iets";
+  } // lib.optionalAttrs isWasi {
     # docs/explanation/webassembly.md explains the stack. Debug info is most of
     # the file, and a browser downloads the file.
     RUSTFLAGS = lib.concatStringsSep " " [

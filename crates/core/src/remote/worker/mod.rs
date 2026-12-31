@@ -8,8 +8,12 @@ use crate::sys::fs::symlink;
 use crate::sys::net::UnixStream;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, BufReader, BufWriter, Read, Write};
+#[cfg(unix)]
+use std::net::Shutdown;
 use std::path::{Path, PathBuf, absolute};
 use std::process::{Child, Command, Stdio};
+#[cfg(unix)]
+use std::sync::Arc;
 use std::{env, fs, mem, str, thread};
 
 use serde_json::Value;
@@ -127,8 +131,10 @@ const TEMP_ROOT_PIPELINED: usize = 64;
 #[derive(Clone, Copy)]
 #[repr(u64)]
 enum Op {
+    EnsurePath = 10,
     SetOptions = 19,
     QueryPathInfo = 26,
+    QueryPathFromHashPart = 29,
     QueryValidPaths = 31,
     AddTempRoot = 11,
     AddIndirectRoot = 12,
@@ -516,10 +522,55 @@ pub struct BuildResult {
 }
 
 impl BuildResult {
+    // common-protocol.cc:buildResultStatusTable.
+    pub const BUILT: u64 = 0;
+    pub const SUBSTITUTED: u64 = 1;
+    pub const ALREADY_VALID: u64 = 2;
+    pub const PERMANENT_FAILURE: u64 = 3;
+    pub const INPUT_REJECTED: u64 = 4;
+    pub const OUTPUT_REJECTED: u64 = 5;
+    pub const TRANSIENT_FAILURE: u64 = 6;
+    pub const CACHED_FAILURE: u64 = 7;
+    pub const TIMED_OUT: u64 = 8;
+    pub const MISC_FAILURE: u64 = 9;
+    pub const DEPENDENCY_FAILED: u64 = 10;
+    pub const LOG_LIMIT_EXCEEDED: u64 = 11;
+    pub const NOT_DETERMINISTIC: u64 = 12;
+    pub const RESOLVES_TO_ALREADY_VALID: u64 = 13;
+    pub const NO_SUBSTITUTERS: u64 = 14;
+
     /// common-protocol.cc:buildResultStatusTable: Built, Substituted, AlreadyValid,
     /// ResolvesToAlreadyValid.
     pub fn success(&self) -> bool {
-        matches!(self.status, 0 | 1 | 2 | 13)
+        matches!(
+            self.status,
+            Self::BUILT | Self::SUBSTITUTED | Self::ALREADY_VALID | Self::RESOLVES_TO_ALREADY_VALID
+        )
+    }
+}
+
+/// store-api.hh:BuildMode for `BuildPathsWithResults`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u64)]
+pub enum BuildMode {
+    #[default]
+    Normal = 0,
+    Repair = 1,
+    Check = 2,
+}
+
+/// Handle that interrupts a blocking Unix-socket [`Connection`] from another thread.
+#[derive(Debug)]
+pub struct CancelHandle {
+    #[cfg(unix)]
+    stream: Arc<UnixStream>,
+}
+
+impl CancelHandle {
+    /// Shuts down both halves of the underlying socket so blocked I/O returns immediately.
+    pub fn cancel(&self) {
+        #[cfg(unix)]
+        let _ = self.stream.shutdown(Shutdown::Both);
     }
 }
 
@@ -527,6 +578,8 @@ pub struct Connection {
     to: BufWriter<Counting<Box<dyn Write + Send>>>,
     from: BufReader<Box<dyn Read + Send>>,
     child: Option<Child>,
+    #[cfg(unix)]
+    socket: Option<Arc<UnixStream>>,
     /// An upload permits another op only after its complete daemon reply.
     upload_pending: bool,
     pub minor: u64,
@@ -656,6 +709,8 @@ impl Connection {
         options: &Options,
         on_event: &mut dyn FnMut(Event),
     ) -> Result<Connection> {
+        #[cfg(unix)]
+        let mut socket = None;
         let (to, from, child): (Box<dyn Write + Send>, Box<dyn Read + Send>, Option<Child>) =
             match transport {
                 Transport::Grpc(cfg) => {
@@ -675,6 +730,10 @@ impl Connection {
                         Error::io(format!("cannot connect to '{}'", path.display()), e)
                     })?;
                     let r = s.try_clone().map_err(conn)?;
+                    #[cfg(unix)]
+                    {
+                        socket = Some(Arc::new(s.try_clone().map_err(conn)?));
+                    }
                     (Box::new(s), Box::new(r), None)
                 }
                 ssh @ Transport::Ssh { remote_program, .. } => {
@@ -701,6 +760,8 @@ impl Connection {
             ),
             from: BufReader::with_capacity(1 << 20, from),
             child,
+            #[cfg(unix)]
+            socket,
             upload_pending: false,
             minor: 0,
             daemon_nix_version: String::new(),
@@ -722,6 +783,20 @@ impl Connection {
 
     pub fn bytes_sent(&self) -> u64 {
         self.to.get_ref().bytes
+    }
+
+    /// Returns a handle that shuts down a Unix-socket connection from another thread.
+    pub fn cancel_handle(&self) -> Option<CancelHandle> {
+        #[cfg(unix)]
+        {
+            self.socket.as_ref().map(|s| CancelHandle {
+                stream: Arc::clone(s),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
     }
 
     fn flush(&mut self) -> Result<()> {
@@ -1073,6 +1148,76 @@ impl Connection {
         Ok(())
     }
 
+    /// `QueryPathFromHashPart` pipelined in chunks of `TEMP_ROOT_PIPELINED` so
+    /// batch lookups avoid one flush/wait round trip per digest.
+    pub fn query_paths_from_hash_parts(
+        &mut self,
+        hash_parts: &[String],
+        on_event: &mut dyn FnMut(Event),
+    ) -> Vec<Result<Option<String>>> {
+        let mut out = Vec::with_capacity(hash_parts.len());
+        let mut broken: Option<String> = None;
+        for chunk in hash_parts.chunks(TEMP_ROOT_PIPELINED) {
+            if let Some(msg) = &broken {
+                for _ in chunk {
+                    out.push(Err(Error::io(
+                        "daemon connection",
+                        io::Error::other(msg.clone()),
+                    )));
+                }
+                continue;
+            }
+            let send_res: Result<()> = (|| {
+                self.check_upload()?;
+                for hp in chunk {
+                    self.stats.ops += 1;
+                    write_u64(self.w(), Op::QueryPathFromHashPart as u64)?;
+                    write_str(self.w(), hp.as_bytes())?;
+                }
+                self.stats.round_trips += 1;
+                self.flush()
+            })();
+            if let Err(e) = send_res {
+                let msg = e.to_string();
+                broken = Some(msg.clone());
+                for _ in chunk {
+                    out.push(Err(Error::io(
+                        "daemon connection",
+                        io::Error::other(msg.clone()),
+                    )));
+                }
+                continue;
+            }
+            for _ in chunk {
+                if let Some(msg) = &broken {
+                    out.push(Err(Error::io(
+                        "daemon connection",
+                        io::Error::other(msg.clone()),
+                    )));
+                    continue;
+                }
+                let res = self.process_stderr(on_event).and_then(|()| {
+                    let path = wire::read_opt_path(self.r()).map_err(conn)?;
+                    Ok((!path.is_empty()).then_some(path))
+                });
+                if let Err(Error::Io { source, .. }) = &res {
+                    broken = Some(source.to_string());
+                }
+                out.push(res);
+            }
+        }
+        out
+    }
+
+    /// `EnsurePath`: ensures `path` is valid in the store, substituting it if needed.
+    pub fn ensure_path(&mut self, path: &str, on_event: &mut dyn FnMut(Event)) -> Result<()> {
+        self.op(Op::EnsurePath)?;
+        write_str(self.w(), path.as_bytes())?;
+        self.process_stderr(on_event)?;
+        wire::read_num(self.r(), u32::MAX.into()).map_err(conn)?;
+        Ok(())
+    }
+
     /// `QueryPathInfo`: the path's `UnkeyedValidPathInfo`, `None` when the store
     /// has not got it (remote-store.cc:queryPathInfoUncached).
     pub fn query_path_info(
@@ -1131,9 +1276,19 @@ impl Connection {
         paths: &[String],
         on_event: &mut dyn FnMut(Event),
     ) -> Result<Vec<BuildResult>> {
+        self.build_paths_with_results_mode(paths, BuildMode::Normal, on_event)
+    }
+
+    /// `BuildPathsWithResults` with an explicit [`BuildMode`].
+    pub fn build_paths_with_results_mode(
+        &mut self,
+        paths: &[String],
+        mode: BuildMode,
+        on_event: &mut dyn FnMut(Event),
+    ) -> Result<Vec<BuildResult>> {
         self.op(Op::BuildPathsWithResults)?;
         write_strs(self.w(), paths)?;
-        write_u64(self.w(), 0)?;
+        write_u64(self.w(), mode as u64)?;
         self.process_stderr(on_event)?;
         let n = read_u64(self.r())?;
         let mut results = Vec::new();

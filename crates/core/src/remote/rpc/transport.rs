@@ -23,11 +23,11 @@ use crate::error::{Error, Result};
 use crate::fetch::http::{Url, netrc_authorization, tls_config};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-const H2_STREAM_WINDOW_BYTES: u32 = 8 * 1024 * 1024;
-const H2_CONN_WINDOW_BYTES: u32 = 32 * 1024 * 1024;
-const H2_MAX_FRAME_BYTES: u32 = 1024 * 1024;
+pub const H2_STREAM_WINDOW_BYTES: u32 = 8 * 1024 * 1024;
+pub const H2_CONN_WINDOW_BYTES: u32 = 32 * 1024 * 1024;
+pub const H2_MAX_FRAME_BYTES: u32 = 1024 * 1024;
 const H2_MAX_SEND_BUF_BYTES: usize = 2 * 1024 * 1024;
-const ZSTD_LEVEL: i32 = 1;
+pub const ZSTD_LEVEL: i32 = 1;
 
 #[derive(Clone, PartialEq, Eq)]
 enum Target {
@@ -289,7 +289,8 @@ fn parse_query(
     Ok(token_file)
 }
 
-fn read_bearer_token(path: &Path) -> Result<String> {
+/// Reads a single-line bearer token from `path` and formats `Bearer <token>`.
+pub fn read_bearer_token(path: &Path) -> Result<String> {
     let raw = fs::read(path)
         .map_err(|e| Error::io(format!("cannot read token file '{}'", path.display()), e))?;
     let token = String::from_utf8(raw).map_err(|_| {

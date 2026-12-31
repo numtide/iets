@@ -171,6 +171,7 @@ fn parse_eval_args_with(
             "--dump-drvs" => a.dump_drvs = Some(next()),
             // the other commands parse it themselves
             "--builder" if help::command() == Some("eval") => a.builder = Some(next()),
+            "--apply" if help::command() == Some("eval") => a.apply = Some(next()),
             "--reference-lock-file" => a.reference_lock_file = Some(next()),
             "--lint" => a.lints.push(parse_lint_flag(&next())),
             "--lint-root" => a.lint_roots.push(next()),

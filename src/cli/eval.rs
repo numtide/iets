@@ -77,7 +77,20 @@ fn eval_and_print(ev: &mut Evaluator, a: EvalArgs, cache: bool) -> Result<(Vec<u
     let mut out: Vec<u8> = Vec::new();
     let mut sizes = Vec::new();
     let mut boundaries = a.attrs.len().saturating_sub(1);
+    let mut apply_fn = None;
     let r = cli::evaluate_each(ev, &a, |ev, v| {
+        let v = match &a.apply {
+            Some(expr) => {
+                // nix eval forces the installable to WHNF before applying EXPR
+                let v = ev.force(v)?;
+                let f = match apply_fn {
+                    Some(f) => f,
+                    None => *apply_fn.insert(ev.eval_string(expr, &cli::cwd())?),
+                };
+                ev.apply(f, &[v], Pos::NONE)?
+            }
+            None => v,
+        };
         let start = out.len();
         if raw {
             // nix eval --raw: coerce without copying to the store, no newline

@@ -620,7 +620,7 @@ static void away()
         std::thread other;
         if (name == "stops")
             other = std::thread([&] {
-                sleep(4);
+                std::this_thread::sleep_for(std::chrono::duration<double>(4 * std::stod(getEnv("SLOWER").value_or("1"))));
                 session.bridge->core->stop(session.bridge->core->self);
             });
         try {

@@ -16,7 +16,7 @@ use crate::maps::{HashMap, HashSet};
 use crate::nar::{Guide, Part, Tree, file_for_filter, nar_hash, nar_hash_of_files, nar_hash_of_text};
 use crate::par::{Parts, Work};
 use crate::spath::{self, HASH_DIGITS, Method};
-use crate::store::{Store, Trouble};
+use crate::store::{References, Store, Trouble};
 use crate::sys::{self, FileKind};
 use crate::vm::Vm;
 use crate::word::*;
@@ -934,10 +934,6 @@ impl Vm {
         if let Some(stored) = known {
             return Ok(stored);
         }
-        if self.is_helper() {
-            // The answer can come from a daemon or from the host.
-            return Err(Trouble::Own("the main thread asks".to_string()));
-        }
         let mut said = Vec::new();
         let answer = if native::host::is_there() {
             match native::host::references(path) {
@@ -952,8 +948,14 @@ impl Vm {
             }
         } else {
             let mut store = self.files.added.store.lock().unwrap_or_else(PoisonError::into_inner);
-            store.references(&self.options.store, path, &mut said)
+            match self.is_helper() {
+                true => store.known(&self.options.store, path).ok_or_else(|| Trouble::Own(String::new())),
+                false => store.references(&self.options.store, path, &mut said),
+            }
         };
+        if self.is_helper() && !self.is_sure_answer(path, &answer) {
+            return Err(Trouble::Own("the main thread asks".to_string()));
+        }
         if !said.is_empty() && self.may_write() {
             said.iter().for_each(|text| messages::log(text));
         }
@@ -968,6 +970,19 @@ impl Vm {
             self.files.added.stored.insert(path.to_vec(), references);
         }
         Ok(references)
+    }
+
+    /// Whether the main thread gets the same answer later. The host can still make an object that is not valid now, and an object
+    /// that a helper made too early is perhaps not there for Nix.
+    fn is_sure_answer(&mut self, path: &[u8], answer: &References) -> bool {
+        match answer {
+            Ok(Some(_)) => {
+                let path = self.syms.intern(path);
+                !native::host::is_there() || !self.is_given(path)
+            }
+            Ok(None) => !native::host::is_there(),
+            Err(_) => false,
+        }
     }
 
     #[cold]

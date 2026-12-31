@@ -704,6 +704,12 @@ impl Cache {
         }
     }
 
+    /// The recorded read set of a cached entry.
+    pub fn read_readset(&self) -> Option<Vec<Obs>> {
+        self.part_bytes(Part::Readset)
+            .and_then(wire::decode_readset)
+    }
+
     /// The drv table, source table, and fetched closures of a cached entry.
     pub fn read_tables(&self) -> Option<EvalTables> {
         let tables = (|| {

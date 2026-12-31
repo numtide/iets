@@ -24,13 +24,15 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use futures::StreamExt;
 use iets::jobs::proto::eval_event::Event;
+use iets::jobs::proto::observation::Kind as ObsKind;
 use iets::jobs::proto::output::Kind as OutputKind;
 use iets::jobs::proto::source_entry::Entry as SourceEntryKind;
 use iets::jobs::proto::source_node::{ContentAddress, Delivery};
 use iets::jobs::proto::submit_request::Message as ReqMsg;
 use iets::jobs::proto::submit_response::Message as RespMsg;
 use iets::jobs::proto::{
-    self, ContentAddressMethod, HashAlgorithm, RunStatus, SubmissionService, SubmissionServiceExt,
+    self, ContentAddressMethod, FileType, HashAlgorithm, ReadSetStatus, RunStatus,
+    SubmissionService, SubmissionServiceExt,
 };
 use iets::store::drv::{Derivation, DerivationOutput, InputNode};
 use iets::store::hash::{Hash, HashAlgo, hash_bytes, nix32_encode};
@@ -195,7 +197,7 @@ impl SubmissionService for SharedMock {
                                 Event::Pruned(_) => pruned += 1,
                                 Event::Target(_) => targets += 1,
                                 Event::Error(_) => errors += 1,
-                                Event::Header(_) | Event::Summary(_) => {}
+                                Event::Header(_) | Event::Summary(_) | Event::ReadSet(_) => {}
                             }
                             rec.events.push(kind);
                         }
@@ -1550,6 +1552,370 @@ fn submit_replays_a_pinned_tree_from_the_store(bin: Iets, #[case] max_mem: &str)
 }
 
 #[rstest]
+#[case("0")]
+#[case("4096")]
+fn submit_exports_read_set_without_tracing_cache(bin: Iets, #[case] max_mem: &str) {
+    let work = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::create_dir(work.path().join("dir")).unwrap();
+    fs::write(work.path().join("dir/item"), "hello").unwrap();
+    fs::write(work.path().join("note"), "abc").unwrap();
+    fs::write(
+        work.path().join("jobs.nix"),
+        r#"
+        let
+          note = builtins.readFile ./note;
+          names = builtins.attrNames (builtins.readDir ./dir);
+          missing = builtins.pathExists ./nope;
+        in {
+          a = derivation {
+            name = "a-${note}-${toString (builtins.length names)}-${if missing then "y" else "n"}";
+            system = "x86_64-linux";
+            builder = "/bin/sh";
+            src = ./dir;
+          };
+        }
+        "#,
+    )
+    .unwrap();
+
+    let server = TestServer::start_http(ServerBehavior::default());
+    let mut cmd = bin.cmd();
+    cmd.current_dir(work.path()).args([
+        "eval-jobs",
+        "--impure",
+        "--no-tracing-cache",
+        "--max-memory-size",
+        max_mem,
+        "--cache-dir",
+        cache.path().to_str().unwrap(),
+        "--submit",
+        &server.url,
+        "--submit-read-set",
+        "jobs.nix",
+    ]);
+    ok(&mut cmd);
+    assert!(!cache.path().join("trace").exists());
+
+    let streams = server.take_streams();
+    assert!(!streams.is_empty());
+    let mut saw_file = false;
+    let mut saw_dir = false;
+    let mut saw_missing = false;
+    let mut saw_tree = false;
+    for s in &streams {
+        let Some(Event::Summary(sum)) = s.events.last() else {
+            panic!("missing summary");
+        };
+        assert_eq!(
+            sum.read_set_status,
+            Some(ReadSetStatus::READ_SET_STATUS_COMPLETE.into())
+        );
+        for ev in &s.events {
+            let Event::ReadSet(batch) = ev else { continue };
+            for obs in &batch.observations {
+                match &obs.kind {
+                    Some(ObsKind::File(f))
+                        if f.path.as_deref().is_some_and(|p| p.ends_with(b"/note")) =>
+                    {
+                        assert_eq!(f.size_bytes, Some(3));
+                        assert_eq!(
+                            f.digest.algorithm,
+                            Some(HashAlgorithm::HASH_ALGORITHM_SHA256.into())
+                        );
+                        assert_eq!(f.digest.value.as_deref().map(<[u8]>::len), Some(32));
+                        saw_file = true;
+                    }
+                    Some(ObsKind::Dir(d))
+                        if d.path.as_deref().is_some_and(|p| p.ends_with(b"/dir")) =>
+                    {
+                        let mut encoded = Vec::new();
+                        encoded.extend_from_slice(&4u64.to_le_bytes());
+                        encoded.extend_from_slice(b"item");
+                        encoded.push(1); // regular file
+                        let expected = hash_bytes(HashAlgo::Sha256, &encoded);
+                        assert_eq!(d.digest.value.as_deref(), Some(expected.bytes()));
+                        saw_dir = true;
+                    }
+                    Some(ObsKind::Stat(st))
+                        if st.path.as_deref().is_some_and(|p| p.ends_with(b"/nope")) =>
+                    {
+                        assert_eq!(st.file_type, Some(FileType::FILE_TYPE_MISSING.into()));
+                        saw_missing = true;
+                    }
+                    Some(ObsKind::Tree(t))
+                        if t.root.as_deref().is_some_and(|p| p.ends_with(b"/dir")) =>
+                    {
+                        assert!(!t.filter.is_set());
+                        saw_tree = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(saw_file && saw_dir && saw_missing && saw_tree);
+    let partial_count = streams
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.events.last(),
+                Some(Event::Summary(sum))
+                    if sum.status == Some(RunStatus::RUN_STATUS_PARTIAL.into())
+            )
+        })
+        .count() as u64;
+    if max_mem == "0" {
+        let Some(Event::Summary(sum)) = streams[0].events.last() else {
+            panic!("missing summary");
+        };
+        assert_eq!(sum.expected_part_count, None);
+    } else {
+        let closing = streams
+            .iter()
+            .find_map(|s| match s.events.last() {
+                Some(Event::Summary(sum))
+                    if sum.status == Some(RunStatus::RUN_STATUS_COMPLETE.into()) =>
+                {
+                    Some(sum)
+                }
+                _ => None,
+            })
+            .expect("closing summary");
+        assert!(partial_count >= 1);
+        assert_eq!(closing.expected_part_count, Some(partial_count));
+    }
+}
+
+#[rstest]
+fn submit_read_set_exports_filtered_tree_and_seen_digest(bin: Iets) {
+    let work = tempfile::tempdir().unwrap();
+    fs::create_dir(work.path().join("src")).unwrap();
+    fs::write(work.path().join("src/drop.txt"), "no").unwrap();
+    fs::write(work.path().join("src/keep.txt"), "yes").unwrap();
+    fs::write(
+        work.path().join("jobs.nix"),
+        r#"
+        {
+          a = derivation {
+            name = "filtered";
+            system = "x86_64-linux";
+            builder = "/bin/sh";
+            src = builtins.filterSource (p: _t: baseNameOf p == "keep.txt") ./src;
+          };
+        }
+        "#,
+    )
+    .unwrap();
+    let server = TestServer::start_http(ServerBehavior::default());
+    let mut cmd = bin.cmd();
+    cmd.current_dir(work.path()).args([
+        "eval-jobs",
+        "--impure",
+        "--no-cache",
+        "--max-memory-size",
+        "0",
+        "--submit",
+        &server.url,
+        "--submit-read-set",
+        "jobs.nix",
+    ]);
+    ok(&mut cmd);
+    let rec = server.take_streams().pop().unwrap();
+    let tree = rec
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ReadSet(b) => Some(&b.observations),
+            _ => None,
+        })
+        .flatten()
+        .find_map(|o| match &o.kind {
+            Some(ObsKind::Tree(t)) if t.root.as_deref().is_some_and(|p| p.ends_with(b"/src")) => {
+                Some(t)
+            }
+            _ => None,
+        })
+        .expect("filtered TreeRead");
+    let filter = tree.filter.as_option().expect("TreeFilter present");
+    let accepted: Vec<&[u8]> = filter.accepted.paths.iter().map(|p| p.as_ref()).collect();
+    assert_eq!(accepted, vec![b"keep.txt".as_slice()]);
+    let mut seen = Vec::new();
+    for rel in [b"/drop.txt".as_slice(), b"/keep.txt".as_slice()] {
+        seen.extend_from_slice(&(rel.len() as u64).to_le_bytes());
+        seen.extend_from_slice(rel);
+        seen.push(1); // regular file
+    }
+    let expected_seen = hash_bytes(HashAlgo::Sha256, &seen);
+    assert_eq!(
+        filter.seen_digest.value.as_deref(),
+        Some(expected_seen.bytes())
+    );
+}
+
+#[rstest]
+#[case("0")]
+#[case("4096")]
+fn submit_read_set_replays_on_tracing_cache_hit(bin: Iets, #[case] max_mem: &str) {
+    let work = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::write(work.path().join("note"), "abc").unwrap();
+    fs::write(
+        work.path().join("jobs.nix"),
+        r#"
+        let
+          note = builtins.readFile ./note;
+          missing = builtins.pathExists ./nope;
+        in {
+          a = derivation {
+            name = "a-${note}-${if missing then "y" else "n"}";
+            system = "x86_64-linux";
+            builder = "/bin/sh";
+          };
+        }
+        "#,
+    )
+    .unwrap();
+
+    let run = |url: &str| {
+        let mut cmd = bin.cmd();
+        cmd.current_dir(work.path()).args([
+            "eval-jobs",
+            "--impure",
+            "--timings",
+            "--max-memory-size",
+            max_mem,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--submit",
+            url,
+            "--submit-read-set",
+            "jobs.nix",
+        ]);
+        ok(&mut cmd)
+    };
+    let check_streams = |streams: &[RecordedStream]| {
+        let mut saw_file = false;
+        let mut saw_missing = false;
+        for s in streams {
+            let Some(Event::Summary(sum)) = s.events.last() else {
+                panic!("missing summary");
+            };
+            assert_eq!(
+                sum.read_set_status,
+                Some(ReadSetStatus::READ_SET_STATUS_COMPLETE.into())
+            );
+            for ev in &s.events {
+                let Event::ReadSet(batch) = ev else { continue };
+                for obs in &batch.observations {
+                    match &obs.kind {
+                        Some(ObsKind::File(f))
+                            if f.path.as_deref().is_some_and(|p| p.ends_with(b"/note")) =>
+                        {
+                            saw_file = true;
+                        }
+                        Some(ObsKind::Stat(st))
+                            if st.path.as_deref().is_some_and(|p| p.ends_with(b"/nope")) =>
+                        {
+                            assert_eq!(st.file_type, Some(FileType::FILE_TYPE_MISSING.into()));
+                            saw_missing = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert!(saw_file && saw_missing);
+    };
+
+    // Cold run snapshots the trace so the local tracing cache still saves it.
+    let cold_server = TestServer::start_http(ServerBehavior::default());
+    let cold = run(&cold_server.url);
+    assert!(!stderr(&cold).contains("cache: hit"), "{}", stderr(&cold));
+    check_streams(&cold_server.take_streams());
+
+    // Warm run replays the cached read set in one stream.
+    let warm_server = TestServer::start_http(ServerBehavior::default());
+    let warm = run(&warm_server.url);
+    assert!(stderr(&warm).contains("cache: hit"), "{}", stderr(&warm));
+    let warm_streams = warm_server.take_streams();
+    assert_eq!(warm_streams.len(), 1);
+    check_streams(&warm_streams);
+}
+
+#[rstest]
+fn submit_read_set_marks_env_reads_incomplete_and_omits_batches(bin: Iets) {
+    let work = tempfile::tempdir().unwrap();
+    fs::write(
+        work.path().join("jobs.nix"),
+        r#"{ a = derivation { name = "a-${builtins.getEnv "IETS_TEST_SECRET"}"; system = "x86_64-linux"; builder = "/bin/sh"; }; }"#,
+    )
+    .unwrap();
+    let server = TestServer::start_http(ServerBehavior::default());
+    let mut cmd = bin.cmd();
+    cmd.current_dir(work.path())
+        .env("IETS_TEST_SECRET", "s")
+        .args([
+            "eval-jobs",
+            "--impure",
+            "--no-cache",
+            "--max-memory-size",
+            "0",
+            "--submit",
+            &server.url,
+            "--submit-read-set",
+            "jobs.nix",
+        ]);
+    ok(&mut cmd);
+    let rec = server.take_streams().pop().unwrap();
+    assert!(!rec.events.iter().any(|e| matches!(e, Event::ReadSet(_))));
+    let Some(Event::Summary(sum)) = rec.events.last() else {
+        panic!("missing summary");
+    };
+    assert_eq!(
+        sum.read_set_status,
+        Some(ReadSetStatus::READ_SET_STATUS_INCOMPLETE.into())
+    );
+}
+
+/// Nothing records a failed read, so creating the file must not leave a server
+/// with a read set that still holds. In the last case the error is one that
+/// the other chunk reports.
+#[rstest]
+#[case::missing_file("builtins.readFile ./missing", &[], 1, false)]
+#[case::thrown("throw (builtins.readFile ./present)", &[], 1, true)]
+#[case::other_chunk("builtins.readFile ./missing", &["--chunks", "2", "--chunk", "1"], 0, false)]
+fn submit_read_set_accounts_for_failed_jobs(
+    bin: Iets,
+    #[values("0", "4096")] max_mem: &str,
+    #[case] job: &str,
+    #[case] chunk: &[&str],
+    #[case] errors: u64,
+    #[case] complete: bool,
+) {
+    let work = tempfile::tempdir().unwrap();
+    fs::write(work.path().join("present"), "text").unwrap();
+    fs::write(work.path().join("jobs.nix"), format!("{{ a = {job}; }}")).unwrap();
+    let server = TestServer::start_http(ServerBehavior::default());
+    let mut cmd = bin.cmd();
+    cmd.current_dir(work.path())
+        .args(["eval-jobs", "--impure", "--no-cache", "--workers", "1"])
+        .args(["--max-memory-size", max_mem, "--submit", &server.url])
+        .args(["--submit-read-set", "jobs.nix"])
+        .args(chunk);
+    ok(&mut cmd);
+    let sums: Vec<_> = (server.take_streams().iter())
+        .map(|rec| match rec.events.last() {
+            Some(Event::Summary(sum)) => (sum.error_count.unwrap(), sum.read_set_status),
+            _ => panic!("missing summary"),
+        })
+        .collect();
+    assert_eq!(sums.iter().map(|(n, _)| n).max(), Some(&errors), "{sums:?}");
+    let whole = Some(ReadSetStatus::READ_SET_STATUS_COMPLETE.into());
+    assert_eq!(sums.iter().all(|(_, s)| *s == whole), complete, "{sums:?}");
+}
+
+#[rstest]
 fn submit_ignores_cached_json_run(bin: Iets) {
     let server = TestServer::start_http(ServerBehavior::default());
     let job = r#"derivation { name = "a"; system = "x"; builder = "/bin/sh"; }"#;
@@ -1579,6 +1945,10 @@ fn submit_ignores_cached_json_run(bin: Iets) {
             .iter()
             .any(|e| matches!(e, Event::Target(t) if t.extra_value_json.is_none()))
     );
+    assert!(matches!(
+        rec.events.last(),
+        Some(Event::Summary(s)) if s.read_set_status.is_none()
+    ));
 }
 
 #[rstest]
@@ -1621,6 +1991,7 @@ fn submit_surfaces_server_and_protocol_errors(
 }
 
 #[rstest]
+#[case(&["--submit-read-set"], "--submit-read-set requires --submit")]
 #[case(&["--submit", "http://127.0.0.1:1", "--check-cache-status"], "--submit is incompatible with: --check-cache-status")]
 #[case(&["--submit", "http://127.0.0.1:1", "--constituents"], "--submit is incompatible with: --constituents")]
 #[case(&["--submit", "http://u:p@127.0.0.1:1"], "cleartext http://")]

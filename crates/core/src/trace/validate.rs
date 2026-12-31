@@ -269,7 +269,7 @@ fn check(o: &Obs, rehashed: &AtomicUsize, dirs: &mut DirBuf, stable_before: i64)
         Obs::Canon { path, target } => {
             let now = sys::fs::canonicalize(&sys::native_path(path))
                 .ok()
-                .map(|p| p.as_os_str().as_bytes().to_vec());
+                .map(|p| sys::path_to_internal(&p));
             if now == *target {
                 Outcome::Same
             } else {

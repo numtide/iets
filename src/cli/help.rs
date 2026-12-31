@@ -187,6 +187,7 @@ Walk a jobset and print one JSON line per derivation, like nix-eval-jobs
   --no-instantiate      do not write the .drv files
   --dump-drvs DIR       write each derivation's ATerm to DIR
   --submit URL          stream the derivations over ConnectRPC, without a daemon
+  --submit-read-set     include the recorded read set on --submit streams
   --eval-store URL      the daemon that gets the .drv files (default daemon)
   --gc-roots-dir DIR    add a GC root for each job in DIR
   --reference-lock-file PATH  read PATH instead of the flake's flake.lock

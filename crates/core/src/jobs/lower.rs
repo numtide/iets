@@ -15,8 +15,9 @@ pub use generated::nix::eval::v1 as proto;
 pub(crate) use inner::{
     BATCH_TARGET_BYTES, ByteSlab, EVENT_OVERHEAD, FilterHint, Filters, HandleMaps,
     INLINE_MAX_BYTES, MAX_FRAME_BYTES, SourceWriter, encode_build_node, encode_error_bounded,
-    encode_nar, encode_outputs, encode_source_node, encode_target, frame_size, modulo_bytes,
-    offered_outputs, shared_bytes, store_path_digest, store_path_with_digest,
+    encode_nar, encode_observation, encode_outputs, encode_source_node, encode_target, frame_size,
+    is_portable_obs, modulo_bytes, offered_outputs, shared_bytes, store_path_digest,
+    store_path_with_digest,
 };
 
 mod inner {
@@ -30,6 +31,7 @@ mod inner {
 
     use super::generated::nix::eval::v1 as proto;
     use super::generated::nix::eval::v1::eval_event::Event;
+    use super::generated::nix::eval::v1::observation::Kind as ObsKind;
     use super::generated::nix::eval::v1::output::Kind as OutputKind;
     use super::generated::nix::eval::v1::source_entry::Entry as SourceEntryKind;
     use super::generated::nix::eval::v1::source_node::{ContentAddress, Delivery};
@@ -41,7 +43,8 @@ mod inner {
     use crate::store::path::{IngestionMethod, StorePath};
     use crate::store::source::{Accepted, SourceKind, SourceOrigin};
     use crate::syntax::symbol::FxHashMap;
-    use crate::sys::path_to_internal;
+    use crate::sys::{from_native, path_to_internal};
+    use crate::trace::{Kind as TraceKind, Obs};
 
     /// ConnectRPC's default uncompressed message limit (4 MiB).
     pub(crate) const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -374,6 +377,117 @@ mod inner {
             position: position.into(),
             extra_value_json,
         }
+    }
+
+    /// Returns `false` for host-local or secret-bearing inputs that cannot be
+    /// exported in a `ReadSetBatch`.
+    pub(crate) fn is_portable_obs(obs: &Obs) -> bool {
+        !matches!(
+            obs,
+            Obs::Env { .. } | Obs::Cmd { .. } | Obs::RevMapping { .. }
+        )
+    }
+
+    fn sha256_digest(bytes: &[u8; 32], slab: &mut ByteSlab) -> proto::Digest {
+        proto::Digest {
+            algorithm: Some(proto::HashAlgorithm::HASH_ALGORITHM_SHA256.into()),
+            value: Some(slab.copy(bytes)),
+        }
+    }
+
+    fn file_type(kind: TraceKind) -> proto::FileType {
+        match kind {
+            TraceKind::Missing => proto::FileType::FILE_TYPE_MISSING,
+            TraceKind::Regular => proto::FileType::FILE_TYPE_REGULAR,
+            TraceKind::Directory => proto::FileType::FILE_TYPE_DIRECTORY,
+            TraceKind::Symlink => proto::FileType::FILE_TYPE_SYMLINK,
+            TraceKind::Other => proto::FileType::FILE_TYPE_OTHER,
+        }
+    }
+
+    /// Lowers one portable `trace::Obs` into a wire observation. Returns `None`
+    /// for content-addressed input-store entries and non-portable inputs;
+    /// callers check [`is_portable_obs`] first so partial batches are never sent.
+    pub(crate) fn encode_observation(obs: &Obs, slab: &mut ByteSlab) -> Option<proto::Observation> {
+        let kind = match obs {
+            Obs::File {
+                path,
+                follow,
+                size,
+                hash,
+                ..
+            } => ObsKind::File(Box::new(proto::FileRead {
+                path: Some(slab.copy(path)),
+                follow_symlinks: Some(*follow),
+                size_bytes: Some(*size),
+                digest: MessageField::some(sha256_digest(hash, slab)),
+            })),
+            Obs::Dir { path, hash } => ObsKind::Dir(Box::new(proto::DirRead {
+                path: Some(slab.copy(path)),
+                digest: MessageField::some(sha256_digest(hash, slab)),
+            })),
+            Obs::Stat { path, follow, kind } => ObsKind::Stat(Box::new(proto::Stat {
+                path: Some(slab.copy(path)),
+                follow_symlinks: Some(*follow),
+                file_type: Some(file_type(*kind).into()),
+            })),
+            Obs::ReadLink { path, target } => ObsKind::ReadLink(Box::new(proto::ReadLink {
+                path: Some(slab.copy(path)),
+                target: target.as_deref().map(|t| slab.copy(t)),
+            })),
+            Obs::Canon { path, target } => ObsKind::CanonicalPath(Box::new(proto::CanonicalPath {
+                path: Some(slab.copy(path)),
+                target: target.as_deref().map(|t| slab.copy(t)),
+            })),
+            Obs::Tree {
+                root,
+                nar_hash,
+                filtered,
+                newest,
+                ..
+            } => {
+                let filter = match filtered {
+                    Some(f) => {
+                        let root_trimmed = if root.len() > 1 {
+                            root.strip_suffix(b"/").unwrap_or(root)
+                        } else {
+                            root.as_slice()
+                        };
+                        let mut paths = Vec::with_capacity(f.accepted.len());
+                        for p in &f.accepted {
+                            let internal = from_native(p);
+                            let Some(rest) = internal.strip_prefix(root_trimmed) else {
+                                continue;
+                            };
+                            let rel = rest.strip_prefix(b"/").unwrap_or(rest);
+                            if !rel.is_empty() {
+                                paths.push(slab.copy(rel));
+                            }
+                        }
+                        paths.sort_unstable();
+                        let seen_digest = match &f.seen_hash {
+                            Some(h) => MessageField::some(sha256_digest(h, slab)),
+                            None => MessageField::none(),
+                        };
+                        MessageField::some(proto::TreeFilter {
+                            accepted: MessageField::some(proto::PathFilter { paths }),
+                            seen_digest,
+                        })
+                    }
+                    None => MessageField::none(),
+                };
+                ObsKind::Tree(Box::new(proto::TreeRead {
+                    root: Some(slab.copy(root)),
+                    nar_digest: MessageField::some(sha256_digest(nar_hash, slab)),
+                    filter,
+                    newest_mtime_secs: *newest,
+                }))
+            }
+            Obs::Input { .. } | Obs::Env { .. } | Obs::Cmd { .. } | Obs::RevMapping { .. } => {
+                return None;
+            }
+        };
+        Some(proto::Observation { kind: Some(kind) })
     }
 
     /// Builds a `TargetError` event guaranteed to fit within `MAX_FRAME_BYTES`,

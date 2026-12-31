@@ -333,7 +333,7 @@ impl Vm {
                 Ok(reference.input)
             }
             Ok(_) => Err(self.unsupported(&format!("the input '{url}'"))),
-            Err(Refused::Wrong(msg)) => Err(self.failed(Class::Eval, Msg::new(&msg))),
+            Err(Refused::Wrong(msg)) => Err(self.failed(Class::Plain, Msg::new(&msg))),
             Err(Refused::Unsupported(what)) => Err(self.unsupported(&what)),
         }
     }

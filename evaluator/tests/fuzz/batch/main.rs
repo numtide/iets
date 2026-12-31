@@ -69,10 +69,11 @@ fn answer(vm: &mut Vm, number: usize, program: &[u8], dir: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The class that Nix uses. `oracle.cc` says `Eval` for all errors without a class of their own.
+/// The name that `oracle.cc` has for the class.
 fn name_of(class: Class) -> String {
     match class {
-        Class::Overflow | Class::Io | Class::Usage | Class::Library => "Eval".to_string(),
+        Class::Overflow | Class::InvalidPath | Class::Library => "Eval".to_string(),
+        Class::Io | Class::Usage | Class::Forbidden => "Plain".to_string(),
         class => format!("{class:?}"),
     }
 }

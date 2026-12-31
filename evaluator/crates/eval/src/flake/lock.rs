@@ -295,7 +295,7 @@ impl Vm {
     #[cold]
     pub(super) fn fail_reference(&mut self, why: Refused) -> Failed {
         match why {
-            Refused::Wrong(msg) => self.failed(Class::Eval, Msg::new(&msg)),
+            Refused::Wrong(msg) => self.failed(Class::Plain, Msg::new(&msg)),
             Refused::Unsupported(what) => self.unsupported(&what),
         }
     }

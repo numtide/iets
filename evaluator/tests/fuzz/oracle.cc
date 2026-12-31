@@ -52,7 +52,7 @@ static const char * className(const std::exception & e)
     CASE(ParseError, "Syntax")
     CASE(EvalBaseError, "Eval")
 #undef CASE
-    return "Eval";
+    return "Plain";
 }
 
 static void evaluate(Programs & programs, const std::string & program, std::ostream & out)

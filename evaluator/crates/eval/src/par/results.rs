@@ -278,7 +278,7 @@ impl Results {
     pub fn note_lost(&mut self, task: &Task, now: Bytes) {
         // Each one that started after the last collection has a part of the heap. After a second stop, it needs more than that.
         let part = now.heap / self.new.max(1) as usize;
-        self.keep_least(part << task.stops.clamp(1, 8) - 1);
+        self.keep_least(part << (task.stops.clamp(1, 8) - 1));
     }
 
     /// One of a small task has made so many bytes. If it may go on, `end` gets it as a large one.

@@ -215,8 +215,14 @@ impl HostState {
         let lost = &mut self.lost;
         let mut stays = |id: u64, word: &mut Word| {
             // What has no place in the heap does not need the host.
-            let new = renew(*word).filter(|&new| new < FIRST_IMMEDIATE);
-            new.map(|new| *word = new).or_else(|| Some(lost.push(id)).and(None)).is_some()
+            match renew(*word).filter(|&new| new < FIRST_IMMEDIATE) {
+                Some(new) => *word = new,
+                None => {
+                    lost.push(id);
+                    return false;
+                }
+            }
+            true
         };
         self.cells.retain(|&id, cell| stays(id, cell));
         self.functions.retain_mut(|(function, id)| stays(*id, function));

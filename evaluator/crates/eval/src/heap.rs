@@ -1787,7 +1787,7 @@ mod tests {
             (heap.pieces.clone(), ended)
         };
         for i in 0..100 {
-            end_cell(&[(100 + i, 101 + i), (1 << 20 | i * 2, 1 << 20 | (i * 2 + 2))], true);
+            end_cell(&[(100 + i, 101 + i), ((1 << 20) | (i * 2), (1 << 20) | (i * 2 + 2))], true);
         }
         let first = [(100, 200), (1 << 20, 1 << 20 | 200)];
         assert_eq!(end_cell(&[], true).0, first);

@@ -133,7 +133,7 @@ impl Opened {
     ///
     /// # Safety
     /// The call that made this must still run.
-    pub unsafe fn held(&self) -> &mut [&'static mut dyn Held] {
+    pub unsafe fn held<'a>(&self) -> &'a mut [&'static mut dyn Held] {
         unsafe { &mut *self.held }
     }
 }
@@ -155,6 +155,7 @@ impl Vm {
         held: &mut [&mut dyn Held],
         f: impl FnOnce(&mut Vm) -> T,
     ) -> T {
+        #[expect(clippy::unnecessary_cast, reason = "it changes the lifetime")]
         let held = std::ptr::from_mut(held) as *mut [&'static mut dyn Held];
         let before = self.collector.opened;
         let opened = Opened { before: before.0, record: self.machine.cs, caller, cell, held };

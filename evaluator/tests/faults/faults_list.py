@@ -486,3 +486,10 @@ fault("order-units", "none",
 fault("order-jobs", "order nixeval collect::team::tests::jobs_that_end_together_are_done",
       ("eval/src/collect/team.rs", "self.jobs[job].store(true, Ordering::SeqCst);",
        "self.jobs[job].store(true, Ordering::Release);"))
+fault("ahead-for-ever", "unit nixeval --lib a_collection_counts_what_is_live_of_the_work_ahead",
+      ("eval/src/ahead.rs", "ended.bytes != 0 && !std::mem::replace(&mut ended.is_old, true)",
+       "ended.bytes != 0"))
+# Only the time shows it: the helpers rest too early in `nix-env -qaP --drv-path` for all packages.
+fault("asked-part-lost", "none",
+      ("eval/src/offer.rs", "if is_thunk(part) { part } else { cell }",
+       "cell"))

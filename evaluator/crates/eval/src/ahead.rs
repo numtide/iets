@@ -91,6 +91,9 @@ pub(crate) const SMALL_ROOT: usize = 128 << 10;
 struct Ended {
     /// `None`: the main thread left it before a collection, but something else has a part of its value.
     cell: Option<Word>,
+    /// It was there at a collection. At the next one it counts as used: the main thread has perhaps passed it for ever, and then it
+    /// would take a part of `MOST_AHEAD` away until the end.
+    is_old: bool,
     order: u64,
     is_far: bool,
     bytes: usize,
@@ -153,7 +156,7 @@ pub(crate) fn end_root(number: u32, cell: Word, pieces: Option<Vec<Piece>>) {
         let mut table = table();
         pieces.append(&mut table.pieces[number as usize % MAX_THREADS]);
         let bytes = bytes_of(&pieces);
-        table.ended.push(Ended { cell: Some(cell), order, is_far, bytes, pieces });
+        table.ended.push(Ended { cell: Some(cell), is_old: false, order, is_far, bytes, pieces });
     }
 }
 
@@ -257,7 +260,7 @@ pub(crate) fn move_pieces(renew: impl Fn(Word) -> Option<Word>, place: impl Fn(W
         ended.pieces.retain(|&(start, end)| start < end);
         ended.bytes = bytes_of(&ended.pieces);
         ended.cell = ended.cell.and_then(&renew);
-        ended.bytes != 0
+        ended.bytes != 0 && !std::mem::replace(&mut ended.is_old, true)
     });
 }
 
@@ -794,6 +797,9 @@ mod tests {
         assert_eq!(USED.load(Ordering::Relaxed), heap_bytes().saturating_sub(640));
         count_used();
         assert_eq!(table().ended.iter().map(|ended| ended.cell).collect::<Vec<_>>(), [Some(live), None]);
+        move_pieces(Some, |place| place);
+        end_pause();
+        assert_eq!((ahead_bytes(), table().ended.len()), (0, 0), "nobody used them between two collections");
         forget();
     }
 

@@ -176,6 +176,7 @@ pub(crate) fn parts_ahead(vm: &mut Vm, cell: Word, paths: Word) -> Result<(), Fa
             }
             let Some(part) = vm.get(value, word_sym(vm.heap.item(path, k))) else { break };
             value = vm.forced(part)?;
+            vm.par.asked_part = part;
         }
     }
     Ok(())

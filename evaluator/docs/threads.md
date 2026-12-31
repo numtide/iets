@@ -171,7 +171,8 @@ checks it, and `builtins/limits.rs` says for each builtin what limits it.
 - All helpers together may be 64 MB and twice the memory of the main thread ahead of it, for this root and those before it. All work ahead
   together, with large results, may need 1 GB. At these limits, they rest.
 - `ahead.rs` counts the pieces of the heap that a helper filled for a cell. When the main thread has used the cell, they are no work ahead any
-  more. After a collection, only what is live in them counts.
+  more. After a collection, only what is live in them counts, and after the next one, nothing: else the cells that the main thread never comes to
+  would let all helpers rest until the end.
 - A helper that has to stop in the middle of a cell loses what it did. If a collection finds that most of the new heap is such a loss, and that the
   main thread used little of the rest, the helpers rest until there are 128 MB more, and each time for twice as long (`Goal::rest_helpers`).
 

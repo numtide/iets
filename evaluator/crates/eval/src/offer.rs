@@ -447,6 +447,7 @@ impl Vm {
             self.par.start_task();
             self.early.start_task();
             self.par.has_small_result = task.is_result && !task.is_far;
+            self.par.asked_part = NULL;
             let is_root = task.giver.is_main();
             self.heap.root =
                 if is_root { ahead::start_root(self.par.me, task.order_at(i), task.is_far) } else { task.root };
@@ -459,7 +460,8 @@ impl Vm {
             let (lost, pieces) = self.heap.end_pieces(has_new_value, is_root && ahead::has_parts(self.heap.root));
             ahead::note_lost(self.heap.root, is_done, lost);
             if is_root {
-                ahead::end_root(self.heap.root, cell, pieces);
+                let part = self.par.asked_part;
+                ahead::end_root(self.heap.root, if is_thunk(part) { part } else { cell }, pieces);
             } else if let Some(pieces) = pieces {
                 ahead::end_part(self.heap.root, pieces);
             }

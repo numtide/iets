@@ -61,6 +61,8 @@ pub struct Par {
     pub small: u32,
     /// This helper evaluates a result of a task that has only small ones, as far as somebody knows.
     pub has_small_result: bool,
+    /// What the main thread uses of the value of the cell that runs now, if it does not use the cell: see `host/soon.rs`.
+    pub(crate) asked_part: Word,
     /// Where the helpers run that this thread starts, if that is not where it runs itself. Threads with one L3 cache need up to
     /// a third less time than threads with two. The main thread can go everywhere, because it is a thread of the caller, but
     /// the system keeps it near those that wake it.
@@ -136,6 +138,7 @@ impl Par {
             started: Instant::now(),
             small: 0,
             has_small_result: false,
+            asked_part: NULL,
             near: None,
         }
     }

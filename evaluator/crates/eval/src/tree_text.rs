@@ -4,7 +4,7 @@
 use crate::files::File;
 use crate::parse::{BindingKind, DYNAMIC, Node, NodeId, NodeKind, Tree, parse_at_to_show};
 use crate::print::{short_float, write_name, write_string};
-use crate::sym::Syms;
+use crate::sym::{self, Syms};
 use crate::word::{NONE, Sym};
 
 /// `file` is the source of the tree.
@@ -45,19 +45,22 @@ impl TreeText<'_> {
         self.text(")");
     }
 
-    /// The text of a call without its last parenthesis. A call of the result of a call is one call with more arguments.
+    /// The text of a call without its last parenthesis. A call of the result of a call is one call with more arguments, but
+    /// the grammar rule of `a or` makes a new call in any case.
     fn open_call(&mut self, tree: &Tree, node: Node) {
         use NodeKind::*;
         let (function, args) = match node.kind {
             Call => {
-                let count = tree.extra[node.b as usize] as usize;
-                let function = tree.node(node.a);
-                if matches!(function.kind, Call | SearchPath | Negate | Less | Greater | Sub | Mul | Div) {
+                let args = &tree.extra[node.b as usize + 1..][..tree.extra[node.b as usize] as usize];
+                let (function, first) = (tree.node(node.a), tree.node(args[0]));
+                let is_old_or = first.kind == Var && first.a == sym::OR;
+                let is_call = matches!(function.kind, Call | SearchPath | Negate | Less | Greater | Sub | Mul | Div);
+                if is_call && !is_old_or {
                     self.open_call(tree, function);
                 } else {
                     self.node(tree, node.a);
                 }
-                ("", &tree.extra[node.b as usize + 1..][..count])
+                ("", args)
             }
             SearchPath => {
                 self.text("__findFile __nixPath ");

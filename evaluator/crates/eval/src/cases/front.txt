@@ -1513,6 +1513,49 @@
   (with { }; (a or))
 > with {}; (a or) b
   (with { }; (a or b))
+> with {}; (f a) or
+  (with { }; ((f a) or))
+> with {}; (f a) or b
+  (with { }; ((f a) or b))
+> with {}; f (f a) or b
+  warning at 1:12
+  (with { }; (f ((f a) or) b))
+> with {}; (f or) a
+  (with { }; (f or a))
+> with {}; ((f a) or) or
+  (with { }; (((f a) or) or))
+> with {}; [ (f a) or f a or ]
+  warning at 1:12
+  warning at 1:23
+  (with { }; [ (((f a) or)) (f) ((a or)) ])
+> with {}; [ (a - b) or (-a) or (a < b) or (a > b) or (a <= b) or (a * b) or (a / b) or <a> or ]
+  warning at 1:12
+  warning at 1:23
+  warning at 1:31
+  warning at 1:42
+  warning at 1:53
+  warning at 1:65
+  warning at 1:76
+  warning at 1:87
+  (with { }; [ (((__sub a b) or)) (((__sub 0 a) or)) (((__lessThan a b) or)) (((__lessThan b a) or)) (((! (__lessThan b a)) or)) (((__mul a b) or)) (((__div a b) or)) (((__findFile __nixPath "a") or)) ])
+> with {}; [ ((a - b) c) ((-a) c) ((a < b) c) ((a > b) c) ((a <= b) c) ((a * b) c) ((a / b) c) (<a> c) ]
+  (with { }; [ ((__sub a b c)) ((__sub 0 a c)) ((__lessThan a b c)) ((__lessThan b a c)) (((! (__lessThan b a)) c)) ((__mul a b c)) ((__div a b c)) ((__findFile __nixPath "a" c)) ])
+> with {}; [ (a.b) or (a.b c) or (a ? b) or (a + b) or (!a) or ]
+  warning at 1:12
+  warning at 1:21
+  warning at 1:32
+  warning at 1:43
+  warning at 1:54
+  (with { }; [ (((a).b or)) ((((a).b c) or)) ((((a) ? b) or)) (((a + b) or)) (((! a) or)) ])
+> with {}; a.b or (f a) or
+  warning at 1:17
+  (with { }; (a).b or (((f a) or)))
+> with {}; a.${(f a) or}."${(f a) or}b"
+  (with { }; (a)."${((f a) or)}"."${(((f a) or) + "b")}")
+> with {}; { inherit ((f a) or) c; d = (f a) or; } == { ${(f a) or} = 1; }
+  (with { }; ({ inherit (((f a) or)) c; d = ((f a) or); } == { "${((f a) or)}" = 1; }))
+> with {}; { b ? (f a) or }: (f a) or
+  (with { }; ({ b ? ((f a) or) }: ((f a) or)))
 > with {}; a or b or
   warning at 1:15
   (with { }; (a or (b or)))

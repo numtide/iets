@@ -606,12 +606,12 @@ fn cache_key(
         flake_whole: _, // on for `eval-jobs` alone, and the command is in the key
         pure: _,        // through `cfg.is_pure()`
         reference_lock_file: _,
-        builds,
+        builds: _,  // through `cfg.is_building()`
         builder: _, // where a build runs, not what it gives
         env: _,     // the lint configuration, which is in the key
     } = a;
     // a run that may not build refuses an import whose output is missing
-    if !builds {
+    if !cfg.is_building() {
         k.field("no-builds", b"");
     }
     if cfg.is_pure() {

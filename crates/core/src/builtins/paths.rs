@@ -483,7 +483,12 @@ fn realise_built(ev: &mut Evaluator, built: &[(&[u8], &[u8])], pos: Pos) -> Eval
                 "import from derivation: '{drv}' is not built, and it cannot be built here: {why}"
             ),
         }
-        ev.trace().realised(out.to_full_string().as_bytes());
+        // a run that builds can make the output again, so what it reads
+        // below it is no observation. A run that may not build needs the
+        // output to be there, and a hit has to see that it still is
+        if ev.realise.builds() {
+            ev.trace().realised(out.to_full_string().as_bytes());
+        }
         match at {
             Some(Here::Copy(p)) => note_copy(ev, out, p),
             _ => add_realised(ev, out),

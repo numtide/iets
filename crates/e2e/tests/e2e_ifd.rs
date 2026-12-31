@@ -301,6 +301,39 @@ fn a_read_only_run_does_not_replay_a_build() {
     );
 }
 
+/// A read-only run that found the output records that it read it: its own
+/// entry is a hit while the output is there, and no longer once it is gone.
+#[test]
+fn a_read_only_run_does_not_replay_itself_without_the_output() {
+    let s = store!();
+    fixture(&s);
+    s.write(
+        "import.nix",
+        r#"let d = import ./drv.nix "roself.nix" "echo 7 > $out"; in { v = import d; p = d.outPath; }"#,
+    );
+    let args = ["--json", "--strict", "--timings", "import.nix"];
+    let built = out(eval(&s, &args));
+    let v: serde_json::Value = serde_json::from_str(&built).unwrap();
+    let path = v["p"].as_str().unwrap();
+
+    let read_only = || eval(&s, &[&["--readonly-mode"], &args[..]].concat());
+    assert_eq!(out(read_only()), built);
+    let again = read_only();
+    let err = stderr(&again);
+    assert_eq!(out(again), built);
+    assert!(err.contains("cache: hit"), "{err}");
+
+    s.nix_store(&["--delete", path]);
+    assert!(!Path::new(path).exists());
+    let gone = read_only();
+    let err = stderr(&gone);
+    assert!(
+        !gone.status.success(),
+        "a read-only run without the output printed {} ({err})",
+        stdout(&gone)
+    );
+}
+
 /// primops.cc:realiseContext allows the whole closure.
 #[test]
 fn a_pure_evaluation_reads_the_closure_of_an_output() {

@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::fs;
 
-use super::{ErrorKind, EvalConfig, Evaluator, Pos};
+use super::{Compiled, ErrorKind, EvalConfig, Evaluator, Pos};
 use hegel::generators as gs;
 use rstest::rstest;
 
@@ -772,7 +772,11 @@ fn folded_builtin_select_records_only_retained_reads(
     let mut ev = Evaluator::new();
     let src = format!("let outer = 42; in x: {body}");
     let file = ev.files.add_text(b"test", src.as_bytes());
-    let (ir, used_home, _) = ev
+    let Compiled {
+        ir,
+        bypass_ir: used_home,
+        ..
+    } = ev
         .compile_source_inner(file, src.as_bytes(), b"/", None, None)
         .unwrap();
     let Value::Lambda(lambda) = ev.eval(ev.root_env, ir).unwrap().view() else {

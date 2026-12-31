@@ -70,6 +70,10 @@ pub struct Compiler<'a> {
     home: Option<Vec<u8>>,
     /// Set when a `~/` path literal was compiled; the evaluator then records `$HOME`.
     pub used_home: Cell<bool>,
+    /// `Word::bits()` -> raw literal for each relative path compiled while
+    /// `interner.file_symbols` is active (IR-cacheable file compile).
+    /// `Arena::mk_path` never interns, so each literal has a distinct key.
+    pub(crate) rel_paths: FxHashMap<u64, RelPath>,
     /// Lint levels; `None` for an embedded source, which is never linted.
     lints: Option<&'a lint::Config>,
     /// The warnings the compile produced; the evaluator reports them.
@@ -177,6 +181,7 @@ impl<'a> Compiler<'a> {
             base,
             home: env::var_os("HOME").map(|h| sys::from_native(h.as_encoded_bytes()).into_owned()),
             used_home: Cell::new(false),
+            rel_paths: FxHashMap::default(),
             lints,
             diags: Vec::new(),
             sym_builtins,
@@ -681,12 +686,7 @@ impl<'a> Compiler<'a> {
     fn resolve_path_literal(&self, kind: &PathKind, text: &[u8]) -> Vec<u8> {
         match kind {
             PathKind::Absolute => canon_path(text),
-            PathKind::Relative => {
-                let mut p = self.base_dir.clone();
-                p.push(b'/');
-                p.extend_from_slice(text);
-                canon_path(&p)
-            }
+            PathKind::Relative => resolve_relative_path(&self.base_dir, text, false),
             PathKind::Home => {
                 self.used_home.set(true);
                 let mut p = self.home.clone().unwrap_or_else(|| b"/".to_vec());
@@ -746,6 +746,15 @@ impl<'a> Compiler<'a> {
             resolved.push(b'/');
         }
         let first = self.arena.mk_path(&resolved);
+        if *kind == PathKind::Relative && self.interner.file_symbols.is_some() {
+            self.rel_paths.insert(
+                first.bits(),
+                RelPath {
+                    text: first_lit.into(),
+                    trailing_slash,
+                },
+            );
+        }
         if all_lit {
             return Ok(Ir::Const(first));
         }
@@ -1262,6 +1271,28 @@ fn frame_end(body: IrRef, end: u32) -> u32 {
         Ir::Let(l) if l.base != LetIr::OWN_ENV => l.base + (l.binds.len() + l.from.len()) as u32,
         _ => end,
     }
+}
+
+/// An unresolved relative path literal recorded while compiling for the IR
+/// cache, so a cached entry can be rebased onto any importing directory.
+pub(crate) struct RelPath {
+    pub text: Box<[u8]>,
+    pub trailing_slash: bool,
+}
+
+/// Resolves a relative path literal against `base_dir` using Nix's lexical
+/// `CanonPath` rules, keeping a trailing slash for interpolated prefixes such
+/// as `./dir/${x}`.
+pub(crate) fn resolve_relative_path(base_dir: &[u8], text: &[u8], trailing_slash: bool) -> Vec<u8> {
+    let mut p = Vec::with_capacity(base_dir.len() + 1 + text.len());
+    p.extend_from_slice(base_dir);
+    p.push(b'/');
+    p.extend_from_slice(text);
+    let mut resolved = canon_path(&p);
+    if trailing_slash && !resolved.ends_with(b"/") {
+        resolved.push(b'/');
+    }
+    resolved
 }
 
 /// Lexical path canonicalisation like Nix's `CanonPath`: collapse `//`,

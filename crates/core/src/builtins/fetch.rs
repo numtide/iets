@@ -819,7 +819,7 @@ mod tests {
         let ir = ev.compile_file(b"/t/f.nix", src.into(), b"/t").unwrap();
         let allows = Allows::default();
         let entry = serialize(&ev, ir, base, &[], &allows).unwrap();
-        let (ir, _, _) = deserialize(&mut ev, &entry, base, src.len() as u32, false).unwrap();
+        let (ir, _, _) = deserialize(&mut ev, &entry, base, src.len() as u32, b"/", false).unwrap();
         assert_eq!(serialize(&ev, ir, base, &[], &allows), Some(entry));
         let (f, t) = (ev.eval(ev.root_env, ir).unwrap(), tree(&mut ev, "self"));
         let v = ev.apply(f, &[t], Pos::NONE).unwrap();

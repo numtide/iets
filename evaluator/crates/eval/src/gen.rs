@@ -1504,15 +1504,22 @@ impl Gen<'_> {
                 self.note_used(node.at);
                 self.emit(op::ADD, 0);
             }
-            NodeKind::Sub | NodeKind::Mul | NodeKind::Div => self.arithmetic(node)?,
+            NodeKind::Sub => self.arithmetic(node, sym::SUB, op::SUB, "while calling the 'sub' builtin")?,
+            NodeKind::Mul => self.arithmetic(node, sym::MUL, op::MUL, "while calling the 'mul' builtin")?,
+            NodeKind::Div => self.arithmetic(node, sym::DIV, op::DIV, "while calling the 'div' builtin")?,
             NodeKind::Negate => self.negate(node)?,
             NodeKind::Less | NodeKind::Greater if self.is_changed(sym::LESS_THAN) => {
                 // The new function can give any value. Only `<=` and `>=` negate it.
                 let (left, right) = if node.kind == NodeKind::Less { (node.a, node.b) } else { (node.b, node.a) };
                 self.call_operator(sym::LESS_THAN, node.at, |this| Ok(vec![this.desc(left)?, this.desc(right)?]))?;
             }
+            NodeKind::Not | NodeKind::And | NodeKind::Or | NodeKind::Implies => return self.condition(n, tail),
+            NodeKind::Equal | NodeKind::NotEqual | NodeKind::Has => return self.condition(n, tail),
+            NodeKind::Less | NodeKind::Greater => return self.condition(n, tail),
+            NodeKind::LessEqual | NodeKind::GreaterEqual => return self.condition(n, tail),
             NodeKind::Late => unreachable!("a late value outside of a lazy place"),
-            _ => return self.condition(n, tail),
+            NodeKind::Int | NodeKind::Float | NodeKind::Text | NodeKind::LongText => unreachable!("a constant"),
+            NodeKind::Path | NodeKind::RawPath => unreachable!("a constant"),
         }
         self.end(tail)
     }
@@ -1744,12 +1751,7 @@ impl Gen<'_> {
         self.operators == MAX_OPERATORS || self.is_changed(operator)
     }
 
-    fn arithmetic(&mut self, node: Node) -> Result<()> {
-        let (name, op, text) = match node.kind {
-            NodeKind::Sub => (sym::SUB, op::SUB, "while calling the 'sub' builtin"),
-            NodeKind::Mul => (sym::MUL, op::MUL, "while calling the 'mul' builtin"),
-            _ => (sym::DIV, op::DIV, "while calling the 'div' builtin"),
-        };
+    fn arithmetic(&mut self, node: Node, name: Sym, op: u32, text: &str) -> Result<()> {
         if self.is_call(name) {
             return self.call_operator(name, node.at, |this| Ok(vec![this.desc(node.a)?, this.desc(node.b)?]));
         }
@@ -1942,22 +1944,25 @@ impl Gen<'_> {
     /// Adds jumps for the case that the value of the node is `when`. In the other case, the next operation runs. `text` is
     /// what Nix says about errors of the condition.
     fn jump(&mut self, n: NodeId, when: bool, jumps: &mut Vec<usize>, text: &str) -> Result<()> {
+        use NodeKind::*;
         let node = self.tree.node(n);
         let first = self.words.len();
         self.at = node.at;
         match node.kind {
-            NodeKind::Not => self.jump(node.a, !when, jumps, "in the argument of '!'"),
-            NodeKind::And => self.jump_on_both(node, (false, false), when, jumps, "&&"),
-            NodeKind::Or => self.jump_on_both(node, (true, true), when, jumps, "||"),
-            NodeKind::Implies => self.jump_on_both(node, (false, true), when, jumps, "->"),
-            NodeKind::Equal => self.jump_if_equal(node, when, jumps, "=="),
-            NodeKind::NotEqual => self.jump_if_equal(node, !when, jumps, "!="),
-            NodeKind::Has => self.jump_if_has(node, when, jumps),
-            NodeKind::Less => self.jump_if_less((node.a, node.b), node.at, when, jumps),
-            NodeKind::Greater => self.jump_if_less((node.b, node.a), node.at, when, jumps),
-            NodeKind::LessEqual => self.jump_if_not_less((node.b, node.a), node.at, when, jumps),
-            NodeKind::GreaterEqual => self.jump_if_not_less((node.a, node.b), node.at, when, jumps),
-            _ => self.expr(n, false).map(|()| {
+            Not => self.jump(node.a, !when, jumps, "in the argument of '!'"),
+            And => self.jump_on_both(node, (false, false), when, jumps, "&&"),
+            Or => self.jump_on_both(node, (true, true), when, jumps, "||"),
+            Implies => self.jump_on_both(node, (false, true), when, jumps, "->"),
+            Equal => self.jump_if_equal(node, when, jumps, "=="),
+            NotEqual => self.jump_if_equal(node, !when, jumps, "!="),
+            Has => self.jump_if_has(node, when, jumps),
+            Less => self.jump_if_less((node.a, node.b), node.at, when, jumps),
+            Greater => self.jump_if_less((node.b, node.a), node.at, when, jumps),
+            LessEqual => self.jump_if_not_less((node.b, node.a), node.at, when, jumps),
+            GreaterEqual => self.jump_if_not_less((node.a, node.b), node.at, when, jumps),
+            Int | Float | Text | LongText | Path | RawPath | SearchPath | Var | CurPos | Select | Call | Lambda
+            | Let | Set | List | If | Assert | With | Negate | Add | Sub | Mul | Div | Update | Concat
+            | Interpolation | InterpolatedPath | Late => self.expr(n, false).map(|()| {
                 self.at = self.position(n);
                 self.emit_jump(if when { op::JT } else { op::JF }, jumps);
             }),

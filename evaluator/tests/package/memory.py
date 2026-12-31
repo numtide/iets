@@ -53,7 +53,7 @@ in
       hash = pair "hash" (builtins.convertHash { hash = "zz"; hashAlgo = "sha256"; toHashFormat = "sri"; });
       thrown = pair "thrown" (throw "for each job");
     };
-  # All of it lives until the end, and no collection is possible before it.
+  # Only a collection inside of 240 open calls of `foldl'` can free something.
   nested =
     let
       go = d:
@@ -150,12 +150,13 @@ def programs(package, file):
             report(f"a program with {threads} threads, memory full by {before}", problems, f", {count and count[1]} collections")
 
 
-# The value, its room in MB, the number of threads, and how the program begins again. Nix needs less than the room, but not for `long`:
-# only the evaluator with one thread can do that.
+# The value, its room in MB, the number of threads, and how the program begins again. Nix needs less than the room, but not for `long` and
+# `nested`: only the evaluator can do that. `tables` needs 240 MB, and Nix 220 MB.
 AGAIN = [
-    ("nested", 600, 1, "again without the core.*"),
-    ("nested", 880, 1, "again without the core.*"),
-    ("nested", 600, 8, "again in order.*again without the core.*"),
+    ("nested", 300, 1, ""),
+    ("nested", 300, 8, ""),
+    ("tables", 225, 1, "again without the core.*"),
+    ("tables", 225, 8, "again in order.*again without the core.*"),
     ("tables", 400, 1, ""),
     ("tables", 300, 8, ".*"),
     ("long", 480, 8, "(again in order[^,]*)?"),

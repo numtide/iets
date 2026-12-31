@@ -602,7 +602,7 @@ static void away()
         " small = builtins.genList (i: builtins.foldl' (a: b: a + b) i (builtins.genList (x: x) 100)) 200;"
         " slow = builtins.readFile " + (folder / "slow").string() + "; in ";
     std::map<std::string, std::string> programs{
-        {"needs", start + "builtins.toJSON ([ (long 20) ] ++ small ++ [ slow ])"},
+        {"needs", start + "builtins.toJSON ([ (long 40) ] ++ small ++ [ slow ])"},
         {"fails", start + "builtins.deepSeq ([ (long 2) ] ++ small ++ [ (throw \"the end\") slow ]) 1"},
         {"stops", start + "builtins.deepSeq ([ (long 100000) ] ++ small ++ [ slow ]) 1"},
         {"caught", start + "[ (builtins.tryEval (builtins.deepSeq ([ (long 2) ] ++ small ++ [ (throw \"x\") slow ]) 1)) (long 20) ]"},

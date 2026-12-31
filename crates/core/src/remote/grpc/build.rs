@@ -889,6 +889,8 @@ pub fn fetch_drvs(
             Ok(Drv {
                 path,
                 aterm: Arc::new(aterm),
+                parsed: None,
+                modulo: None,
             })
         })
         .collect()

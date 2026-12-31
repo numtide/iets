@@ -12,7 +12,7 @@ use tempfile::TempPath;
 use crate::builtins::derivation::DrvInfo;
 use crate::error::{Error, Result};
 use crate::session;
-use crate::store::drv::Derivation;
+use crate::store::drv::{Derivation, DrvHash};
 use crate::store::hash::{self, Hash, HashAlgo, Hasher};
 use crate::store::nar::dump_string;
 use crate::store::narinfo::Fetched;
@@ -156,6 +156,11 @@ pub struct Plan {
     pub store_drvs: usize,
     /// Every path `builtins.fetchClosure` checked.
     pub fetched: HashMap<StorePath, Arc<Fetched>>,
+    /// Parsed derivations retained by the evaluator (`keep_drv`), so backends
+    /// that lower typed graphs skip re-parsing ATerm.
+    pub parsed: FxHashMap<StorePath, Arc<Derivation>>,
+    /// Cached `hashDerivationModulo` results from the evaluator, when known.
+    pub modulo: FxHashMap<StorePath, Arc<DrvHash>>,
 }
 
 /// The missing sources after `Plan::resolve`: what the client uploads and what it leaves to
@@ -534,6 +539,7 @@ pub fn plan(roots: &[StorePath], inputs: Inputs<'_>) -> Result<Plan> {
             .collect(),
         store_drvs,
         fetched: inputs.fetched.clone(),
+        ..Plan::default()
     })
 }
 
@@ -624,6 +630,7 @@ mod tests {
             drvs: vec![b, a, root],
             store_drvs: 0,
             fetched: HashMap::new(),
+            ..Plan::default()
         }
     }
 

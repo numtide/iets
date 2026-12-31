@@ -241,12 +241,16 @@ fn build_once(argv: &[String]) -> i32 {
             );
         }
         let prov = Provenance::from_map(SourceMap::from_sources(&tables.sources));
-        Some(build_roots(&b, &roots, tables.inputs(), &prov))
+        Some(build_roots(&b, &roots, tables.inputs(), None, &prov))
     }) {
         return code;
     }
+    let is_rpc = matches!(
+        apibuild::transport(b.url.as_deref(), &b.config),
+        Ok(worker::Transport::Rpc(_))
+    );
     let mut run = run;
-    run.cfg = run.cfg.builds(true).builder(b.url.clone());
+    run.cfg = run.cfg.builds(true).builder(b.url.clone()).keep_drv(is_rpc);
     // parallel: eval and build run as the main fiber
     cli::run_parallel(run, move |ev, cache| build_eval(ev, &b, all, t0, cache))
 }
@@ -326,7 +330,7 @@ fn build_eval(
         sources: &sources,
         fetched: &fetched,
     };
-    build_roots(b, &roots, inputs, &prov)
+    build_roots(b, &roots, inputs, Some(ev), &prov)
 }
 
 /// Legacy mode: `DRV` is a `.drv` store path, or a copy of the file named
@@ -365,6 +369,7 @@ fn build_drv_file(b: &BuildArgs, root_arg: &str) -> i32 {
             sources: &sources,
             fetched: &HashMap::new(),
         },
+        None,
         &prov,
     )
 }
@@ -373,6 +378,7 @@ fn build_roots(
     b: &BuildArgs,
     roots: &[(StorePath, Option<String>)],
     inputs: Inputs<'_>,
+    ev: Option<&Evaluator>,
     prov: &Provenance,
 ) -> i32 {
     if roots.is_empty() {
@@ -398,10 +404,13 @@ fn build_roots(
     opts.keep_going |= b.keep_going || requests.len() > 1;
     let t0 = Instant::now();
     let root_paths: Vec<StorePath> = requests.iter().map(|(p, _)| p.clone()).collect();
-    let plan = match apibuild::plan_with(&root_paths, inputs) {
+    let mut plan = match apibuild::plan_with(&root_paths, inputs) {
         Ok(p) => p,
         Err(e) => return e.report(),
     };
+    if let Some(ev) = ev {
+        apibuild::attach_eval_drvs(ev, &mut plan);
+    }
     let plan_time = t0.elapsed();
     if b.timings && plan.store_drvs > 0 {
         eprintln!(

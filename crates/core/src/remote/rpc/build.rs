@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::mem;
+use std::sync::Arc;
 
 use buffa::MessageField;
 use connectrpc::client::{BidiStream, SharedHttp2Connection};
@@ -31,11 +32,11 @@ use crate::build::backend::{Drv, Job, Status};
 use crate::error::{Error, Result};
 use crate::jobs::lower::{
     BATCH_TARGET_BYTES, ByteSlab, EVENT_OVERHEAD, HandleMaps, MAX_FRAME_BYTES, decode_store_path,
-    encode_build_node, encode_outputs, encode_store_path, frame_size,
+    encode_build_node, encode_outputs, encode_store_path, frame_size, modulo_bytes,
 };
 use crate::remote::event::{Event, Failed, Log, Phase, Started, Stopped};
 use crate::remote::worker::{Missing, Options};
-use crate::store::drv::Derivation;
+use crate::store::drv::{Derivation, DrvHash};
 use crate::store::path::{StorePath, store_dir};
 use crate::syntax::symbol::{FxHashMap, FxHashSet};
 
@@ -49,7 +50,8 @@ pub(crate) struct BuilderCaps {
 /// Lazily parsed derivations reachable from a batch's targets, plus the subset
 /// whose outputs are all already present in the store.
 pub(crate) struct PreparedGraph {
-    pub(crate) parsed: FxHashMap<StorePath, Derivation>,
+    pub(crate) parsed: FxHashMap<StorePath, Arc<Derivation>>,
+    pub(crate) modulo: FxHashMap<StorePath, Arc<DrvHash>>,
     pub(crate) pruned: FxHashSet<StorePath>,
 }
 
@@ -401,6 +403,7 @@ fn stream_graph(
         let drv = &graph.parsed[path];
         let drv_path = encode_store_path(path, slab)?;
         let outputs = encode_outputs(drv, slab)?;
+        let modulo = graph.modulo.get(path).and_then(|h| modulo_bytes(h, slab));
         if graph.pruned.contains(path) {
             let handle = alloc()?;
             drv_handles.insert(path.clone(), handle);
@@ -408,7 +411,7 @@ fn stream_graph(
             let node = PrunedNode {
                 handle: Some(handle),
                 derivation_path: MessageField::some(drv_path),
-                hash_derivation_modulo: None,
+                hash_derivation_modulo: modulo,
                 outputs,
             };
             reserve(&mut cur, &mut cur_bytes, frame_size(&node, EVENT_OVERHEAD))?;
@@ -442,7 +445,7 @@ fn stream_graph(
             drv_path,
             drv,
             outputs,
-            None,
+            modulo,
             HandleMaps {
                 sources: &src_handles,
                 builds: &drv_handles,

@@ -93,17 +93,37 @@ pub fn transport(url: Option<&str>, cfg: &Config) -> Result<Transport> {
 /// The upload plan for `roots`, from the derivations and sources this
 /// evaluation made.
 pub fn plan(ev: &Evaluator, roots: &[StorePath]) -> Result<Plan> {
-    let drvs = ev.drv.drvs.lock();
-    let sources = ev.known.origins();
-    let fetched = ev.known.all_fetched();
-    plan_with(
-        roots,
-        Inputs {
-            drvs: &drvs,
-            sources: &sources,
-            fetched: &fetched,
-        },
-    )
+    let mut plan = {
+        let drvs = ev.drv.drvs.lock();
+        let sources = ev.known.origins();
+        let fetched = ev.known.all_fetched();
+        plan_with(
+            roots,
+            Inputs {
+                drvs: &drvs,
+                sources: &sources,
+                fetched: &fetched,
+            },
+        )?
+    };
+    attach_eval_drvs(ev, &mut plan);
+    Ok(plan)
+}
+
+/// Copies retained `Arc<Derivation>`s (when `keep_drv` is set) and cached
+/// `hashDerivationModulo` entries from `ev` onto `plan` so typed-graph backends
+/// avoid re-parsing ATerm.
+pub fn attach_eval_drvs(ev: &Evaluator, plan: &mut Plan) {
+    let hashes = ev.drv.hash_cache.lock().unwrap();
+    for obj in &plan.drvs {
+        let p = obj.store_path();
+        if let Some(d) = ev.drv.parsed(p) {
+            plan.parsed.insert(p.clone(), d);
+        }
+        if let Some(h) = hashes.get(p) {
+            plan.modulo.insert(p.clone(), h.clone());
+        }
+    }
 }
 
 /// Registers evaluated objects in the local store, where existing references are valid.

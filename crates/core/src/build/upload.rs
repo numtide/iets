@@ -164,6 +164,8 @@ impl Uploader for PlanUpload<'_> {
                 Object::Drv { path, aterm, .. } if deep || wanted.contains(path) => Some(Drv {
                     path: path.clone(),
                     aterm: aterm.clone(),
+                    parsed: self.plan.parsed.get(path).cloned(),
+                    modulo: self.plan.modulo.get(path).cloned(),
                 }),
                 _ => None,
             })
@@ -338,6 +340,8 @@ impl Uploader for StreamUpload {
                     plan::load_drv(p, &|p| self.drvs.get(p)).map(|(aterm, ..)| Drv {
                         path: p.clone(),
                         aterm,
+                        parsed: None,
+                        modulo: None,
                     })
                 })
                 .collect();
@@ -347,7 +351,12 @@ impl Uploader for StreamUpload {
         let (drvs, _) = self.walk(roots, &HashSet::new())?;
         Ok(drvs
             .into_iter()
-            .map(|(path, aterm, _)| Drv { path, aterm })
+            .map(|(path, aterm, _)| Drv {
+                path,
+                aterm,
+                parsed: None,
+                modulo: None,
+            })
             .collect())
     }
 }

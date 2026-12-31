@@ -3,6 +3,7 @@
 use super::options::BUILDER_RPC;
 use super::{FOLD, FOLD_2, Key, folded, words};
 use crate::collect::Caller;
+use crate::error::Failed;
 use crate::spath::Method;
 use crate::sym;
 use crate::vm::Vm;
@@ -54,14 +55,23 @@ impl Content {
 
 impl Vm {
     /// It forces the same cells as `read_attributes`, in the same order and at the same depth. `None` means that
-    /// `read_attributes` must do the work: there is an error, a warning, or a function to call. The set can have another word then.
-    pub(super) fn content_key(&mut self, caller: Caller, attrs: &mut Word) -> Option<u128> {
+    /// `read_attributes` must do the work: there is a warning or a function to call. The set can have another word then.
+    ///
+    /// After an error, `read_attributes` must make the message. But a helper gives a failed thunk back, so it would evaluate it
+    /// again. In a chain of derivations, each level would do this for all levels below it. So a helper ends with this error.
+    pub(super) fn content_key(&mut self, caller: Caller, attrs: &mut Word) -> Result<Option<u128>, Failed> {
         let set = self.keep(*attrs);
         let mut to = Content { key: Key(self.drvs.seed, 0), caller };
+        // An attribute can make other derivations and catch their errors.
+        let outer = std::mem::replace(&mut self.drafts.has_failed, false);
         let result = self.add_attributes(set, &mut to);
+        let has_failed = std::mem::replace(&mut self.drafts.has_failed, outer);
         *attrs = self.kept(set);
         self.forget(set);
-        result.map(|()| to.key.value())
+        if has_failed && self.is_helper() {
+            return Err(Failed);
+        }
+        Ok(result.map(|()| to.key.value()))
     }
 
     /// `set` is from `Vm::keep`.
@@ -135,7 +145,12 @@ impl Vm {
         if self.drafts.only_looks {
             return Some(cell);
         }
-        self.ready(caller, cell, &mut []).inspect_err(|_| self.error.ask_again()).ok()
+        let result = self.ready(caller, cell, &mut []);
+        if result.is_err() {
+            self.drafts.has_failed = true;
+            self.error.ask_again();
+        }
+        result.ok()
     }
 
     fn quick_flag(&mut self, caller: Caller, set: usize, name: Sym) -> Option<bool> {

@@ -44,6 +44,7 @@ The log of Nix (`_NIX_EVAL_CORE_LOG`) has the line of the evaluator that asked f
 - A helper forgets the effects of a guess that does not count (`forget_effects`).
 - A thunk that fails in a helper runs again if somebody needs it, but Nix keeps its error and gives its messages one time. So a helper gives up if
   `tryEval` catches an error, and a thunk that failed had a message: its own, or one of a value that it used. A span has a bit for this.
+- So code that a helper runs may not ask for a value again after it failed: with two questions in each level of a chain, 50 levels never end.
 - A name or a file that the main thread has in its log already is not noted (`Known` in `rank.rs`). That keeps the logs small.
 - `effects.rs` has the logs. All threads read them without a lock: a helper writes the state of the thunk after its effects. An effect needs 4 bytes
   and a span 8. What the main thread has used goes away in the next pause (`Table::shorten`): 2 bytes for the height of each span stay until the end

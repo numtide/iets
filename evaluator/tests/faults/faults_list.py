@@ -496,3 +496,7 @@ fault("asked-part-lost", "none",
 fault("old-goal-outside", "unit nixeval --lib a_goal_after_a_look_at_nearly_all_is_right_for_all_code",
       ("eval/src/collect/goal.rs", "let place = if old <= self.least_old() { 0 } else { place };\n",
        ""))
+fault("failure-two-times", "ways failed-chain-of-derivations",
+      ("eval/src/drv/content.rs", "if has_failed && self.is_helper() {", "if has_failed && self.par.stopped {"))
+fault("failure-of-another", "ways caught-failure-in-derivation",
+      ("eval/src/drv/content.rs", "std::mem::replace(&mut self.drafts.has_failed, outer);", "self.drafts.has_failed;"))

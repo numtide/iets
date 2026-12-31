@@ -58,6 +58,8 @@ pub(crate) struct Drafts {
     pub(crate) held: Vec<Held>,
     /// `content_key` reads values that another thread perhaps made for nothing. This is no use of them, see `use_object`.
     only_looks: bool,
+    /// The part of `content_key` that runs now has met an error.
+    has_failed: bool,
 }
 
 /// A warning about an attribute. It waits, because the host gives it again if it makes the derivation. See `say_held`.
@@ -277,9 +279,10 @@ impl Vm {
         name_key.add(self.text_of(name));
         let place = self.keep(name);
         let is_known = self.is_name_known(name_key.value());
-        let content = if is_known { self.content_key(caller, &mut attrs) } else { None };
+        let content = if is_known { self.content_key(caller, &mut attrs) } else { Ok(None) };
         let name = self.kept(place);
         self.forget(place);
+        let content = content?;
         if let Some(made) = content.and_then(|key| self.made_before(key)) {
             self.use_made(made);
             self.tell_made(&self.text_of(name).to_vec(), made);
@@ -670,7 +673,7 @@ impl Vm {
             self.drafts.only_looks = true;
             let key = self.content_key(Caller::Any, &mut { attrs });
             self.drafts.only_looks = false;
-            if let Some(key) = key {
+            if let Ok(Some(key)) = key {
                 self.note_made(key, made);
             }
         }
@@ -691,7 +694,7 @@ impl Vm {
         if content.is_none() && !self.is_name_known(name) {
             let _lock = self.drvs.lock();
             self.drvs.first.entry(name).or_insert((attrs, made));
-        } else if let Some(key) = content.or_else(|| self.content_key(Caller::Any, &mut { attrs })) {
+        } else if let Some(key) = content.or_else(|| self.content_key(Caller::Any, &mut { attrs }).ok().flatten()) {
             self.note_made(key, made);
         }
     }

@@ -20,10 +20,8 @@ impl Vm {
         let shape = self.shape_of(meta);
         for k in 0..self.set_size(meta) {
             let (name, cell) = self.nth_by_name(meta, shape, k);
-            match self.is_for_meta(cell)? {
-                None => return Ok(false),
-                Some(false) => continue,
-                Some(true) => {}
+            if !self.is_for_meta(cell)? {
+                continue;
             }
             out.push(if out.is_empty() { b'{' } else { b',' });
             if !self.write_name(name, out) || !self.write_checked(cell, out)? {
@@ -35,21 +33,20 @@ impl Vm {
     }
 
     /// `PackageInfo::checkMeta`. If the answer is yes, all parts are evaluated.
-    fn is_for_meta(&mut self, cell: Word) -> Result<Option<bool>, Failed> {
+    fn is_for_meta(&mut self, cell: Word) -> Result<bool, Failed> {
         self.nested(|vm| {
             let v = vm.forced(cell)?;
             if vm.heap.is_list(v) {
                 for i in 0..vm.length(v) {
-                    let part = vm.is_for_meta(vm.heap.item(v, i))?;
-                    if part != Some(true) {
-                        return Ok(part);
+                    if !vm.is_for_meta(vm.heap.item(v, i))? {
+                        return Ok(false);
                     }
                 }
-                return Ok(Some(true));
+                return Ok(true);
             }
             if vm.is_set(v) {
                 if vm.get_known(v, sym::OUT_PATH).is_some() {
-                    return Ok(Some(false));
+                    return Ok(false);
                 }
                 let shape = vm.shape_of(v);
                 let slots = 0..vm.set_size(v);
@@ -58,20 +55,16 @@ impl Vm {
                     let cell = vm.slot(v, slot);
                     vm.heap.settled(cell).is_none()
                 });
-                if is_open && !vm.knows_order() {
-                    return Ok(None);
-                }
                 for slot in if is_open { vm.slot_order(shape) } else { slots.collect() } {
                     let cell = vm.slot(v, slot);
-                    let part = vm.is_for_meta(cell)?;
-                    if part != Some(true) {
-                        return Ok(part);
+                    if !vm.is_for_meta(cell)? {
+                        return Ok(false);
                     }
                 }
-                return Ok(Some(true));
+                return Ok(true);
             }
             let is_number = vm.heap.as_int(v).is_some() || vm.heap.as_float(v).is_some();
-            Ok(Some(is_number || matches!(v, TRUE | FALSE) || vm.heap.is_string(v)))
+            Ok(is_number || matches!(v, TRUE | FALSE) || vm.heap.is_string(v))
         })
     }
 

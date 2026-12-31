@@ -6,7 +6,8 @@
 #   agree              the parts of the front end with each other, for each .nix file of nixpkgs
 #   fuzz SEED COUNT [--pipes]    changed files of nixpkgs and changed cases, also with `agree`
 #   ends SEED COUNT    pieces of changed files, for the searches at the end of a text
-#   check SEED         all of these, with a part of nixpkgs and 6,000 changed files. The gate runs it
+#   check SEED         all of these, with a part of nixpkgs and 6,000 changed files. The gate runs it. It also fails if quick.rs
+#                      is not sure about more than 1 % of the good files
 #   record             reads expressions, one on each line, and prints them with the answers of Nix, for crates/eval/src/cases/front.txt
 #
 # lib.sh says where the files are. THREADS: 6.
@@ -64,20 +65,22 @@ ends() { nixpkgs_files -size -3k | awk 'NR % 31 == 0' | xargs "$bin" ends "$1" "
 
 check() {
   needs NIXPKGS
-  local out=$work/check.txt files bad
+  local out=$work/check.txt files bad good hard
   {
     suite
     trees 40
-    nixpkgs_files | awk 'NR % 8 == 0' | xargs -n 5000 "$bin" agree
+    nixpkgs_files | awk 'NR % 8 == 0' | xargs -n 5000 "$bin" agree | tee "$work/agree.txt"
     fuzz "$1" 3000
     fuzz "$1" 3000 --pipes
     ends "$1" 100000
   } >"$out" || { cat "$out"; return 1; }
   files=$(awk '/ files are different$/ {n += $3} /same trees/ {n += $1} / files, .* too hard/ {n += $1} END {print n + 0}' "$out")
   bad=$(grep -E '^/.*: |^1 different: |^/[^ ]*$' "$out" | grep -vc 'too hard for quick.rs' || true)
+  # exact.rs reads these files a second time: a right result, but slow. The changed files do not count.
+  read -r good hard < <(awk '/ good ones too hard / {good += $1 - $3; hard += $10} END {print good, hard}' "$work/agree.txt")
   grep -v ': too hard for quick.rs$' "$out"
-  echo "front: $files files, $bad differences"
-  [ "$files" -gt 15000 ] && [ "$bad" = 0 ]
+  echo "front: $files files, $bad differences, $hard of $good good files are too hard for quick.rs"
+  [ "$files" -gt 15000 ] && [ "$bad" = 0 ] && [ $((hard * 100)) -le "$good" ]
 }
 
 record() {

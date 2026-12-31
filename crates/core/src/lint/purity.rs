@@ -11,6 +11,7 @@ use crate::runtime::{self, Cell, Ctx, Kind, Taint, Value, Word};
 use crate::sys::{self, OsStrExt};
 use crate::{compile, project, trace};
 use std::borrow::Cow;
+use std::path::{Path, PathBuf};
 
 /// The message for a reference to the global `name`, when it is `currentTime`.
 pub fn current_time(name: &[u8]) -> Option<String> {
@@ -107,10 +108,10 @@ pub fn dir_copy_unfiltered(ev: &mut Evaluator, path: &[u8], pos: Pos) -> EvalRes
     })
 }
 
-/// Whether there is a project root at or above `path` (`crate::project`). Every
+/// The project root of `path` (`crate::project`). Every
 /// probe is a `Stat` observation, so a new marker is a cache miss. A
 /// marker is probed once per evaluation; its observation is recorded then.
-fn in_project(ev: &Evaluator, path: &[u8]) -> bool {
+fn project_root(ev: &Evaluator, path: &[u8]) -> Option<PathBuf> {
     let dir = compile::canon_path(path);
     let at = sys::path_from_internal(&dir);
     project::find_with(&at, |m| {
@@ -122,20 +123,33 @@ fn in_project(ev: &Evaluator, path: &[u8]) -> bool {
         ev.project_markers.insert(m.to_vec(), present);
         present
     })
-    .is_some()
 }
 
-/// Derivation `drv_name` received attribute `key` whose value carries the
-/// text of the non-store path `path`: `absolute-path-in-drv` under a
-/// project root, `impure-path-in-drv` elsewhere.
+/// Matches only the directory name: `baseNameOf root` is impure too.
+/// Quoting may alter special characters, so names with them always match.
+fn may_name_root(text: &[u8], root: &Path) -> bool {
+    root.file_name().is_none_or(|name| {
+        let name = name.as_bytes();
+        name.iter()
+            .any(|b| b.is_ascii_control() || b"\"'\\".contains(b))
+            || memchr::memmem::find(text, name).is_some()
+    })
+}
+
+/// Reports `path` in attribute `key`: `absolute-path-in-drv` under a project
+/// root, `impure-path-in-drv` elsewhere.
 fn path_in_drv(
     ev: &mut Evaluator,
     drv_name: &str,
     key: &str,
+    text: &[u8],
     path: &[u8],
     attr_pos: Pos,
 ) -> EvalResult<()> {
-    if in_project(ev, path) {
+    if let Some(root) = project_root(ev, path) {
+        if !may_name_root(text, &root) {
+            return Ok(());
+        }
         // the root is not in the message: it is the working tree, which the
         // reader is in, and naming it makes the text differ per checkout
         ev.lint(LintId::AbsolutePathInDrv, attr_pos, || {
@@ -217,6 +231,7 @@ pub fn marks_in_drv(
     ev: &mut Evaluator,
     drv_name: &str,
     key: &str,
+    text: &[u8],
     ctx: &[Ctx],
     site: Pos,
     attr_pos: Pos,
@@ -225,7 +240,9 @@ pub fn marks_in_drv(
     let mut metas = Vec::new();
     for c in ctx {
         match *c {
-            Ctx::Impure(Taint::Path(p)) if paths => path_in_drv(ev, drv_name, key, p, site)?,
+            Ctx::Impure(Taint::Path(p)) if paths => {
+                path_in_drv(ev, drv_name, key, text, p, site)?;
+            }
             Ctx::Impure(Taint::Meta(m)) => metas.push(String::from_utf8_lossy(m)),
             _ => {}
         }

@@ -435,32 +435,33 @@ and `short-path-literal` keep Nix's default, `off`. An `off` lint is one byte co
 
 ## Limits
 
-- The `currentTime` half of `impure-builtin` sees what the source names:
-  `builtins.currentTime`, `currentTime`, `__currentTime`. `with builtins;
-  currentTime` (a `with` variable) and `builtins."currentTime"` are not
-  seen.
-- `read-through-copy` only knows the copies this evaluation made through
-  a coercion, `builtins.path` or `filterSource`; a flake root or input is
-  a tracked tree and reading through it is the normal way.
-- `dir-copy-unfiltered`, `large-source-copy` and `git-in-source` look at
-  the copied tree after the filters of the tree it lies in.
-- `impure-path-in-drv` sees the text of a path only through the marker:
-  a string rebuilt from `substring` or `match` loses it, like store
-  context. A structured-attrs value keeps the marker through
-  `builtins.toJSON`.
-- `tree-meta-in-drv` does not see the integers `lastModified` and
-  `revCount`, because a string context can't go on an integer. `rev-count`
-  reports the read of `revCount` itself, and `lastModified` has no finding.
-- `tree-meta-in-drv` sees a value only through the mark, and the builtins
-  that drop the store context drop the mark too: `match`, `split`,
-  `hashString`, `fromJSON`, an attribute name. `builtins.toFile` writes the
-  value into a store file and gives no finding.
-- `unhashed-fetch` treats any of `sha256`, `hash`, `narHash`,
-  `outputHash` or `rev` as pinning; it does not check the value.
-- One warning per (lint, position): `fetchurl`'s `name` is one position for
-  every fixed-output derivation it makes, so the message names the first
-  derivation that reached it.
-- `eval-jobs` with worker processes (`--max-memory-size`, the default)
-  deduplicates per process.
-- `# iets: allow` covers one line, so a derivation attribute lint needs
-  the comment at its site (the `name` binding or the `derivationStrict` call).
+### What the lints miss
+
+| Lint | Not reported | Why |
+|---|---|---|
+| `impure-builtin` | `with builtins; currentTime`, `builtins."currentTime"` | only `currentTime`, `__currentTime` and `builtins.currentTime` are recognized |
+| `read-through-copy` | reads through a flake root or input | that is the normal way to read a tracked tree; only copies made by a coercion, `builtins.path` or `filterSource` count |
+| `dir-copy-unfiltered`, `large-source-copy`, `git-in-source` | files that the filter of an enclosing tree removed | the lints look at what is really copied |
+| `unhashed-fetch` | a wrong or empty hash | any `sha256`, `hash`, `narHash`, `outputHash` or `rev` counts as pinned |
+| `absolute-path-in-drv` | `builtins.dirOf (toString ./.)` | the text must contain the name of the project directory |
+| `tree-meta-in-drv` | `lastModified`, `revCount` | integers can't carry the mark; `rev-count` reports reads of `revCount` |
+
+`impure-path-in-drv`, `absolute-path-in-drv` and `tree-meta-in-drv` also miss
+strings that lost their mark. The mark is lost wherever store context is:
+`match`, `split`, `hashString`, `fromJSON` and attribute names. Text written to
+a file with `builtins.toFile` is not checked either.
+
+### What they report without need
+
+`absolute-path-in-drv` accepts a path relative to the project, such as
+`foo/bar`. But in a project directory named `foo` it reports that path too,
+because the text contains the directory name.
+
+### Where and how often they report
+
+- Each lint warns once per position. All fixed-output derivations made by
+  `fetchurl` share one position, so the message names only the first one.
+- `eval-jobs` with worker processes (`--max-memory-size`, the default) can
+  repeat a warning, once per process.
+- `# iets: allow` covers one line. For a lint on a derivation attribute, put it
+  at the reported line: the `name` binding or the `derivationStrict` call.

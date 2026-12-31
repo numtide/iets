@@ -295,3 +295,48 @@ fn an_unknown_name_in_iets_lint_is_a_warning_and_the_rest_counts() {
     );
     assert!(r.err.contains("[url-literal]"), "{}", r.err);
 }
+
+#[test]
+fn absolute_path_in_drv_allows_paths_relative_to_the_root() {
+    let d = tempfile::tempdir().unwrap();
+    fs::write(d.path().join("iets.toml"), "").unwrap();
+    let file = d.path().join("test.nix");
+    let check = |body: &str| {
+        let src = format!(
+            "let root = toString ./.; full = toString ./foo/bar; \
+             rel = builtins.substring (builtins.stringLength root + 1) (-1) full; \
+             in (derivation {{ name = \"x\"; system = \"s\"; builder = \"b\"; {body} }}).drvPath"
+        );
+        fs::write(&file, src).unwrap();
+        run(file.to_str().unwrap(), false, &[])
+    };
+    for clean in [
+        "p = rel;",
+        "p = builtins.baseNameOf full;",
+        "p = builtins.replaceStrings [ root ] [ \".\" ] full;",
+        "args = [ rel ];",
+        "args = let n = builtins.baseNameOf root; \
+         in [ (builtins.substring 0 3 n) (builtins.substring 3 (-1) n) rel ];",
+        "__structuredAttrs = true; p = rel;",
+    ] {
+        let r = check(clean);
+        assert_eq!(r.rc, 0, "{clean}: {}", r.err);
+        assert!(!r.err.contains("path-in-drv"), "{clean}: {}", r.err);
+    }
+    for dirty in [
+        "p = full;",
+        "p = builtins.dirOf full;",
+        "p = builtins.baseNameOf root;",
+        "p = builtins.replaceStrings [ \"/\" ] [ \"-\" ] full;",
+        "args = [ full ];",
+        "__structuredAttrs = true; p = full;",
+    ] {
+        let r = check(dirty);
+        assert_eq!(r.rc, 1, "{dirty}: {}", r.err);
+        assert!(
+            r.err.contains("[absolute-path-in-drv]"),
+            "{dirty}: {}",
+            r.err
+        );
+    }
+}

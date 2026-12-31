@@ -272,8 +272,7 @@ Some findings have no span:
   no `start` and no `end`.
 - A site with no node of those kinds has no `start` and no `end`.
 - A finding of `rev-count` has no site when the read is not a selection
-  (`docs/reference/lints.md`, "The tree that a value comes from"). The
-  record then has no `start` and no `end`, and `file`, `line` and `column`
+  (`with self; revCount`). The record then has no `start` and no `end`, and `file`, `line` and `column`
   are null. `raw_msg` names the tree.
 
 Two nodes of the same kind can start at the same offset: `(a == b) == c`,

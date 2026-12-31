@@ -64,7 +64,7 @@ lint's level, `warn` by default. A locked input stays quiet unless
 
 `rev-count` splits the same way: the root tree's count changes with every
 commit, and a locked input's count is a number in the lock file
-([The tree that a value comes from](../reference/lints.md#the-tree-that-a-value-comes-from)).
+([Lints](../reference/lints.md#all-lints)).
 
 iets knows the tree because each metadata string carries a mark, a string
 context element that Nix doesn't have. It travels with the string through
@@ -92,7 +92,7 @@ spans. iets never applies an edit itself
 Your `iets.toml` can name a lint that iets doesn't have, for example after
 you downgrade iets. iets warns once for each such name, with the code
 `unknown-lint`, and carries on. `--lint` on the command line gives an error
-instead. [Lints](../reference/lints.md) says why.
+instead. In a file, an error would stop every command in the repository.
 
 ## Defaults
 

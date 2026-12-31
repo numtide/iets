@@ -237,7 +237,10 @@ fn helpers_rest_when_they_lose_most_of_their_work() {
     let mut goal = Goal::default();
     goal.rest_helpers(MIB, MIB, (0, 0), true);
     goal.rest_helpers(2 * MIB, MIB, (0, 0), true);
-    assert!(goal.is_resting(2 * MADE) && !goal.is_resting(2 * MADE + 2 * MIB), "with a full memory, also after a short time");
+    assert!(
+        goal.is_resting(2 * MADE) && !goal.is_resting(2 * MADE + 2 * MIB),
+        "with a full memory, also after a short time"
+    );
 }
 
 #[test]

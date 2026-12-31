@@ -98,6 +98,10 @@ fault("union-without-last", "quick semantics",
 fault("map-to-the-end", "unit native",
       ("native/src/files.rs", "Ok((all, &all[..mapped]))",
        "Ok((all, all))"))
+fault("links-at-once", "unit native below",
+      ("native/src/below.rs", "libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS", "libc::RESOLVE_BENEATH"))
+fault("links-by-parts", "unit native below",
+      ("native/src/below.rs", "flags | O_NOFOLLOW | O_CLOEXEC", "flags | O_CLOEXEC"))
 fault("view-race", "ways two-ends-at-once",
       ("eval/src/heap/views.rs", "} else if !par::change_both(buffer.add(USED), both(start, end), used) {\n                return Growth::Copy(1);\n            }",
        "} else {\n                (buffer.add(USED) as *mut u64).write(used);\n            }"))

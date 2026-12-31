@@ -95,7 +95,7 @@ impl Probe {
             Ok(()) if with_tree => {
                 let (mut syms, mut tree) = (Syms::new(), Tree::new());
                 match parse_to_show(PaddedCopy::new(text).text(), &mut syms, dir, &mut tree) {
-                    Ok(()) => show(&tree, &syms, out),
+                    Ok(()) => show(&tree, &mut syms, out),
                     Err(error) => write_error(text, &error, out),
                 }
                 out.push(b'\n');

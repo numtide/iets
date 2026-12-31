@@ -47,7 +47,7 @@ fn answer(text: &[u8]) -> String {
                 "{}",
                 text.escape_ascii()
             );
-            show(&tree, &syms, &mut printed);
+            show(&tree, &mut syms, &mut printed);
             out.push_str(&format!("  {}\n", str::from_utf8(&printed).unwrap()));
         }
         Err(error) => out.push_str(&message(text, &error)),

@@ -48,9 +48,9 @@ impl Vm {
     }
 
     fn tree_text(&mut self, file: File, tree: &Tree) -> Vec<u8> {
-        let mut text = TreeText { file, syms: &mut self.syms, out: Vec::new() };
-        text.node(tree, tree.root);
-        text.out
+        let mut out = Vec::new();
+        TreeText { file: Some(file), syms: &mut self.syms, out: &mut out }.node(tree, tree.root);
+        out
     }
 
     /// The place is that of the next token.

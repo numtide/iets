@@ -1,5 +1,5 @@
-//! The text of an expression, as `Expr::show` in N/nixexpr.cc writes it for messages. It is not the text of the source: Nix has
-//! no nodes for some operators, and it writes all parentheses.
+//! The text of an expression, as `Expr::show` in N/nixexpr.cc writes it for `--parse` and for messages. It is not the text of
+//! the source: Nix has no nodes for some operators, and it writes all parentheses.
 
 use crate::files::File;
 use crate::parse::{BindingKind, DYNAMIC, Node, NodeId, NodeKind, Tree, parse_at_to_show};
@@ -7,11 +7,11 @@ use crate::print::{short_float, write_name, write_string};
 use crate::sym::{self, Syms};
 use crate::word::{NONE, Sym};
 
-/// `file` is the source of the tree.
+/// `file` is the source of the tree. Only late values need it.
 pub(crate) struct TreeText<'t> {
-    pub file: File,
+    pub file: Option<File>,
     pub syms: &'t mut Syms,
-    pub out: Vec<u8>,
+    pub out: &'t mut Vec<u8>,
 }
 
 impl TreeText<'_> {
@@ -20,7 +20,7 @@ impl TreeText<'_> {
     }
 
     fn name(&mut self, name: Sym) {
-        write_name(self.syms.text(name), &mut self.out);
+        write_name(self.syms.text(name), self.out);
     }
 
     /// The nodes with the text `separator` between them.
@@ -64,7 +64,7 @@ impl TreeText<'_> {
             }
             SearchPath => {
                 self.text("__findFile __nixPath ");
-                write_string(self.syms.text(node.a), &mut self.out);
+                write_string(self.syms.text(node.a), self.out);
                 return;
             }
             Negate => ("__sub 0", &[node.a][..]),
@@ -87,8 +87,8 @@ impl TreeText<'_> {
         match node.kind {
             Int => self.text(&((node.b as i64) << 32 | node.a as i64).to_string()),
             Float => self.text(&short_float(tree.floats[node.a as usize])),
-            Text => write_string(self.syms.text(node.a), &mut self.out),
-            LongText => write_string(tree.text(node.a), &mut self.out),
+            Text => write_string(self.syms.text(node.a), self.out),
+            LongText => write_string(tree.text(node.a), self.out),
             Path | RawPath => self.out.extend_from_slice(tree.text(node.a)),
             Var => self.name(node.a),
             CurPos => self.text("__curPos"),
@@ -236,11 +236,14 @@ impl TreeText<'_> {
         let names = tree.bindings_of(set).filter(|binding| binding.name & DYNAMIC == 0);
         let names = self.sorted(names, |binding| binding.name);
         self.inherited(tree, None, names.iter().filter(|b| b.kind == BindingKind::Inherited).map(|b| b.name).collect());
-        let mut sources: Vec<u32> =
-            names.iter().filter(|b| b.kind == BindingKind::InheritedFrom).map(|b| b.value).collect();
-        sources.sort_unstable();
-        sources.dedup();
-        for source in sources {
+        // The tree has the last source first.
+        let mut sources = Vec::new();
+        let mut next = tree.sets[set as usize].sources;
+        while next != NONE {
+            sources.push(next);
+            next = tree.sources[next as usize].next;
+        }
+        for source in sources.into_iter().rev() {
             let own = names.iter().filter(|b| b.kind == BindingKind::InheritedFrom && b.value == source);
             self.inherited(tree, Some(tree.sources[source as usize].value), own.map(|b| b.name).collect());
         }
@@ -275,8 +278,9 @@ impl TreeText<'_> {
     }
 
     fn late(&mut self, node: Node) {
+        let file = self.file.expect("the source of a late value");
         let mut tree = Tree::new();
-        if parse_at_to_show(self.file.text, (node.a, node.b), self.syms, self.file.dir, &mut tree).is_ok() {
+        if parse_at_to_show(file.text, (node.a, node.b), self.syms, file.dir, &mut tree).is_ok() {
             self.node(&tree, tree.root);
         }
     }

@@ -1402,3 +1402,11 @@ error:
              |               ^
 
        error: e
+>> let x = { p = 1; r = 1; }; y = { q = 2; b = 1; }; in assert { a = { inherit (x) p; text = "a long text, so that this set is read later"; inherit (y) b; }; a = { inherit (y) q; inherit (x) r; }; } == 3; 1
+error:
+       … while evaluating the condition of the assertion '({ a = { inherit (x) p; inherit (y) b; inherit (y) q; inherit (x) r; text = "a long text, so that this set is read later"; }; } == 3)'
+         at «string»:1:54:
+            1| let x = { p = 1; r = 1; }; y = { q = 2; b = 1; }; in assert { a = { inherit (x) p; text = "a long text, so that this set is read later"; inherit (y) b; }; a = { inherit (y) q; inherit (x) r; }; } == 3; 1
+             |                                                      ^
+
+       error: a set of value '{ a = «thunk»; }' is not equal to an integer of value '3'

@@ -23,13 +23,11 @@ use futures::StreamExt;
 use http::header::AUTHORIZATION;
 use iets::build::backend;
 use iets::error::Error;
-use iets::jobs::proto as ep;
-use iets::jobs::proto::output::Kind as OutputKind;
-use iets::jobs::proto::tree_entry::Entry as TreeEntryKind;
 use iets::remote::rpc::build_proto::build_finished::Outcome as FinishedOutcome;
 use iets::remote::rpc::build_proto::build_request::Message as BuildReqMsg;
 use iets::remote::rpc::build_proto::build_response::Message as BuildRespMsg;
 use iets::remote::rpc::build_proto::graph_node::Node as GraphNodeKind;
+use iets::remote::rpc::build_proto::output::Kind as OutputKind;
 use iets::remote::rpc::build_proto::plan_build_request::Message as PlanReqMsg;
 use iets::remote::rpc::build_proto::{
     self as bp, BuildFailure, BuildFinished, BuildLog, BuildOptions, BuildPhase, BuildResponse,
@@ -41,6 +39,7 @@ use iets::remote::rpc::store_proto::ensure_result::Outcome as EnsureOutcome;
 use iets::remote::rpc::store_proto::get_objects_response::Message as GetRespMsg;
 use iets::remote::rpc::store_proto::object_header::Delivery;
 use iets::remote::rpc::store_proto::put_objects_request::Message as PutReqMsg;
+use iets::remote::rpc::store_proto::tree_entry::Entry as TreeEntryKind;
 use iets::remote::rpc::store_proto::{
     self as sp, AddRootResponse, BatchGetObjectInfoResponse, EnsureObjectsResponse, EnsureReady,
     EnsureResult, GetClosureResponse, GetObjectsResponse, GetStoreInfoResponse, ObjectHeader,
@@ -61,7 +60,7 @@ use tokio_stream::wrappers::ReceiverStream;
 enum StoredPayload {
     Inline(Bytes),
     Local(PathBuf),
-    Entries(Vec<ep::TreeEntry>),
+    Entries(Vec<sp::TreeEntry>),
 }
 
 #[derive(Clone)]
@@ -73,7 +72,7 @@ struct StoredObj {
 #[derive(Clone)]
 struct UploadedObj {
     header: ObjectHeader,
-    entries: Vec<ep::TreeEntry>,
+    entries: Vec<sp::TreeEntry>,
 }
 
 struct StoreState {
@@ -115,8 +114,8 @@ impl Default for StoreState {
 struct RecordedBuild {
     options: Option<BuildOptions>,
     sources: Vec<String>,
-    builds: Vec<ep::BuildNode>,
-    pruned: Vec<ep::PrunedNode>,
+    builds: Vec<bp::BuildNode>,
+    pruned: Vec<bp::PrunedNode>,
     targets: Vec<bp::BuildTarget>,
 }
 
@@ -135,15 +134,15 @@ fn digest20(b: &[u8]) -> [u8; 20] {
     b.try_into().expect("20-byte digest")
 }
 
-fn sp_proto(path: &StorePath) -> ep::StorePath {
+fn sp_proto(path: &StorePath) -> sp::StorePath {
     let d = nix32_decode_fixed::<20>(path.hash_part()).unwrap();
-    ep::StorePath {
+    sp::StorePath {
         digest: Some(Bytes::copy_from_slice(&d)),
         name: Some(path.name().to_string()),
     }
 }
 
-fn sp_base(p: &ep::StorePath) -> String {
+fn sp_base(p: &sp::StorePath) -> String {
     format!(
         "{}-{}",
         nix32_encode(p.digest.as_deref().unwrap()),
@@ -284,7 +283,7 @@ impl StoreService for MockStore {
                                 message: Some(GetRespMsg::Header(Box::new(ObjectHeader {
                                     handle: Some(h),
                                     info: MessageField::some(obj.info),
-                                    delivery: Some(Delivery::InlineContent(ep::InlineContent {
+                                    delivery: Some(Delivery::InlineContent(sp::InlineContent {
                                         content: Some(data),
                                     })),
                                 }))),
@@ -297,7 +296,7 @@ impl StoreService for MockStore {
                                 message: Some(GetRespMsg::Header(Box::new(ObjectHeader {
                                     handle: Some(h),
                                     info: MessageField::some(obj.info),
-                                    delivery: Some(Delivery::LocalHint(ep::LocalPath {
+                                    delivery: Some(Delivery::LocalHint(sp::LocalPath {
                                         path: Some(Bytes::from(
                                             path.to_string_lossy().into_owned().into_bytes(),
                                         )),
@@ -314,7 +313,7 @@ impl StoreService for MockStore {
                                 message: Some(GetRespMsg::Header(Box::new(ObjectHeader {
                                     handle: Some(h),
                                     info: MessageField::some(obj.info),
-                                    delivery: Some(Delivery::InlineContent(ep::InlineContent {
+                                    delivery: Some(Delivery::InlineContent(sp::InlineContent {
                                         content: Some(Bytes::from(data)),
                                     })),
                                 }))),
@@ -328,14 +327,14 @@ impl StoreService for MockStore {
                                     handle: Some(h),
                                     info: MessageField::some(obj.info),
                                     delivery: Some(Delivery::Streamed(
-                                        ep::StreamedContent::default(),
+                                        sp::StreamedContent::default(),
                                     )),
                                 }))),
                             }))
                             .await;
                         let _ = tx
                             .send(Ok(GetObjectsResponse {
-                                message: Some(GetRespMsg::Data(Box::new(ep::TreeData {
+                                message: Some(GetRespMsg::Data(Box::new(sp::TreeData {
                                     handle: Some(h),
                                     entries,
                                 }))),
@@ -493,7 +492,7 @@ impl StoreService for MockStore {
     }
 }
 
-fn static_realised(outputs: &[ep::Output]) -> Vec<OutputPath> {
+fn static_realised(outputs: &[bp::Output]) -> Vec<OutputPath> {
     outputs
         .iter()
         .filter_map(|o| {
@@ -586,7 +585,7 @@ impl BuildService for MockBuilder {
             };
             let _ = tx
                 .send(Ok(BuildResponse {
-                    message: Some(BuildRespMsg::Heartbeat(ep::Heartbeat::default())),
+                    message: Some(BuildRespMsg::Heartbeat(bp::Heartbeat::default())),
                 }))
                 .await;
             for t in targets {

@@ -40,7 +40,6 @@ use crate::jobs::lower::{
     decode_store_path, encode_digest, encode_method, encode_nar, encode_store_path, frame_size,
     shared_bytes, store_path_digest,
 };
-use crate::jobs::proto as ep;
 use crate::remote::plan::Object;
 use crate::store::hash::{
     Hash, HashAlgo, Hasher, base64_decode, base64_encode, hash_bytes, nix32_encode_into,
@@ -471,7 +470,7 @@ impl StoreClient {
                         // the bound on a filter leaves out the rest of the header
                         if is_hint && frame_size(&header, EVENT_OVERHEAD) > MAX_FRAME_BYTES {
                             header.delivery =
-                                Some(Delivery::Streamed(ep::StreamedContent::default()));
+                                Some(Delivery::Streamed(sp::StreamedContent::default()));
                             needs_stream = true;
                         }
                         send(PutMsg::Header(Box::new(header)))?;
@@ -516,7 +515,7 @@ impl StoreClient {
                         send(PutMsg::Header(Box::new(ObjectHeader {
                             handle: Some(handle),
                             info: MessageField::some(info),
-                            delivery: Some(Delivery::Streamed(ep::StreamedContent::default())),
+                            delivery: Some(Delivery::Streamed(sp::StreamedContent::default())),
                         })))?;
                         let tmp_dir = tmp::private_tempdir("iets-rpc-put-")
                             .map_err(|e| Error::io("creating temp dir for fetched closure", e))?;
@@ -767,7 +766,7 @@ fn pick_delivery(at: &SrcPath, allow_local: bool, filters: &mut Filters) -> (Del
         && b.len() <= INLINE_MAX_BYTES
     {
         return (
-            Delivery::InlineContent(ep::InlineContent {
+            Delivery::InlineContent(sp::InlineContent {
                 content: Some(shared_bytes(Arc::clone(b))),
             }),
             false,
@@ -781,7 +780,7 @@ fn pick_delivery(at: &SrcPath, allow_local: bool, filters: &mut Filters) -> (Del
             FilterHint::TooLarge => {}
             FilterHint::Unfiltered => {
                 return (
-                    Delivery::LocalHint(ep::LocalPath {
+                    Delivery::LocalHint(sp::LocalPath {
                         path: Some(Bytes::from(path_to_internal(&full))),
                         filter: MessageField::none(),
                     }),
@@ -790,7 +789,7 @@ fn pick_delivery(at: &SrcPath, allow_local: bool, filters: &mut Filters) -> (Del
             }
             FilterHint::Filtered(filter) => {
                 return (
-                    Delivery::LocalHint(ep::LocalPath {
+                    Delivery::LocalHint(sp::LocalPath {
                         path: Some(Bytes::from(path_to_internal(&full))),
                         filter: MessageField::some(filter),
                     }),
@@ -799,7 +798,7 @@ fn pick_delivery(at: &SrcPath, allow_local: bool, filters: &mut Filters) -> (Del
             }
         }
     }
-    (Delivery::Streamed(ep::StreamedContent::default()), true)
+    (Delivery::Streamed(sp::StreamedContent::default()), true)
 }
 
 fn stream_src(
@@ -1000,20 +999,20 @@ fn decode_signature(sig: &sp::SignatureView<'_>) -> Result<String> {
 
 fn format_ca(ca: &sp::ContentAddressView<'_>) -> String {
     let prefix = match ca.method.and_then(|m| m.as_known()) {
-        Some(ep::ContentAddressMethod::CONTENT_ADDRESS_METHOD_TEXT) => "text:",
-        Some(ep::ContentAddressMethod::CONTENT_ADDRESS_METHOD_NIX_ARCHIVE) => "fixed:r:",
-        Some(ep::ContentAddressMethod::CONTENT_ADDRESS_METHOD_FLAT) => "fixed:",
+        Some(sp::ContentAddressMethod::CONTENT_ADDRESS_METHOD_TEXT) => "text:",
+        Some(sp::ContentAddressMethod::CONTENT_ADDRESS_METHOD_NIX_ARCHIVE) => "fixed:r:",
+        Some(sp::ContentAddressMethod::CONTENT_ADDRESS_METHOD_FLAT) => "fixed:",
         _ => return String::new(),
     };
     let Some(d) = ca.digest.as_option() else {
         return String::new();
     };
     let algo = match d.algorithm.and_then(|a| a.as_known()) {
-        Some(ep::HashAlgorithm::HASH_ALGORITHM_MD5) => "md5",
-        Some(ep::HashAlgorithm::HASH_ALGORITHM_SHA1) => "sha1",
-        Some(ep::HashAlgorithm::HASH_ALGORITHM_SHA256) => "sha256",
-        Some(ep::HashAlgorithm::HASH_ALGORITHM_SHA512) => "sha512",
-        Some(ep::HashAlgorithm::HASH_ALGORITHM_BLAKE3) => "blake3",
+        Some(sp::HashAlgorithm::HASH_ALGORITHM_MD5) => "md5",
+        Some(sp::HashAlgorithm::HASH_ALGORITHM_SHA1) => "sha1",
+        Some(sp::HashAlgorithm::HASH_ALGORITHM_SHA256) => "sha256",
+        Some(sp::HashAlgorithm::HASH_ALGORITHM_SHA512) => "sha512",
+        Some(sp::HashAlgorithm::HASH_ALGORITHM_BLAKE3) => "blake3",
         _ => return String::new(),
     };
     let Some(val) = d.value else {

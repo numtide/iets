@@ -365,7 +365,7 @@ when its metadata changed (`docs/explanation/caching.md`).
 ## `connect+`
 
 `connect+` separates storage from execution into two ConnectRPC services over
-HTTP/2, reusing the types in `crates/core/proto/nix/eval/v1/eval.proto`:
+HTTP/2 (`store.proto` has no imports; `build.proto` imports `store.proto`; `eval.proto` imports both):
 
 - `nix.store.v1.StoreService` (`crates/core/proto/nix/store/v1/store.proto`)
   queries, reads, writes, and fetches store objects. A read-only cache or

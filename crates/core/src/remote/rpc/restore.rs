@@ -1,13 +1,13 @@
-//! Safe restoration of `nix.eval.v1.TreeEntry` streams onto the local file system.
+//! Safe restoration of `nix.store.v1.TreeEntry` streams onto the local file system.
 
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use super::store_proto::__buffa::view::oneof::tree_entry::Entry as EntryView;
+use super::store_proto::TreeEntryView;
 use crate::error::{Error, Result};
-use crate::jobs::proto::__buffa::view::oneof::tree_entry::Entry as EntryView;
-use crate::jobs::proto::TreeEntryView;
 use crate::sys::OsStrExt;
 use crate::sys::fs::{is_executable, make_executable, symlink};
 use crate::sys::path_from_internal;
@@ -361,8 +361,8 @@ mod tests {
 
     use super::{Restorer, write_inline};
     use crate::error::Result;
-    use crate::jobs::proto::tree_entry::Entry;
-    use crate::jobs::proto::{
+    use crate::remote::rpc::store_proto::tree_entry::Entry;
+    use crate::remote::rpc::store_proto::{
         DirectoryEntry, FileChunk, FileEntry, SymlinkEntry, TreeAbort, TreeData, TreeDataView,
         TreeEnd, TreeEntry,
     };

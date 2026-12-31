@@ -24,13 +24,13 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use futures::StreamExt;
 use iets::jobs::proto::eval_event::Event;
-use iets::jobs::proto::output::Kind as OutputKind;
 use iets::jobs::proto::source_node::{ContentAddress, Delivery};
 use iets::jobs::proto::submit_request::Message as ReqMsg;
 use iets::jobs::proto::submit_response::Message as RespMsg;
-use iets::jobs::proto::tree_entry::Entry as TreeEntryKind;
-use iets::jobs::proto::{
-    self, ContentAddressMethod, HashAlgorithm, RunStatus, SubmissionService, SubmissionServiceExt,
+use iets::jobs::proto::{self, RunStatus, SubmissionService, SubmissionServiceExt};
+use iets::remote::rpc::build_proto::{self as bp, output::Kind as OutputKind};
+use iets::remote::rpc::store_proto::{
+    self as sp, ContentAddressMethod, HashAlgorithm, tree_entry::Entry as TreeEntryKind,
 };
 use iets::store::drv::{Derivation, DerivationOutput, InputNode};
 use iets::store::hash::{Hash, HashAlgo, hash_bytes, nix32_encode};
@@ -69,7 +69,7 @@ struct RecordedStream {
     content_encoding: Option<String>,
     offers: Vec<proto::OfferNodes>,
     events: Vec<Event>,
-    source_frames: BTreeMap<u32, Vec<proto::TreeEntry>>,
+    source_frames: BTreeMap<u32, Vec<sp::TreeEntry>>,
     source_frame_counts: BTreeMap<u32, usize>,
 }
 
@@ -349,7 +349,7 @@ impl Drop for TestServer {
 
 /// Re-encodes a `TreeData` entry stream into canonical NAR bytes to verify
 /// `SourceNode.nar.sha256` and `size_bytes` end-to-end.
-fn entries_to_nar(entries: &[proto::TreeEntry]) -> Vec<u8> {
+fn entries_to_nar(entries: &[sp::TreeEntry]) -> Vec<u8> {
     enum FsNode {
         File { exec: bool, data: Vec<u8> },
         Symlink(Vec<u8>),
@@ -454,7 +454,7 @@ fn entries_to_nar(entries: &[proto::TreeEntry]) -> Vec<u8> {
     out
 }
 
-fn store_path(p: &proto::StorePath) -> StorePath {
+fn store_path(p: &sp::StorePath) -> StorePath {
     let digest = p.digest.as_ref().expect("store path digest");
     let name = p.name.as_deref().expect("store path name");
     assert_eq!(digest.len(), 20);
@@ -487,7 +487,7 @@ fn method(m: EnumValue<ContentAddressMethod>) -> IngestionMethod {
     }
 }
 
-fn output(drv_name: &str, o: &proto::Output) -> DerivationOutput {
+fn output(drv_name: &str, o: &bp::Output) -> DerivationOutput {
     match o.kind.as_ref().expect("output kind") {
         OutputKind::InputAddressed(ia) => {
             DerivationOutput::InputAddressed(store_path(ia.store_path.as_option().unwrap()))
@@ -514,7 +514,7 @@ fn output(drv_name: &str, o: &proto::Output) -> DerivationOutput {
     }
 }
 
-fn input(s: &proto::OutputSelection) -> InputNode {
+fn input(s: &bp::OutputSelection) -> InputNode {
     InputNode {
         outputs: s.outputs.iter().cloned().collect(),
         children: s
@@ -530,7 +530,7 @@ fn input(s: &proto::OutputSelection) -> InputNode {
     }
 }
 
-fn derivation(name: String, b: &proto::BuildNode, paths: &HashMap<u32, StorePath>) -> Derivation {
+fn derivation(name: String, b: &bp::BuildNode, paths: &HashMap<u32, StorePath>) -> Derivation {
     Derivation {
         outputs: b
             .outputs

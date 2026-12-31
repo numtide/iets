@@ -5,6 +5,9 @@ edition = "2023";
 
 package nix.eval.v1;
 
+import "nix/build/v1/build.proto";
+import "nix/store/v1/store.proto";
+
 // Receives evaluated job sets from an evaluator.
 service SubmissionService {
   // Submits one evaluation stream over HTTP/2.
@@ -34,7 +37,7 @@ message SubmitRequest {
   oneof message {
     OfferNodes offer_nodes = 1;
     EventBatch event_batch = 2;
-    TreeData tree_data = 3;
+    nix.store.v1.TreeData tree_data = 3;
     Heartbeat heartbeat = 4;
   }
 }
@@ -95,7 +98,7 @@ message OfferedSource {
   // Raw 20-byte store path digest of the source store object.
   bytes digest = 1;
   // NAR digest and size when evaluation computed them.
-  NarMetadata nar = 2;
+  nix.store.v1.NarMetadata nar = 2;
   // True only on a same-host `unix://` transport when the source resides on
   // the local file system and may be requested via `local_source_digests`.
   bool has_local_path = 3;
@@ -124,7 +127,8 @@ message RequestNodes {
 // its send half. Servers always set every count field. The client rejects a
 // receipt whose counts do not match `EvalSummary`.
 message SubmissionReceipt {
-  // Excludes sources terminated by `TreeAbort`.
+  // Excludes sources terminated by `TreeAbort` (which instead emit a
+  // non-fatal `TargetError` for the affected job).
   uint64 accepted_source_count = 1;
   uint64 accepted_build_count = 2;
   uint64 accepted_pruned_count = 3;
@@ -146,8 +150,8 @@ message EvalEvent {
   oneof event {
     StreamHeader header = 1;
     SourceNode source = 2;
-    BuildNode build = 3;
-    PrunedNode pruned = 4;
+    nix.build.v1.BuildNode build = 3;
+    nix.build.v1.PrunedNode pruned = 4;
     TargetBinding target = 5;
     TargetError error = 6;
     EvalSummary summary = 7;
@@ -167,67 +171,20 @@ message StreamHeader {
   bytes run_id = 3;
 }
 
-// Hash algorithm used by Nix content addresses and digests.
-enum HashAlgorithm {
-  HASH_ALGORITHM_UNSPECIFIED = 0;
-  HASH_ALGORITHM_MD5 = 1;
-  HASH_ALGORITHM_SHA1 = 2;
-  HASH_ALGORITHM_SHA256 = 3;
-  HASH_ALGORITHM_SHA512 = 4;
-  HASH_ALGORITHM_BLAKE3 = 5;
-}
-
-// Content-addressing method for a store object.
-enum ContentAddressMethod {
-  CONTENT_ADDRESS_METHOD_UNSPECIFIED = 0;
-  // Raw bytes of a single regular file.
-  CONTENT_ADDRESS_METHOD_FLAT = 1;
-  // Nix Archive (NAR) serialization of a file system object.
-  CONTENT_ADDRESS_METHOD_NIX_ARCHIVE = 2;
-  // Raw bytes of a text store object with explicit references, such as
-  // `builtins.toFile` or a store derivation.
-  CONTENT_ADDRESS_METHOD_TEXT = 3;
-}
-
-// A raw cryptographic digest tagged with its algorithm.
-message Digest {
-  HashAlgorithm algorithm = 1;
-  // Raw digest bytes: 16 for MD5, 20 for SHA-1, 32 for SHA-256 and BLAKE3,
-  // and 64 for SHA-512.
-  bytes value = 2;
-}
-
-// A store path relative to `StreamHeader.store_dir`. Its base name is
-// `<nix32(digest)>-<name>`.
-message StorePath {
-  // Raw 20-byte compressed store path digest.
-  bytes digest = 1;
-  // Name component after the digest and `-`.
-  string name = 2;
-}
-
-// Nix Archive (NAR) digest and serialized size of a store object.
-message NarMetadata {
-  // Raw 32-byte SHA-256 digest of the NAR serialization.
-  bytes sha256 = 1;
-  // Exact byte length of the NAR serialization.
-  uint64 size_bytes = 2;
-}
-
 // A store object that exists before any build.
 message SourceNode {
   // Stream-local 1-based handle, unique across all `SourceNode`, `BuildNode`,
   // and `PrunedNode` events in the stream. Never reused, even after a
   // `TreeAbort`.
   uint32 handle = 1;
-  StorePath store_path = 2;
+  nix.store.v1.StorePath store_path = 2;
   // NAR digest and size when evaluation computed them.
-  NarMetadata nar = 3;
+  nix.store.v1.NarMetadata nar = 3;
   // How the store object is content-addressed. Unset only for pre-existing
   // store objects, such as `builtins.storePath`.
   oneof content_address {
     // Flat-hashed single regular file.
-    Digest flat = 4;
+    nix.store.v1.Digest flat = 4;
     // SHA-256 NAR-hashed file system object. Its digest is in `nar` when known.
     NixArchiveAddress nix_archive = 5;
     // SHA-256 text-hashed store object with explicit references.
@@ -237,14 +194,14 @@ message SourceNode {
   // source from `RequestNodes` because it already holds it.
   oneof delivery {
     // Small non-executable regular file carried directly in this event.
-    InlineContent inline_content = 7;
+    nix.store.v1.InlineContent inline_content = 7;
     // Same-host file system path and optional filter. Sent only on `unix://`
     // when requested via `RequestNodes.local_source_digests`. If evaluation
     // added the same store object from several paths, this is any one of them.
-    LocalPath local_hint = 8;
+    nix.store.v1.LocalPath local_hint = 8;
     // Entries follow immediately in `TreeData` messages for `handle`,
     // terminated by `TreeEnd` or `TreeAbort`.
-    StreamedContent streamed = 9;
+    nix.store.v1.StreamedContent streamed = 9;
   }
 }
 
@@ -254,217 +211,6 @@ message TextAddress {
   // Handles of earlier `SourceNode`s referenced by the text, sorted by store
   // path. Populated when `delivery` is set; may be empty when cached.
   repeated uint32 reference_handles = 1;
-}
-
-// A single non-executable regular file held in memory.
-message InlineContent {
-  bytes content = 1;
-}
-
-message StreamedContent {}
-
-// A file or directory on the evaluator's local file system.
-message LocalPath {
-  // Absolute path. Uses raw OS path bytes on Unix and `/`-separated bytes on
-  // Windows.
-  bytes path = 1;
-  // Accepted entries when `path` is a filtered directory from `builtins.path`,
-  // `builtins.filterSource`, or a git worktree. Unset means the entire tree.
-  // Set and empty means an empty directory.
-  PathFilter filter = 2;
-}
-
-// Explicit set of accepted paths relative to a source root.
-message PathFilter {
-  // `/`-separated relative paths, sorted in raw byte order. A directory entry
-  // names only the directory itself. Included children are listed separately.
-  repeated bytes paths = 1;
-}
-
-// Batched file system entries for a store object with `streamed` delivery.
-//
-// Entries arrive in canonical pre-order with directory children sorted by raw
-// byte name (the same order as NAR). A single-file or symlink object emits one
-// root entry with `path` unset. A directory object emits its root `directory`
-// entry with `path` unset, followed by descendants with `/`-separated paths
-// relative to the root.
-message TreeData {
-  // Handle of the preceding object header or `SourceNode`.
-  uint32 handle = 1;
-  repeated TreeEntry entries = 2;
-}
-
-message TreeEntry {
-  oneof entry {
-    DirectoryEntry directory = 1;
-    SymlinkEntry symlink = 2;
-    FileEntry file = 3;
-    // Raw bytes of the immediately preceding `file` entry.
-    FileChunk file_chunk = 4;
-    // Marks the complete end of this object's entries.
-    TreeEnd end = 5;
-    // Discards a partially streamed object after a sender read error. On
-    // `Submit`, the server must not count it in `accepted_source_count`, and
-    // the affected job receives a non-fatal `TargetError`.
-    TreeAbort abort = 6;
-  }
-}
-
-message DirectoryEntry {
-  // `/`-separated path relative to the source root. Unset for the root.
-  bytes path = 1;
-}
-
-message SymlinkEntry {
-  // `/`-separated path relative to the source root. Unset for the root.
-  bytes path = 1;
-  // Raw symlink target bytes.
-  bytes target = 2;
-}
-
-message FileEntry {
-  // `/`-separated path relative to the source root. Unset for the root.
-  bytes path = 1;
-  // Whether the file is executable. Producers always set this field.
-  bool executable = 2;
-  // Exact byte length. Followed by zero or more `file_chunk` entries whose
-  // lengths sum to `size_bytes`.
-  uint64 size_bytes = 3;
-}
-
-message FileChunk {
-  bytes data = 1;
-}
-
-message TreeEnd {}
-
-message TreeAbort {
-  string message = 1;
-}
-
-// A store derivation carrying the full content of its `.drv` file.
-message BuildNode {
-  // Stream-local 1-based handle, unique across all `SourceNode`, `BuildNode`,
-  // and `PrunedNode` events in the stream.
-  uint32 handle = 1;
-  // Derivation path of this store derivation.
-  StorePath derivation_path = 2;
-  // Raw 32-byte SHA-256 `hashDerivationModulo` when every output shares one
-  // resolved modulo hash. Unset for deferred or multi-hash derivations.
-  bytes hash_derivation_modulo = 3;
-  // Declared outputs, sorted by name.
-  repeated Output outputs = 4;
-  // Handles of earlier `SourceNode`s in `inputSrcs`, sorted by store path.
-  repeated uint32 input_source_handles = 5;
-  // Dependencies on earlier `BuildNode`s or `PrunedNode`s in `inputDrvs`,
-  // sorted by `derivation_path`.
-  repeated InputBuild input_builds = 6;
-  // Target platform string, such as "x86_64-linux".
-  string platform = 7;
-  // Builder executable path or builtin name, such as "builtin:fetchurl".
-  bytes builder = 8;
-  repeated bytes args = 9;
-  // Builder environment variables, sorted by name, excluding `__json`.
-  repeated EnvVar env = 10;
-  // Raw `__json` payload for derivations with `__structuredAttrs`.
-  bytes structured_attrs_json = 11;
-  // Pre-parsed options from `env`, `structured_attrs_json`, and output kinds.
-  // Raw values stay in `env` and `structured_attrs_json` so the `.drv` ATerm
-  // can be reconstructed without loss.
-  SchedulingOptions options = 12;
-}
-
-// Compact stub emitted in place of `BuildNode` when the server omits a
-// derivation from `RequestNodes.missing_node_digests`. Its transitive inputs
-// are not emitted.
-message PrunedNode {
-  // Stream-local 1-based handle, unique across all `SourceNode`, `BuildNode`,
-  // and `PrunedNode` events in the stream.
-  uint32 handle = 1;
-  StorePath derivation_path = 2;
-  // Raw 32-byte SHA-256 `hashDerivationModulo` when every output shares one
-  // resolved modulo hash. Unset for deferred or multi-hash derivations.
-  bytes hash_derivation_modulo = 3;
-  // Declared outputs, sorted by name.
-  repeated Output outputs = 4;
-}
-
-// Pre-parsed scheduling options extracted from a derivation.
-message SchedulingOptions {
-  // Features a build machine must provide (`requiredSystemFeatures`), sorted.
-  // Includes features that Nix infers itself, such as "ca-derivations".
-  repeated string required_features = 1;
-  // Whether outputs may be fetched from upstream stores (`allowSubstitutes`).
-  // Defaults to true in Nix. Producers always set this field.
-  bool allow_fetch = 2;
-  // Whether the derivation prefers running locally (`preferLocalBuild`).
-  // Defaults to false in Nix. Producers always set this field.
-  bool prefer_local_build = 3;
-}
-
-message EnvVar {
-  // Raw bytes because Nix ATerm environment names and values need not be UTF-8.
-  bytes name = 1;
-  bytes value = 2;
-}
-
-// A declared output of a store derivation.
-message Output {
-  string name = 1;
-  oneof kind {
-    InputAddressedOutput input_addressed = 2;
-    FixedOutput fixed = 3;
-    FloatingContentAddressedOutput floating_ca = 4;
-    DeferredOutput deferred = 5;
-  }
-}
-
-// Input-addressed output whose output path is determined by hashing the
-// derivation and its inputs before the build.
-message InputAddressedOutput {
-  StorePath store_path = 1;
-}
-
-// Fixed-output content-addressed output with a digest declared before the
-// build.
-message FixedOutput {
-  StorePath store_path = 1;
-  ContentAddressMethod method = 2;
-  Digest digest = 3;
-}
-
-// Floating content-addressed output whose digest and output path are determined
-// when the build completes.
-message FloatingContentAddressedOutput {
-  ContentAddressMethod method = 1;
-  HashAlgorithm hash_algorithm = 2;
-}
-
-// Deferred input-addressed output whose output path depends on an upstream
-// floating content-addressed or deferred output.
-message DeferredOutput {}
-
-// A dependency on outputs of an earlier `BuildNode` or `PrunedNode`.
-message InputBuild {
-  // Handle of an earlier `BuildNode` or `PrunedNode`.
-  uint32 handle = 1;
-  OutputSelection selection = 2;
-}
-
-// Outputs selected from a derivation, including nested dynamic derivations
-// created by `builtins.outputOf`.
-message OutputSelection {
-  // Direct output names, sorted.
-  repeated string outputs = 1;
-  // Dynamic derivation outputs, sorted by `output`.
-  repeated DynamicOutputSelection dynamic = 2;
-}
-
-// Outputs selected from a dynamic derivation produced by `output`.
-message DynamicOutputSelection {
-  // Name of an output whose store object is a store derivation.
-  string output = 1;
-  OutputSelection selection = 2;
 }
 
 // A job binding an attribute path to a `BuildNode` or `PrunedNode`.

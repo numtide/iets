@@ -32,7 +32,9 @@ PROGRAM = """let
   work = i: builtins.foldl' (a: b: a + builtins.foldl' (c: d: c + d * i) b (builtins.genList (x: x) 1000)) 0 (builtins.genList (x: x) 2000);
 in { a = builtins.seq (work 1) (throw "the end"); b = map (i: builtins.seq (builtins.toString i) (USE)) (builtins.genList (i: i) 200); }
 // builtins.listToAttrs (builtins.genList (i: { name = "c${toString i}"; value = [ i (USE) ]; }) 100)"""
+# In "stored", the folder that restricted mode allows is a store path, and the other one is a store path beside it.
 MODES = {
+    "stored": ["nix-instantiate", "--eval", "--strict", "--json", "--option", "restrict-eval", "true", "-I", "x=IN", "-E", "import IN/values.nix"],
     "restricted": ["nix-instantiate", "--eval", "--strict", "--json", "--option", "restrict-eval", "true", "-I", "x=IN", "-E", "import IN/values.nix"],
     "pure": ["nix", "eval", "--json", "path:IN#values"],
     "free": ["nix-instantiate", "--eval", "--strict", "--json", "-E", "import IN/values.nix"],
@@ -45,13 +47,6 @@ def run(strace, programs, folder, use, mode, side):
     place = f"{folder}/{use}-{mode}-{side}"
     os.makedirs(f"{place}/in")
     os.makedirs(f"{place}/out")
-    with open(f"{place}/out/file.nix", "w") as file:
-        file.write("5")
-    os.symlink(f"{place}/out/file.nix", f"{place}/in/link")
-    with open(f"{place}/in/values.nix", "w") as file:
-        file.write(PROGRAM.replace("USE", USES[use].replace("PATH", f"{place}/out/file.nix")))
-    with open(f"{place}/in/flake.nix", "w") as file:
-        file.write("{ outputs = _: { values = import ./values.nix; }; }")
     env = {
         "PATH": os.environ["PATH"],
         "HOME": place,
@@ -60,12 +55,22 @@ def run(strace, programs, folder, use, mode, side):
         "_NIX_EVAL_CORE_LOG": f"{place}/log",
         "_NIX_EVAL_CORE_THREADS": "8",
     }
-    command = [word.replace("IN", f"{place}/in") for word in MODES[mode]]
+    add = lambda path: subprocess.run([f"{NIX}/nix-store", "--add", path], capture_output=True, text=True, env=env, check=True).stdout.strip()
+    with open(f"{place}/out/file.nix", "w") as file:
+        file.write("5")
+    outside = add(f"{place}/out") if mode == "stored" else f"{place}/out"
+    os.symlink(f"{outside}/file.nix", f"{place}/in/link")
+    with open(f"{place}/in/values.nix", "w") as file:
+        file.write(PROGRAM.replace("USE", USES[use].replace("PATH", f"{outside}/file.nix")))
+    with open(f"{place}/in/flake.nix", "w") as file:
+        file.write("{ outputs = _: { values = import ./values.nix; }; }")
+    inside = add(f"{place}/in") if mode == "stored" else f"{place}/in"
+    command = [word.replace("IN", inside) for word in MODES[mode]]
     traced = [strace, "-f", "-y", "-s", "300", "-e", "trace=%file", "-o", f"{place}/trace", f"{programs}/{command[0]}", *command[1:]]
     done = subprocess.run(traced, capture_output=True, env=env, timeout=300)
     with open(f"{place}/trace", errors="replace") as file:
         calls = [(call, os.path.normpath(os.path.join(folder or "/", path))) for call, folder, path in CALL.findall(file.read())]
-    looks = {f"{call} {path.removeprefix(place)}" for call, path in calls if path.startswith(f"{place}/out")}
+    looks = {f"{call} {path.removeprefix(place)}" for call, path in calls if path.startswith(f"{place}/out") or f"{outside}/" in f"{path}/"}
     log = ""
     if os.path.exists(f"{place}/log"):
         with open(f"{place}/log") as file:

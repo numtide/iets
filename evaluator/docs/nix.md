@@ -133,6 +133,9 @@ nothing without this log.** `nix-instantiate --eval FILE` evaluates FILE with Ni
 
 `native::host::is_there()` tells whether there is a host. With one, files, the store, warnings, builds and downloads go only through `native::host`.
 
+- **`native::host::direct` is the only way around the host.** The evaluator reads a store path itself after a yes of `locate`. In restricted mode, Nix
+  says yes if the allow list has this path or a folder above it, because nothing leaves that list. Pure mode always gets a no. The walk goes through each link
+  itself (`Vm::resolved`) and asks again for the place where it leads, and a path with `..` goes to the host.
 - A builtin that is not in `BUILTINS`, or is in `OF_NIX` in `builtins/host.rs`, runs in Nix. So does one whose work this evaluator cannot do for these
   arguments, before it has an effect: see `is_missing_object` and `is_nested`.
 - The answers and failures of `builtin`, `call` and `realise`, and the failures of `read`, stay for the second pass, so nothing runs twice. Nix opens

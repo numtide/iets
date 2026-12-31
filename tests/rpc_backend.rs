@@ -26,7 +26,6 @@ use iets::error::Error;
 use iets::remote::rpc::build_proto::build_finished::Outcome as FinishedOutcome;
 use iets::remote::rpc::build_proto::build_request::Message as BuildReqMsg;
 use iets::remote::rpc::build_proto::build_response::Message as BuildRespMsg;
-use iets::remote::rpc::build_proto::graph_node::Node as GraphNodeKind;
 use iets::remote::rpc::build_proto::output::Kind as OutputKind;
 use iets::remote::rpc::build_proto::plan_build_request::Message as PlanReqMsg;
 use iets::remote::rpc::build_proto::{
@@ -178,6 +177,7 @@ impl StoreService for MockStore {
             supports_ensure: Some(st.supports_ensure),
             accepts_unsigned: Some(true),
             supports_roots: Some(st.supports_roots),
+            max_frame_bytes: None,
         }))
     }
 
@@ -521,6 +521,7 @@ impl BuildService for MockBuilder {
             platforms: Vec::new(),
             features: Vec::new(),
             supports_plan: Some(st.supports_plan),
+            max_frame_bytes: None,
         }))
     }
 
@@ -547,27 +548,18 @@ impl BuildService for MockBuilder {
                         rec.options = h.options.into_option();
                     }
                     Some(BuildReqMsg::Graph(g)) => {
-                        for n in g.nodes {
-                            match n.node {
-                                Some(GraphNodeKind::Source(s)) => {
-                                    rec.sources.push(sp_base(s.store_path.as_option().unwrap()));
-                                }
-                                Some(GraphNodeKind::Build(b)) => {
-                                    outputs_by_handle.insert(
-                                        b.handle.unwrap(),
-                                        (static_realised(&b.outputs), false),
-                                    );
-                                    rec.builds.push(*b);
-                                }
-                                Some(GraphNodeKind::Pruned(p)) => {
-                                    outputs_by_handle.insert(
-                                        p.handle.unwrap(),
-                                        (static_realised(&p.outputs), true),
-                                    );
-                                    rec.pruned.push(*p);
-                                }
-                                None => {}
-                            }
+                        for s in g.sources {
+                            rec.sources.push(sp_base(s.store_path.as_option().unwrap()));
+                        }
+                        for p in g.pruned {
+                            outputs_by_handle
+                                .insert(p.handle.unwrap(), (static_realised(&p.outputs), true));
+                            rec.pruned.push(p);
+                        }
+                        for b in g.builds {
+                            outputs_by_handle
+                                .insert(b.handle.unwrap(), (static_realised(&b.outputs), false));
+                            rec.builds.push(b);
                         }
                     }
                     Some(BuildReqMsg::Start(s)) => {
@@ -651,10 +643,8 @@ impl BuildService for MockBuilder {
         while let Some(item) = requests.next().await {
             let req = item?.to_owned_message();
             if let Some(PlanReqMsg::Graph(g)) = req.message {
-                for n in g.nodes {
-                    if let Some(GraphNodeKind::Build(b)) = n.node {
-                        will_build.push(b.derivation_path.into_option().unwrap());
-                    }
+                for b in g.builds {
+                    will_build.push(b.derivation_path.into_option().unwrap());
                 }
             }
         }
@@ -1127,6 +1117,8 @@ fn dry_run_and_failure_exit_codes_and_eval_store_rejection() {
         (FailureKind::FAILURE_KIND_PERMANENT, 100),
         (FailureKind::FAILURE_KIND_TIMED_OUT, 101),
         (FailureKind::FAILURE_KIND_INTERNAL, 1),
+        (FailureKind::FAILURE_KIND_OOM_KILLED, 100),
+        (FailureKind::FAILURE_KIND_INPUT_MISSING, 1),
     ] {
         builder.lock().unwrap().fail_with = Some((kind, "boom".into()));
         let res = env

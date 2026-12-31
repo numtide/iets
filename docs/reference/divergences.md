@@ -672,7 +672,8 @@ tree and a shallow clone.
 
 ## Lazy local flake roots
 
-iets mounts a local `path:` or Git working-tree flake root at a deterministic
+iets mounts a local `path:`, Git working-tree, or pinned `git+file://...?rev=`
+flake root at a deterministic
 virtual store path and does not NAR-hash the whole tree until `self.outPath`,
 `self.narHash`, `self.lastModified` (for `path:`), `"${./.}"`, an unnamed
 `builtins.path { path = ./.; }`, `builtins.filterSource` of `./.`,

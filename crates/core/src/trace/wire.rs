@@ -10,6 +10,7 @@ use std::sync::Arc;
 use super::{Digest32, Filtered, Kind, Obs, Query};
 use crate::builtins::derivation::DrvInfo;
 use crate::fetch::http::Url;
+use crate::source::scm::git_tree::GitTree;
 use crate::store::hash::{Hash, HashAlgo};
 use crate::store::narinfo::{Fetched, NarInfo};
 use crate::store::path::StorePath;
@@ -499,6 +500,12 @@ pub fn encode_sources(sources: &HashMap<StorePath, SourceOrigin>) -> Vec<u8> {
                 e.u8(2);
                 e.bytes(contents);
             }
+            Src::GitTree { tree, accepted } => {
+                e.u8(3);
+                e.bytes(tree.repo().as_os_str().as_encoded_bytes());
+                e.bytes(tree.rev().as_bytes());
+                accepted_set(&mut e, accepted);
+            }
         }
         e.bytes(&o.at.rel);
         match &o.kind {
@@ -571,6 +578,13 @@ pub fn decode_sources(b: &[u8]) -> Option<HashMap<StorePath, SourceOrigin>> {
                 accepted: read_accepted(&mut d)?,
             },
             2 => Src::Mem(Arc::new(d.vec().ok()?)),
+            3 => Src::GitTree {
+                tree: GitTree::lazy(
+                    path_buf(d.bytes().ok()?),
+                    String::from_utf8(d.vec().ok()?).ok()?,
+                ),
+                accepted: read_accepted(&mut d)?,
+            },
             _ => return None,
         };
         let at = SrcPath {
@@ -784,6 +798,20 @@ mod tests {
             f.clone(),
             SourceOrigin::flat(SrcPath::spool(f.base_name(), b""), flat, hash, 9),
         );
+        let g = StorePath::from_base_name("4ay25cl2lpykmx07i7m22qxz7zwzqmvy-git").unwrap();
+        let rev = "a".repeat(40);
+        sources.insert(
+            g.clone(),
+            SourceOrigin::tree(
+                SrcPath::git_tree(
+                    GitTree::lazy(PathBuf::from("/tmp/repo"), rev.clone()),
+                    b"sub",
+                )
+                .filtered(Some(Arc::new([PathBuf::from("/sub")].into()))),
+                hash,
+                11,
+            ),
+        );
         let back = decode_sources(&encode_sources(&sources)).unwrap();
         assert_eq!(
             (back[&f].kind.clone(), back[&f].nar),
@@ -804,6 +832,16 @@ mod tests {
         assert!(matches!(&o.at.src, Src::Spool { name, .. } if name == i.base_name()));
         assert_eq!((o.at.rel.as_slice(), o.nar), (&b"lib"[..], Some((hash, 7))));
         assert!(o.at.accepts(Path::new("/lib")) && !o.at.accepts(Path::new("/lib/x")));
+
+        let o = &back[&g];
+        assert!(
+            matches!(&o.at.src, Src::GitTree { tree, .. } if tree.repo() == Path::new("/tmp/repo") && tree.rev() == rev)
+        );
+        assert_eq!(
+            (o.at.rel.as_slice(), o.nar),
+            (&b"sub"[..], Some((hash, 11)))
+        );
+        assert!(o.at.accepts(Path::new("/sub")) && !o.at.accepts(Path::new("/sub/x")));
 
         let roots = vec![(p.clone(), Some("out".to_string())), (p, None)];
         assert_eq!(decode_roots(&encode_roots(&roots)).unwrap(), roots);

@@ -14,9 +14,11 @@ use std::path::{Path, PathBuf};
 use std::process::{ChildStdout, Command, Stdio};
 use std::{fs, iter, str, thread};
 
-use super::{Commit, Entry, Scm, Snapshot, TrackedFiles, WorkdirMeta};
+use super::git_tree::GitTree;
+use super::{Commit, CommitOpen, Entry, Scm, Snapshot, TrackedFiles, WorkdirMeta};
 use crate::fetch::git as clone;
 use crate::git;
+use crate::store::source::SrcPath;
 use crate::syntax::symbol::FxHashMap;
 use crate::trace::{Kind, Obs, Query, Trace, run_query};
 
@@ -979,6 +981,20 @@ impl Scm for Git {
         let (status, out) = run(root, &args)?;
         let rev = String::from_utf8_lossy(&out).trim().to_string();
         Ok((status == 0 && !rev.is_empty()).then_some(rev))
+    }
+
+    fn open_commit(&self, root: &Path, rev: &str) -> Result<CommitOpen, String> {
+        match GitTree::open(root, rev) {
+            Ok(Some((tree, last_modified))) => Ok(CommitOpen::Ready {
+                at: SrcPath::git_tree(tree, b""),
+                last_modified,
+            }),
+            Ok(None) => Ok(CommitOpen::Missing),
+            Err(e) => Err(format!(
+                "iets: `git cat-file` failed in '{}': {e}",
+                root.display()
+            )),
+        }
     }
 
     fn tree_at(

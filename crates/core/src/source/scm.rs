@@ -6,6 +6,7 @@
 //! is a fetcher and is not here.
 
 pub mod git;
+pub mod git_tree;
 #[cfg(test)]
 mod ledger;
 
@@ -15,6 +16,7 @@ use std::ffi::OsStr;
 use std::fmt::{self, Debug, Formatter};
 use std::path::{Path, PathBuf};
 
+use crate::store::source::SrcPath;
 use crate::trace::key::Key;
 use crate::trace::{Obs, Trace};
 
@@ -70,6 +72,16 @@ pub enum Entry {
     /// A directory with nothing in it: what a submodule is when its
     /// contents are not copied.
     Empty,
+}
+
+/// Result of opening a pinned revision lazily via [`Scm::open_commit`].
+pub enum CommitOpen {
+    /// This SCM only reads revisions eagerly via [`Scm::tree_at`].
+    Unsupported,
+    /// The repository does not contain the requested revision.
+    Missing,
+    /// A lazy source backed by the immutable revision and its commit timestamp.
+    Ready { at: SrcPath, last_modified: u64 },
 }
 
 /// A revision of a repository as its SCM reports it. Every answer follows
@@ -168,6 +180,11 @@ pub trait Scm: Sync {
     /// cannot tell; the caller then asks Nix.
     fn resolve(&self, _trace: &Trace, _root: &Path, _name: &str) -> Result<Option<String>, String> {
         Ok(None)
+    }
+
+    /// Opens `rev` lazily without reading its trees or blobs.
+    fn open_commit(&self, _root: &Path, _rev: &str) -> Result<CommitOpen, String> {
+        Ok(CommitOpen::Unsupported)
     }
 
     /// The tree of the revision `rev` in the repository at `root`, without

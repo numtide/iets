@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::{fs, io, mem, thread};
 
-use super::scm::{self, Commit, Entry, Scm, Snapshot, WorkdirMeta, git};
+use super::scm::{self, Commit, CommitOpen, Entry, Scm, Snapshot, WorkdirMeta, git};
 use super::{AttrVal, Attrs, Tree, store_commit};
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos};
 use crate::store::hash::{Hash, HashAlgo, Hasher, compress_hash};
@@ -46,6 +46,8 @@ pub enum LazyKind {
         gitlinks: Vec<PathBuf>,
         missing_skipped: bool,
     },
+    /// An immutable pinned SCM revision (for example `Src::GitTree`).
+    Commit,
 }
 
 /// An unhashed virtual flake root mounted at a deterministic store path.
@@ -209,6 +211,56 @@ fn tracked_root(
         },
         meta,
     ))
+}
+
+/// Mounts a pinned revision lazily when the SCM supports on-demand reads.
+pub fn lazy_commit_source(
+    ev: &mut Evaluator,
+    scm: &'static dyn Scm,
+    root: &Path,
+    rev: &str,
+    subdir: &str,
+    shallow: bool,
+    pos: Pos,
+) -> EvalResult<Tree> {
+    let opened = scm
+        .open_commit(root, rev)
+        .map_err(|e| Error::boxed(ErrorKind::Io, e, pos))?;
+    let (at, last_modified) = match opened {
+        CommitOpen::Unsupported => return commit_source(ev, scm, root, rev, subdir, shallow, pos),
+        CommitOpen::Missing => {
+            return Err(Error::boxed(
+                ErrorKind::Io,
+                format!(
+                    "iets: the {} repository at '{}' has no revision {rev}; \
+                     check it out and name the directory instead",
+                    scm.title(),
+                    root.display()
+                ),
+                pos,
+            ));
+        }
+        CommitOpen::Ready { at, last_modified } => (at, last_modified),
+    };
+    let mut key = sys::path_to_internal(root);
+    key.push(0);
+    key.extend_from_slice(rev.as_bytes());
+    let path = virtual_root_path(b"commit", &key, "source")
+        .map_err(|e| Error::boxed(ErrorKind::Eval, e.to_string(), pos))?;
+    if ev.known.lazy(&path).is_none() {
+        ev.known
+            .add_lazy(path.clone(), LazyRoot::new(at, LazyKind::Commit, None));
+    }
+    let mut attrs = workdir_base_attrs(scm, root);
+    attrs.insert("rev".into(), AttrVal::Str(rev.to_string()));
+    attrs.insert("lastModified".into(), AttrVal::Int(last_modified));
+    attrs.insert("submodules".into(), AttrVal::Bool(false));
+    Ok(Tree {
+        path,
+        attrs,
+        subdir: subdir.to_string(),
+        counter: (!shallow).then(|| (scm, root.to_path_buf())),
+    })
 }
 
 /// Resolves and caches the SCM metadata of a lazy tracked root.
@@ -385,6 +437,30 @@ pub(crate) fn force_lazy_root(
                 Arc::new(prune_deleted(root, base, &meta.deleted))
             };
             let (path, hash, nar_size) = hash_tracked_tree(ev, root, "source", accepted, pos)?;
+            HashedRoot {
+                path,
+                hash,
+                nar_size,
+                mtime: None,
+            }
+        }
+        LazyKind::Commit => {
+            let mut h = Hasher::new(HashAlgo::Sha256);
+            lazy.at.nar(&mut h).map_err(|e| {
+                Error::boxed(
+                    ErrorKind::Io,
+                    format!("copying '{mount}' to the store: {e}"),
+                    pos,
+                )
+            })?;
+            let nar_size = h.bytes_written();
+            let hash = h.finish();
+            let path = treestore::store_path("source", &hash)
+                .map_err(|e| Error::boxed(ErrorKind::Eval, e.to_string(), pos))?;
+            ev.known.add(
+                path.clone(),
+                SourceOrigin::tree(lazy.at.clone(), hash, nar_size),
+            );
             HashedRoot {
                 path,
                 hash,

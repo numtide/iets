@@ -1104,6 +1104,8 @@ mod tests {
     #[cfg(unix)]
     use crate::git::tests::run as git;
     #[cfg(unix)]
+    use crate::store::hash::HashAlgo;
+    #[cfg(unix)]
     use crate::store::nar;
     #[cfg(unix)]
     use crate::trace::validate::validate;
@@ -1482,5 +1484,76 @@ mod tests {
         let mut self_ev = EvalConfig::new().pure(true).build();
         let fr = parse_flake_ref(&format!("{url}#v"), b"/", None).unwrap();
         assert!(eval_flake(&mut self_ev, &fr).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lazy_commit_root_reads_on_demand_with_zero_observations() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("repo");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub/a"), b"pinned").unwrap();
+        fs::write(root.join("sub/b"), b"extra").unwrap();
+        symlink("../outside", root.join("esc")).unwrap();
+        fs::write(
+            root.join("flake.nix"),
+            r#"{
+  outputs = { self }: {
+    a = builtins.readFile ./sub/a;
+    subCopy = "${./sub}";
+    filtered = builtins.path {
+      path = ./sub;
+      name = "only-a";
+      filter = p: _: p == toString ./sub/a;
+    };
+    esc = builtins.readFile ./esc;
+    headRev = self.rev;
+    nar = self.narHash;
+    out = self.outPath;
+  };
+}
+"#,
+        )
+        .unwrap();
+        git(&root, &["init", "-q"]);
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-qm", "init"]);
+        let rev = git(&root, &["rev-parse", "HEAD"]);
+        let (want_hash, _) = nar::nar_hash_filtered(&root, HashAlgo::Sha256, &mut |p, _| {
+            p.file_name().is_none_or(|n| n != ".git")
+        })
+        .unwrap();
+        // Mutate the working tree after committing to prove reads come from rev.
+        fs::write(root.join("sub/a"), b"dirty").unwrap();
+
+        let url = format!("git+file://{}?rev={rev}", internal_string(&root));
+        let mut ev = EvalConfig::new().pure(true).trace(true).build();
+        for (attr, want) in [
+            ("a", Some(b"pinned".as_slice())),
+            ("headRev", Some(rev.as_bytes())),
+            ("subCopy", None),
+            ("filtered", None),
+        ] {
+            let fr = parse_flake_ref(&format!("{url}#{attr}"), b"/", None).unwrap();
+            let w = eval_flake(&mut ev, &fr).unwrap();
+            if let Some(want) = want {
+                assert_eq!(w.as_string().unwrap().bytes, want, "{attr}");
+            }
+        }
+        assert_eq!(ev.counts().root_hashes, 0);
+        let fr = parse_flake_ref(&format!("{url}#esc"), b"/", None).unwrap();
+        assert!(eval_flake(&mut ev, &fr).is_err());
+        assert!(
+            ev.trace().take().is_empty(),
+            "immutable commit recorded observations"
+        );
+
+        let fr = parse_flake_ref(&format!("{url}#nar"), b"/", None).unwrap();
+        let got = eval_flake(&mut ev, &fr).unwrap();
+        assert_eq!(
+            got.as_string().unwrap().bytes,
+            want_hash.to_sri().as_bytes()
+        );
+        assert_eq!(ev.counts().root_hashes, 1);
     }
 }

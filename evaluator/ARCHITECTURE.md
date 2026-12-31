@@ -160,9 +160,9 @@ object with the same bytes and context, so never change one.
 
 A debug build verifies each new unit, and compiles it twice to compare the results. `vm.show_body(b)` is the disassembler.
 
-## Add syntax
+## Add an operator
 
-Three readers know the grammar, and each has its own list of operators. `docs/decisions.md` says why. For a new operator, in this order:
+Three readers know the grammar, and each has its own list of operators. `docs/decisions.md` says why. In this order:
 
 | Place | What to add | If you forget it |
 |---|---|---|
@@ -170,14 +170,21 @@ Three readers know the grammar, and each has its own list of operators. `docs/de
 | `../grammar/nix.y` | the token, its level and its rule, as Nix has them. `make.sh` there writes `grammar.rs` | `front.txt`, and `make.sh --compare PARSER_Y` with the file of Nix |
 | `exact.rs` | a `Symbol` at the place that the token has in `nix.y`, and an arm in `symbol_of` | the compiler; `front.txt` for the place |
 | `parse.rs` | a `NodeKind`, its answer in `is_call_in_nix`, and a row in `OPERATORS` | the compiler; `front.txt` for the row |
-| `quick.rs` | the first byte in `STARTS`, and the operator in `operators_here`, or in `operand` if it stands before its value | **no test.** Each file with it needs the exact reader |
-| `gen.rs` | `code` and `jump` | the compiler |
+| `quick.rs` | the first byte in `STARTS`, and the operator in `operators_here`, or in `operand` if it stands before its value | `front.txt`, if a case has the operator in parentheses or in a binding. Else **no test**: each file with it then needs the exact reader, too |
+| `gen.rs` | `code` and `jump`. An operator that is only a call uses `call_operator` | the compiler |
 | `tree_text.rs` | `node`, and `open_call` if it is a call in Nix | the compiler; a panic in `open_call` |
 | `sym.rs`, `cases/first_names.txt` | the name of its function, where Nix has it in its order | the compiler for `sym.rs`; **no test** for the place and the second file |
+| `tests/fuzz/src`, `tests/front/src/fuzz.rs` | `any_operator` and the function of its type, such as `int`, in `make.rs`; `strength` in `tree.rs`; `OPERATORS` in `state.rs`; its function in `HIDDEN_FUNCTIONS` of `data.rs`; `BITS` in the second file | **no test.** No random program has it |
 
-Then add the builtin, and the operation if it has its own. Record cases for `cases/front.txt` with `tests/front/front.sh BIN record`; `GLOBALS` in
-`fronttest.rs` needs the name of the function. At the end, ask `frontprobe agree FILE` about a file with the operator: it names each reader that is not
-right. The gate finds a gap in `quick.rs` only if more than 1 % of the good files of Nixpkgs have it.
+Then add the builtin, and the operation if it has its own. Record cases for `cases/front.txt` with `tests/front/front.sh BIN record`. If a case calls the
+function by its name, `GLOBALS` in `fronttest.rs` needs this name. At the end, ask `frontprobe agree FILE` about a file with the operator: it names each
+reader that is not right. For this, the file must have no global names, or `NIX_GLOBALS` must name a file with them. `front.sh` makes one,
+`$OUT/front/globals`.
+
+The gate finds a gap in `quick.rs` only with files of Nixpkgs, and it reads one of eight. If a file has the operator in parentheses or in a binding, the
+gate says "skip.rs is wrong". Else it fails only if more than 1 % of the good files are too hard for `quick.rs`.
+
+For a new kind of node that is no operator, look at `position_of` in `source.rs`, too. It gives the place of the node for each kind that it does not name.
 
 ## Rules for the loop
 

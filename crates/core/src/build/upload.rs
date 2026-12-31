@@ -28,7 +28,7 @@ use crate::store::locate;
 use crate::store::path::StorePath;
 use crate::store::source::{SourceKind, SourceOrigin};
 
-use super::backend::{Backend, Drv, Phase};
+use super::backend::{Backend, Drv, Phase, PruneMode};
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Stats {
@@ -106,15 +106,18 @@ impl Uploader for PlanUpload<'_> {
             .as_ref()
             .filter(|(asked, _)| asked == roots)
             .map(|(_, valid)| valid);
-        let by_output = b.prunes_by_output();
+        let prune_mode = b.prune_mode();
+        let by_output = prune_mode != PruneMode::Derivation;
         let mut query = |paths: &[StorePath]| {
             queried += paths.len();
             b.query_valid(&paths.iter().collect::<Vec<_>>(), on_event)
         };
-        let missing = if by_output {
-            plan.query_missing_by_output(roots, &mut query)?
-        } else {
-            plan.query_missing(roots, valid, &mut query)?
+        let missing = match prune_mode {
+            PruneMode::Derivation => plan.query_missing(roots, valid, &mut query)?,
+            PruneMode::Outputs => plan.query_missing_by_output(roots, false, &mut query)?,
+            PruneMode::OutputsAndInputDrvs => {
+                plan.query_missing_by_output(roots, true, &mut query)?
+            }
         };
         let (fetched, missing_sources): (Vec<StorePath>, Vec<StorePath>) = plan
             .sources

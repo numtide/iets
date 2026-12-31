@@ -113,13 +113,25 @@ pub struct Phase {
     pub store_sources: usize,
 }
 
+/// How a backend decides whether a derivation can be pruned without uploading
+/// the sources reachable only beneath it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PruneMode {
+    /// Prune when the `.drv` itself is present in the store.
+    Derivation,
+    /// Prune when every declared output is present in the store.
+    Outputs,
+    /// Prune a root target when every declared output is present; prune an
+    /// input derivation of an unpruned node only when both its outputs and its
+    /// `.drv` are present in the store.
+    OutputsAndInputDrvs,
+}
+
 /// One transport, as the dispatcher uses it.
 pub trait Backend {
-    /// True when the backend does not register `.drv` files and prunes
-    /// derivations whose declared outputs are all already present in the store,
-    /// so sources reachable only beneath them need not be uploaded.
-    fn prunes_by_output(&self) -> bool {
-        false
+    /// How this backend prunes derivations during upload planning.
+    fn prune_mode(&self) -> PruneMode {
+        PruneMode::Derivation
     }
 
     /// The subset of `paths` the store already has, by store path base name.

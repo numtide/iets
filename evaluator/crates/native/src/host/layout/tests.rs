@@ -103,6 +103,7 @@ fn numbers() -> Vec<String> {
         ("EC_PEEK", PEEK),
         ("EC_TRY", TRY),
         ("EC_LONG_LIST", LONG_LIST as u64),
+        ("EC_LINK_TEXT", LINK_TEXT),
         ("EC_HOST_POS", HOST_POS),
         ("EC_NULL", kind::NULL.into()),
         ("EC_BOOL", kind::BOOL.into()),

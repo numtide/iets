@@ -1,19 +1,18 @@
 //! A thin layer over the crate `native` and the file system.
 
-use std::borrow::Cow;
 use std::cell::Cell;
-use std::io::{Error, ErrorKind, Read, Result};
+use std::io::{Error, ErrorKind, Result};
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ops::{Index, IndexMut};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use native::files::{AFTER, Facts, FileReader, O_NOFOLLOW, O_NONBLOCK};
+use native::files::{AFTER, Facts, FileReader, OnDisk, Opened};
 use native::host;
 use native::vm::{PAGE, private_bytes};
 
@@ -1201,9 +1200,9 @@ impl Texts {
         let mut limit = LARGE_FILE;
         loop {
             let room = self.room(limit);
-            let own = own_path(path);
-            let (size, facts) = match &own {
-                Some(path) => native::files::read_with_facts(path, &mut room[..limit], follow)?,
+            let mut file = own(path, |file| Ok((file.open(follow)?, matches!(file, OnDisk::Free(_)))))?;
+            let (size, facts) = match &mut file {
+                Some((file, _)) => (file.read_into(&mut room[..limit])?, file.facts),
                 None => (host::read(path, &mut room[..limit])?, Facts::default()),
             };
             let (is_stored, executable) = (in_store && facts.changed == STORE_TIME, facts.mode & OWNER_RUNS != 0);
@@ -1214,8 +1213,9 @@ impl Texts {
             if size > MAX_SOURCE {
                 return Err(ErrorKind::FileTooLarge.into());
             }
-            if let Some(path) = own.filter(|_| is_stored) {
-                let (all, mapped) = unsafe { native::files::map(&path) }?;
+            // Another process can change the bytes of a map after the hash of the text. Restricted mode does not trust the store so far.
+            if is_stored && let Some((file, true)) = file {
+                let (all, mapped) = unsafe { native::files::map(&file) }?;
                 let (text, map) = (Padded::new(all), Some(FileMap(mapped)));
                 return Ok(SourceText { text, is_stored, executable, map, is_copy: false });
             }
@@ -1271,29 +1271,42 @@ pub(crate) fn path_of(path: &[u8]) -> &Path {
     Path::new(std::ffi::OsStr::from_bytes(path))
 }
 
-pub(crate) fn kind_of(meta: &std::fs::Metadata) -> FileKind {
-    use std::os::unix::fs::PermissionsExt;
-    let kind = meta.file_type();
-    if kind.is_file() {
-        FileKind::Regular { executable: meta.permissions().mode() & OWNER_RUNS != 0 }
-    } else if kind.is_dir() {
-        FileKind::Dir
-    } else if kind.is_symlink() {
-        FileKind::Link
-    } else {
-        FileKind::Other
+/// `st_mode`
+fn kind_of(mode: u32) -> FileKind {
+    match mode & 0o170000 {
+        0o100000 => FileKind::Regular { executable: mode & OWNER_RUNS != 0 },
+        0o040000 => FileKind::Dir,
+        0o120000 => FileKind::Link,
+        _ => FileKind::Other,
     }
 }
 
-/// The path that this process can read. `None`: only the host can.
-pub(crate) fn own_path(path: &[u8]) -> Option<Cow<'_, [u8]>> {
-    if host::is_there() { host::direct(path) } else { Some(path.into()) }
+/// The file that this process can read. `None`: only the host can.
+pub(crate) fn own_path(path: &[u8]) -> Option<OnDisk<'_>> {
+    if host::is_there() { host::direct(path) } else { Some(OnDisk::Free(path.into())) }
+}
+
+/// `None`: ask the host. If files are forbidden, a failed `look` can come from a link that is new. Only the host knows who may follow it.
+fn own<T>(path: &[u8], look: impl FnOnce(&OnDisk) -> Result<T>) -> Result<Option<T>> {
+    let Some(file) = own_path(path) else { return Ok(None) };
+    match look(&file) {
+        Err(error) if matches!(file, OnDisk::Below(_)) && !is_sure(&error) => Ok(None),
+        found => found.map(Some),
+    }
+}
+
+/// `InvalidInput` is a `readlink` of what is no link. This is frequent.
+fn is_sure(error: &Error) -> bool {
+    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::InvalidInput)
 }
 
 /// The kind of a file. It does not follow a link.
 pub fn lstat(path: &[u8]) -> Result<FileKind> {
-    let Some(path) = own_path(path) else { return host::kind(path).map(kind_of_host) };
-    std::fs::symlink_metadata(path_of(&path)).map(|meta| kind_of(&meta))
+    let mode = own(path, |file| match file {
+        OnDisk::Free(path) => std::fs::symlink_metadata(path_of(path)).map(|meta| meta.mode()),
+        OnDisk::Below(file) => file.status().map(|facts| facts.mode),
+    })?;
+    mode.map_or_else(|| host::kind(path).map(kind_of_host), |mode| Ok(kind_of(mode)))
 }
 
 /// The kind of a file, or of what a link leads to.
@@ -1302,41 +1315,50 @@ pub fn stat(path: &[u8]) -> Result<FileKind> {
     if host::is_there() {
         return lstat(path);
     }
-    std::fs::metadata(path_of(path)).map(|meta| kind_of(&meta))
+    std::fs::metadata(path_of(path)).map(|meta| kind_of(meta.mode()))
 }
 
 /// The time of the last change of a file, in seconds since 1970. A host does not tell it, and has no use for it.
 pub fn change_time(path: &[u8]) -> Result<i64> {
-    use std::os::unix::fs::MetadataExt;
     if host::is_there() { Ok(0) } else { std::fs::symlink_metadata(path_of(path)).map(|meta| meta.mtime()) }
 }
 
-/// Reads a small file as `native::files::read_with_facts` does. A link is an error.
+/// Reads a small file as `Opened::read_into` does. A link is an error.
 pub(crate) fn read_with_facts(path: &[u8], to: &mut [u8]) -> Result<(usize, Facts)> {
-    if let Some(path) = own_path(path) {
-        return native::files::read_with_facts(&path, to, false);
+    if let Some(mut file) = own(path, |file| file.open(false))? {
+        return Ok((file.read_into(to)?, file.facts));
     }
     let runs = lstat(path)? == FileKind::Regular { executable: true };
     check_size_for_host(path)?;
-    Ok((host::read(path, to)?, Facts { changed: 0, mode: if runs { OWNER_RUNS } else { 0 } }))
+    let size = host::read(path, to)?;
+    Ok((size, Facts { size, changed: 0, mode: if runs { OWNER_RUNS } else { 0 } }))
 }
 
 pub fn read_file(path: &[u8]) -> Result<Vec<u8>> {
-    let Some(path) = own_path(path) else { return read_all_by_host(path) };
-    // A link could lead to a place that the host forbids.
-    let flags = if host::is_there() { O_NOFOLLOW } else { 0 };
-    let mut text = Vec::new();
-    std::fs::File::options().read(true).custom_flags(flags).open(path_of(&path))?.read_to_end(&mut text)?;
-    Ok(text)
+    if !host::is_there() {
+        return std::fs::read(path_of(path));
+    }
+    // This is a derivation, which is no link.
+    let file = own(path, |file| file.open(false))?;
+    file.map_or_else(|| read_all_by_host(path), Opened::read_all)
 }
 
-const EISDIR: i32 = 21;
-
-/// The size of a regular file, or 0 if only the host knows it. `None` if it is no file and no folder.
+/// The size of a regular file, or 0 if only the host knows it. `None` if it is no file and no folder, or a link that is new.
 pub fn size_to_read(path: &[u8]) -> Result<Option<usize>> {
     let Some(own) = own_path(path) else { return size_by_host(path) };
-    let about = std::fs::metadata(path_of(&own))?;
-    Ok(if about.is_file() { Some(about.len() as usize) } else { about.is_dir().then_some(0) })
+    let (mode, size) = match &own {
+        OnDisk::Free(path) => std::fs::metadata(path_of(path)).map(|about| (about.mode(), about.len() as usize))?,
+        OnDisk::Below(file) => match file.status() {
+            Ok(facts) => (facts.mode, facts.size),
+            Err(error) if is_sure(&error) => return Err(error),
+            Err(_) => return Ok(None),
+        },
+    };
+    Ok(match kind_of(mode) {
+        FileKind::Regular { .. } => Some(size),
+        FileKind::Dir => Some(0),
+        FileKind::Link | FileKind::Other => None,
+    })
 }
 
 /// The host comes first: only it knows who may look at the path, and the main thread does not wait for a helper that is in the host.
@@ -1367,11 +1389,11 @@ fn read_all_by_host(path: &[u8]) -> Result<Vec<u8>> {
 /// Gives the size of a file and a part of it, again and again. A file without bytes has one part. It has the rules of
 /// `read_source`.
 pub(crate) fn read_parts(path: &[u8], reader: &mut Option<FileReader>, to: &mut dyn FnMut(usize, &[u8])) -> Result<()> {
-    let Some(path) = own_path(path) else {
+    let Some(mut file) = own(path, |file| file.open(true))? else {
         check_size_for_host(path)?;
-        return host::read_parts(path, usize::MAX, to).map(drop);
+        return host::read_parts(path, u64::MAX, to).map(drop);
     };
-    reader.get_or_insert_with(FileReader::new).read(&path, to)
+    reader.get_or_insert_with(FileReader::new).read(&mut file, to)
 }
 
 /// The digest of the bytes of a file, and their number. If a helper has to end, the digest is wrong: see `ahead.rs`.
@@ -1389,17 +1411,8 @@ pub(crate) fn hash_file(path: &[u8], algo: Algo) -> Result<(Digest, u64)> {
 /// A file as Nix reads its sources: the size in its status counts. This is 0 for a file in `/proc`. A file that is not regular
 /// gives the error of a folder.
 pub fn read_source(path: &[u8]) -> Result<Vec<u8>> {
-    let Some(path) = own_path(path) else { return read_all_by_host(path) };
-    // The open of a pipe must not wait for a writer.
-    let file = std::fs::File::options().read(true).custom_flags(O_NONBLOCK).open(path_of(&path))?;
-    let about = file.metadata()?;
-    if !about.is_file() {
-        return Err(Error::from_raw_os_error(EISDIR));
-    }
-    let mut text = Vec::new();
-    text.try_reserve_exact(about.len() as usize + 1)?;
-    file.take(about.len()).read_to_end(&mut text)?;
-    if (text.len() as u64) < about.len() { Err(ErrorKind::UnexpectedEof.into()) } else { Ok(text) }
+    let file = own(path, |file| file.open(true))?;
+    file.map_or_else(|| read_all_by_host(path), Opened::read_all)
 }
 
 /// The text of an error without the number that Rust adds.
@@ -1409,8 +1422,11 @@ pub fn reason(error: &Error) -> String {
 }
 
 pub fn read_link(path: &[u8]) -> Result<Vec<u8>> {
-    let Some(path) = own_path(path) else { return host::read_all(path) };
-    std::fs::read_link(path_of(&path)).map(|target| target.into_os_string().into_vec())
+    let text = own(path, |file| match file {
+        OnDisk::Free(path) => std::fs::read_link(path_of(path)).map(|target| target.into_os_string().into_vec()),
+        OnDisk::Below(file) => file.read_link(),
+    })?;
+    text.map_or_else(|| host::read_link(path), Ok)
 }
 
 /// The path without any link in it. It fails if there is no such file.
@@ -1420,32 +1436,55 @@ pub fn real_path(path: &[u8]) -> Result<Vec<u8>> {
 
 /// Whether a read of a file will work, as far as its rights say.
 pub fn is_readable(path: &[u8], kind: FileKind) -> bool {
-    !matches!(kind, FileKind::Regular { .. }) || own_path(path).is_none_or(|path| native::files::is_readable(&path))
+    !matches!(kind, FileKind::Regular { .. })
+        || match own_path(path) {
+            None => true,
+            Some(OnDisk::Free(path)) => native::files::is_readable(&path),
+            Some(file) => file.open(false).is_ok(),
+        }
+}
+
+fn kind_of_type(kind: std::fs::FileType) -> FileKind {
+    if kind.is_file() {
+        FileKind::Regular { executable: false }
+    } else if kind.is_dir() {
+        FileKind::Dir
+    } else if kind.is_symlink() {
+        FileKind::Link
+    } else {
+        FileKind::Other
+    }
 }
 
 /// The names in a folder with their kinds, in no order.
 pub fn read_dir(path: &[u8]) -> Result<Vec<(Vec<u8>, FileKind)>> {
-    let Some(path) = own_path(path) else {
-        return Ok(host::list(path)?.into_iter().map(|(name, kind)| (name, kind_of_host(kind))).collect());
-    };
+    enum Names {
+        Free(std::fs::ReadDir),
+        Below(native::below::Names),
+    }
+    let names = own(path, |folder| match folder {
+        OnDisk::Free(path) => std::fs::read_dir(path_of(path)).map(Names::Free),
+        OnDisk::Below(folder) => folder.list().map(Names::Below),
+    })?;
+    match names {
+        None => Ok(host::list(path)?.into_iter().map(|(name, kind)| (name, kind_of_host(kind))).collect()),
+        Some(Names::Below(names)) => all_names(names.map(|entry| entry.map(|(name, mode)| (name, kind_of(mode))))),
+        Some(Names::Free(names)) => all_names(names.map(|entry| {
+            let entry = entry?;
+            let kind = kind_of_type(entry.file_type()?);
+            Ok((entry.file_name().into_vec(), kind))
+        })),
+    }
+}
+
+fn all_names(names: impl Iterator<Item = Result<(Vec<u8>, FileKind)>>) -> Result<Vec<(Vec<u8>, FileKind)>> {
     let mut entries = Vec::new();
     let mut pace = Pace::default();
-    for entry in std::fs::read_dir(path_of(&path))? {
+    for entry in names {
         if !pace.goes_on(300) {
             return Err(ErrorKind::Interrupted.into());
         }
-        let entry = entry?;
-        let kind = entry.file_type()?;
-        let kind = if kind.is_file() {
-            FileKind::Regular { executable: false }
-        } else if kind.is_dir() {
-            FileKind::Dir
-        } else if kind.is_symlink() {
-            FileKind::Link
-        } else {
-            FileKind::Other
-        };
-        entries.push((entry.file_name().into_vec(), kind));
+        entries.push(entry?);
     }
     Ok(entries)
 }

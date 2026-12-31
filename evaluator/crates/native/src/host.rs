@@ -134,6 +134,9 @@ pub fn direct(path: &[u8]) -> Option<Cow<'_, [u8]>> {
         let places = places.as_ref()?;
         let rest = path.strip_prefix(&places.store[..])?;
         let end = places.store.len() + rest.iter().position(|&c| c == b'/').unwrap_or(rest.len());
+        if leaves(&path[end..]) {
+            return None;
+        }
         (end, places.known.get(&path[..end]).cloned())
     };
     let object = &path[..end];
@@ -145,6 +148,11 @@ pub fn direct(path: &[u8]) -> Option<Cow<'_, [u8]>> {
         place
     })?;
     Some(if place == object { path.into() } else { [&place[..], &path[end..]].concat().into() })
+}
+
+/// Whether a path below a folder goes up. The host allows a folder, not what is beside it.
+fn leaves(rest: &[u8]) -> bool {
+    rest.split(|&c| c == b'/').any(|part| part == b"..")
 }
 
 fn locate(folder: &[u8]) -> Option<Vec<u8>> {
@@ -430,5 +438,20 @@ pub mod asking {
         let (mut path, mut line, mut column): (Vec<Vec<u8>>, u32, u32) = (Vec::new(), 0, 0);
         desk::asking(|host| (host.place)(host.own, pos, address(&mut path), put_text, &mut line, &mut column));
         Some((path.pop()?, line, column))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::leaves;
+
+    #[test]
+    fn paths_that_go_up() {
+        for path in ["/..", "/../b", "/a/..", "/a/../b", "/a/b/../..", "//../"] {
+            assert!(leaves(path.as_bytes()), "{path}");
+        }
+        for path in ["", "/", "/a", "/..a/b", "/a../b", "/a/...", "/a/.b/.", "/a/b..c"] {
+            assert!(!leaves(path.as_bytes()), "{path}");
+        }
     }
 }

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use native::files::{AFTER, Facts, FileReader, O_NONBLOCK};
+use native::files::{AFTER, Facts, FileReader, O_NOFOLLOW, O_NONBLOCK};
 use native::host;
 use native::vm::{PAGE, private_bytes};
 
@@ -1323,7 +1323,11 @@ pub(crate) fn read_with_facts(path: &[u8], to: &mut [u8]) -> Result<(usize, Fact
 
 pub fn read_file(path: &[u8]) -> Result<Vec<u8>> {
     let Some(path) = own_path(path) else { return read_all_by_host(path) };
-    std::fs::read(path_of(&path))
+    // A link could lead to a place that the host forbids.
+    let flags = if host::is_there() { O_NOFOLLOW } else { 0 };
+    let mut text = Vec::new();
+    std::fs::File::options().read(true).custom_flags(flags).open(path_of(&path))?.read_to_end(&mut text)?;
+    Ok(text)
 }
 
 const EISDIR: i32 = 21;

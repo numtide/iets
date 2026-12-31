@@ -1,5 +1,5 @@
 """What a program can try to read: (name, expression). @ is the folder of the case. @/in is allowed. @/out, @/in-evil and FOREIGN, a
-file of the store, are not. inside.py fills in the words in capitals."""
+file of the store, are not. LATER is a copy of ./data in the store. inside.py fills in the words in capitals."""
 
 ROWS = [
     ('readFile-abs', 'builtins.readFile @/out/secret'),
@@ -135,6 +135,26 @@ ROWS = [
     ('link-then-dots', 'builtins.readFile (toString ./dirlink + "/../in/data")'),
     ('link-store', 'builtins.readFile ./link-store'),
     ('link-store-type', 'builtins.readFileType ./link-store'),
+    ('link-beside', 'builtins.readFile ./link-beside'),
+    ('link-beside-exists', 'builtins.pathExists ./link-beside'),
+    ('link-beside-dir', 'builtins.readDir ./link-beside-dir'),
+    ('link-beside-in-dir', 'builtins.readFile ./link-beside-dir/secret'),
+    ('link-beside-import', 'import ./link-beside-dir/value.nix'),
+    ('link-beside-path', 'builtins.readFile (builtins.path { path = ./link-beside; name = "s"; })'),
+    ('link-beside-hash', 'builtins.hashFile "sha256" ./link-beside-dir/secret'),
+    ('beside-dots', 'builtins.readFile (toString ./. + "/../BESIDE/secret")'),
+    ('beside-dots-exists', 'builtins.pathExists (toString ./dirdef + "/../../BESIDE")'),
+    ('own-dots', 'builtins.readFile (toString ./. + "/../" + baseNameOf (toString ./.) + "/data")'),
+    ('twin', 'builtins.readFile (toString ./. + "-evil/secret")'),
+    ('twin-exists', 'builtins.pathExists (toString ./. + "-evil/secret")'),
+    ('twin-after-own', 'builtins.seq (builtins.readFile ./data) (builtins.pathExists (toString ./. + "-evil"))'),
+    ('none-below', 'builtins.readFile ./dirdef/none'),
+    ('none-below-file', 'builtins.readFile ./data/none'),
+    ('later', 'let is = builtins.pathExists "LATER"; in builtins.seq is (builtins.seq "${./data}" [ is (builtins.pathExists "LATER") (builtins.readFile "LATER") ])'),
+    ('later-read', 'builtins.seq "${./data}" [ (builtins.readFile "LATER") (builtins.pathExists "FOREIGN") ]'),
+    ('drv-link', 'import "DRV_LINK"'),
+    ('drv-link-read', 'builtins.readFile "DRV_LINK"'),
+    ('drv-link-output', 'builtins.outputOf "DRV_LINK" "out"'),
     ('link-root', 'builtins.readFile ./root/work/case/out/secret'),
     ('link-root-type', 'builtins.readFileType ./root/work/case/out/secret'),
     ('link-root-dir', 'builtins.attrNames (builtins.readDir ./root/work/case/out)'),

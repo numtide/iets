@@ -12,8 +12,8 @@ use std::ptr::null_mut;
 use crate::macos::MAP_POPULATE;
 #[cfg(not(target_os = "macos"))]
 use libc::MAP_POPULATE;
-pub use libc::O_NONBLOCK;
 use libc::{MAP_ANONYMOUS, MAP_FAILED, MAP_FIXED, MAP_PRIVATE, PROT_READ, PROT_WRITE};
+pub use libc::{O_NOFOLLOW, O_NONBLOCK};
 
 use crate::vm::{LEAST_PAGE, PAGE};
 
@@ -54,7 +54,7 @@ fn open(path: &[u8], follow: bool) -> Result<(File, Metadata)> {
         return Err(Error::from_raw_os_error(libc::EINVAL));
     }
     // An open of a pipe waits for a writer without O_NONBLOCK.
-    let flags = if follow { O_NONBLOCK } else { O_NONBLOCK | libc::O_NOFOLLOW };
+    let flags = if follow { O_NONBLOCK } else { O_NONBLOCK | O_NOFOLLOW };
     let file = File::options().read(true).custom_flags(flags).open(OsStr::from_bytes(path))?;
     let about = file.metadata()?;
     if about.is_file() { Ok((file, about)) } else { Err(Error::from_raw_os_error(libc::EISDIR)) }

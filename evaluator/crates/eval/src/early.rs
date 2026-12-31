@@ -254,17 +254,31 @@ impl Vm {
         true
     }
 
-    /// A helper ends a thunk that has effects, perhaps only some that the main thread has used since. The result is the number of
-    /// its span, if it needs one.
+    /// The first effect of this part of a log that the main thread perhaps has not done. Without one, it is not before `end`.
+    fn first_open(&self, helper: u32, mut start: u32, end: u32) -> u32 {
+        let table = &self.early.table;
+        while start < end {
+            start += match table.effect(helper, start) {
+                Effect::Used(count) => count,
+                Effect::Span(number) if table.is_used(table.span(number)) => 1,
+                Effect::Name(name) if self.ranks.has_in_log(name) => 1,
+                Effect::File(file) if self.is_file_noted(file) => 1,
+                _ => break,
+            };
+        }
+        start
+    }
+
+    /// A helper ends a thunk that has effects, perhaps only some that do not count. The result is the number of its span, if it needs
+    /// one.
     pub(crate) fn end_span(&mut self, mut start: u32, height: u32) -> Result<Option<u32>, Failed> {
         let (helper, end) = (self.par.me, self.early.size);
         let has_message = self.early.said > start;
-        while start < end {
-            start += match self.early.table.effect(helper, start) {
-                Effect::Used(count) => count,
-                Effect::Span(number) if self.early.table.is_used(self.early.table.span(number)) => 1,
-                _ => break,
-            };
+        // To look if the main thread has done the others costs more than it helps: that is so for one span of 100,000.
+        while start < end
+            && let Effect::Used(count) = self.early.table.effect(helper, start)
+        {
+            start += count;
         }
         if start >= end {
             return Ok(None);
@@ -312,6 +326,7 @@ impl Vm {
         span.height
     }
 
+    #[inline(never)]
     fn need_span(&mut self, Span { helper, start, end, .. }: Span) {
         self.early.waiting.push((helper, start, end));
         while let Some((mut helper, mut start, mut end)) = self.early.waiting.pop() {
@@ -362,6 +377,21 @@ impl Vm {
             };
         };
         self.early.waiting.push((helper, end_of_walk, end));
+        // The search for the order can read all files, and most walks have nothing new.
+        let mut is_any_open = false;
+        steps.retain(|step| {
+            let is_open = self.first_open(helper, step.start, step.end) < step.end;
+            is_any_open |= is_open;
+            if !is_open
+                && !self.early.table.is_used(Span { helper, start: step.start, end: step.end, ..Span::default() })
+            {
+                self.early.waiting.push((helper, step.start, step.end));
+            }
+            is_open || step.is_last
+        });
+        if !is_any_open {
+            return;
+        }
         self.put_in_order(&mut steps, |step| step.name);
         let last = steps.iter().position(|step| step.is_last).map_or(steps.len(), |last| last + 1);
         self.early.waiting.extend(steps[..last].iter().rev().map(|step| (helper, step.start, step.end)));

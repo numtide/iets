@@ -10,6 +10,11 @@ bin=$(full_path "$1")
 clean_env
 programs=(
   "$tests/ways/messages-of-helpers.nix"
+  "let
+    inherit (builtins) foldl' genList listToAttrs;
+    work = i: foldl' (a: b: a + b) i (genList (x: x) 300);
+    set = n: listToAttrs (genList (i: { name = \"k\${toString i}\"; value = { \"\${n}-\${toString (work i)}\" = i; }; }) 40);
+  in genList (n: set \"a\${toString n}\" == set \"a\${toString n}\") 200"
   "(import $NIXPKGS { system = \"x86_64-linux\"; overlays = [ ]; config = { }; }).firefox.drvPath"
   "let p = import $NIXPKGS { system = \"x86_64-linux\"; overlays = [ ]; config = { }; }; in map (n: (builtins.tryEval p.python3Packages.\${n}.name or 1).success) (builtins.attrNames p.python3Packages)"
 )

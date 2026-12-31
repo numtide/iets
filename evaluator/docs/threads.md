@@ -40,6 +40,7 @@ The log of Nix (`_NIX_EVAL_CORE_LOG`) has the line of the evaluator that asked f
   names of a set: `vm.knows_order()`.
 - A helper does not know this order. It goes through a set with `vm.walk_ahead(names, step)`, which notes the effects of each name. The main thread
   puts the names in order, and does the effects up to the last step of Nix. If two steps end in different ways, the helper gives up.
+  Only steps with something new need the order, and most walks have none: the search for it can read all files.
 - A helper forgets the effects of a guess that does not count (`forget_effects`).
 - A thunk that fails in a helper runs again if somebody needs it, but Nix keeps its error and gives its messages one time. So a helper gives up if
   `tryEval` catches an error, and a thunk that failed had a message: its own, or one of a value that it used. A span has a bit for this.

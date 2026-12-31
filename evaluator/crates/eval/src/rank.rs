@@ -147,6 +147,11 @@ impl Ranks {
         self.noted.get(name as usize).is_some_and(|&noted| noted)
     }
 
+    /// Whether the log of the main thread has it as an `Event::Name`.
+    pub(crate) fn has_in_log(&self, name: Sym) -> bool {
+        self.in_log.names.has(name)
+    }
+
     fn set_noted(&mut self, name: Sym) {
         let at = name as usize;
         if at >= self.noted.len() {
@@ -188,7 +193,7 @@ impl Vm {
 
     #[inline(never)]
     fn note_new_name(&mut self, name: Sym) -> bool {
-        if self.is_helper() && !self.ranks.in_log.names.has(name) {
+        if self.is_helper() && !self.ranks.has_in_log(name) {
             self.note_name_ahead(name);
             return true;
         }

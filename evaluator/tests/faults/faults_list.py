@@ -10,6 +10,7 @@ A test is one of these. `ways*8` runs up to 8 times, for a fault that only some 
   random TOOL COUNT  a tool of ../random
   host PART..        parts of ../host/run.sh, with a collection and a look for dead numbers at each place where one is possible
   unit PACKAGE ..    unit tests: the arguments of `cargo test -p`
+  names              ../names.sh
   order PACKAGE TEST..   unit tests of ../sanitize.sh order, for a wrong order of memory accesses
   none               no test finds it. The comment has the reason
 A fault whose text is not in the source any more is BAD: write it again for the new source, or take it out with the code that it was in.
@@ -296,12 +297,12 @@ fault("helper-for-a-text", "ways messages-in-the-text-of-an-error",
       ("eval/src/offer.rs", "while !self.par.stays_alone && self.start_helper() {}", "while self.start_helper() {}"))
 fault("trace-of-a-number", "random messages 400",
       ("eval/src/builtins/basics.rs", "} else if !vm.print_scalar(value, &mut text) {", "} else if vm.knows_order() || !vm.print_scalar(value, &mut Vec::new()) {"))
-fault("message-of-a-guess", "quick names",
+fault("message-of-a-guess", "names",
       ("eval/src/early.rs", "map_or(steps.len(), |last| last + 1)",
        "map_or(steps.len(), |_| steps.len())"))
-fault("walk-in-any-order", "quick names",
+fault("walk-in-any-order", "names",
       ("eval/src/early.rs", "self.put_in_order(&mut steps, |step| step.name);", ""))
-fault("name-of-a-helper", "quick names",
+fault("name-of-a-helper", "names",
       ("eval/src/early.rs", "Effect::Name(name) => _ = self.note_name(name),",
        "Effect::Name(_) => {}"))
 fault("turn-for-others", "unit nixeval --lib a_thread_for_the_main_thread_gets_the_next_turn",
@@ -421,6 +422,9 @@ fault("asker-waits-for-a-lost-helper", "host abort",
       ("eval/src/par/schedule.rs", "            native::host::while_waiting();\n            let own", "            let own"))
 fault("patience-for-all-guesses", "unit nixeval --lib the_main_thread_waits_for_many_short_guesses",
       ("eval/src/par/schedule.rs", "waited = if guess == before { waited + STEP } else { STEP };", "waited += STEP;"))
+fault("walk-has-nothing-left", "names",
+      ("eval/src/early.rs", "Effect::Name(name) if self.ranks.has_in_log(name) => 1,", "Effect::Name(_) => 1,"),
+      ("eval/src/early.rs", "Effect::Span(number) if table.is_used(table.span(number)) => 1,", "Effect::Span(_) => 1,"))
 fault("open-spans-lost", "unit nixeval --lib a_pause_keeps_what_nobody_has_used",
       ("eval/src/effects.rs", "                short.open.push((at as u16, span));\n", "                short.heights[at] = height as u16;\n"))
 fault("failures-run-again", "host after-error",

@@ -73,6 +73,9 @@ def one_test(kind, rest, folder):
     if kind == "random":
         code, text = faults.run([f"{TESTS}/random/{rest[0]}.py", "7", rest[1], binary], TESTS, LIMIT, **variables)
         return {f"exit {code}"} if code != 0 else set()
+    if kind == "names":
+        code, text = faults.run([f"{TESTS}/names.sh", binary], TESTS, LIMIT, **variables)
+        return {f"exit {code}"} if code != 0 else set()
     if kind == "ahead":
         code, text = faults.run([sys.executable, f"{TESTS}/ahead/table.py", rest[0], binary, *rest[1:]], TESTS, LIMIT, **variables)
         return {f"exit {code}"} if code != 0 else set()

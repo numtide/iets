@@ -338,14 +338,17 @@ impl Plan {
         )
     }
 
-    /// Like [`Self::query_missing`], for backends that never register `.drv`
-    /// files and instead prune a derivation once every declared output is
-    /// already present in the store. Sources reachable only beneath a pruned
-    /// derivation are not returned. Those deeper than `TOP_DOWN_LEVELS` are
-    /// still queried, in one call with the rest of the graph.
+    /// Like [`Self::query_missing`], for backends that prune a derivation once
+    /// every declared output is already present in the store. Sources reachable
+    /// only beneath a pruned derivation are not returned; those deeper than
+    /// `TOP_DOWN_LEVELS` are still queried, in one call with the rest of the
+    /// graph. With `require_input_drvs`, an input derivation of an unpruned node
+    /// is pruned only when its `.drv` is also present in the store; root
+    /// targets still prune by output alone.
     pub fn query_missing_by_output<'a>(
         &'a self,
         roots: &[StorePath],
+        require_input_drvs: bool,
         query: &mut dyn FnMut(&[StorePath]) -> Result<HashSet<String>>,
     ) -> Result<HashSet<&'a StorePath>> {
         let mut planned = HashMap::with_capacity(self.sources.len() + self.drvs.len());
@@ -393,23 +396,27 @@ impl Plan {
             outputs_cache.borrow_mut().insert(p, outs.clone());
             outs
         };
-        let want = |p: &'a StorePath| {
+        let want = |p: &'a StorePath, as_input: bool| {
             if p.is_derivation() {
-                (p, drv_outputs(p).unwrap_or_default())
+                let mut keys = drv_outputs(p).unwrap_or_default();
+                if as_input && require_input_drvs && !keys.is_empty() {
+                    keys.push(p.clone());
+                }
+                (p, keys)
             } else {
                 (p, vec![p.clone()])
             }
         };
         let roots = roots.iter().filter_map(planned_path);
         missing_top_down(
-            roots.map(want).collect(),
+            roots.map(|p| want(p, false)).collect(),
             &|p| {
                 let refs = planned[p].or_else(|| self.origins.get(p)?.text_refs());
                 Ok(refs
                     .into_iter()
                     .flatten()
                     .filter_map(planned_path)
-                    .map(want)
+                    .map(|c| want(c, true))
                     .collect())
             },
             None,

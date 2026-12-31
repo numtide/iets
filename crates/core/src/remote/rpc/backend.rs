@@ -16,7 +16,7 @@ use super::config::RpcConfig;
 use super::store::{FetchMode, StoreClient, StoredInfo};
 use super::transport::{connect_h2, io_runtime};
 use crate::build::backend::{
-    Backend, Batch, Drv, Job, Phase, Status, Timings, add_roots, link_targets, local,
+    Backend, Batch, Drv, Job, Phase, PruneMode, Status, Timings, add_roots, link_targets, local,
 };
 use crate::error::{Error, Result};
 use crate::log::{self, Activity};
@@ -139,52 +139,82 @@ impl RpcBackend {
             Ok((drv, entry.modulo.clone()))
         };
 
+        let require_input_drvs = self.builder.caps().requires_input_derivations;
+        let mut root_pruned: FxHashSet<StorePath> = FxHashSet::default();
         for level in 0..=TOP_DOWN_LEVELS {
             if frontier.is_empty() {
                 break;
             }
             let expand_all = level == TOP_DOWN_LEVELS;
+            let need_drv = require_input_drvs && level > 0;
             let mut wave: Vec<(StorePath, Option<Vec<StorePath>>)> = Vec::new();
             let mut stack = frontier;
             while let Some(p) = stack.pop() {
-                if parsed.contains_key(&p) {
-                    continue;
-                }
-                let (drv, hash) = load_one(&p)?;
+                let drv = if let Some(existing) = parsed.get(&p) {
+                    // A root pruned by output alone must be re-checked for its
+                    // `.drv` once an unpruned node depends on it.
+                    if !(need_drv && root_pruned.remove(&p)) {
+                        continue;
+                    }
+                    pruned.remove(&p);
+                    Arc::clone(existing)
+                } else {
+                    let (drv, hash) = load_one(&p)?;
+                    if let Some(h) = hash {
+                        modulo.insert(p.clone(), h);
+                    }
+                    parsed.insert(p.clone(), Arc::clone(&drv));
+                    drv
+                };
                 let outs = prunable_outputs(&drv)?;
                 if expand_all {
                     // a dry run has no inputs of a derivation whose outputs are
                     // present, and `stream_graph` reports any other gap
                     for dep in drv.input_drvs.keys() {
-                        if by_path.contains_key(dep) && !parsed.contains_key(dep) {
+                        if by_path.contains_key(dep)
+                            && (!parsed.contains_key(dep)
+                                || (need_drv && root_pruned.contains(dep)))
+                        {
                             stack.push(dep.clone());
                         }
                     }
                 }
-                if let Some(h) = hash {
-                    modulo.insert(p.clone(), h);
-                }
-                parsed.insert(p.clone(), drv);
                 wave.push((p, outs));
             }
-            let refs: Vec<&StorePath> = wave
-                .iter()
-                .filter_map(|(_, outs)| outs.as_deref())
-                .flatten()
-                .collect();
+            let mut refs: Vec<&StorePath> = Vec::new();
+            for (p, outs) in &wave {
+                if let Some(os) = outs.as_deref() {
+                    refs.extend(os.iter());
+                    if need_drv {
+                        refs.push(p);
+                    }
+                }
+            }
             let valid = self.store.query_valid(rt, &refs)?;
-            let mut next = Vec::new();
+            // Classify the whole wave before expanding so a root that precedes
+            // a sibling root it depends on still sees that sibling in `root_pruned`.
+            let mut unpruned = Vec::new();
             for (p, outs) in wave {
-                let is_pruned = outs
-                    .as_deref()
-                    .is_some_and(|os| os.iter().all(|o| valid.contains(o.base_name())));
+                let is_pruned = outs.as_deref().is_some_and(|os| {
+                    os.iter().all(|o| valid.contains(o.base_name()))
+                        && (!need_drv || valid.contains(p.base_name()))
+                });
                 if is_pruned {
+                    if require_input_drvs && !need_drv {
+                        root_pruned.insert(p.clone());
+                    }
                     pruned.insert(p);
                 } else if !expand_all {
-                    for dep in parsed[&p].input_drvs.keys() {
-                        if !parsed.contains_key(dep) {
-                            next.push(dep.clone());
-                        }
+                    unpruned.push(p);
+                }
+            }
+            let mut next = Vec::new();
+            for p in unpruned {
+                for dep in parsed[&p].input_drvs.keys() {
+                    if !parsed.contains_key(dep)
+                        || (require_input_drvs && root_pruned.contains(dep))
+                    {
+                        next.push(dep.clone());
                     }
                 }
             }
@@ -263,8 +293,12 @@ impl RpcBackend {
 }
 
 impl Backend for RpcBackend {
-    fn prunes_by_output(&self) -> bool {
-        true
+    fn prune_mode(&self) -> PruneMode {
+        if self.builder.caps().requires_input_derivations {
+            PruneMode::OutputsAndInputDrvs
+        } else {
+            PruneMode::Outputs
+        }
     }
 
     fn query_valid(
@@ -273,11 +307,13 @@ impl Backend for RpcBackend {
         _on_event: &mut dyn FnMut(Event),
     ) -> Result<HashSet<String>> {
         let t0 = Instant::now();
-        // StoreService holds store objects, not `.drv` ATerm files.
+        // Query `.drv` paths only when the builder needs them present in the
+        // store to prune input derivations.
+        let include_drvs = self.builder.caps().requires_input_derivations;
         let objects: Vec<&StorePath> = paths
             .iter()
             .copied()
-            .filter(|p| !p.is_derivation())
+            .filter(|p| include_drvs || !p.is_derivation())
             .collect();
         let rt = self.rt.as_ref().expect("runtime is only taken in Drop");
         let valid = self.store.query_valid(rt, &objects)?;

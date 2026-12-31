@@ -44,6 +44,7 @@ use crate::syntax::symbol::{FxHashMap, FxHashSet};
 #[derive(Clone, Debug)]
 pub(crate) struct BuilderCaps {
     pub(crate) supports_plan: bool,
+    pub(crate) requires_input_derivations: bool,
     pub(crate) max_frame_bytes: usize,
 }
 
@@ -97,10 +98,15 @@ impl BuildClient {
             url,
             caps: BuilderCaps {
                 supports_plan: v.supports_plan.unwrap_or(false),
+                requires_input_derivations: v.requires_input_derivations.unwrap_or(false),
                 max_frame_bytes,
             },
             slab: ByteSlab::default(),
         })
+    }
+
+    pub(crate) fn caps(&self) -> &BuilderCaps {
+        &self.caps
     }
 
     /// Streams the typed derivation graph and executes `jobs`.

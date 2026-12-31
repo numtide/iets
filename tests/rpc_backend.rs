@@ -121,6 +121,7 @@ struct RecordedBuild {
 #[derive(Default)]
 struct BuildState {
     supports_plan: bool,
+    requires_input_derivations: bool,
     fail_with: Option<(FailureKind, String)>,
     builds: Vec<RecordedBuild>,
     plans: usize,
@@ -527,6 +528,7 @@ impl BuildService for MockBuilder {
             features: Vec::new(),
             supports_plan: Some(st.supports_plan),
             max_frame_bytes: None,
+            requires_input_derivations: Some(st.requires_input_derivations),
         }))
     }
 
@@ -1255,6 +1257,205 @@ in mk "d0" (mk "d1" (mk "d2" (mk "d3" (mk "d4" (mk "d5" "none")))))
     ])));
     assert!(plan.contains("-d3.drv"), "unexpected plan: {plan}");
     assert!(!plan.contains("-d4.drv"), "unexpected plan: {plan}");
+}
+
+#[test]
+fn requires_input_derivations_controls_pruning() {
+    let store = Arc::new(Mutex::new(StoreState::default()));
+    let builder = Arc::new(Mutex::new(BuildState::default()));
+    let server = RunningServer::http(combined_router(Arc::clone(&store), Arc::clone(&builder)));
+
+    let env = bin();
+    let mk_expr = |body: &str| {
+        format!(
+            r#"
+let
+  depSrc = builtins.toFile "dep-src" "dep-payload";
+  appSrc = builtins.toFile "app-src" "app-payload";
+  dep = derivation {{
+    name = "dep";
+    system = "x86_64-linux";
+    builder = "/bin/sh";
+    src = depSrc;
+  }};
+  app = derivation {{
+    name = "app";
+    system = "x86_64-linux";
+    builder = "/bin/sh";
+    inherit dep;
+    src = appSrc;
+  }};
+in {body}
+"#
+        )
+    };
+    let app_expr = mk_expr("app");
+    let dep_expr = mk_expr("dep");
+    let both_expr = mk_expr("{ inherit app dep; }");
+
+    // Initial cold build records dep's output and derivation paths.
+    let _ = ok(env
+        .cmd()
+        .args(["build", "--builder", &server.url, "-E", &app_expr]));
+    let (dep_drv, dep_out) = {
+        let bs = builder.lock().unwrap();
+        let dep = bs.builds[0]
+            .builds
+            .iter()
+            .find(|b| b.derivation_path.as_option().unwrap().name.as_deref() == Some("dep.drv"))
+            .unwrap();
+        (
+            dep.derivation_path.as_option().unwrap().clone(),
+            static_realised(&dep.outputs)[0]
+                .store_path
+                .as_option()
+                .unwrap()
+                .clone(),
+        )
+    };
+    let dep_drv_digest = digest20(dep_drv.digest.as_deref().unwrap());
+    let reset = |require_drvs: bool, keep_dep_drv: bool| {
+        let mut st = store.lock().unwrap();
+        st.objects.clear();
+        st.uploaded.clear();
+        st.queried_digests.clear();
+        let insert = |st: &mut StoreState, sp: &sp::StorePath| {
+            st.objects.insert(
+                digest20(sp.digest.as_deref().unwrap()),
+                StoredObj {
+                    info: ObjectInfo {
+                        store_path: MessageField::some(sp.clone()),
+                        ..ObjectInfo::default()
+                    },
+                    payload: StoredPayload::Inline(Bytes::from_static(b"cached")),
+                },
+            );
+        };
+        insert(&mut st, &dep_out);
+        if keep_dep_drv {
+            insert(&mut st, &dep_drv);
+        }
+        drop(st);
+        let mut bs = builder.lock().unwrap();
+        bs.requires_input_derivations = require_drvs;
+        bs.builds.clear();
+    };
+    let uploaded_names = || -> Vec<String> {
+        store
+            .lock()
+            .unwrap()
+            .uploaded
+            .iter()
+            .map(|u| {
+                u.header
+                    .info
+                    .as_option()
+                    .unwrap()
+                    .store_path
+                    .as_option()
+                    .unwrap()
+                    .name
+                    .clone()
+                    .unwrap()
+            })
+            .collect()
+    };
+
+    // 1. Default (false): prune dep by output alone without querying dep.drv.
+    reset(false, false);
+    let _ = ok(env.cmd().args([
+        "build",
+        "--no-cache",
+        "--builder",
+        &server.url,
+        "-E",
+        &app_expr,
+    ]));
+    {
+        let st = store.lock().unwrap();
+        assert!(!st.queried_digests.contains(&dep_drv_digest));
+        drop(st);
+        assert_eq!(uploaded_names(), ["app-src"]);
+        let bs = builder.lock().unwrap();
+        let rec = &bs.builds[0];
+        assert_eq!(rec.pruned.len(), 1);
+        assert_eq!(rec.builds.len(), 1);
+        assert_eq!(
+            rec.pruned[0]
+                .hash_derivation_modulo
+                .as_deref()
+                .map(<[u8]>::len),
+            Some(32)
+        );
+    }
+
+    // 2. true, dep.drv absent: send dep as BuildNode and upload dep-src.
+    reset(true, false);
+    let _ = ok(env.cmd().args([
+        "build",
+        "--no-cache",
+        "--builder",
+        &server.url,
+        "-E",
+        &app_expr,
+    ]));
+    {
+        let mut names = uploaded_names();
+        names.sort();
+        assert_eq!(names, ["app-src", "dep-src"]);
+        let bs = builder.lock().unwrap();
+        let rec = &bs.builds[0];
+        assert!(rec.pruned.is_empty());
+        assert_eq!(rec.builds.len(), 2);
+        for b in &rec.builds {
+            assert_eq!(
+                b.hash_derivation_modulo.as_deref().map(<[u8]>::len),
+                Some(32)
+            );
+        }
+    }
+
+    // 3. true, dep.drv present: still prune dep and skip dep-src.
+    reset(true, true);
+    let _ = ok(env
+        .cmd()
+        .args(["build", "--builder", &server.url, "-E", &app_expr]));
+    {
+        assert_eq!(uploaded_names(), ["app-src"]);
+        let bs = builder.lock().unwrap();
+        let rec = &bs.builds[0];
+        assert_eq!(rec.pruned.len(), 1);
+        assert_eq!(rec.builds.len(), 1);
+    }
+
+    // 4. true, dep.drv absent, dep is the sole root target: still prune dep.
+    reset(true, false);
+    let _ = ok(env
+        .cmd()
+        .args(["build", "--builder", &server.url, "-E", &dep_expr]));
+    {
+        assert!(uploaded_names().is_empty());
+        let bs = builder.lock().unwrap();
+        let rec = &bs.builds[0];
+        assert_eq!(rec.pruned.len(), 1);
+        assert!(rec.builds.is_empty());
+    }
+
+    // 5. true, dep.drv absent, both app and dep are roots: dep is needed as an
+    // input of app, so dep is sent as BuildNode and dep-src is uploaded.
+    reset(true, false);
+    let _ = ok(env
+        .cmd()
+        .args(["build", "--builder", &server.url, "-E", &both_expr]));
+    {
+        let mut names = uploaded_names();
+        names.sort();
+        assert_eq!(names, ["app-src", "dep-src"]);
+        let bs = builder.lock().unwrap();
+        let rec = &bs.builds[0];
+        assert!(rec.pruned.is_empty());
+        assert_eq!(rec.builds.len(), 2);
+    }
 }
 
 #[test]

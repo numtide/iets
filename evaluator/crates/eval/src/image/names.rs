@@ -3,8 +3,6 @@
 //!
 //! The key has only the text, because the names do not depend on the path. So they are good for the next Nixpkgs, too.
 
-use std::rc::Rc;
-
 use super::save::{MOST_TAPE_WORDS, Tape};
 use super::*;
 use crate::maps::HashSet;
@@ -31,10 +29,10 @@ impl Image {
 
 impl Vm {
     /// What `exact.rs` finds in the file, each name once. An image that is wrong can give another order, but no wrong symbol.
-    pub(crate) fn names_from_image(&self, file: FileId) -> Option<Rc<[Sym]>> {
+    pub(crate) fn names_from_image(&self, file: FileId) -> Option<Box<[Sym]>> {
         let image = self.images.image.as_ref()?;
         let entry = image.find(image.keys.of_names(self.files.text(file)))?;
-        image.names_of(entry).map(Rc::from)
+        image.names_of(entry).map(Vec::into_boxed_slice)
     }
 
     /// How many files have their names from an image, and how many had to be read for them.

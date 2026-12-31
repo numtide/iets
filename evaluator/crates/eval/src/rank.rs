@@ -12,6 +12,7 @@
 //! With several threads, the main thread has this log, too: a helper notes what makes symbols, and the main thread adds it when
 //! it uses the value for which the helper did that. See `early.rs`. A helper does not know the order.
 
+use std::cell::OnceCell;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::ops::{Range, RangeInclusive};
@@ -54,6 +55,55 @@ const STEP: u32 = 64;
 
 /// The searches read so many times the bytes of all files before there is an index.
 const MAX_SEARCHES: usize = 4;
+
+/// After so many times the bytes of all files, it costs less to find all names of a file one time than to look into its text again.
+const MAX_WALKS: usize = 32;
+
+/// To look for a name in a list takes about as long as to search so many bytes of a text.
+const LOOK: usize = 64;
+
+/// The names that an event made, each one time and in the order of Nix.
+struct Names {
+    all: Box<[Sym]>,
+    /// The place of each one, if there are more than `FEW`. The host asks for one name after the other.
+    places: OnceCell<HashMap<Sym, u32>>,
+}
+
+impl Names {
+    const FEW: usize = 64;
+
+    fn new(all: Box<[Sym]>) -> Rc<Names> {
+        Rc::new(Names { all, places: OnceCell::new() })
+    }
+
+    fn place(&self, name: Sym) -> Option<u32> {
+        if self.all.len() <= Names::FEW {
+            count_steps(self.all.len());
+            return self.all.iter().position(|&other| other == name).map(|k| k as u32);
+        }
+        let places = self.places.get_or_init(|| {
+            count_steps(self.all.len());
+            self.all.iter().copied().zip(0..).collect()
+        });
+        count_steps(1);
+        places.get(&name).copied()
+    }
+
+    fn has_one_of(&self, wanted: &HashSet<Sym>) -> bool {
+        if self.all.len() <= Names::FEW {
+            count_steps(self.all.len());
+            return self.all.iter().any(|name| wanted.contains(name));
+        }
+        wanted.iter().any(|&name| self.place(name).is_some())
+    }
+}
+
+/// For the tests: how often a search looks at a name or an event, and how many bytes it reads.
+#[inline(always)]
+fn count_steps(_count: usize) {
+    #[cfg(test)]
+    tests::STEPS.set(tests::STEPS.get() + _count);
+}
 
 /// Numbers that all threads can look up, and that only the main thread adds.
 struct Bits(Vec<AtomicU8>);
@@ -98,10 +148,11 @@ pub struct Ranks {
     noted: Vec<bool>,
     in_log: Arc<Known>,
     /// The names of each folder: `Err` before somebody needs their order, which is that of the bytes.
-    folders: Vec<Result<Rc<[Sym]>, Box<[Sym]>>>,
+    folders: Vec<Result<Rc<Names>, Box<[Sym]>>>,
     /// The ranks that an operation needed before.
     known: HashMap<Sym, Rank>,
-    /// The bytes of all files up to the event `searched_to`, and how many bytes the searches read.
+    /// The bytes of all files up to the event `searched_to`, and how many bytes the searches read. A list of names that is there
+    /// already counts as `LOOK` for each name, and a look at it as `LOOK`.
     size: usize,
     searched_to: u32,
     searched: usize,
@@ -112,7 +163,7 @@ pub struct Ranks {
     /// The events up to this one did not make the name, but `first` has one of them.
     absent: HashMap<Sym, u32>,
     /// The names that `exact.rs` found in a file.
-    files: HashMap<FileId, Rc<[Sym]>>,
+    files: HashMap<FileId, Rc<Names>>,
     /// Those of `files` that are not from an image.
     new: Vec<FileId>,
     /// No image has the names of these files.
@@ -180,22 +231,24 @@ impl Ranks {
         }
         let mut seen = HashSet::<Sym>::default();
         made.retain(|&name| seen.insert(name));
-        if self.files.insert(file, made.into()).is_none() {
+        if self.files.insert(file, Names::new(made.into())).is_none() {
             self.new.push(file);
         }
     }
 
     pub(crate) fn names_of_files(&self) -> impl Iterator<Item = (FileId, &[Sym])> {
-        self.files.iter().map(|(&file, names)| (file, &names[..]))
+        self.files.iter().map(|(&file, names)| (file, &names.all[..]))
     }
 
     /// The names that no image has.
     pub(crate) fn new_names(&self) -> impl Iterator<Item = (FileId, &[Sym])> {
-        self.new.iter().map(|file| (*file, &self.files[file][..]))
+        self.new.iter().map(|file| (*file, &self.files[file].all[..]))
     }
 
-    fn count_search(&mut self, event: u32, size: usize) {
-        self.searched += size;
+    /// A search looked at an event of this size, and needed as long as for `cost` bytes.
+    fn count_search(&mut self, event: u32, size: usize, cost: usize) {
+        count_steps(cost);
+        self.searched += cost;
         if event > self.searched_to {
             self.size += size;
             self.searched_to = event;
@@ -389,18 +442,25 @@ impl Vm {
         while event < end && wanted.len() > enough {
             event += 1;
             let may_have = match self.event(event) {
-                Event::Name(name) => wanted.contains(&name),
+                Event::Name(name) => {
+                    self.ranks.count_search(event, LOOK, LOOK);
+                    wanted.contains(&name)
+                }
                 Event::File(file) if !self.has_names(file) => {
                     let text = self.files.text(file);
-                    self.ranks.count_search(event, text.len());
+                    self.ranks.count_search(event, text.len(), text.len());
                     filter.may_have_name(text, || self.code.left_out_of(file))
                 }
-                _ => true,
+                _ => {
+                    let cost = self.names_of_event(event).all.len() * LOOK;
+                    self.ranks.count_search(event, cost, cost);
+                    true
+                }
             };
             if !may_have {
                 continue;
             }
-            for (&name, k) in self.names_of_event(event).iter().zip(0..) {
+            for (&name, k) in self.names_of_event(event).all.iter().zip(0..) {
                 if wanted.remove(&name) {
                     self.ranks.known.insert(name, (event, k));
                     filter.leave_out(self.syms.text(name));
@@ -511,13 +571,20 @@ impl Vm {
         let wanted: HashSet<Sym> = names.iter().map(|&(name, _)| name).collect();
         let end = *events.end();
         let found = events.find(|&event| match self.event(event) {
-            Event::Name(name) => wanted.contains(&name),
+            Event::Name(name) => {
+                self.ranks.count_search(event, LOOK, LOOK);
+                wanted.contains(&name)
+            }
             Event::File(file) if !self.has_names(file) => {
                 let text = self.files.text(file);
-                self.ranks.count_search(event, text.len());
+                self.ranks.count_search(event, text.len(), text.len());
                 filter.may_have_name(text, || self.code.left_out_of(file))
             }
-            _ => self.names_of_event(event).iter().any(|name| wanted.contains(name)),
+            _ => {
+                let made = self.names_of_event(event);
+                self.ranks.count_search(event, made.all.len() * LOOK, LOOK);
+                made.has_one_of(&wanted)
+            }
         });
         if found.is_none() {
             self.ranks.absent.extend(wanted.iter().map(|&name| (name, end)));
@@ -540,15 +607,24 @@ impl Vm {
     }
 
     fn may_make(&mut self, event: u32, name: Sym) -> bool {
-        match self.event(event) {
-            Event::File(file) if !self.has_names(file) => {
-                let mut has_name = false;
-                let wanted = self.syms.text(name);
-                let is_clear = each_name(self.files.text(file), |word| has_name |= word == wanted);
-                has_name || !is_clear
-            }
-            _ => self.names_of_event(event).contains(&name),
+        if let Event::Name(other) = self.event(event) {
+            self.ranks.count_search(event, LOOK, LOOK);
+            return other == name;
         }
+        if let Event::File(file) = self.event(event)
+            && self.ranks.searched <= MAX_WALKS * self.ranks.size
+            && !self.has_names(file)
+        {
+            let text = self.files.text(file);
+            self.ranks.count_search(event, text.len(), text.len());
+            let mut has_name = false;
+            let wanted = self.syms.text(name);
+            let is_clear = each_name(text, |word| has_name |= word == wanted);
+            return has_name || !is_clear;
+        }
+        let made = self.names_of_event(event);
+        self.ranks.count_search(event, made.all.len() * LOOK, LOOK);
+        made.place(name).is_some()
     }
 
     /// Puts more events into the index, but none after `end`.
@@ -563,7 +639,7 @@ impl Vm {
                     continue;
                 }
             }
-            for &name in &*self.names_of_event(event) {
+            for &name in &self.names_of_event(event).all {
                 add_first(&mut self.ranks.first, sym::hash(self.syms.text(name)), event);
             }
         }
@@ -584,21 +660,11 @@ impl Vm {
     /// Finds the names that the event made. No event before it made one of them.
     fn search_event(&mut self, event: u32, names: &[(Sym, u32)]) {
         let made = self.names_of_event(event);
-        if let &[(name, _)] = names {
-            // The host asks for one name after the other, and a table of a large file for each of them costs too much.
-            let k = made.iter().position(|&other| other == name);
-            return self.note_search(event, name, k.map(|k| k as u32));
-        }
-        let made: HashMap<Sym, u32> = made.iter().copied().zip(0..).collect();
         for &(name, _) in names {
-            self.note_search(event, name, made.get(&name).copied());
-        }
-    }
-
-    fn note_search(&mut self, event: u32, name: Sym, found: Option<u32>) {
-        match found {
-            Some(k) => _ = self.ranks.known.insert(name, (event, k)),
-            None => _ = self.ranks.absent.insert(name, event),
+            match made.place(name) {
+                Some(k) => _ = self.ranks.known.insert(name, (event, k)),
+                None => _ = self.ranks.absent.insert(name, event),
+            }
         }
     }
 
@@ -606,20 +672,20 @@ impl Vm {
         self.ranks.log[number as usize - 1]
     }
 
-    fn names_of_event(&mut self, event: u32) -> Rc<[Sym]> {
+    fn names_of_event(&mut self, event: u32) -> Rc<Names> {
         match self.event(event) {
-            Event::Name(name) => vec![name].into(),
+            Event::Name(name) => Names::new([name].into()),
             Event::Folder(place) => self.names_of_folder(place as usize),
             Event::File(file) => self.names_of_file(file),
         }
     }
 
-    fn names_of_folder(&mut self, place: usize) -> Rc<[Sym]> {
-        let names: Rc<[Sym]> = match &mut self.ranks.folders[place] {
+    fn names_of_folder(&mut self, place: usize) -> Rc<Names> {
+        let names = match &mut self.ranks.folders[place] {
             Ok(names) => return Rc::clone(names),
             Err(names) => {
                 names.sort_unstable_by(|&a, &b| self.syms.text(a).cmp(self.syms.text(b)));
-                std::mem::take(names).into()
+                Names::new(std::mem::take(names))
             }
         };
         self.ranks.folders[place] = Ok(Rc::clone(&names));
@@ -637,13 +703,13 @@ impl Vm {
         let names = self.names_from_image(file);
         let is_there = names.is_some();
         match names {
-            Some(names) => _ = self.ranks.files.insert(file, names),
+            Some(names) => _ = self.ranks.files.insert(file, Names::new(names)),
             None => _ = self.ranks.absent_files.insert(file),
         }
         is_there
     }
 
-    fn names_of_file(&mut self, file: FileId) -> Rc<[Sym]> {
+    fn names_of_file(&mut self, file: FileId) -> Rc<Names> {
         if self.has_names(file) {
             return Rc::clone(&self.ranks.files[&file]);
         }
@@ -671,7 +737,7 @@ impl Vm {
             let room = match self.event(self.ranks.numbers.len() as u32) {
                 Event::Name(_) => 1,
                 Event::Folder(place) => match &self.ranks.folders[place as usize] {
-                    Ok(names) => names.len() as u32,
+                    Ok(names) => names.all.len() as u32,
                     Err(names) => names.len() as u32,
                 },
                 // Between two names is at least one byte.
@@ -695,7 +761,7 @@ impl Vm {
         let mut ranks: HashMap<Sym, Rank> =
             first_names().zip(0..).map(|(name, i)| (self.syms.intern(name), (0, i))).collect();
         for event in 1..=self.ranks.end() {
-            for (&name, k) in self.names_of_event(event).iter().zip(0..) {
+            for (&name, k) in self.names_of_event(event).all.iter().zip(0..) {
                 ranks.entry(name).or_insert((event, k));
             }
         }
@@ -709,8 +775,17 @@ impl Vm {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
     use crate::testing::vm;
+
+    thread_local!(pub(super) static STEPS: Cell<usize> = const { Cell::new(0) });
+
+    /// As after many searches. `walks`: but not so many that no text is read again.
+    fn use_index(vm: &mut Vm, walks: bool) {
+        (vm.ranks.size, vm.ranks.searched) = (1 << 30, if walks { 8 << 30 } else { 64 << 30 });
+    }
 
     /// Each file makes some of the names again, and `a.b` is a name that only an evaluation makes.
     fn files(count: usize) -> Vec<String> {
@@ -734,7 +809,7 @@ mod tests {
             }
             vm.name_of(odd.as_bytes());
             if is_index {
-                vm.ranks.searched = usize::MAX;
+                use_index(&mut vm, true);
             }
             let texts = (0..count + 60).map(|i| format!("name{i}")).chain([odd.to_string()]);
             let names: Vec<Sym> = texts.map(|text| vm.syms.intern(text.as_bytes())).collect();
@@ -750,7 +825,7 @@ mod tests {
 
     #[test]
     fn numbers_for_the_host_have_the_order_of_nix() {
-        for is_index in [false, true] {
+        for index in [None, Some(true), Some(false)] {
             let (_lock, mut vm) = vm();
             let start = ["first", "j", "second"].map(|text| vm.syms.intern(text.as_bytes()));
             vm.note_names_of_host(&start);
@@ -760,8 +835,8 @@ mod tests {
                 .collect::<Vec<_>>();
             texts.extend(files(60));
             texts.iter().for_each(|text| _ = vm.eval_text(text.as_bytes(), b"/"));
-            if is_index {
-                vm.ranks.searched = usize::MAX;
+            if let Some(walks) = index {
+                use_index(&mut vm, walks);
             }
             let names =
                 (0..100).map(|i| format!("name{i}")).chain("a b c-d e f g h i x y z".split(' ').map(String::from));
@@ -779,7 +854,52 @@ mod tests {
             assert!(found.windows(2).all(|two| two[0].0 != two[1].0));
             let mut right = vm.symbols_of_nix();
             let ranks: Vec<Sym> = found.iter().map(|&(_, name)| right.intern(vm.syms.text(name))).collect();
-            assert!(ranks.is_sorted(), "index: {is_index}");
+            assert!(ranks.is_sorted(), "index: {index:?}");
+        }
+    }
+
+    /// The host asks for one name after the other. The work for all of them may not grow with the square.
+    #[test]
+    fn steps_for_the_host_grow_with_the_number_of_names() {
+        const COUNT: usize = if cfg!(miri) { 100 } else { 2_000 };
+        let names = |count: usize| (0..count).map(move |i| format!("big{}", i * 7919 % count));
+        let one_file = |count| vec![format!("{{ {} }}", names(count).map(|name| name + " = 1; ").collect::<String>())];
+        let after_words = |count| {
+            // Words that are no names here, and texts before the file that makes them.
+            let mut texts =
+                vec![format!("[ {}]", names(count).map(|name| format!("\"x{name}\" ")).collect::<String>())];
+            texts[0].push_str(&format!(" # {}", names(count).collect::<Vec<_>>().join(" ")));
+            texts.extend(files(40));
+            texts.extend(one_file(count));
+            texts
+        };
+        let small_files = |count| {
+            let all: Vec<String> = names(count).collect();
+            all.chunks(20).map(|names| format!("{{ {} = 1; }}", names.join(" = 1; "))).collect()
+        };
+        let steps = |texts: Vec<String>, count: usize, in_a_folder: bool| {
+            let (_lock, mut vm) = vm();
+            vm.note_names_of_host(&[]);
+            let all: Vec<Sym> = names(count).map(|name| vm.syms.intern(name.as_bytes())).collect();
+            texts.iter().for_each(|text| _ = vm.eval_text(text.as_bytes(), b"/"));
+            if in_a_folder {
+                vm.note_folder(all.clone().into());
+            }
+            STEPS.set(0);
+            let numbers: HashSet<u32> = all.iter().filter_map(|&name| vm.number_for_host(name)).collect();
+            assert_eq!(numbers.len(), count);
+            STEPS.get()
+        };
+        let cases: [(&str, &dyn Fn(usize) -> Vec<String>, bool); 4] = [
+            ("one file", &one_file, false),
+            ("after words that are no names", &after_words, false),
+            ("small files", &small_files, false),
+            ("a folder", &|_| Vec::new(), true),
+        ];
+        for (case, texts, in_a_folder) in cases {
+            let (few, many) =
+                (steps(texts(COUNT), COUNT, in_a_folder), steps(texts(4 * COUNT), 4 * COUNT, in_a_folder));
+            assert!(many <= 6 * few, "{case}: {few} steps for {COUNT} names, {many} for {}", 4 * COUNT);
         }
     }
 }

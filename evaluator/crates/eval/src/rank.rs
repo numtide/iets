@@ -72,6 +72,10 @@ pub struct Ranks {
     absent: HashMap<Sym, u32>,
     /// The names that `exact.rs` found in a file.
     files: HashMap<FileId, Rc<[Sym]>>,
+    /// Those of `files` that are not from an image.
+    new: Vec<FileId>,
+    /// No image has the names of these files.
+    absent_files: HashSet<FileId>,
 }
 
 impl Ranks {
@@ -100,6 +104,8 @@ impl Ranks {
             indexed: 0,
             absent: HashMap::default(),
             files: HashMap::default(),
+            new: Vec::new(),
+            absent_files: HashSet::default(),
         }
     }
 
@@ -153,7 +159,18 @@ impl Ranks {
         }
         let mut seen = HashSet::<Sym>::default();
         made.retain(|&name| seen.insert(name));
-        self.files.insert(file, made.into());
+        if self.files.insert(file, made.into()).is_none() {
+            self.new.push(file);
+        }
+    }
+
+    pub(crate) fn names_of_files(&self) -> impl Iterator<Item = (FileId, &[Sym])> {
+        self.files.iter().map(|(&file, names)| (file, &names[..]))
+    }
+
+    /// The names that no image has.
+    pub(crate) fn new_names(&self) -> impl Iterator<Item = (FileId, &[Sym])> {
+        self.new.iter().map(|file| (*file, &self.files[file][..]))
     }
 
     fn count_search(&mut self, event: u32, size: usize) {
@@ -343,9 +360,9 @@ impl Vm {
         let mut event = wanted.iter().map(|name| absent(&self.ranks, name)).min().unwrap_or(end);
         while event < end && wanted.len() > enough {
             event += 1;
-            let may_have = match self.ranks.log[event as usize - 1] {
+            let may_have = match self.event(event) {
                 Event::Name(name) => wanted.contains(&name),
-                Event::File(file) if !self.ranks.files.contains_key(&file) => {
+                Event::File(file) if !self.has_names(file) => {
                     let text = self.files.text(file);
                     self.ranks.count_search(event, text.len());
                     filter.may_have_name(text, || self.code.left_out_of(file))
@@ -470,9 +487,9 @@ impl Vm {
     fn search_texts(&mut self, mut events: RangeInclusive<u32>, names: &[(Sym, u32)], filter: &Filter) -> Option<u32> {
         let wanted: HashSet<Sym> = names.iter().map(|&(name, _)| name).collect();
         let end = *events.end();
-        let found = events.find(|&event| match self.ranks.log[event as usize - 1] {
+        let found = events.find(|&event| match self.event(event) {
             Event::Name(name) => wanted.contains(&name),
-            Event::File(file) if !self.ranks.files.contains_key(&file) => {
+            Event::File(file) if !self.has_names(file) => {
                 let text = self.files.text(file);
                 self.ranks.count_search(event, text.len());
                 filter.may_have_name(text, || self.code.left_out_of(file))
@@ -500,8 +517,8 @@ impl Vm {
     }
 
     fn may_make(&mut self, event: u32, name: Sym) -> bool {
-        match self.ranks.log[event as usize - 1] {
-            Event::File(file) => {
+        match self.event(event) {
+            Event::File(file) if !self.has_names(file) => {
                 let mut has_name = false;
                 let wanted = self.syms.text(name);
                 let is_clear = each_name(self.files.text(file), |word| has_name |= word == wanted);
@@ -515,12 +532,13 @@ impl Vm {
     fn index_events(&mut self, end: u32) {
         let events: Range<u32> = self.ranks.indexed + 1..(self.ranks.indexed + STEP).min(end) + 1;
         for event in events {
-            let first = &mut self.ranks.first;
-            if let Event::File(file) = self.ranks.log[event as usize - 1]
-                && !self.ranks.files.contains_key(&file)
-                && each_name(self.files.text(file), |word| add_first(first, sym::hash(word), event))
+            if let Event::File(file) = self.event(event)
+                && !self.has_names(file)
             {
-                continue;
+                let first = &mut self.ranks.first;
+                if each_name(self.files.text(file), |word| add_first(first, sym::hash(word), event)) {
+                    continue;
+                }
             }
             for &name in &*self.names_of_event(event) {
                 add_first(&mut self.ranks.first, sym::hash(self.syms.text(name)), event);
@@ -550,8 +568,12 @@ impl Vm {
         }
     }
 
+    fn event(&self, number: u32) -> Event {
+        self.ranks.log[number as usize - 1]
+    }
+
     fn names_of_event(&mut self, event: u32) -> Rc<[Sym]> {
-        match self.ranks.log[event as usize - 1] {
+        match self.event(event) {
             Event::Name(name) => vec![name].into(),
             Event::Folder(shape) => self.names_of_folder(shape),
             Event::File(file) => self.names_of_file(file),
@@ -563,9 +585,26 @@ impl Vm {
         (0..self.shapes.size(shape)).map(|k| self.shapes.nth_by_name(shape, k).0).collect()
     }
 
+    /// Whether the exact names of the file are there, so that nobody has to read its text.
+    fn has_names(&mut self, file: FileId) -> bool {
+        if self.ranks.files.contains_key(&file) {
+            return true;
+        }
+        if self.ranks.absent_files.contains(&file) {
+            return false;
+        }
+        let names = self.names_from_image(file);
+        let is_there = names.is_some();
+        match names {
+            Some(names) => _ = self.ranks.files.insert(file, names),
+            None => _ = self.ranks.absent_files.insert(file),
+        }
+        is_there
+    }
+
     fn names_of_file(&mut self, file: FileId) -> Rc<[Sym]> {
-        if let Some(names) = self.ranks.files.get(&file) {
-            return Rc::clone(names);
+        if self.has_names(file) {
+            return Rc::clone(&self.ranks.files[&file]);
         }
         let dialect = self.dialect();
         // The table needs all of them.

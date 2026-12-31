@@ -24,7 +24,7 @@ const LEAST_WORDS: usize = 1 << 10;
 /// Neither does one whose new code is less than this part of the image.
 const LEAST_PART: usize = 64;
 /// The words of all tapes of an image. The rest has room for the names.
-const MOST_TAPE_WORDS: usize = MOST_BYTES / 16 * 3;
+pub(super) const MOST_TAPE_WORDS: usize = MOST_BYTES / 16 * 3;
 
 /// Code that cannot go into an image.
 struct Bound;
@@ -414,11 +414,11 @@ fn add_text(words: &mut Vec<u32>, text: &[u8]) {
     }
 }
 
-/// A file of the new image.
-struct Tape {
-    file: Hash,
-    words: Vec<u32>,
-    symbols: Vec<u32>,
+/// An entry of the new image.
+pub(super) struct Tape {
+    pub file: Hash,
+    pub words: Vec<u32>,
+    pub symbols: Vec<u32>,
 }
 
 impl Vm {
@@ -429,7 +429,7 @@ impl Vm {
     }
 
     /// `is_worth` gets the words of the new code, and the size of the old image in words.
-    pub fn keep_image_if(&mut self, is_worth: impl FnOnce(usize, usize) -> bool) {
+    pub fn keep_image_if(&mut self, is_worth: impl Fn(usize, usize) -> bool) {
         let Some(image) = self.images.image.clone() else { return };
         if self.has_late_error() || self.has_wrong_code() {
             return;
@@ -443,24 +443,26 @@ impl Vm {
         let units = code.all_units().into_iter().map(|unit| code.units.get(unit));
         let is_new = |unit: &Unit| !unit.is_loaded && is_kept.get(&unit.of.file) == Some(&true);
         let new: usize = units.filter(is_new).map(|unit| ((unit.pc_end - unit.pc) / 4) as usize).sum();
+        let work_for_names = self.work_for_names();
         let size: usize = image.entries.iter().map(|entry| entry.size as usize).sum();
         let is_over_age = image.is_old() && !is_kept.is_empty();
-        if !is_over_age && !is_worth(new, size) {
+        if !is_over_age && !is_worth(new + work_for_names, size) {
             return;
         }
         let vm = &*self;
-        cache::keep(&image.place, &mut |put| vm.write_image(&image, put));
+        let needs_names = is_worth(work_for_names, size);
+        cache::keep(&image.place, &mut |put| vm.write_image(&image, needs_names, put));
     }
 
     /// The files whose code can go into an image.
-    fn files_for_image(&self) -> Vec<Kept> {
+    pub(super) fn files_for_image(&self) -> Vec<Kept> {
         let mut seen = HashMap::default();
         let files = self.files.kept_code().iter().filter(|kept| !self.has_finding(kept.file)).copied();
         files.filter(|kept| seen.insert(kept.hash, ()).is_none() && self.is_public(kept.file)).collect()
     }
 
     /// Whether other users can read a file. Its texts would stay in the image after its end.
-    fn is_public(&self, file: FileId) -> bool {
+    pub(super) fn is_public(&self, file: FileId) -> bool {
         let File { path, shown, .. } = self.files.file(file);
         let is_internal = path != shown;
         is_internal
@@ -468,7 +470,7 @@ impl Vm {
             || std::fs::metadata(OsStr::from_bytes(path)).is_ok_and(|about| about.permissions().mode() & 0o004 != 0)
     }
 
-    fn write_image(&self, image: &Image, put: &mut dyn FnMut(&[u8])) -> bool {
+    fn write_image(&self, image: &Image, needs_names: bool, put: &mut dyn FnMut(&[u8])) -> bool {
         if native::host::is_there() {
             self.heap.forget_values();
         }
@@ -482,11 +484,13 @@ impl Vm {
         };
         let changed: Vec<Kept> = files.iter().filter(|kept| is_changed(kept)).copied().collect();
         let sizes = |entries: &mut dyn Iterator<Item = &Entry>| entries.map(|entry| entry.size as usize).sum::<usize>();
+        let mut tapes = self.tapes_of_names(image, self.ranks.new_names());
         // This run used what fills the image, so another part of its files would be no better.
-        if sizes(&mut files.iter().filter_map(|kept| image.find(kept.hash))) >= MOST_TAPE_WORDS / 8 * 7 {
+        if !needs_names && sizes(&mut files.iter().filter_map(|kept| image.find(kept.hash))) >= MOST_TAPE_WORDS / 8 * 7
+        {
             return false;
         }
-        let tapes = self.tapes_of(&changed);
+        tapes.extend(self.tapes_of(&changed));
         let is_replaced: HashMap<Hash, ()> = tapes.iter().map(|tape| (tape.file, ())).collect();
         let old: Vec<&Entry> = image.entries.iter().filter(|entry| !is_replaced.contains_key(&entry.file)).collect();
         let size = sizes(&mut old.iter().copied()) + tapes.iter().map(|tape| tape.words.len()).sum::<usize>();
@@ -496,9 +500,10 @@ impl Vm {
         self.write_only(image, &files, put)
     }
 
-    /// An image that has only what this run has used, and only the symbols of it.
-    fn write_only(&self, image: &Image, files: &[Kept], put: &mut dyn FnMut(&[u8])) -> bool {
-        let mut tapes = self.tapes_of(files);
+    /// An image that has only the code that this run has used, and only the symbols of it.
+    pub(super) fn write_only(&self, image: &Image, files: &[Kept], put: &mut dyn FnMut(&[u8])) -> bool {
+        let mut tapes = self.tapes_of_all_names(image);
+        tapes.extend(self.tapes_of(files));
         let mut left = MOST_TAPE_WORDS;
         tapes.retain(|tape| {
             let fits = tape.words.len() <= left;

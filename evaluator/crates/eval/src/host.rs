@@ -350,6 +350,8 @@ fn counts() -> Vec<(&'static str, u64)> {
         ("sources", vm.files.len() as u64),
         ("loaded", vm.files_of_image().0 as u64),
         ("refused", vm.files_of_image().1 as u64),
+        ("names-loaded", vm.lists_of_names().0 as u64),
+        ("names-read", vm.lists_of_names().1 as u64),
         ("values", vm.host.cells.len() as u64),
         ("late-sets", vm.host.answers.late_sets),
         ("attributes", vm.host.answers.attributes),

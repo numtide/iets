@@ -1,6 +1,6 @@
 //! Compiled code that a later process can use.
 //!
-//! An image has the code of files, a *tape* for each one. A tape is no copy of the tables: `load.rs` goes through it one time
+//! An image has the code of files, a *tape* for each one, and the names of files (`names.rs`). A tape is no copy of the tables: `load.rs` goes through it one time
 //! and adds its entries to the tables of this process, as `gen.rs` does. So all other modules see code as if it was compiled now,
 //! and code from an image can lie beside new code. Nothing in a tape is an address or a number of this process:
 //!
@@ -24,6 +24,7 @@
 //! has to delete it.
 
 mod load;
+mod names;
 mod save;
 #[cfg(test)]
 mod tests;
@@ -43,7 +44,7 @@ use crate::vm::{Options, Vm};
 use crate::word::*;
 
 /// The first words of an image. The last one has the version of the form.
-const START: [u32; 2] = [0x6378_696E, 3];
+const START: [u32; 2] = [0x6378_696E, 4];
 /// See `Head`.
 const HEAD_WORDS: usize = 28;
 /// An image that began so many days ago gets a new start.
@@ -60,10 +61,10 @@ pub(crate) type Hash = [u64; 2];
 #[derive(Clone, Copy)]
 struct Keys([u64; 4]);
 
-/// The tape of a file.
+/// The tape of a file, or the names of one.
 #[derive(Clone, Copy)]
 struct Entry {
-    /// The hash of the path and of the text.
+    /// `Keys::of_code` or `Keys::of_names`.
     file: Hash,
     /// The hash of the tape.
     hash: Hash,
@@ -119,6 +120,17 @@ impl Images {
 impl Keys {
     fn new() -> Keys {
         Keys([(); 4].map(|()| RandomState::new().hash_one(0)))
+    }
+
+    /// The lowest bit of a key says whether the entry has code or names.
+    fn of_code(self, path: &[u8], text: &[u8]) -> Hash {
+        let [first, second] = self.hash(&[path, text]);
+        [first & !1, second]
+    }
+
+    fn of_names(self, text: &[u8]) -> Hash {
+        let [first, second] = self.hash(&[text]);
+        [first | 1, second]
     }
 
     fn hash(self, parts: &[&[u8]]) -> Hash {
@@ -384,7 +396,7 @@ impl Vm {
     /// The hash of a file for the image. `None` if there is no place for images.
     pub(crate) fn hash_for_image(&self, f: FileId) -> Option<Hash> {
         let file = self.files.file(f);
-        self.images.image.as_ref().map(|image| image.keys.hash(&[file.path, &file.text]))
+        self.images.image.as_ref().map(|image| image.keys.of_code(file.path, &file.text))
     }
 
     /// The code of a file from the image. `None`: it has to be compiled.

@@ -3,10 +3,12 @@
 
 private  the text of a file that only its owner can read is never in the cache, and others cannot read the cache
 wrong    an image with changed code and right hashes: it can end the evaluator one time, and the next command does not have it
+names    the order of the names of attributes, which the cache also has: after edits, at another place, and with two commands at once
 again    a command that fills an image alone does not write it again. It needs NIXPKGS
 
 SEED and COUNT (default 1 and 300) are for the changed images."""
 
+import concurrent.futures
 import os
 import random
 import re
@@ -61,7 +63,7 @@ class Image:
     def __init__(self, data):
         self.words = list(struct.unpack(f"<{len(data) // 4}I", data))
         first, count, self.text_bytes, self.count = self.words[2:6]
-        self.head = {1: 20, 2: 28, 3: 28}[self.words[1]]
+        self.head = {1: 20, 2: 28, 3: 28, 4: 28}[self.words[1]]
         self.table = self.head + count
         for slots in (1 << i for i in range(4, 26)):
             self.text = self.table + 2 * slots
@@ -96,12 +98,14 @@ class Place:
         os.makedirs(self.cache)
         os.chmod(self.cache, 0o700)
 
-    def run(self, *command, **more):
-        log = f"{self.path}/log"
+    def run(self, *command, log="log", **more):
+        log = f"{self.path}/{log}"
         if os.path.exists(log):
             os.remove(log)
         env = {"PATH": "/none", "HOME": self.folder, "XDG_CACHE_HOME": self.path, "NIX_REMOTE": "dummy://", "NIX_PATH": "", "_NIX_EVAL_CORE_LOG": log, **more}
         result = subprocess.run([f"{self.package}/{command[0]}", *command[1:]], capture_output=True, env=env, cwd=self.folder, timeout=300)
+        if not os.path.exists(log):
+            return result, ""
         with open(log) as file:
             return result, file.read()
 
@@ -192,6 +196,58 @@ def wrong(package, folder):
     yield "an image is good only at its own place", other != good.image() and result.stdout == value and "loaded 0" in log
 
 
+def names(package, folder):
+    choice = random.Random(int(os.environ.get("SEED", "1")))
+    pool = [f"name{i}" for i in range(60)]
+    # A new image needs enough new code.
+    pad = " ".join(f"(x: x * {i} + (y: [ x y {i} ]) == x)" for i in range(200))
+
+    def edit(file):
+        parts = choice.sample(pool, choice.randrange(8, 30))
+        names = " ".join(f"{part} = {{ {part}x = y: y.{choice.choice(pool)}; }};" for part in parts)
+        write(f"{folder}/{file}", f"let pad = [ {pad} ]; in builtins.seq (map (f: f 1) pad) {{ {names} }}")
+
+    def program(at):
+        files = " ".join(f"(import {at}/part{i}.nix)" for i in range(6))
+        return f"""let all = builtins.foldl' (a: b: a // b) {{ }} [ {files} ]; seen = builtins.mapAttrs (name: _: builtins.trace name 1) all;
+in builtins.deepSeq seen (seen == seen // {{ }} && builtins.mapAttrs (name: _: throw name) all == builtins.mapAttrs (name: _: 1) all)"""
+
+    write(f"{folder}/order.nix", program("."))
+    for i in range(6):
+        edit(f"part{i}.nix")
+    place = Place(package, folder, "names")
+    one = {"_NIX_EVAL_CORE_THREADS": "1"}
+    wrong, loaded, read_again, orders = 0, 0, 0, set()
+    text = lambda result: (result.returncode, result.stdout, result.stderr)
+    for turn in range(int(os.environ.get("TURNS", "12"))):
+        edit(f"part{choice.randrange(6)}.nix")
+        plain = Place(package, folder, f"plain{turn}")
+        want = text(plain.value("order.nix", NIX_EVAL_CORE="off")[0])
+        orders.add(want[2])
+        with concurrent.futures.ThreadPoolExecutor(3) as threads:
+            both = [threads.submit(place.value, "order.nix", log=f"log{i}", **one) for i in (1, 2)]
+            both.append(threads.submit(plain.value, "order.nix", **one))
+            wrong += sum(text(done.result()[0]) != want for done in both)
+        # The writer of the commands above can need some more time.
+        for _ in range(20):
+            result, log = place.value("order.nix", **one)
+            wrong += text(result) != want
+            if "names-read 0" in log:
+                break
+            time.sleep(0.1)
+        loaded += "names-loaded 0" not in log
+        read_again += "names-read 0" not in log
+        remove(plain.path)
+    yield f"{len(orders)} orders, {wrong} answers are wrong. {loaded} commands had names from the cache, {read_again} read a file again for them each time", len(orders) > 8 and not wrong and loaded > 8 and not read_again
+    os.makedirs(f"{folder}/moved")
+    for i in range(6):
+        os.rename(f"{folder}/part{i}.nix", f"{folder}/moved/part{i}.nix")
+    write(f"{folder}/order.nix", program("./moved"))
+    want = text(place.value("order.nix", NIX_EVAL_CORE="off")[0])
+    result, log = place.value("order.nix", **one)
+    yield "the names are good for the same files at another place", text(result) == want and "names-loaded 0" not in log and "names-read 0" in log
+
+
 def again(package, folder):
     place = Place(package, folder, "again")
     command = ("nix-env", "-f", os.environ["NIXPKGS"], "-qaP")
@@ -207,8 +263,8 @@ def main(arguments):
     package = f"{os.path.realpath(arguments[0])}/bin"
     folder = tempfile.mkdtemp(prefix="images-")
     bad = 0
-    for part in arguments[1:] or ["private", "wrong", "again"]:
-        for name, is_good in {"private": private, "wrong": wrong, "again": again}[part](package, folder):
+    for part in arguments[1:] or ["private", "wrong", "names", "again"]:
+        for name, is_good in {"private": private, "wrong": wrong, "names": names, "again": again}[part](package, folder):
             bad += not is_good
             print("good" if is_good else "BAD", f"{part}: {name}", flush=True)
     shutil.rmtree(folder)

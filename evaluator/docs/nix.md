@@ -157,11 +157,15 @@ chooses the folder (`eval-core` in its cache folder), and it cares for the owner
 middle. The evaluator checks what is in the file. Each failure means only that a file is compiled.
 
 - An image has files by path and text: files of the store, and all others. The text is read first, after the rules for access.
+- It also has the names of files, in the order in which Nix makes them (`image/names.rs`), by the text alone. Without them, each process reads the
+  largest files of Nixpkgs again with the slow parser, `exact.rs`: 0.3 s for `hackage-packages.nix`. If an image is full, the next one has only the
+  code of the last run, but the names stay.
 - After a change of the source of the evaluator, of a setting or of the builtins, the image has another name.
 - A file with a warning, a file that others cannot read, and code of `scopedImport` are never in an image.
 - After 14 days, the next run writes an image with only the files that it used. So the text of a file that is gone does not stay for ever.
 - If the evaluator ends with a fault (`EC_DEAD`), Nix deletes the image that it used. `load.rs` finds damage, but not each wrong image.
-- An image with new code has to have 1 part in 64 of new code, or nobody writes it: a small change does not pay for the write.
+- An image with new code has to have 1 part in 64 of new code, or nobody writes it: a small change does not pay for the write. New names count as the
+  code that needs the same time.
 - `write` of `keep` can run in a copy of the process that has only one thread. So it takes no lock of another thread, and asks the host nothing.
 - An image has no word of the heap. `load.rs` takes the present words of the globals. The texts of a file become constants of the code, as those of
   new code, and no collection moves them.

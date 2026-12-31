@@ -11,6 +11,7 @@ pub fn text(vm: &mut Vm) -> String {
     let (object_bytes, thunk_bytes) = vm.heap.used();
     let ends = vm.code.all_ends();
     let (loaded, refused) = vm.files_of_image();
+    let (names_loaded, names_read) = vm.lists_of_names();
     let counters = [
         ("files", vm.files.len()),
         ("source-bytes", (0..vm.files.len()).map(|f| vm.files.text(f as u32).len()).sum()),
@@ -21,6 +22,8 @@ pub fn text(vm: &mut Vm) -> String {
         ("late-values-made", vm.code.late_values_made()),
         ("loaded-files", loaded as usize),
         ("refused-files", refused as usize),
+        ("names-loaded", names_loaded),
+        ("names-read", names_read),
         ("code-bytes", ends[table::WORDS] as usize * 4),
         ("object-bytes", object_bytes),
         ("thunk-bytes", thunk_bytes),

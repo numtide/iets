@@ -211,7 +211,15 @@ pub(crate) fn lazy_tree(ev: &mut Evaluator, r: &SourceRef, pos: Pos) -> EvalResu
             let git = scm::named("git").expect("iets knows git");
             local::lazy_tracked_source(ev, git, root, subdir, true, pos)
         }
-        SourceRef::Commit { .. } | SourceRef::Locked(_) => tree(ev, r, pos),
+        SourceRef::Commit {
+            scm,
+            root,
+            rev,
+            subdir,
+            shallow,
+            ..
+        } => local::lazy_commit_source(ev, *scm, root, rev, subdir, *shallow, pos),
+        SourceRef::Locked(_) => tree(ev, r, pos),
     }
 }
 

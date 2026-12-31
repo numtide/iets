@@ -38,6 +38,7 @@ use crate::compile::canon_path;
 use crate::error::io_text;
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, MountKind, Pos, bail};
 use crate::lint::{LintId, purity};
+use crate::source::scm::git_tree::GitTree;
 use crate::source::{self, scm};
 use crate::store::hash::{HashAlgo, Hasher};
 use crate::store::locate::references_in;
@@ -284,7 +285,7 @@ pub fn located(
 ) -> EvalResult<(Vec<u8>, Option<SrcPath>)> {
     let at = locate(ev, &path);
     let walk = match &at {
-        Some(at) => matches!(at.src, Src::Fs { .. }),
+        Some(at) => matches!(at.src, Src::Fs { .. } | Src::GitTree { .. }),
         None => ev.confined(),
     };
     if !walk {
@@ -508,6 +509,7 @@ pub fn stat(ev: &Evaluator, path: &[u8], follow: bool) -> Kind {
 pub enum At<'a> {
     Disk(Vec<u8>),
     Spool(Arc<StoredTree>, &'a str),
+    GitTree(&'a Arc<GitTree>),
     Mem(&'a [u8]),
 }
 
@@ -583,7 +585,9 @@ impl SrcPath {
 
     fn filter(&self) -> Option<&HashSet<PathBuf>> {
         match &self.src {
-            Src::Fs { accepted, .. } | Src::Spool { accepted, .. } => accepted.as_deref(),
+            Src::Fs { accepted, .. }
+            | Src::Spool { accepted, .. }
+            | Src::GitTree { accepted, .. } => accepted.as_deref(),
             Src::Mem(_) => None,
         }
     }
@@ -614,6 +618,12 @@ impl SrcPath {
                 }
                 Some(At::Spool(treestore::get(name)?, name))
             }
+            Src::GitTree { tree, accepted } => {
+                if matches!(accepted, Some(paths) if !paths.contains(&self.in_spool())) {
+                    return None;
+                }
+                Some(At::GitTree(tree))
+            }
             Src::Mem(b) => self.rel.is_empty().then_some(At::Mem(b)),
         }
     }
@@ -629,6 +639,7 @@ impl SrcPath {
     pub fn read_link(&self) -> Option<Vec<u8>> {
         match self.at()? {
             At::Disk(p) => Some(sys::path_to_internal(&fs::read_link(os(&p)).ok()?)),
+            At::GitTree(tree) => tree.read_link(&self.rel).ok().flatten(),
             At::Spool(..) | At::Mem(_) => None,
         }
     }
@@ -682,6 +693,7 @@ impl SrcPath {
                 let kind = tree.stat(&self.rel, follow).ok_or_else(missing)?;
                 Ok(trace::nar_kind(kind))
             }
+            At::GitTree(tree) => tree.stat(&self.rel, follow).map(trace::nar_kind),
             At::Mem(_) => Ok(Kind::Regular),
         }
     }
@@ -751,6 +763,12 @@ impl SrcPath {
                     r.map_err(|e| (READ, e))
                 }
             },
+            At::GitTree(tree) => match tree.read(&self.rel) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound || errno::is_directory(&e) => {
+                    Err((STAT, e))
+                }
+                r => r.map_err(|e| (READ, e)),
+            },
             At::Mem(b) => Ok(b.to_vec()),
         }
     }
@@ -789,6 +807,17 @@ impl SrcPath {
             At::Spool(tree, name) => {
                 let entries = tree.list(&self.rel).map_err(|e| (STAT, e))?;
                 treestore::record(ev, &tree, name);
+                let Some(accepted) = filter else {
+                    return Ok(entries);
+                };
+                let here = self.in_spool();
+                Ok(entries
+                    .into_iter()
+                    .filter(|(n, _)| accepted.contains(&here.join(OsStr::from_bytes(n))))
+                    .collect())
+            }
+            At::GitTree(tree) => {
+                let entries = tree.list(&self.rel).map_err(|e| (STAT, e))?;
                 let Some(accepted) = filter else {
                     return Ok(entries);
                 };
@@ -837,6 +866,7 @@ impl SrcPath {
                     ))
                 })?
                 .visit(&self.rel, &self.in_spool(), sink, filter),
+            Src::GitTree { tree, .. } => tree.visit(&self.rel, &self.in_spool(), sink, filter),
             Src::Mem(b) => {
                 let len = u64::try_from(b.len())
                     .map_err(|_| io::Error::other("in-memory source exceeds u64 length"))?;
@@ -928,6 +958,13 @@ pub fn copy_path_to_store(
         }
         Some(At::Spool(tree, base)) => {
             treestore::record(ev, &tree, base);
+            let mut h = Hasher::new(HashAlgo::Sha256);
+            at.nar(&mut h).map_err(copy_err)?;
+            let size = h.bytes_written();
+            let hash = h.finish();
+            (fixed(&hash)?, at.clone(), hash, size)
+        }
+        Some(At::GitTree(_)) => {
             let mut h = Hasher::new(HashAlgo::Sha256);
             at.nar(&mut h).map_err(copy_err)?;
             let size = h.bytes_written();

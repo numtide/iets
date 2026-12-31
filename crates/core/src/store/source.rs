@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use super::hash::Hash;
 use super::path::StorePath;
+use crate::source::scm::git_tree::GitTree;
 use crate::sys::OsStrExt;
 
 use crate::events::{self, Field};
@@ -29,6 +30,12 @@ pub enum Src {
     /// uploads needs no evaluation. `accepted` is as for `Fs`, with each
     /// member named by its path in the entry under `/`.
     Spool { name: String, accepted: Accepted },
+    /// A pinned Git commit's tree, read on demand from its repository without
+    /// checking it out. `accepted` names kept members under `/`, as in `Spool`.
+    GitTree {
+        tree: Arc<GitTree>,
+        accepted: Accepted,
+    },
     /// One non-executable regular file whose contents the evaluator holds.
     Mem(Arc<Vec<u8>>),
 }
@@ -69,9 +76,22 @@ impl SrcPath {
         }
     }
 
+    pub fn git_tree(tree: Arc<GitTree>, rel: &[u8]) -> SrcPath {
+        SrcPath {
+            src: Src::GitTree {
+                tree,
+                accepted: None,
+            },
+            rel: rel.to_vec(),
+        }
+    }
+
     /// This path under the filter `accepted` instead of its own.
     pub fn filtered(mut self, accepted: Accepted) -> SrcPath {
-        if let Src::Fs { accepted: a, .. } | Src::Spool { accepted: a, .. } = &mut self.src {
+        if let Src::Fs { accepted: a, .. }
+        | Src::Spool { accepted: a, .. }
+        | Src::GitTree { accepted: a, .. } = &mut self.src
+        {
             *a = accepted;
         }
         self
@@ -90,6 +110,13 @@ impl SrcPath {
             Src::Spool { name, accepted } => {
                 out.extend_from_slice(b"input-store:");
                 out.extend_from_slice(name.as_bytes());
+                accepted
+            }
+            Src::GitTree { tree, accepted } => {
+                out.extend_from_slice(b"git:");
+                out.extend_from_slice(tree.repo().as_os_str().as_bytes());
+                out.push(b'@');
+                out.extend_from_slice(tree.rev().as_bytes());
                 accepted
             }
             Src::Mem(_) => {

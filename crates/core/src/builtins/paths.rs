@@ -952,6 +952,7 @@ fn add_path_inner(
             treestore::record(ev, &entry, base);
             false
         }
+        Some(At::GitTree(_)) => false,
         Some(At::Disk(_)) => true,
     };
     if virtual_tree && at.stat(ev, false).is_err() {
@@ -959,7 +960,9 @@ fn add_path_inner(
     }
     let resolved = at.local().unwrap_or_else(|| at.in_spool());
     let parent = match &at.src {
-        Src::Fs { accepted, .. } | Src::Spool { accepted, .. } => accepted.clone(),
+        Src::Fs { accepted, .. } | Src::Spool { accepted, .. } | Src::GitTree { accepted, .. } => {
+            accepted.clone()
+        }
         Src::Mem(_) => None,
     };
     // a copy of a virtual store path is a copy of a store path to Nix, whose

@@ -137,12 +137,12 @@ computer, and for the processor itself. On an ARM computer, `cargo test real::` 
 - `vm.say(message)` is the only door for a text to stderr. The code asks `vm.may_print()` before it makes the text. A helper may print, too: `say` keeps
   the message for the main thread.
 - `vm.need_main()?` comes before a read of the network, of a flake or of Git, and before a text that shows a value.
-- `vm.see_in_order(set, |vm, name, cell| ..)` goes through a set in the order of Nix, for the main thread. Code that a helper runs, too, uses
-  `vm.walk_ahead` there.
+- `vm.see_in_order(set, |vm, name, cell| ..)` goes through a set in the order of Nix. In a helper, it uses `vm.walk_ahead`. Code with a walk of its
+  own does the same: it asks `vm.knows_order()` first.
 - Code that makes a name of a set out of a text calls `vm.note_name(name)`, and code that reads a file `vm.note_file(file)`.
 - A new reason for `vm.need_order` needs a line in the table above. A warning, a trace, or an error that `tryEval` catches is no reason.
 - A builtin that is about to force many cells calls `vm.offer_items(list, How::Value)` or `vm.offer_slots(set, how)` first. One that calls a
-  function for each item uses `vm.calls(f, list)` and `vm.do_call(&calls, i)`. Offer only what Nix surely forces if nothing fails, and in the
+  function for each item uses `vm.calls(args, f, list)` and `vm.do_call(calls, i)`. Offer only what Nix surely forces if nothing fails, and in the
   order in which the main thread needs it.
 - A helper that goes into a value asks `is_new_walk` first: a value can contain itself.
 - A print without `--strict` shows which cells Nix has evaluated. So the caller asks `vm.prepare_to_show()` first.

@@ -6,7 +6,7 @@ writes, prints and has the settings.
     commands, libcmd, libflake     no change
     EvalState, printers            some hooks
       |  ExprParseFile::eval       each file goes through here
-    bridge  eval-core.cc           values, errors, positions, the writer thread
+    bridge  src/libexpr/eval-core/ values, errors, positions, the writer thread
       |  eval_core.h               C, two tables of functions
     desk                           the same thread, on a stack of 1 GiB
     evaluator                      no effects of its own
@@ -15,7 +15,7 @@ writes, prints and has the settings.
 sides compare the version and the sizes. `native::host::desk` moves the work between the stacks, `host.rs` answers questions, and `host/*`
 translates values, calls and errors.
 
-Version 12 has more than both sides use. These functions are NULL on both sides:
+Version 13 has more than both sides use. These functions are NULL on both sides:
 
 | Function | What happens without it |
 |---|---|

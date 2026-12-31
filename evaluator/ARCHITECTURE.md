@@ -45,7 +45,7 @@ the steps, after a second evaluation of what failed (`details.rs`).
 | `ctx` `hash` `spath` `nar` `pipe` `drv` `files` `internal` `added` `settings` | derivations and files |
 | `print` `print_xml` `colors` | values as text |
 | `collect` `collect/*` `by_word` | the collector |
-| `par` `par/*` `team` `offer` `height` `early` `ahead` | several threads |
+| `par` `par/*` `team` `offer` `height` `early` `effects` `ahead` | several threads |
 | `host` `host/*` `builtins/host` | a host such as Nix |
 | `store` `daemon` `sqlite` `git` `flake` `flake/*` `passed` `show` `cli` `cli/*` `main` | **only the test program** |
 
@@ -62,7 +62,7 @@ not to `Vm`. An option goes to `Options`.
 `unsafe` is only in these files of the crate, and `docs/heap.md` has its rules. No builtin has it, and no reader of the grammar.
 
 - The loop: `run` `slow` `depth` `code` `verify`. The heap: `heap` `heap/views` `set` `shape` `table` `sym` `ctx` `sys` `padded` `lanes*` `collect` `collect/*`.
-- Threads, images and the host: `par` `par/*` `team` `offer` `height` `early` `ahead` `image` `image/load` `host` `host/*`. The start: `main`.
+- Threads, images and the host: `par` `par/*` `team` `offer` `height` `effects` `rank` `ahead` `image` `image/load` `host` `host/*`. The start: `main`.
 
 ## What is fixed
 
@@ -79,8 +79,13 @@ not to `Vm`. An option goes to `Options`.
 ## The order of names
 
 Nix numbers its symbols in the order in which it meets them, and keeps a set in this order. It forces and compares the values of a set in
-it. The symbols here have another order. If the order has an influence on a result, go through `vm.slot_order(shape)`. If Nix makes a symbol
-from a text while it evaluates, take it with `vm.name_of(text)` or `vm.need_name(cell)`, and not with `syms.intern`. See `rank.rs`.
+it. The symbols here have another order. If the order has an influence on a result, go through the set with
+`vm.see_in_order(set, |vm, name, cell| ..)`, or through some of its slots with `vm.slots_in_order(shape, slots)` and `vm.walk_slots(set, &slots, ..)`.
+Only the main thread knows the order (`vm.knows_order()`). For a helper, these functions use `vm.walk_ahead(names, step)`: it notes the effects of
+each name, and the main thread puts them in order later. Code that needs `vm.slot_order(shape)`, `vm.first_made(names)` or `vm.next_made(order)` for
+something else must do so itself: see `ops.rs` for `==`, and "Effects" in `docs/threads.md`.
+
+If Nix makes a symbol from a text while it evaluates, take it with `vm.name_of(text)` or `vm.need_name(cell)`, and not with `syms.intern`. See `rank.rs`.
 
 Two orders are others: `toml/cxx_map.rs` copies the hash table that gives Nix the names of `fromTOML`, and `TREE_NAMES` in
 `flake/trees.rs` is the order of the names of a source tree.
@@ -122,14 +127,18 @@ With a host, all of this is the work of the host.
 ## Add a builtin
 
 1. Write `fn name(vm: &mut Vm, a: Args) -> Answer` in the file of its subject. Read the arguments in the order of the Nix function, each one with
-   the reason of Nix: `vm.need(Vm::need_function, vm.arg(a, 0), why)`, `vm.set_for(cell, why)`, `vm.list_for(cell, why)`. They force it.
-   For all names of a set, take `whole_set_for`.
+   the reason of Nix: `vm.function_arg(a, 0, held, why)`, `vm.list_arg(a, 1, held, why)`, `vm.set_from_arg(a, 0, held, why)`, and
+   `vm.need_arg(a, 0, held, Vm::need_string, why)` for all else. They force it, and a collection can come during this. So `held` names each word that
+   you have already: `&mut [&mut list]`. All other words are wrong after it. For all names of a set, take `vm.whole_set_from_arg(a, 0, why)`.
+   For a cell that is no argument, there are `vm.need(Vm::need_bool, cell, why)`, `vm.set_for(cell, why)` and `vm.list_for(cell, why)`. They have
+   no safe point.
 2. Add a line to `builtins!` there: `"__name" 2 Cell name;`. With `__`, only the global name has them.
 3. Use `Value` only if Nix forces the last argument first. Then the loop forces it before your function runs. So an error inside of it does not
    get your reason. If the reason is one of `need`, add it to `ARGUMENT_TEXTS` in `error.rs`, too, or this line of the trace is missing. A set, a list
    and a coercion need no row. If Nix has one more level of calls there, add the name to `NESTING` in `depth.rs`.
-4. A loop that calls a function or forces cells needs a `safe_point!`. Read "The collector" in `docs/heap.md` first. `filter` in `builtins/lists.rs` is
-   a model. For a set, use `vm.see_in_order(set, |vm, name, cell| ..)`. It has the order of Nix, and it keeps the set, so no safe point may be inside.
+4. A loop that calls a function or forces cells needs a `safe_point!`, and each long call in it `vm.opened(a, held, |vm| ..)`: then a collection can
+   free what the call no longer needs. Read "The collector" in `docs/heap.md` first. `filter` in `builtins/lists.rs` is a model. For a set, use
+   `vm.see_in_order(set, |vm, name, cell| ..)`. It has the order of Nix, and it keeps the set, so no safe point may be inside.
 5. Say in `builtins/limits.rs` what limits its cost. See "Work ahead" in `docs/threads.md`.
 6. Add the name to the test `has_the_names_of_nix` in `builtins/mod.rs`, and to `cases/first_names.txt` where Nix makes it: no test tells that it is
    missing there. A builtin with an experimental feature also goes to `EXPERIMENTAL`. With a host, a builtin exists only if Nix has it, too.

@@ -94,7 +94,8 @@ pub struct Ranks {
     /// By symbol: whether `log` has it as an `Event::Name`. For a helper: whether that of the main thread has it.
     noted: Vec<bool>,
     in_log: Arc<Known>,
-    folders: Vec<Rc<[Sym]>>,
+    /// The names of each folder: `Err` before somebody needs their order, which is that of the bytes.
+    folders: Vec<Result<Rc<[Sym]>, Box<[Sym]>>>,
     /// The ranks that an operation needed before.
     known: HashMap<Sym, Rank>,
     /// The bytes of all files up to the event `searched_to`, and how many bytes the searches read.
@@ -216,13 +217,12 @@ impl Vm {
         self.ranks.in_log.files.has(file)
     }
 
-    /// `names` is in the order of the bytes.
     pub(crate) fn note_folder(&mut self, names: Box<[Sym]>) {
         if self.is_helper() {
             return self.note_folder_ahead(names);
         }
         self.ranks.log.push(Event::Folder(self.ranks.folders.len() as u32));
-        self.ranks.folders.push(names.into());
+        self.ranks.folders.push(Err(names));
     }
 }
 
@@ -556,9 +556,21 @@ impl Vm {
     fn names_of_event(&mut self, event: u32) -> Rc<[Sym]> {
         match self.ranks.log[event as usize - 1] {
             Event::Name(name) => vec![name].into(),
-            Event::Folder(place) => Rc::clone(&self.ranks.folders[place as usize]),
+            Event::Folder(place) => self.names_of_folder(place as usize),
             Event::File(file) => self.names_of_file(file),
         }
+    }
+
+    fn names_of_folder(&mut self, place: usize) -> Rc<[Sym]> {
+        let names: Rc<[Sym]> = match &mut self.ranks.folders[place] {
+            Ok(names) => return Rc::clone(names),
+            Err(names) => {
+                names.sort_unstable_by(|&a, &b| self.syms.text(a).cmp(self.syms.text(b)));
+                std::mem::take(names).into()
+            }
+        };
+        self.ranks.folders[place] = Ok(Rc::clone(&names));
+        names
     }
 
     fn names_of_file(&mut self, file: FileId) -> Rc<[Sym]> {

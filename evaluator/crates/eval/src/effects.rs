@@ -30,7 +30,7 @@ pub(crate) enum Effect {
 /// An effect that needs more room.
 pub(crate) enum Rare {
     Message(Kept),
-    /// `readDir` made these names, in the order of their bytes.
+    /// `readDir` made these names.
     Folder(Box<[Sym]>),
     /// The last name of a function: see `dynamic_function.rs`.
     Function(BodyId, Sym),

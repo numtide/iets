@@ -251,9 +251,7 @@ fn read_dir(vm: &mut Vm, a: Args) -> Answer {
         let kind = vm.word_of_kind(kind);
         entries.push((vm.syms.intern(&name), kind));
     }
-    let mut names: Box<[Sym]> = entries.iter().map(|entry| entry.0).collect();
-    names.sort_unstable_by(|&a, &b| vm.syms.text(a).cmp(vm.syms.text(b)));
-    vm.note_folder(names);
+    vm.note_folder(entries.iter().map(|entry| entry.0).collect());
     Ok(vm.set_of(&mut entries, 0))
 }
 

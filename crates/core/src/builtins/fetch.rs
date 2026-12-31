@@ -11,7 +11,7 @@ use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
 use crate::flake::{self, flakeref};
 use crate::lint::purity::{self, tree_level};
 use crate::lint::{Level, LintId};
-use crate::runtime::{AttrsObj, Ctx, Taint, Value, Word};
+use crate::runtime::{AttrsObj, Ctx, Kind as ValueKind, Taint, Value, Word};
 use crate::source::{
     self, AttrVal, Attrs, LazyKind, SourceRef, Tree, attrs_to_json, bool_attr, int_attr,
     last_modified_date, parse_nar_hash, scm, str_attr, to_url,
@@ -19,7 +19,7 @@ use crate::source::{
 use crate::store::hash::{Hash, HashAlgo};
 use crate::store::path::{IngestionMethod, StorePath, check_name, split_store_path};
 use crate::syntax::symbol::Sym;
-use crate::{print, provenance, sys, treestore};
+use crate::{print, provenance, sys, trace, treestore};
 
 /// The input a URL argument of `fetchTree` names (fetchers.cc:Input::fromURL).
 fn url_attrs(ev: &mut Evaluator, w: Word, pos: Pos) -> EvalResult<Attrs> {
@@ -213,6 +213,25 @@ pub(crate) fn path_nar_hash(
     })
 }
 
+/// Mounts an unhashed, existing local `path` input lazily when it lies on the
+/// real file system (not already inside a virtual store path). Returns
+/// `Ok(None)` when the caller should fall through to [`path_nar_hash`] (for
+/// virtual store paths or missing paths that need its exact error).
+pub(crate) fn lazy_local_path(
+    ev: &mut Evaluator,
+    path: &str,
+    pos: Pos,
+) -> EvalResult<Option<Tree>> {
+    let resolved = store_hooks::local_source(ev, path.as_bytes(), pos)?.0;
+    if store_hooks::locate(ev, &resolved).is_some() {
+        return Ok(None);
+    }
+    if ev.trace().stat_now(&resolved, false) == trace::Kind::Missing {
+        return Ok(None);
+    }
+    source::lazy_path_source(ev, &sys::path_from_internal(&resolved), pos).map(Some)
+}
+
 pub fn fetch_tree(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
     ev.demand_during_dump()?;
     purity::unhashed_fetch(ev, "fetchTree", args[0], pos)?;
@@ -251,39 +270,48 @@ pub fn fetch_tree(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Wor
                 .map(parse_nar_hash)
                 .transpose()
                 .map_err(|e| Error::boxed(ErrorKind::Eval, e.to_string(), pos))?;
-            let (hash, mtime) = match path_nar_hash(ev, path, exp.as_ref(), pos)? {
-                Ok(found) => found,
-                Err(hash) => {
-                    let exp = exp.expect("only a narHash mismatches");
-                    let msg = format!(
-                        "NAR hash mismatch in input '{}', expected '{}' but got '{}'",
-                        to_url(&attrs),
-                        exp.to_sri(),
-                        hash.to_sri()
-                    );
-                    let sym = ev.sym(b"narHash");
-                    let at = ev
-                        .force(args[0])?
-                        .as_attrs()
-                        .and_then(|a| a.get(sym))
-                        .map(|a| a.pos);
-                    let at = at.map(|p| {
-                        provenance::describe_pos(ev, p).unwrap_or_else(|| ev.describe_pos(p))
-                    });
-                    return Err(Error::hash_mismatch(msg, &hash, at, pos));
+            if exp.is_none()
+                && let Some(mut tree) = lazy_local_path(ev, path, pos)?
+            {
+                for (k, v) in attrs {
+                    tree.attrs.insert(k, v);
                 }
-            };
-            attrs.insert("narHash".into(), AttrVal::Str(hash.to_sri()));
-            attrs
-                .entry("lastModified".into())
-                .or_insert(AttrVal::Int(mtime.max(0) as u64));
-            let path = treestore::store_path("source", &hash)
-                .map_err(|e| Error::boxed(ErrorKind::Eval, e.to_string(), pos))?;
-            Tree {
-                path,
-                attrs,
-                subdir: String::new(),
-                counter: None,
+                tree
+            } else {
+                let (hash, mtime) = match path_nar_hash(ev, path, exp.as_ref(), pos)? {
+                    Ok(found) => found,
+                    Err(hash) => {
+                        let exp = exp.expect("only a narHash mismatches");
+                        let msg = format!(
+                            "NAR hash mismatch in input '{}', expected '{}' but got '{}'",
+                            to_url(&attrs),
+                            exp.to_sri(),
+                            hash.to_sri()
+                        );
+                        let sym = ev.sym(b"narHash");
+                        let at = ev
+                            .force(args[0])?
+                            .as_attrs()
+                            .and_then(|a| a.get(sym))
+                            .map(|a| a.pos);
+                        let at = at.map(|p| {
+                            provenance::describe_pos(ev, p).unwrap_or_else(|| ev.describe_pos(p))
+                        });
+                        return Err(Error::hash_mismatch(msg, &hash, at, pos));
+                    }
+                };
+                attrs.insert("narHash".into(), AttrVal::Str(hash.to_sri()));
+                attrs
+                    .entry("lastModified".into())
+                    .or_insert(AttrVal::Int(mtime.max(0) as u64));
+                let path = treestore::store_path("source", &hash)
+                    .map_err(|e| Error::boxed(ErrorKind::Eval, e.to_string(), pos))?;
+                Tree {
+                    path,
+                    attrs,
+                    subdir: String::new(),
+                    counter: None,
+                }
             }
         }
         "git" if !attrs.contains_key("narHash") => fetch_git::unhashed(ev, attrs, !from_url, pos)?,
@@ -545,6 +573,45 @@ pub(crate) fn emit_lazy_tree_attrs(
 /// `revCount`. No builtin has the name, so no expression can make one.
 pub fn is_count(f: Word) -> bool {
     !f.is_thunk() && matches!(f.view(), Value::PrimOp(op) if op.name == COUNT)
+}
+
+/// If `w` is an unforced lazy `outPath` thunk produced by [`emit_tree_attrs`],
+/// returns its virtual mount path without hashing the root. Only read-only
+/// consumers that never return the path string to Nix may call this.
+pub(crate) fn lazy_out_path_mount(ev: &Evaluator, w: Word) -> Option<Vec<u8>> {
+    if !w.is_thunk() || w.thunk_kind() != ValueKind::ThunkApp {
+        return None;
+    }
+    let t = w.as_thunk_app();
+    // `code` before `state`: a force claims `state` first and writes the value
+    // into `code` after, so an unforced `state` proves `f` is the function.
+    let (f, arg) = (t.code.get(), t.state.get());
+    if !w.thunk_unforced(arg)
+        || f.is_thunk()
+        || !matches!(f.view(), Value::PrimOp(op) if op.name == LAZY_OUT_PATH)
+    {
+        return None;
+    }
+    let base = str::from_utf8(arg.as_string()?.bytes).ok()?;
+    let sp = StorePath::from_base_name(base).ok()?;
+    ev.known.lazy(&sp)?;
+    Some(sp.to_full_string().into_bytes())
+}
+
+/// Like [`lazy_out_path_mount`], also matching an already-forced attribute set
+/// without `__toString` whose `outPath` is an unforced lazy `outPath` thunk.
+pub(crate) fn lazy_read_mount(ev: &Evaluator, w: Word) -> Option<Vec<u8>> {
+    if let Some(p) = lazy_out_path_mount(ev, w) {
+        return Some(p);
+    }
+    if !w.is_thunk()
+        && let Value::Attrs(a) = w.view()
+        && a.get(ev.s.to_string).is_none()
+        && let Some(out) = a.get(ev.s.out_path)
+    {
+        return lazy_out_path_mount(ev, out.cell.get());
+    }
+    None
 }
 
 /// `revCount` is a thunk over this, so the SCM counts and `rev-count` reports

@@ -685,6 +685,18 @@ differs from `self.outPath` (unlike Nix 2.36 without lazy trees), while
 remaining stable across runs and usable for relative prefix stripping and path
 reads.
 
+The same lazy mount backs unhashed local `builtins.getFlake` (`path:` and
+`git+file://`), `builtins.fetchTree` (`path` and local `git` without
+`narHash`), and `builtins.fetchGit` (local working trees including
+`exportIgnore` and `submodules`, and local commits when `exportIgnore`,
+`submodules`, and `lfs` are all false). Calls that supply `narHash` stay eager
+so mismatches fail immediately. `import`, `builtins.readFile`,
+`builtins.readDir`, `builtins.readFileType`, `builtins.pathExists`, and
+`builtins.hashFile` read an unforced lazy `outPath` directly from the virtual
+mount without hashing the root, while `"${src}"`, `src.outPath`,
+`builtins.toPath src`, and `import "${src}/foo.nix"` force the real
+content-addressed store path.
+
 ## A symlinked flake subdirectory
 
 Nix 2.36 rejects a local Git flake reference with `?dir=alias` when `alias`

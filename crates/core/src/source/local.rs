@@ -213,6 +213,52 @@ fn tracked_root(
     ))
 }
 
+/// Mounts a pinned revision lazily under store name `name` when the SCM
+/// supports on-demand reads. Returns `Ok(None)` when `rev` is missing.
+pub(crate) fn lazy_commit_tree(
+    ev: &mut Evaluator,
+    scm: &'static dyn Scm,
+    root: &Path,
+    rev: &str,
+    name: &str,
+    shallow: bool,
+    pos: Pos,
+) -> EvalResult<Option<Tree>> {
+    let opened = scm
+        .open_commit(root, rev)
+        .map_err(|e| Error::boxed(ErrorKind::Io, e, pos))?;
+    let (at, last_modified) = match opened {
+        CommitOpen::Unsupported => {
+            let mut tree = commit_tree(ev, scm, root, rev, name, false, None, false, false, pos)?;
+            if shallow && let Some(t) = &mut tree {
+                t.counter = None;
+            }
+            return Ok(tree);
+        }
+        CommitOpen::Missing => return Ok(None),
+        CommitOpen::Ready { at, last_modified } => (at, last_modified),
+    };
+    let mut key = sys::path_to_internal(root);
+    key.push(0);
+    key.extend_from_slice(rev.as_bytes());
+    let path = virtual_root_path(b"commit", &key, name)
+        .map_err(|e| Error::boxed(ErrorKind::Eval, e.to_string(), pos))?;
+    if ev.known.lazy(&path).is_none() {
+        ev.known
+            .add_lazy(path.clone(), LazyRoot::new(at, LazyKind::Commit, None));
+    }
+    let mut attrs = workdir_base_attrs(scm, root);
+    attrs.insert("rev".into(), AttrVal::Str(rev.to_string()));
+    attrs.insert("lastModified".into(), AttrVal::Int(last_modified));
+    attrs.insert("submodules".into(), AttrVal::Bool(false));
+    Ok(Some(Tree {
+        path,
+        attrs,
+        subdir: String::new(),
+        counter: (!shallow).then(|| (scm, root.to_path_buf())),
+    }))
+}
+
 /// Mounts a pinned revision lazily when the SCM supports on-demand reads.
 pub fn lazy_commit_source(
     ev: &mut Evaluator,
@@ -223,44 +269,20 @@ pub fn lazy_commit_source(
     shallow: bool,
     pos: Pos,
 ) -> EvalResult<Tree> {
-    let opened = scm
-        .open_commit(root, rev)
-        .map_err(|e| Error::boxed(ErrorKind::Io, e, pos))?;
-    let (at, last_modified) = match opened {
-        CommitOpen::Unsupported => return commit_source(ev, scm, root, rev, subdir, shallow, pos),
-        CommitOpen::Missing => {
-            return Err(Error::boxed(
-                ErrorKind::Io,
-                format!(
-                    "iets: the {} repository at '{}' has no revision {rev}; \
-                     check it out and name the directory instead",
-                    scm.title(),
-                    root.display()
-                ),
-                pos,
-            ));
-        }
-        CommitOpen::Ready { at, last_modified } => (at, last_modified),
+    let Some(mut tree) = lazy_commit_tree(ev, scm, root, rev, "source", shallow, pos)? else {
+        return Err(Error::boxed(
+            ErrorKind::Io,
+            format!(
+                "iets: the {} repository at '{}' has no revision {rev}; \
+                 check it out and name the directory instead",
+                scm.title(),
+                root.display()
+            ),
+            pos,
+        ));
     };
-    let mut key = sys::path_to_internal(root);
-    key.push(0);
-    key.extend_from_slice(rev.as_bytes());
-    let path = virtual_root_path(b"commit", &key, "source")
-        .map_err(|e| Error::boxed(ErrorKind::Eval, e.to_string(), pos))?;
-    if ev.known.lazy(&path).is_none() {
-        ev.known
-            .add_lazy(path.clone(), LazyRoot::new(at, LazyKind::Commit, None));
-    }
-    let mut attrs = workdir_base_attrs(scm, root);
-    attrs.insert("rev".into(), AttrVal::Str(rev.to_string()));
-    attrs.insert("lastModified".into(), AttrVal::Int(last_modified));
-    attrs.insert("submodules".into(), AttrVal::Bool(false));
-    Ok(Tree {
-        path,
-        attrs,
-        subdir: subdir.to_string(),
-        counter: (!shallow).then(|| (scm, root.to_path_buf())),
-    })
+    tree.subdir = subdir.to_string();
+    Ok(tree)
 }
 
 /// Resolves and caches the SCM metadata of a lazy tracked root.
@@ -412,7 +434,7 @@ pub(crate) fn force_lazy_root(
                 )
             })?;
             record_path_tree(ev.trace(), &dir, &hash, mtime, fp);
-            let path = treestore::store_path("source", &hash)
+            let path = treestore::store_path(mount.name(), &hash)
                 .map_err(|e| Error::boxed(ErrorKind::Eval, e.to_string(), pos))?;
             ev.known.add(
                 path.clone(),
@@ -436,7 +458,7 @@ pub(crate) fn force_lazy_root(
             } else {
                 Arc::new(prune_deleted(root, base, &meta.deleted))
             };
-            let (path, hash, nar_size) = hash_tracked_tree(ev, root, "source", accepted, pos)?;
+            let (path, hash, nar_size) = hash_tracked_tree(ev, root, mount.name(), accepted, pos)?;
             HashedRoot {
                 path,
                 hash,
@@ -455,7 +477,7 @@ pub(crate) fn force_lazy_root(
             })?;
             let nar_size = h.bytes_written();
             let hash = h.finish();
-            let path = treestore::store_path("source", &hash)
+            let path = treestore::store_path(mount.name(), &hash)
                 .map_err(|e| Error::boxed(ErrorKind::Eval, e.to_string(), pos))?;
             ev.known.add(
                 path.clone(),
@@ -941,17 +963,14 @@ fn submodule(
     Ok(at)
 }
 
-/// The working tree of an SCM under the store name `name`, without what
-/// `Scm::export_ignored` drops when `export` is set, and whether it is dirty.
-pub fn workdir(
-    ev: &mut Evaluator,
+fn prepare_workdir(
+    ev: &Evaluator,
     scm: &'static dyn Scm,
     root: &Path,
-    name: &str,
     export: bool,
     submodules: bool,
     pos: Pos,
-) -> EvalResult<(Tree, bool)> {
+) -> EvalResult<(Arc<HashSet<PathBuf>>, WorkdirMeta)> {
     let io = |e: String| Error::boxed(ErrorKind::Io, e, pos);
     let mut at = scm.snapshot(ev.trace(), root).map_err(io)?;
     if submodules {
@@ -969,9 +988,6 @@ pub fn workdir(
                 .any(|a| dropped.contains(a))
         });
     }
-    let (path, hash, _) = hash_tracked_tree(ev, root, name, Arc::new(accepted), pos)?;
-    let mut attrs = workdir_base_attrs(scm, root);
-    attrs.insert("narHash".into(), AttrVal::Str(hash.to_sri()));
     let meta = WorkdirMeta {
         dirty: at.dirty,
         rev: at.rev,
@@ -979,6 +995,71 @@ pub fn workdir(
         countable: at.countable,
         deleted: Vec::new(),
     };
+    Ok((Arc::new(accepted), meta))
+}
+
+/// Like [`workdir`], resolving SCM metadata and `export-ignore` immediately
+/// (for commit verification and dirty warnings) while deferring the NAR hash
+/// until `outPath` or `narHash` is forced.
+pub(crate) fn lazy_workdir(
+    ev: &mut Evaluator,
+    scm: &'static dyn Scm,
+    root: &Path,
+    name: &str,
+    export: bool,
+    submodules: bool,
+    pos: Pos,
+) -> EvalResult<(Tree, bool)> {
+    let (accepted, meta) = prepare_workdir(ev, scm, root, export, submodules, pos)?;
+    let tag: &[u8] = match (submodules, export) {
+        (false, false) => b"tracked",
+        (true, false) => b"tracked-submodules",
+        (false, true) => b"tracked-export",
+        (true, true) => b"tracked-submodules-export",
+    };
+    let key = sys::path_to_internal(root);
+    let path = virtual_root_path(tag, &key, name)
+        .map_err(|e| Error::boxed(ErrorKind::Eval, e.to_string(), pos))?;
+    let mut attrs = workdir_base_attrs(scm, root);
+    let counter = apply_workdir_meta(&mut attrs, scm, root, &meta);
+    let dirty = meta.dirty;
+    if ev.known.lazy(&path).is_none() {
+        let lazy = LazyRoot::new(
+            SrcPath::fs(root, Some(accepted)),
+            LazyKind::Tracked {
+                scm,
+                submodules,
+                gitlinks: Vec::new(),
+                missing_skipped: false,
+            },
+            Some(meta),
+        );
+        ev.known.add_lazy(path.clone(), lazy);
+    }
+    let tree = Tree {
+        path,
+        attrs,
+        subdir: String::new(),
+        counter,
+    };
+    Ok((tree, dirty))
+}
+
+/// The working tree of an SCM under the store name `name`, without what
+/// `Scm::export_ignored` drops when `export` is set, and whether it is dirty.
+pub fn workdir(
+    ev: &mut Evaluator,
+    scm: &'static dyn Scm,
+    root: &Path,
+    name: &str,
+    export: bool,
+    submodules: bool,
+    pos: Pos,
+) -> EvalResult<(Tree, bool)> {
+    let (accepted, meta) = prepare_workdir(ev, scm, root, export, submodules, pos)?;
+    let (path, hash, _) = hash_tracked_tree(ev, root, name, accepted, pos)?;
+    let mut attrs = workdir_base_attrs(scm, root);
+    attrs.insert("narHash".into(), AttrVal::Str(hash.to_sri()));
     let counter = apply_workdir_meta(&mut attrs, scm, root, &meta);
     let tree = Tree {
         path,
@@ -986,7 +1067,7 @@ pub fn workdir(
         subdir: String::new(),
         counter,
     };
-    Ok((tree, at.dirty))
+    Ok((tree, meta.dirty))
 }
 
 #[cfg(test)]

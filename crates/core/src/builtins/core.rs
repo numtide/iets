@@ -1,6 +1,6 @@
 //! Import, types, control flow, errors, tracing, and introspection.
 
-use super::{Registry, derivation, paths};
+use super::{Registry, derivation, fetch, paths};
 use crate::compile::ir::ParamIr;
 use crate::eval::{ErrorKind, EvalResult, Evaluator, Pos, bail};
 use crate::lint::purity;
@@ -48,6 +48,9 @@ pub fn register(r: &mut Registry) {
 
 fn import_path(ev: &mut Evaluator, w: Word, pos: Pos) -> EvalResult<Vec<u8>> {
     ev.demand_during_dump()?;
+    if let Some(p) = fetch::lazy_out_path_mount(ev, w) {
+        return paths::import_target(ev, p, pos);
+    }
     let w = ev.force(w)?;
     match w.view() {
         Value::Path(p) => paths::import_target(ev, p.path.to_vec(), pos),

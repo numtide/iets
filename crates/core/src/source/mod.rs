@@ -31,8 +31,9 @@ use crate::store::path::StorePath;
 
 pub use local::{HashedRoot, LazyKind, LazyRoot};
 pub(crate) use local::{
-    commit_tree, force_lazy_meta, force_lazy_root, lacks_meta, lazy_tracked_source,
-    lazy_tree_with_meta, materialize_lazy_path, path_tree, workdir,
+    commit_tree, force_lazy_meta, force_lazy_root, lacks_meta, lazy_commit_tree, lazy_path_source,
+    lazy_tracked_source, lazy_tree_with_meta, lazy_workdir, materialize_lazy_path, path_tree,
+    workdir,
 };
 pub use lock::Lock;
 pub use remote::LazyStore;

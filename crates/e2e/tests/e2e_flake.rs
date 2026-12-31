@@ -522,8 +522,8 @@ fn get_flake_of_a_local_git_subdirectory() {
     check("--pure-eval", &format!("rev={rev}&dir=alias"));
 }
 
-/// `getFlake` on a reference that a fetcher resolves: a Git `ref` without a
-/// `rev`, and an archive.
+/// `getFlake` on a reference that a fetcher resolves: a Git `ref` or an option
+/// other than `shallow` without a `rev`, and an archive.
 #[test]
 fn get_flake_of_a_fetched_reference() {
     let Some(mut f) = F::new() else { return };
@@ -551,6 +551,9 @@ fn get_flake_of_a_fetched_reference() {
         format!("{git_url}?ref=v1"),
         format!("{git_url}?ref=main&shallow=1"),
         format!("{git_url}?ref=main&dir=sub"),
+        format!("{git_url}?shallow=1&submodules=1"),
+        format!("{git_url}?shallow=1&lfs=1"),
+        format!("{git_url}?shallow=1&exportIgnore=1"),
         format!("file://{archive}"),
         format!("tarball+file://{archive}"),
         format!("file://{archive}?dir=sub"),
@@ -993,6 +996,16 @@ fn rev_count() {
     git(&cnt, &["commit", "-q", "-m", "one"]);
     git(&cnt, &["commit", "-q", "--allow-empty", "-m", "two"]);
     f.check("revCount: clean tree", &format!("{c}#meta"), &[]);
+    f.check(
+        "revCount: clean tree with shallow=1",
+        &format!("git+file://{c}?shallow=1#meta"),
+        &[],
+    );
+    f.check(
+        "revCount: clean tree with shallow=0",
+        &format!("git+file://{c}?shallow=0#meta"),
+        &[],
+    );
     let shallow = f.w("count-shallow");
     git(
         &w,
@@ -1006,6 +1019,13 @@ fn rev_count() {
         ],
     );
     f.check("revCount: shallow clone", &format!("{shallow}#meta"), &[]);
+    for query in ["", "?shallow=0", "?shallow=1"] {
+        f.check(
+            &format!("revCount: URL of a shallow clone, '{query}'"),
+            &format!("git+file://{shallow}{query}#names"),
+            &[],
+        );
+    }
 
     // `git rev-list` fails here: a run that does not read the count starts
     // none, and one that reads it takes the count the store kept

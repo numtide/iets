@@ -214,6 +214,7 @@ mod tests {
             scm: &Ledger,
             root: root.clone(),
             subdir: "sub".into(),
+            shallow: None,
         };
         assert_eq!(r.source, tracked);
         let url = format!("ledger+file://{}?dir=sub", internal_string(&root));

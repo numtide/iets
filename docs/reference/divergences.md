@@ -650,7 +650,8 @@ libarchive stacks its filters without a bound.
 ## `revCount` of a source tree
 
 The value of `revCount` is that of Nix, and the attribute is there when
-Nix gives one: a clean tree with its full history. It differs in these ways:
+Nix gives one: on a clean tree, unless the reference has `shallow=1` or is a
+plain path to a shallow clone. It differs in these ways:
 
 - **A read gives a warning.** `revCount` is deprecated in iets. The lint
   `rev-count` (`docs/reference/lints.md`) reports a read of

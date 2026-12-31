@@ -129,11 +129,14 @@ pub enum SourceRef {
     Path(PathBuf),
     /// A directory inside the working tree of an SCM: only what the SCM
     /// tracks is copied, with the working tree's contents
-    /// (git.cc:getAccessorFromWorkdir).
+    /// (git.cc:getAccessorFromWorkdir). `shallow` is what a URL says, and it
+    /// alone decides whether a clean tree has a `revCount`. `None` is a plain
+    /// path, where a shallow clone has none (git.cc:localRepoURL).
     Tracked {
         scm: &'static dyn scm::Scm,
         root: PathBuf,
         subdir: String,
+        shallow: Option<bool>,
     },
     /// A local Git working tree with its submodules (`?submodules=1`).
     Submodules { root: PathBuf, subdir: String },
@@ -199,8 +202,18 @@ impl Tree {
 pub fn tree(ev: &mut Evaluator, r: &SourceRef, pos: Pos) -> EvalResult<Tree> {
     match r {
         SourceRef::Path(dir) => local::path_source(ev, dir, pos),
-        SourceRef::Tracked { scm, root, subdir } => {
-            local::tracked_source(ev, *scm, root, subdir, false, pos)
+        SourceRef::Tracked {
+            scm,
+            root,
+            subdir,
+            shallow,
+        } => {
+            let mut tree = local::tracked_source(ev, *scm, root, subdir, false, pos)?;
+            if let Some(shallow) = shallow {
+                let counts = !shallow && tree.rev().is_some();
+                tree.counter = counts.then(|| (*scm, root.clone()));
+            }
+            Ok(tree)
         }
         SourceRef::Submodules { root, subdir } => {
             let git = scm::named("git").expect("iets knows git");

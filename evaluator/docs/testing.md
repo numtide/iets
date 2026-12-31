@@ -171,7 +171,7 @@ These ran before the work for large evaluations came in, and not again after it:
 Linux with pages of 16 KiB.
 
 These ran before the repairs for little memory, and not again after them: `ways` and `garbage` with ThreadSanitizer, ThreadSanitizer on ARM,
-`sanitize.sh order`, `litmus/run.sh real`, `old-processor`, and `host/run.sh` with one processor.
+and `litmus/run.sh real`.
 
 The Neoverse N1 also ran a Linux with pages of 16 KiB: the unit tests, all scripts in `package/`, and `platform.sh eight system random`. The
 results are the same. Six cases of `garbage` need more memory than their limit, which is for pages of 4 KiB. Nix needs more there, too.

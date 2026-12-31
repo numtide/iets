@@ -115,6 +115,13 @@ pub struct Phase {
 
 /// One transport, as the dispatcher uses it.
 pub trait Backend {
+    /// True when the backend does not register `.drv` files and prunes
+    /// derivations whose declared outputs are all already present in the store,
+    /// so sources reachable only beneath them need not be uploaded.
+    fn prunes_by_output(&self) -> bool {
+        false
+    }
+
     /// The subset of `paths` the store already has, by store path base name.
     fn query_valid(
         &mut self,

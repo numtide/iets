@@ -106,21 +106,47 @@ impl Uploader for PlanUpload<'_> {
             .as_ref()
             .filter(|(asked, _)| asked == roots)
             .map(|(_, valid)| valid);
-        let missing = plan.query_missing(roots, valid, &mut |paths| {
+        let by_output = b.prunes_by_output();
+        let mut query = |paths: &[StorePath]| {
             queried += paths.len();
             b.query_valid(&paths.iter().collect::<Vec<_>>(), on_event)
-        })?;
+        };
+        let missing = if by_output {
+            plan.query_missing_by_output(roots, &mut query)?
+        } else {
+            plan.query_missing(roots, valid, &mut query)?
+        };
         let (fetched, missing_sources): (Vec<StorePath>, Vec<StorePath>) = plan
             .sources
             .iter()
             .filter(|p| missing.contains(p))
             .cloned()
             .partition(|p| plan.fetched.contains_key(p));
-        let missing_drvs: Vec<&Object> = plan
-            .drvs
-            .iter()
-            .filter(|o| missing.contains(o.store_path()))
-            .collect();
+        let missing_drvs: Vec<&Object> = if by_output {
+            // Keep the pruned frontier (roots and direct input drvs of
+            // unpruned drvs) so `--dry-run` can still emit `PrunedNode` stubs.
+            let mut keep: HashSet<&StorePath> =
+                roots.iter().filter(|p| p.is_derivation()).collect();
+            for o in &plan.drvs {
+                if let Object::Drv {
+                    path, references, ..
+                } = o
+                    && missing.contains(path)
+                {
+                    keep.insert(path);
+                    keep.extend(references.iter().filter(|r| r.is_derivation()));
+                }
+            }
+            plan.drvs
+                .iter()
+                .filter(|o| keep.contains(o.store_path()))
+                .collect()
+        } else {
+            plan.drvs
+                .iter()
+                .filter(|o| missing.contains(o.store_path()))
+                .collect()
+        };
 
         let t1 = Instant::now();
         let resolved = plan.resolve(&missing_sources, self.locate)?;

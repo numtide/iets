@@ -934,9 +934,27 @@ in derivation {
             .unwrap()
             .clone()
     };
-    // Seed dep's output in the store so the second build prunes dep and its leaf source.
-    {
+    // Seed only dep's output (dropping leaf.txt) so the second build proves
+    // leaf.txt is neither queried nor re-uploaded beneath a pruned dependency.
+    let leaf_digest = {
         let mut st = store.lock().unwrap();
+        assert_eq!(st.uploaded.len(), 1);
+        let leaf_d = digest20(
+            st.uploaded[0]
+                .header
+                .info
+                .as_option()
+                .unwrap()
+                .store_path
+                .as_option()
+                .unwrap()
+                .digest
+                .as_deref()
+                .unwrap(),
+        );
+        st.objects.clear();
+        st.uploaded.clear();
+        st.queried_digests.clear();
         let key = digest20(dep_out.digest.as_deref().unwrap());
         st.objects.insert(
             key,
@@ -948,7 +966,8 @@ in derivation {
                 payload: StoredPayload::Inline(Bytes::from_static(b"cached")),
             },
         );
-    }
+        leaf_d
+    };
 
     let out = stdout(&ok(env.cmd().args([
         "build",
@@ -957,6 +976,17 @@ in derivation {
         expr.to_str().unwrap(),
     ])));
     assert!(out.trim().ends_with("-top"));
+    {
+        let st = store.lock().unwrap();
+        assert!(
+            st.uploaded.is_empty(),
+            "source under pruned dep must not be uploaded"
+        );
+        assert!(
+            !st.queried_digests.contains(&leaf_digest),
+            "source under pruned dep must not be queried"
+        );
+    }
 
     let bs = builder.lock().unwrap();
     let second = &bs.builds[1];
@@ -1158,6 +1188,73 @@ fn dry_run_and_failure_exit_codes_and_eval_store_rejection() {
             .unwrap(),
     );
     assert!(err.contains("--submit"), "unexpected stderr: {err}");
+}
+
+/// The fifth level is where the graph is expanded in one go, and a dry run has
+/// no inputs of a derivation whose outputs are present.
+#[test]
+fn dry_run_prunes_a_deep_dependency() {
+    let store = Arc::new(Mutex::new(StoreState::default()));
+    let builder = Arc::new(Mutex::new(BuildState {
+        supports_plan: true,
+        ..BuildState::default()
+    }));
+    let server = RunningServer::http(combined_router(Arc::clone(&store), Arc::clone(&builder)));
+
+    let env = bin();
+    let expr = r#"
+let
+  mk = name: dep: derivation {
+    inherit name dep;
+    system = "x86_64-linux";
+    builder = "/bin/sh";
+  };
+in mk "d0" (mk "d1" (mk "d2" (mk "d3" (mk "d4" (mk "d5" "none")))))
+"#;
+
+    // The build records d4's output path, the only object the dry run finds.
+    let _ = ok(env
+        .cmd()
+        .args(["build", "--builder", &server.url, "-E", expr]));
+    let d4_out = {
+        let bs = builder.lock().unwrap();
+        let d4 = bs.builds[0]
+            .builds
+            .iter()
+            .find(|b| b.derivation_path.as_option().unwrap().name.as_deref() == Some("d4.drv"))
+            .unwrap();
+        static_realised(&d4.outputs)[0]
+            .store_path
+            .as_option()
+            .unwrap()
+            .clone()
+    };
+    {
+        let mut st = store.lock().unwrap();
+        st.objects.clear();
+        st.objects.insert(
+            digest20(d4_out.digest.as_deref().unwrap()),
+            StoredObj {
+                info: ObjectInfo {
+                    store_path: MessageField::some(d4_out),
+                    ..ObjectInfo::default()
+                },
+                payload: StoredPayload::Inline(Bytes::from_static(b"cached")),
+            },
+        );
+    }
+
+    let plan = stdout(&ok(env.cmd().args([
+        "build",
+        "--builder",
+        &server.url,
+        "--dry-run",
+        "--json",
+        "-E",
+        expr,
+    ])));
+    assert!(plan.contains("-d3.drv"), "unexpected plan: {plan}");
+    assert!(!plan.contains("-d4.drv"), "unexpected plan: {plan}");
 }
 
 #[test]

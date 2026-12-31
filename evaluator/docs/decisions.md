@@ -23,6 +23,12 @@ What was decided, why, and what was tried without a gain. Numbers are from an AM
     On macOS: one for each fast processor, at most 8.
 12. **Compare instructions first**, then memory. The place of the code changes the cycles of a build by 4 to 5 %, so a claim below that needs five places.
 13. **The random tools find less than half of the faults** that somebody puts into the threads. So a clean run is no proof, and a second reader looks for races.
+14. **Three readers of the grammar**, because each gives another answer. `parse.rs` makes the tree, and it leaves out long values. `quick.rs` reads the whole
+    text, and says only "good" or "not sure". `exact.rs` has the tables of Nix. It gives the message of Nix and the order of its names, but it is slow. So the quick
+    one is first, and a doubt goes to the exact one. A server needs 3,806 M without a check, 4,389 M with the quick one first (`--check import`), and 9,302 M
+    with only the exact one (`--check all`). For hello: 290, 328 and 717 M. The library has the quick one first since 1d5d7493, also with one thread.
+    The check of a server went from 1,058 to 606 M when the quick one lost its symbols (2808de09). The danger is a "good" for a wrong text:
+    `front.sh agree` and `front.sh fuzz` compare the three.
 
 ## Do not try again in this form
 

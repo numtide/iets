@@ -37,25 +37,32 @@ the steps, after a second evaluation of what failed (`details.rs`).
 | Files in `crates/eval/src` | Subject |
 |---|---|
 | `word` `sys` `lanes*` `maps` `heap` `heap/*` `sym` `shape` `set` `table` | words, memory, names, sets |
-| `lex` `strings` `scan` `lanes_scan` `skip` `parse` `exact` `grammar` `quick` `show` `check` `passed` `words` `tree_text` | the front end. `../grammar` has the grammar of Nix |
+| `padded` `lex` `strings` `scan` `lanes_scan` `skip` `parse` `exact` `grammar` `quick` `check` `words` `tree_text` | the front end. `../grammar` has the grammar of Nix |
 | `code` `room` `gen` `source` `verify` `disasm` `origin` `pos` | code and positions |
 | `image` `image/*` | code from another process |
 | `run` `slow` `ops` `equal` `error` `assert` `details` `report` `rank` `alias` `depth` `dynamic_function` | evaluation and errors |
 | `builtins/*` `regex` `escape` `json` `toml` `version` | builtins |
-| `ctx` `hash` `spath` `nar` `pipe` `drv` `files` `internal` `added` `store` `daemon` `sqlite` `git` `flake` `settings` | derivations, files, stores |
-| `print` `print_xml` `cli` `main` | the program |
+| `ctx` `hash` `spath` `nar` `pipe` `drv` `files` `internal` `added` `settings` | derivations and files |
+| `print` `print_xml` `colors` | values as text |
 | `collect` `collect/*` `by_word` | the collector |
-| `par` `par/*` `team` `offer` `height` `early` `ahead` `cli/threads` | several threads |
+| `par` `par/*` `team` `offer` `height` `early` `ahead` | several threads |
 | `host` `host/*` `builtins/host` | a host such as Nix |
+| `store` `daemon` `sqlite` `git` `flake` `flake/*` `passed` `show` `cli` `cli/*` `main` | **only the test program** |
+
+With a host, Nix does the work of the last row: `OF_NIX` in `builtins/host.rs` names the builtins that fetch. So a fault there is no fault of
+the product. The library runs only small parts: the types `Trouble` and `Reference` of `store.rs`, `hashed` of `passed.rs`, and `member` and
+`entries` of `flake/lock.rs`. `disasm` is for debug builds and tests.
 
 `crates/embed` is the static library. `crates/native` has areas of memory, faults, a second program in the same process, SHA-256
-and files; its `examples/speed.rs` measures them.
+and files; its `examples/speed/` measures them.
 
 `vm.rs` has the struct `Vm`. Each module has a struct of its own there (`SetState`, `Drvs`, `Files`, ..): add a field to that struct, and
 not to `Vm`. An option goes to `Options`.
 
-`unsafe` is in the files of the heap, the sets, the tables, the loop, the threads, the collector, the images and the host, and in no other file of
-this crate. `docs/heap.md` has its rules.
+`unsafe` is only in these files of the crate, and `docs/heap.md` has its rules. No builtin has it, and no reader of the grammar.
+
+- The loop: `run` `slow` `depth` `code` `verify`. The heap: `heap` `heap/views` `set` `shape` `table` `sym` `ctx` `sys` `padded` `lanes*` `collect` `collect/*`.
+- Threads, images and the host: `par` `par/*` `team` `offer` `height` `early` `ahead` `image` `image/load` `host` `host/*`. The start: `main`.
 
 ## What is fixed
 
@@ -85,9 +92,10 @@ See `alias.rs`.
 
 Each of these functions compiles the unit again if it needs to. So call them only for an error or for a printer.
 
-- `code_pos(pc)`: the operation that has the word at `pc`. `code_pos_before(pc)`: the operation that waits for a value.
-- `code_traces(pc)`: the lines that Nix adds for the expressions around the operation, from the inside out.
-- `dynamic_name_pos(pc)`: the expression of the name in `a.${x}`. `function_pos(b)`, `argument_pos(b, i)`: the function that runs.
+- `code_pos(pc)`: the operation that has the word at `pc`. A control record has the address after its operation: see `Step::Before`.
+- `code_traces(pc, known)`: the lines that Nix adds for the expressions around the operation, from the inside out. `known` has the values of
+  dynamic names that a second evaluation found.
+- `used_pos(pc)`: the expression that the operation uses, such as `x` in `a.${x}`. `function_pos(b)`, `argument_pos(b, i)`: the function that runs.
 - `attr_pos(origin, name)`: for `unsafeGetAttrPos`, only in files. `attr_place(origin, name)`: for messages, also in `-E`.
 - `known_value(cell)`: the value that a printer shows. A long string can be late code here, and Nix has its value from the start.
 
@@ -113,25 +121,70 @@ With a host, all of this is the work of the host.
 
 ## Add a builtin
 
-1. Write `fn name(vm: &mut Vm, a: Args) -> Answer` in the file of its subject. Read an argument with `vm.arg(a, 0)`, then `vm.need_string`,
-   `vm.need_list` and the like. They force it, in the order of the Nix function.
-2. Add a line to `builtins!` there: `"__name" 2 Cell name;`. Use `Value` only if Nix forces the last argument first.
-3. A builtin with an experimental feature also goes to `EXPERIMENTAL` in `builtins/mod.rs`.
-4. Say in `builtins/limits.rs` what limits its cost. See "Work ahead" in `docs/threads.md`.
+1. Write `fn name(vm: &mut Vm, a: Args) -> Answer` in the file of its subject. Read the arguments in the order of the Nix function, each one with
+   the reason of Nix: `vm.need(Vm::need_function, vm.arg(a, 0), why)`, `vm.set_for(cell, why)`, `vm.list_for(cell, why)`. They force it.
+   For all names of a set, take `whole_set_for`.
+2. Add a line to `builtins!` there: `"__name" 2 Cell name;`. With `__`, only the global name has them.
+3. Use `Value` only if Nix forces the last argument first. Then the loop forces it before your function runs. So an error inside of it does not
+   get your reason. If the reason is one of `need`, add it to `ARGUMENT_TEXTS` in `error.rs`, too, or this line of the trace is missing. A set, a list
+   and a coercion need no row. If Nix has one more level of calls there, add the name to `NESTING` in `depth.rs`.
+4. A loop that calls a function or forces cells needs a `safe_point!`. Read "The collector" in `docs/heap.md` first. `filter` in `builtins/lists.rs` is
+   a model. For a set, use `vm.see_in_order(set, |vm, name, cell| ..)`. It has the order of Nix, and it keeps the set, so no safe point may be inside.
+5. Say in `builtins/limits.rs` what limits its cost. See "Work ahead" in `docs/threads.md`.
+6. Add the name to the test `has_the_names_of_nix` in `builtins/mod.rs`, and to `cases/first_names.txt` where Nix makes it: no test tells that it is
+   missing there. A builtin with an experimental feature also goes to `EXPERIMENTAL`. With a host, a builtin exists only if Nix has it, too.
+7. Record cases with real Nix: `cases/run.sh` for values and messages, `tests/traces.sh` for `cases/traces.txt`.
 
-Call a function with `vm.called(f, &[x])`. Return a cell without a force if the result is an argument. A string that you make can be an
-older object with the same bytes and context, so never change one.
+Call a function with `vm.called(f, &[x])`, and only then give its result to `need`: Nix has no reason for an error inside of the call. The line "while
+calling the 'name' builtin" comes by itself. Return a cell without a force if the result is an argument. Make a set with `vm.set_of(&mut pairs, origin)`:
+the origin, such as `vm.origin_of(set)`, has the positions of the names. If no name stays, take `vm.new_empty_set()`. A string that you make can be an older
+object with the same bytes and context, so never change one.
 
 ## Add an operation
 
-1. Add it to `operations!` in `code.rs`, with its operands and its use of the operand stack. The verifier and the disassembler read this
-   table.
+1. Add it to `operations!` in `code.rs`, with its operands and its use of the operand stack. The disassembler and the images read this table. A new kind
+   of `Arg` or `Operand` also goes to `collect/uses.rs`, or the collector frees what the operation needs.
 2. Emit it in `gen.rs`.
-3. Add an arm in `run.rs`. The last arm is `unreachable_unchecked`, so an operation without an arm is undefined behavior. Rare work goes to
+3. Add an arm to `Verifier::words` in `verify.rs`: what it takes and what is in `acc` after it. Without an arm, each debug build stops.
+4. Add an arm in `run.rs`. The last arm is `unreachable_unchecked`, so an operation without an arm is undefined behavior. Rare work goes to
    a function in `slow.rs` with `#[cold]` or `#[inline(never)]`.
-4. Add an expression to `CASES` in `gen.rs`. A test there fails if an operation is never made.
+   - `save!()` comes before each function that can evaluate, print or make a message. Without it, only `fail_set` and the like are right: they make
+     no message yet. `pc` is still at the operation then, and for `Next::Fail`, too.
+   - If the function has a safe point, the frame can move: `(*cs).fp = word_of(fp)` before the call and `fp = at((*cs).fp)` after it, as in `JEQ`.
+5. Look at the lists that name operations. If a new one is missing there, no test may tell:
+   - `details.rs`: `takes_name`, `finds_name`, `selection` and `is_quiet`, for an operation of a selection. Else a line of the trace is missing.
+   - `depth.rs`: `operators_from`, for an operator that is a call in Nix. It needs an operand `Length`, and `check_operator!()` in its arm. Else "stack
+     overflow" comes at another depth.
+   - `collect/uses.rs`: `look` and `step`, if it opens or closes a frame or fills slots. `ends_run` in `code.rs`, if nothing follows it.
+6. Add an expression to `CASES` in `gen.rs`. A test there fails if an operation is never made.
 
 A debug build verifies each new unit, and compiles it twice to compare the results. `vm.show_body(b)` is the disassembler.
+
+## Add an operator
+
+Three readers know the grammar, and each has its own list of operators. `docs/decisions.md` says why. In this order:
+
+| Place | What to add | If you forget it |
+|---|---|---|
+| `lex.rs` | a `Tok`, and its byte in `single`. Two bytes: a line in `mark`, and `class::SECOND` for the second one | `front.txt` |
+| `../grammar/nix.y` | the token, its level and its rule, as Nix has them. `make.sh` there writes `grammar.rs` | `front.txt`, and `make.sh --compare PARSER_Y` with the file of Nix |
+| `exact.rs` | a `Symbol` at the place that the token has in `nix.y`, and an arm in `symbol_of` | the compiler; `front.txt` for the place |
+| `parse.rs` | a `NodeKind`, its answer in `is_call_in_nix`, and a row in `OPERATORS` | the compiler; `front.txt` for the row |
+| `quick.rs` | the first byte in `STARTS`, and the operator in `operators_here`, or in `operand` if it stands before its value | `front.txt`, if a case has the operator in parentheses or in a binding. Else **no test**: each file with it then needs the exact reader, too |
+| `gen.rs` | `code` and `jump`. An operator that is only a call uses `call_operator` | the compiler |
+| `tree_text.rs` | `node`, and `open_call` if it is a call in Nix | the compiler; a panic in `open_call` |
+| `sym.rs`, `cases/first_names.txt` | the name of its function, where Nix has it in its order | the compiler for `sym.rs`; **no test** for the place and the second file |
+| `tests/fuzz/src`, `tests/front/src/fuzz.rs` | `any_operator` and the function of its type, such as `int`, in `make.rs`; `strength` in `tree.rs`; `OPERATORS` in `state.rs`; its function in `HIDDEN_FUNCTIONS` of `data.rs`; `BITS` in the second file | **no test.** No random program has it |
+
+Then add the builtin, and the operation if it has its own. Record cases for `cases/front.txt` with `tests/front/front.sh BIN record`. If a case calls the
+function by its name, `GLOBALS` in `fronttest.rs` needs this name. At the end, ask `frontprobe agree FILE` about a file with the operator: it names each
+reader that is not right. For this, the file must have no global names, or `NIX_GLOBALS` must name a file with them. `front.sh` makes one,
+`$OUT/front/globals`.
+
+The gate finds a gap in `quick.rs` only with files of Nixpkgs, and it reads one of eight. If a file has the operator in parentheses or in a binding, the
+gate says "skip.rs is wrong". Else it fails only if more than 1 % of the good files are too hard for `quick.rs`.
+
+For a new kind of node that is no operator, look at `position_of` in `source.rs`, too. It gives the place of the node for each kind that it does not name.
 
 ## Rules for the loop
 

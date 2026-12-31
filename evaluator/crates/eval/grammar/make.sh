@@ -58,5 +58,5 @@ fi
   names=$(sed -n '/yy_sname\[\] =/,/YY_NULLPTR/p' "$work/mine.cc" | tr -d '\n' | sed 's/^[^{]*{//; s/"[$]accept.*//')
   echo "pub const NAMES: [&str; TOKENS] = [$names];"
 } > "$work/grammar.rs"
-rustfmt --edition 2024 --config-path ../rustfmt.toml "$work/grammar.rs"
+rustfmt --edition 2024 --config-path ../../../rustfmt.toml "$work/grammar.rs"
 cp "$work/grammar.rs" ../src/grammar.rs

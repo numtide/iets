@@ -1350,3 +1350,63 @@ error:
        … while evaluating the return value of the function passed to builtins.concatMap
 
        error: expected a list but found a set: { }
+>> let f = x: y: 1; or = 2; in assert (f 1) or == 3; 1
+error:
+       … while evaluating the condition of the assertion '(((f 1) or) == 3)'
+         at «string»:1:29:
+            1| let f = x: y: 1; or = 2; in assert (f 1) or == 3; 1
+             |                             ^
+
+       error: an integer with value '1' is not equal to an integer with value '3'
+>> let f = x: y: 1; or = 2; in assert [ ((f 1) or 3) ((f or) 1) ((1 - 2) or) (<a> or) ((f.b) or) ] == 3; 1
+error:
+       … while evaluating the condition of the assertion '([ (((f 1) or 3)) ((f or 1)) (((__sub 1 2) or)) (((__findFile __nixPath "a") or)) (((f).b or)) ] == 3)'
+         at «string»:1:29:
+            1| let f = x: y: 1; or = 2; in assert [ ((f 1) or 3) ((f or) 1) ((1 - 2) or) (<a> or) ((f.b) or) ] == 3; 1
+             |                             ^
+
+       error: a list of value '[ «thunk» «thunk» «thunk» «thunk» «thunk» ]' is not equal to an integer of value '3'
+>> let f = x: y: false; or = 2; in assert (f 1) or || 1 > 2 && f 1 (f or); 1
+error: assertion '(((f 1) or) || ((__lessThan 2 1) && (f 1 (f or))))' failed
+       at «string»:1:33:
+            1| let f = x: y: false; or = 2; in assert (f 1) or || 1 > 2 && f 1 (f or); 1
+             |                                 ^
+>> let f = x: y: 1; or = 2; in assert { a = { b = (f 1) or; c = [ "a long text, which is read later than the rest" ]; }; } == { }; 1
+error:
+       … while evaluating the condition of the assertion '({ a = { b = ((f 1) or); c = [ ("a long text, which is read later than the rest") ]; }; } == { })'
+         at «string»:1:29:
+            1| let f = x: y: 1; or = 2; in assert { a = { b = (f 1) or; c = [ "a long text, which is read later than the rest" ]; }; } == { }; 1
+             |                             ^
+
+       error: attribute names of attribute set '{ a = «thunk»; }' differs from attribute set '{ }'
+>> let f = x: y: throw "e"; or = 1; a = { }; in a.${(f 1) or}
+error:
+       … while evaluating the attribute '"${((f 1) or)}"'
+         at «string»:1:46:
+            1| let f = x: y: throw "e"; or = 1; a = { }; in a.${(f 1) or}
+             |                                              ^
+
+       … from call site
+         at «string»:1:50:
+            1| let f = x: y: throw "e"; or = 1; a = { }; in a.${(f 1) or}
+             |                                                  ^
+
+       … while calling 'f'
+         at «string»:1:12:
+            1| let f = x: y: throw "e"; or = 1; a = { }; in a.${(f 1) or}
+             |            ^
+
+       … while calling the 'throw' builtin
+         at «string»:1:15:
+            1| let f = x: y: throw "e"; or = 1; a = { }; in a.${(f 1) or}
+             |               ^
+
+       error: e
+>> let x = { p = 1; r = 1; }; y = { q = 2; b = 1; }; in assert { a = { inherit (x) p; text = "a long text, so that this set is read later"; inherit (y) b; }; a = { inherit (y) q; inherit (x) r; }; } == 3; 1
+error:
+       … while evaluating the condition of the assertion '({ a = { inherit (x) p; inherit (y) b; inherit (y) q; inherit (x) r; text = "a long text, so that this set is read later"; }; } == 3)'
+         at «string»:1:54:
+            1| let x = { p = 1; r = 1; }; y = { q = 2; b = 1; }; in assert { a = { inherit (x) p; text = "a long text, so that this set is read later"; inherit (y) b; }; a = { inherit (y) q; inherit (x) r; }; } == 3; 1
+             |                                                      ^
+
+       error: a set of value '{ a = «thunk»; }' is not equal to an integer of value '3'

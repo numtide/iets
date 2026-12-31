@@ -1034,7 +1034,7 @@ impl Reader<'_> {
         if end.byte == b'}' && !self.tables.runs.is_over { end.at + 1 } else { self.stop().at }
     }
 
-    /// `"…"`, with the steps of `skip::walk`.
+    /// `"…"`, with the steps of `skip::string_part`. This one stops at a zero byte, too.
     fn string(&mut self, open: Place) -> Place {
         let mut at = open.at + 1;
         let mut is_text = true;
@@ -1058,7 +1058,7 @@ impl Reader<'_> {
         next
     }
 
-    /// `''…''`, with the steps of `skip::walk`.
+    /// `''…''`, with the steps of `skip::indented_part`. This one stops at a zero byte, too.
     fn indented_string(&mut self, open: Place) -> Place {
         if self.byte(open.at + 1) != b'\'' || is_in_word(self.text, self.floor, open.at) {
             return self.stop();

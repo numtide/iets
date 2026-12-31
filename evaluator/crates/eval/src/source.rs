@@ -208,13 +208,10 @@ pub(crate) fn position_of(tree: &Tree, text: Padded, n: u32) -> Byte {
     }
 }
 
-/// The first byte of an expression that ends before `end`, with the parentheses around it. The node of a binary operator
-/// has the position of the operator, and parentheses have no node.
+/// The first byte of an expression that ends before `end`, with the parentheses around it, which have no node.
 pub(crate) fn start_of(tree: &Tree, text: Padded, n: u32, end: u32) -> Byte {
     let node = tree.node(n);
-    let is_binary = (NodeKind::Equal as u32..=NodeKind::Concat as u32).contains(&(node.kind as u32));
-    let has_left_side = is_binary || node.kind == NodeKind::Has;
-    let mut start = if has_left_side { start_of(tree, text, node.a, node.at) } else { node.at };
+    let mut start = if node.kind.is_infix() { start_of(tree, text, node.a, node.at) } else { node.at };
     loop {
         let before = text[..start as usize].trim_ascii_end();
         let open = before.len() as u32;

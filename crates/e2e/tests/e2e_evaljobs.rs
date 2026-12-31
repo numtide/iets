@@ -1241,3 +1241,50 @@ fn dump_drvs_writes_the_closure_of_each_job(bin: Iets, #[values("0", "4096")] ma
     assert_eq!(dump("jobs", jobs), ["a.drv", "b.drv", "base.drv"]);
     assert!(dump("empty", "{ }").is_empty());
 }
+
+/// `eval-jobs --flake` looks the fragment up directly in `outputs`, like
+/// nix-eval-jobs, without forcing `packages` or `legacyPackages`.
+#[rstest]
+fn flake_fragment_selects_directly_from_outputs(
+    bin: Iets,
+    #[values("0", "4096")] max_memory: &str,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let flake = r#"{
+  outputs = { self }: {
+    packages = throw "must not force packages";
+    legacyPackages = throw "must not force legacyPackages";
+    custom.x = {
+      job = derivation { name = "job"; system = "x86_64-linux"; builder = "/bin/sh"; };
+    };
+  };
+}
+"#;
+    fs::write(dir.path().join("flake.nix"), flake).unwrap();
+    fs::write(
+        dir.path().join("flake.lock"),
+        r#"{"nodes":{"root":{}},"root":"root","version":7}"#,
+    )
+    .unwrap();
+    let run = |frag: &str| {
+        let target = format!("path:{}#{frag}", dir.path().display());
+        let mut c = bin.cmd();
+        c.args(["eval-jobs", "--no-instantiate", "--no-cache"])
+            .args(["--max-memory-size", max_memory, "--flake", &target]);
+        c.output().unwrap()
+    };
+    for frag in ["custom.x", ".custom.x"] {
+        let o = run(frag);
+        assert!(o.status.success(), "{frag}: {}", stderr(&o));
+        let line: Value = serde_json::from_str(stdout(&o).trim()).unwrap();
+        assert_eq!(line["attr"], "job", "{frag}");
+    }
+    let missing = run("missing");
+    assert!(!missing.status.success());
+    let err = stderr(&missing);
+    assert!(
+        err.contains("does not provide attribute 'missing'"),
+        "{err}"
+    );
+    assert!(!err.contains("must not force"), "{err}");
+}

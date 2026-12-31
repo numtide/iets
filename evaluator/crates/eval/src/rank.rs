@@ -6,6 +6,9 @@
 //! `words.rs` says whether a file can have a name, and `exact.rs` reads only these files. The first searches look for the
 //! names in each text. After some of them, an index of all names costs less.
 //!
+//! Nix itself also visits sets in this order, but it gets only the names of the values that cross the border. So a symbol of
+//! Nix gets its number from its place in this log (`number_for_host`).
+//!
 //! With several threads, no log has this order. Then these functions give any order, and only inside of `Vm::unordered`.
 
 use std::cmp::Reverse;
@@ -72,6 +75,13 @@ pub struct Ranks {
     absent: HashMap<Sym, u32>,
     /// The names that `exact.rs` found in a file.
     files: HashMap<FileId, Rc<[Sym]>>,
+    /// Those of `files` that are not from an image.
+    new: Vec<FileId>,
+    /// No image has the names of these files.
+    absent_files: HashSet<FileId>,
+    /// Where the numbers of the next event start, for the symbols of the host. Each event has room for as many as it can make.
+    /// Empty without a host.
+    numbers: Vec<u32>,
 }
 
 impl Ranks {
@@ -100,6 +110,9 @@ impl Ranks {
             indexed: 0,
             absent: HashMap::default(),
             files: HashMap::default(),
+            new: Vec::new(),
+            absent_files: HashSet::default(),
+            numbers: Vec::new(),
         }
     }
 
@@ -153,7 +166,27 @@ impl Ranks {
         }
         let mut seen = HashSet::<Sym>::default();
         made.retain(|&name| seen.insert(name));
-        self.files.insert(file, made.into());
+        if self.files.insert(file, made.into()).is_none() {
+            self.new.push(file);
+        }
+    }
+
+    pub(crate) fn names_of_files(&self) -> impl Iterator<Item = (FileId, &[Sym])> {
+        self.files.iter().map(|(&file, names)| (file, &names[..]))
+    }
+
+    /// The names that no image has.
+    pub(crate) fn new_names(&self) -> impl Iterator<Item = (FileId, &[Sym])> {
+        self.new.iter().map(|file| (*file, &self.files[file][..]))
+    }
+
+    /// The host has made these names, in this order, since the last call. At the first call, these are all that it has.
+    pub(crate) fn note_names_of_host(&mut self, names: &[Sym]) {
+        if !self.numbers.is_empty() {
+            return names.iter().for_each(|&name| self.note(name));
+        }
+        self.known = names.iter().zip(0..).map(|(&name, i)| (name, (0, i))).collect();
+        self.numbers = vec![names.len() as u32];
     }
 
     fn count_search(&mut self, event: u32, size: usize) {
@@ -343,9 +376,9 @@ impl Vm {
         let mut event = wanted.iter().map(|name| absent(&self.ranks, name)).min().unwrap_or(end);
         while event < end && wanted.len() > enough {
             event += 1;
-            let may_have = match self.ranks.log[event as usize - 1] {
+            let may_have = match self.event(event) {
                 Event::Name(name) => wanted.contains(&name),
-                Event::File(file) if !self.ranks.files.contains_key(&file) => {
+                Event::File(file) if !self.has_names(file) => {
                     let text = self.files.text(file);
                     self.ranks.count_search(event, text.len());
                     filter.may_have_name(text, || self.code.left_out_of(file))
@@ -470,9 +503,9 @@ impl Vm {
     fn search_texts(&mut self, mut events: RangeInclusive<u32>, names: &[(Sym, u32)], filter: &Filter) -> Option<u32> {
         let wanted: HashSet<Sym> = names.iter().map(|&(name, _)| name).collect();
         let end = *events.end();
-        let found = events.find(|&event| match self.ranks.log[event as usize - 1] {
+        let found = events.find(|&event| match self.event(event) {
             Event::Name(name) => wanted.contains(&name),
-            Event::File(file) if !self.ranks.files.contains_key(&file) => {
+            Event::File(file) if !self.has_names(file) => {
                 let text = self.files.text(file);
                 self.ranks.count_search(event, text.len());
                 filter.may_have_name(text, || self.code.left_out_of(file))
@@ -500,8 +533,8 @@ impl Vm {
     }
 
     fn may_make(&mut self, event: u32, name: Sym) -> bool {
-        match self.ranks.log[event as usize - 1] {
-            Event::File(file) => {
+        match self.event(event) {
+            Event::File(file) if !self.has_names(file) => {
                 let mut has_name = false;
                 let wanted = self.syms.text(name);
                 let is_clear = each_name(self.files.text(file), |word| has_name |= word == wanted);
@@ -515,12 +548,13 @@ impl Vm {
     fn index_events(&mut self, end: u32) {
         let events: Range<u32> = self.ranks.indexed + 1..(self.ranks.indexed + STEP).min(end) + 1;
         for event in events {
-            let first = &mut self.ranks.first;
-            if let Event::File(file) = self.ranks.log[event as usize - 1]
-                && !self.ranks.files.contains_key(&file)
-                && each_name(self.files.text(file), |word| add_first(first, sym::hash(word), event))
+            if let Event::File(file) = self.event(event)
+                && !self.has_names(file)
             {
-                continue;
+                let first = &mut self.ranks.first;
+                if each_name(self.files.text(file), |word| add_first(first, sym::hash(word), event)) {
+                    continue;
+                }
             }
             for &name in &*self.names_of_event(event) {
                 add_first(&mut self.ranks.first, sym::hash(self.syms.text(name)), event);
@@ -541,17 +575,31 @@ impl Vm {
 
     /// Finds the names that the event made. No event before it made one of them.
     fn search_event(&mut self, event: u32, names: &[(Sym, u32)]) {
-        let made: HashMap<Sym, u32> = self.names_of_event(event).iter().copied().zip(0..).collect();
+        let made = self.names_of_event(event);
+        if let &[(name, _)] = names {
+            // The host asks for one name after the other, and a table of a large file for each of them costs too much.
+            let k = made.iter().position(|&other| other == name);
+            return self.note_search(event, name, k.map(|k| k as u32));
+        }
+        let made: HashMap<Sym, u32> = made.iter().copied().zip(0..).collect();
         for &(name, _) in names {
-            match made.get(&name) {
-                Some(&k) => _ = self.ranks.known.insert(name, (event, k)),
-                None => _ = self.ranks.absent.insert(name, event),
-            }
+            self.note_search(event, name, made.get(&name).copied());
         }
     }
 
+    fn note_search(&mut self, event: u32, name: Sym, found: Option<u32>) {
+        match found {
+            Some(k) => _ = self.ranks.known.insert(name, (event, k)),
+            None => _ = self.ranks.absent.insert(name, event),
+        }
+    }
+
+    fn event(&self, number: u32) -> Event {
+        self.ranks.log[number as usize - 1]
+    }
+
     fn names_of_event(&mut self, event: u32) -> Rc<[Sym]> {
-        match self.ranks.log[event as usize - 1] {
+        match self.event(event) {
             Event::Name(name) => vec![name].into(),
             Event::Folder(shape) => self.names_of_folder(shape),
             Event::File(file) => self.names_of_file(file),
@@ -563,15 +611,59 @@ impl Vm {
         (0..self.shapes.size(shape)).map(|k| self.shapes.nth_by_name(shape, k).0).collect()
     }
 
+    /// Whether the exact names of the file are there, so that nobody has to read its text.
+    fn has_names(&mut self, file: FileId) -> bool {
+        if self.ranks.files.contains_key(&file) {
+            return true;
+        }
+        if self.ranks.absent_files.contains(&file) {
+            return false;
+        }
+        let names = self.names_from_image(file);
+        let is_there = names.is_some();
+        match names {
+            Some(names) => _ = self.ranks.files.insert(file, names),
+            None => _ = self.ranks.absent_files.insert(file),
+        }
+        is_there
+    }
+
     fn names_of_file(&mut self, file: FileId) -> Rc<[Sym]> {
-        if let Some(names) = self.ranks.files.get(&file) {
-            return Rc::clone(names);
+        if self.has_names(file) {
+            return Rc::clone(&self.ranks.files[&file]);
         }
         let dialect = self.dialect();
         // The table needs all of them.
         let made = for_others(|| exact::read(self.files.text(file), dialect, &mut self.syms, &[])).made;
         self.ranks.keep_names(file, made);
         self.names_of_file(file)
+    }
+
+    /// The number for a new symbol of the host, from 0. A name that Nix makes before it has a lower one, also if the host asks for
+    /// that name later. `None`: there are no more numbers.
+    pub(crate) fn number_for_host(&mut self, name: Sym) -> Option<u32> {
+        let mut order = self.in_order_of_log([name]);
+        self.find_all(&mut order);
+        let (event, k) = self.ranks.known[&name];
+        let room = self.numbers_of_event(event)?;
+        // A file has fewer names than room, but the names of an image can be wrong.
+        room.contains(&(room.start + k)).then_some(room.start + k)
+    }
+
+    fn numbers_of_event(&mut self, event: u32) -> Option<Range<u32>> {
+        const MOST: u32 = 1 << 31;
+        while self.ranks.numbers.len() <= event as usize {
+            let room = match self.event(self.ranks.numbers.len() as u32) {
+                Event::Name(_) => 1,
+                Event::Folder(shape) => self.shapes.size(shape),
+                // Between two names is at least one byte.
+                Event::File(file) => self.files.text(file).len() as u32 / 2 + 1,
+            };
+            let start = *self.ranks.numbers.last()?;
+            self.ranks.numbers.push(start.saturating_add(room));
+        }
+        let (start, end) = (self.ranks.numbers[event.checked_sub(1)? as usize], self.ranks.numbers[event as usize]);
+        (end <= MOST).then_some(start..end)
     }
 
     /// Symbols that have the order of Nix, for all names until now.
@@ -629,6 +721,41 @@ mod tests {
             let ranks: Vec<Sym> = found.iter().map(|&name| right.intern(vm.syms.text(name))).collect();
             assert_eq!(found.len(), names.len());
             assert!(ranks.is_sorted(), "{count} files, index: {is_index}, {odd}");
+        }
+    }
+
+    #[test]
+    fn numbers_for_the_host_have_the_order_of_nix() {
+        for is_index in [false, true] {
+            let (_lock, mut vm) = vm();
+            let start = ["first", "j", "second"].map(|text| vm.syms.intern(text.as_bytes()));
+            vm.ranks.note_names_of_host(&start);
+            let mut texts = vec!["a*b<c-d", "a: b: e", "{ f.g.h.i = {}.j or 1; }", "[ x y z ]"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>();
+            texts.extend(files(60));
+            texts.iter().for_each(|text| _ = vm.eval_text(text.as_bytes(), b"/"));
+            if is_index {
+                vm.ranks.searched = usize::MAX;
+            }
+            let names =
+                (0..100).map(|i| format!("name{i}")).chain("a b c-d e f g h i x y z".split(' ').map(String::from));
+            let names: Vec<Sym> = names.map(|text| vm.syms.intern(text.as_bytes())).collect();
+            // The host asks in another order than that of the texts, and it makes a name itself.
+            let mut found: Vec<(Option<u32>, Sym)> =
+                names.iter().map(|&name| (vm.number_for_host(name), name)).collect();
+            let own = vm.syms.intern(b"only the host");
+            found.push((vm.number_for_host(own), own));
+            vm.eval_text(b"{ later = 1; }", b"/");
+            let later = vm.syms.intern(b"later");
+            found.push((vm.number_for_host(later), later));
+            assert!(found.iter().all(|&(number, _)| number.is_some_and(|number| number >= 3)));
+            found.sort_unstable();
+            assert!(found.windows(2).all(|two| two[0].0 != two[1].0));
+            let mut right = vm.symbols_of_nix();
+            let ranks: Vec<Sym> = found.iter().map(|&(_, name)| right.intern(vm.syms.text(name))).collect();
+            assert!(ranks.is_sorted(), "index: {is_index}");
         }
     }
 }

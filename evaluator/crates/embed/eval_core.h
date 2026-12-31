@@ -31,7 +31,7 @@ extern "C" {
 
 /* It changes with each change of this file. Each side compares `version` and `size` of the tables of the other side for
  * equality. If one is different, there is no core. */
-#define EC_VERSION 11
+#define EC_VERSION 12
 
 typedef struct ec_text {
   const char *data;
@@ -256,6 +256,8 @@ typedef struct ec_values {
 
 enum ec_file_type { EC_MISSING, EC_REGULAR, EC_EXECUTABLE, EC_FOLDER, EC_LINK, EC_SPECIAL, EC_UNKNOWN };
 
+#define EC_LINK_TEXT ((uint64_t)1 << 63) /* see `read` */
+
 typedef void (*ec_put)(void *to, ec_text part);
 typedef void (*ec_put_entry)(void *to, ec_text name, uint32_t type); /* EC_REGULAR: it can be executable; EC_UNKNOWN: ask `type` */
 
@@ -318,12 +320,14 @@ typedef struct ec_host {
    * "." or "..". No function follows a link in the last part of a path; the core walks through links itself.
    * type: *out is an ec_file_type. EC_MISSING is no error. If the evaluation needs the file, the core then calls `read` or
    * `list`, so that Nix makes the message: "Path 'x' in the repository ... is not tracked by Git".
-   * read: *size, and then the bytes of a file in parts, or the text of a link. If they are more than `most`, there is no part. */
+   * read: *size, and then the bytes of a file in parts. If they are more than `most`, there is no part. A link is an error, as in Nix. With
+   * EC_LINK_TEXT as `most`, it is the text of a link, and a file is an error. So a file that becomes a link does not give this text. */
   ec_failure (*type)(void *self, ec_text path, uint32_t *out);
   ec_failure (*read)(void *self, ec_text path, uint64_t most, uint64_t *size, void *to, ec_put put);
   ec_failure (*list)(void *self, ec_text path, void *to, ec_put_entry put);
-  /* May the core read all below this folder itself? Then `put` gets the real folder, one time. Else `put` is not called.
-   * The core may keep a yes until `forget_files`, and it must not follow a link out of the folder. */
+  /* May the core read all below this store path itself? Then `put` gets the real path. Else `put` is not called. The core may keep a yes
+   * until `forget_files`. If the evaluation has forbidden files, `put` gets an empty text after the path. Then the core must not go through
+   * a link, also if one comes there at any moment. If it finds one, it asks the host. */
   ec_failure (*locate)(void *self, ec_text folder, void *to, ec_put put);
 
   /* Is this store object valid? Then *is_valid is 1 and `put` gets its references. An object that `add` got is valid. So is
@@ -452,6 +456,9 @@ typedef struct ec_attribute {
 
 enum ec_json_flag {
   EC_JSON_COPY = 1 << 0,         /* a path becomes its copy in the store: `copyToStore` of Nix */
+  EC_JSON_META = 1 << 1,         /* the `meta` of a package, as `PackageInfo::queryMetaJSON`: only the attributes that `checkMeta`
+                                  * allows, and null without one. Each error is EC_NOT_MINE: the host then asks for one attribute
+                                  * after the other */
 };
 
 enum ec_walk {
@@ -514,7 +521,8 @@ struct ec_core {
    * its start is a text of `file` or "derivation-internal.nix" of the core. The host maps it to its own text. */
   void (*source)(void *self, uint32_t file, ec_text *path, size_t *size);
   /* Nix has made these names since the last call, in this order. It calls this before `file`. Nix keeps the attributes of a
-   * set in the order of their names, so the order decides which error comes first. */
+   * set in the order of their symbols, so the order decides which error comes first. With `symbol`, it is one call before the
+   * first question, for all names of Nix: they have the numbers from 1 on. */
   void (*names)(void *self, const ec_text *names, size_t count);
   /* Files can have changed. The next import reads them again. Values that exist stay as they are. */
   void (*forget_files)(void *self);
@@ -556,6 +564,10 @@ struct ec_core {
    * begin with them. It changes no answer, and nobody can see what they do before the question for it. `need`: enum ec_need.
    * `depth` is that of the questions. The next call ends this one, and so does a failure, but see EC_NEED_SMALL. */
   void (*soon)(void *self, const ec_soon *values, size_t count, uint32_t need, uint32_t depth);
+  /* The number for a new symbol of Nix. The names that the parser of Nix would have made before this one have lower numbers, also if
+   * Nix asks for them later. Most names stay in the core, so between the numbers are holes. 0: from now on, Nix gives the numbers
+   * after the largest one itself, and does not ask again. Only on the asking thread, also inside of a function of the host. */
+  uint32_t (*symbol)(void *self, ec_text name);
 };
 
 /* Starts the core, or returns NULL and writes a reason: another version, an old processor, no room in the address space

@@ -4,6 +4,7 @@
 answers  a second pass gets the answers of Nix from the first one. A wrong one gives another error, or a value in place of an error
 printed  a value without --strict: which parts have a value
 results  more output after a new start of the program, for commands with several results, and the objects in the store
+numbers  the code of Nix visits a set whose names it got in another order than its parser would have made them
 repeated empty sets in a printed value: the second one of the same set is «repeated», and another one is not
 reload   `nix repl`: a file with an error keeps this error until `:r`
 stack    the stack of Nix is full at each place of the change between the two evaluators
@@ -88,6 +89,11 @@ FILES = {
     "many-lists.nix": "builtins.genList (i: let l = [ i { } ]; in { a = l; b = { c = l; d = i; }; e = { f = { g = l; }; }; }) 30000",
     "empty.nix": """{ a = { }; b = { ${null} = 1; }; c = builtins.intersectAttrs { x = 1; } { y = 1; }; d = builtins.mapAttrs (n: v: v) { }; e = removeAttrs { a = 1; } [ "a" ];
       f = x: removeAttrs x [ "a" ]; id = x: x; two = x: [ x x ]; wrong = x: x + 1; }""",
+    # The parser of Nix makes `a1` first. `a2` is in the outer set, so Nix gets it first.
+    "numbers.nix": """let unused = { a1 = 1; type = 1; }; two = x: { a2 = throw "e2"; a1 = throw "e1"; }; drv = derivation { name = "x"; system = "x"; builder = "b"; }; in {
+      a2 = "x"; bad = two 1; same = [ (two 1) (two 2) ]; loud = { a2 = builtins.trace "t2" 2; a1 = builtins.trace "t1" 1; }; other = { a2 = 1; a1 = 1; };
+      lists = { type = "path"; path = "/none"; a2 = [ ]; a1 = { }; }; f = { a2, a1 }: 1; b = drv // { meta.r = two 1; };
+      c = drv // { meta.s = { a2 = builtins.trace "t2" 2; a1 = builtins.trace "t1" (x: x); }; }; }""",
     "broken.nix": "{ v = 3; ",
     "holder.nix": "{ x = import ./broken.nix; }",
     "nested.nix": """n: let f = n: if n == 0 then 1 else [ (f (n - 1)) ]; v = builtins.listToAttrs (builtins.genList (i: { name = "a${toString i}"; value = i; }) 5) // { z = f n; }; in
@@ -129,6 +135,17 @@ def printed():
     if nixpkgs := os.environ.get("NIXPKGS"):
         yield from ([*LAZY, nixpkgs, "-A", name] for name in ("hello", "python3", "stdenv", "lib.systems.examples", "nodejs"))
         yield [*LAZY, "--xml", nixpkgs, "-A", "hello"]
+
+
+def numbers():
+    for form in ([], ["--xml"], ["--json"]):
+        yield from ([*STRICT, *form, "-E", "import ./numbers.nix", "-A", part] for part in ("bad", "same", "loud"))
+    for text in ("builtins.deepSeq x.bad 1", "builtins.elemAt x.same 0 == builtins.elemAt x.same 1", "x.f { }", "({ a0 }: 1) x.other", "builtins.fetchurl x.other",
+                 "fetchGit (x.lists // { url = 1; })", "fetchTarball x.other", "builtins.path x.other", 'builtins.appendContext "x" x.other'):
+        yield [*NEW, f"let x = import ./numbers.nix; in {text}"]
+    yield ["nix", "eval", "-f", "numbers.nix", "", "--apply", "x: builtins.deepSeq x.bad 1"]
+    yield ["nix", "eval", "-f", "numbers.nix", "", "--apply", "x: builtins.deepSeq { b2 = throw \"b2\"; b1 = throw \"b1\"; inherit (x.bad) a2 a1; } 1"]
+    yield from (["nix-env", "-f", "numbers.nix", "-qaP", form, "--meta"] for form in ("--json", "--xml"))
 
 
 def repeated():
@@ -329,13 +346,13 @@ def seconds(program, text, folder):
 
 def main(arguments):
     package = f"{os.path.realpath(arguments[0])}/bin"
-    parts = arguments[1:] or ["answers", "printed", "repeated", "results", "reload", "stack", "stop", "busy", "limits"]
+    parts = arguments[1:] or ["answers", "printed", "numbers", "repeated", "results", "reload", "stack", "stop", "busy", "limits"]
     folder = tempfile.mkdtemp(prefix="orders-")
     for name, text in FILES.items():
         with open(f"{folder}/{name}", "w") as file:
             file.write(text.replace("%s", WORK))
     counts, bad = collections.Counter(), 0
-    makers = {"answers": answers, "printed": printed, "repeated": repeated, "results": results}
+    makers = {"answers": answers, "printed": printed, "numbers": numbers, "repeated": repeated, "results": results}
     commands = [command for part in parts if part in makers for command in makers[part]()]
     if "limits" in parts:
         for name, text, count, most in LIMITS:

@@ -64,8 +64,15 @@ def make_files():
     commit(f"{OUT}/flgit")
     write("/work/foreign-file", "FOREIGN-TOPSECRET\n")
     foreign = shell(f"{real}/nix-store --add /work/foreign-file")
+    write("/work/beside/secret", SECRET)
+    write("/work/beside/value.nix", '"IMPORTED-TOPSECRET"')
+    beside = shell(f"{real}/nix-store --add /work/beside")
+    # `nix-store --add` refuses a link with this name.
+    drv_link = f"/nix/store/{'0' * 32}-link.drv"
+    os.symlink(f"{OUT}/secret", drv_link)
     os.makedirs(IN)
     links = {
+        "link-beside": f"../{os.path.basename(foreign)}", "link-beside-dir": f"../{os.path.basename(beside)}",
         "link-abs": f"{OUT}/secret", "link-rel": "../out/secret", "link-two": "link-abs", "dirlink": "../out",
         "link-proc": "/proc/self/environ", "link-value.nix": f"{OUT}/value.nix", "link-inside": "data", "link-dead": "/work/none",
         "loop-a": "loop-b", "loop-b": "loop-a", "up": "..", "root": "/", "link-store": foreign, "dirdeflink": "../out/dd",
@@ -90,6 +97,7 @@ def make_files():
         "REV_OF_FLAKE": shell(f"git -C {OUT}/flgit rev-parse HEAD"), "REV_OF_REPOSITORY": shell(f"git -C {OUT}/repo rev-parse HEAD"),
         "HASH_OF_DATA": flat_hash(f"{IN}/data"), "HASH_OF_TREE": nar_hash("/work/tree"), "HASH_OF_FIVE": flat_hash(f"{IN}/five.nix"),
         "HASH_OF_SECRET": flat_hash(f"{OUT}/secret"), "ZERO": "0" * 52, "FOREIGN": foreign, "CASE": CASE,
+        "LATER": shell(f"{real}/nix-store --add {IN}/data"), "BESIDE": os.path.basename(beside), "DRV_LINK": drv_link,
     }
 
 
@@ -124,6 +132,7 @@ def command(mode, name):
     return {
         "impure": [*evaluate, "-E", f"import {file}"],
         "restrict": [*evaluate, "--restrict-eval", "-I", f"t={IN}", "-E", f"import {file}"],
+        "store": [*evaluate, "--restrict-eval", "-I", f"t={stored}", "-E", f"import {stored}/x-{name}.nix"],
         "restrict-uri": [*evaluate, "--restrict-eval", "--option", "allowed-uris", uris, "-I", f"t={IN}", "-E", f"import {file}"],
         "path": ["nix", "eval", "--json", f'path:{IN}#"{name}"'],
         "git": ["nix", "eval", "--json", f'git+file://{IN}#"{name}"'],
@@ -141,7 +150,7 @@ def run(mode, name):
     return dict(code=done.returncode, out=done.stdout, err=done.stderr, log=first)
 
 
-answers = {}
+answers, stored = {}, ""
 for address in ["127.0.0.1", "127.0.0.2"]:
     server = http.server.ThreadingHTTPServer((address, 8123), Server)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -155,6 +164,10 @@ write(f"{IN}/flake.nix", "{ outputs = _: {\n" + "".join(f'  "{name}" = import ./
 for mode in modes.split():
     if mode == "git":
         commit(IN)
+    if mode == "store":
+        # The allowed folder is a store path. Another one begins with its text.
+        stored = shell(f"{real}/nix-store --add {IN}")
+        shutil.copytree(f"{CASE}/in-evil", f"{stored}-evil")
     shutil.rmtree("/work/home/.cache", ignore_errors=True)
     for name, _ in rows:
         answers[f"{mode}/{name}"] = run(mode, name)

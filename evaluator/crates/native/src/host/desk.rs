@@ -727,6 +727,12 @@ extern "C" fn names(_: *mut c_void, names: *const Text, count: usize) {
     read(DEAD.load(SeqCst) == 0, |core| (core.names)(names));
 }
 
+extern "C" fn symbol(_: *mut c_void, name: Text) -> u32 {
+    // SAFETY: the text of the host stays until the return.
+    let name = unsafe { name.bytes() };
+    read(DEAD.load(SeqCst) == 0, |core| (core.symbol)(name)).unwrap_or_default()
+}
+
 extern "C" fn statistics(_: *mut c_void, to: *mut c_void, put: PutNumber) {
     for (name, count) in [("asked", &ASKED), ("crossed", &CROSSED), ("nested", &NESTED)] {
         put(to, Text::new(name.as_bytes()), count.0.load(Relaxed));
@@ -810,6 +816,7 @@ static OWN: Core = Core {
     json: Some(json),
     walk: None,
     soon: Some(soon),
+    symbol: Some(symbol),
 };
 
 /// `prepare` gives the work that calls `serve`, or says why there is none.

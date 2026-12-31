@@ -15,7 +15,7 @@ writes, prints and has the settings.
 sides compare the version and the sizes. `native::host::desk` moves the work between the stacks, `host.rs` answers questions, and `host/*`
 translates values, calls and errors.
 
-Version 11 has more than both sides use. These functions are NULL on both sides:
+Version 12 has more than both sides use. These functions are NULL on both sides:
 
 | Function | What happens without it |
 |---|---|
@@ -34,6 +34,11 @@ And these numbers have no effect:
 - **The seam is the file.** The evaluator gets each file that Nix evaluates. Texts of the command line and of the repl stay in Nix.
 - **Values cross one level at a time.** A value of the evaluator is an ordinary thunk in Nix, and a function an ordinary `ExprLambda`. One
   value has one number, because Nix compares functions and sets by address.
+- **A symbol of Nix has the place of its name in the log of names** (`symbol`, `Vm::number_for_host`). Nix visits a set in the order of its symbols:
+  `checkMeta`, `forceValueDeep`, `==`, a missing argument, `fetchTree`, `nix flake check`, `nix eval --write-to`. But it gets only the names of the
+  values that cross, in the order in which they cross. So `SymbolTable::create` asks for the number of each new symbol. A file has room for more
+  numbers than it can have names, so nobody has to read the file for the numbers of the names after it. The holes cost address space, and nearly no
+  memory: 7,000 names of a quarter of Nixpkgs are in 160 pages.
 - **A number is good until `release`.** Nix looks for its dead numbers with its own garbage collector: only an `Env` has the number of a value. This
   has a price, so it does so when it has many numbers, when its heap is large, or when the evaluator wishes it (`Vm::note_left`). The evaluator gives
   numbers and errors of Nix back after each collection (`Vm::release_lost`).
@@ -49,6 +54,9 @@ And these numbers have no effect:
   An outermost question frees memory between the results of its outermost set or list, as `--json` of `nixeval` does. So the memory for one more
   system in `nix eval --json` stays small. Below another question it cannot: the native code there has words.
   Nix makes the error for a text that is not UTF-8, but it does not ask for the parts of the value again: each `__toString` runs one time.
+- **The `meta` of a package is one question, too** (`EC_JSON_META`, `host/meta.rs`): `PackageInfo::queryMetaJSON` gives nix-eval-jobs all attributes
+  that Nix allows there. Without it, each list and each set in `meta` is a question, and then each text is another one. After an error, or if a value
+  has a `__toString`, Nix asks for one attribute after the other as before, and the values that are ready stay so.
 - **Nix says what it needs next** (`soon`). It asks for one value after the other, so the helpers would only see one system at a time. Before it goes
   through many results, it gives their numbers, what it needs of each one, and the attributes that lead there: for `nixosConfigurations`, that is
   `config.system.build.toplevel.type`. The helpers begin with them as with the results of `--json` (`docs/threads.md`). Nothing else changes: an error, a
@@ -130,6 +138,13 @@ nothing without this log.** `nix-instantiate --eval FILE` evaluates FILE with Ni
 
 `native::host::is_there()` tells whether there is a host. With one, files, the store, warnings, builds and downloads go only through `native::host`.
 
+- **`native::host::direct` is the only way around the host.** The evaluator reads a store path itself after a yes of `locate`. In restricted mode, Nix
+  says yes if the allow list has this path or a folder above it, because nothing leaves that list. Pure mode always gets a no. The walk goes through each link
+  itself (`Vm::resolved`) and asks again for the place where it leads, and a path with `..` goes to the host.
+- **In restricted mode, no system call goes through a link** (`below.rs`). The walk is not enough: another process can put a link into the store path after it, and
+  the evaluator remembers folders. `O_NOFOLLOW` is not enough either, because it is only for the last part of a path. So each access starts at the open folder
+  of the store, with `openat2` or part by part, and facts come from the file that is open. Any error but "no such file" and "no link" can come from a link, so
+  then the evaluator asks the host. `package/links.py` tests this.
 - A builtin that is not in `BUILTINS`, or is in `OF_NIX` in `builtins/host.rs`, runs in Nix. So does one whose work this evaluator cannot do for these
   arguments, before it has an effect: see `is_missing_object` and `is_nested`.
 - The answers and failures of `builtin`, `call` and `realise`, and the failures of `read`, stay for the second pass, so nothing runs twice. Nix opens
@@ -157,11 +172,15 @@ chooses the folder (`eval-core` in its cache folder), and it cares for the owner
 middle. The evaluator checks what is in the file. Each failure means only that a file is compiled.
 
 - An image has files by path and text: files of the store, and all others. The text is read first, after the rules for access.
+- It also has the names of files, in the order in which Nix makes them (`image/names.rs`), by the text alone. Without them, each process reads the
+  largest files of Nixpkgs again with the slow parser, `exact.rs`: 0.3 s for `hackage-packages.nix`. If an image is full, the next one has only the
+  code of the last run, but the names stay.
 - After a change of the source of the evaluator, of a setting or of the builtins, the image has another name.
 - A file with a warning, a file that others cannot read, and code of `scopedImport` are never in an image.
 - After 14 days, the next run writes an image with only the files that it used. So the text of a file that is gone does not stay for ever.
 - If the evaluator ends with a fault (`EC_DEAD`), Nix deletes the image that it used. `load.rs` finds damage, but not each wrong image.
-- An image with new code has to have 1 part in 64 of new code, or nobody writes it: a small change does not pay for the write.
+- An image with new code has to have 1 part in 64 of new code, or nobody writes it: a small change does not pay for the write. New names count as the
+  code that needs the same time.
 - `write` of `keep` can run in a copy of the process that has only one thread. So it takes no lock of another thread, and asks the host nothing.
 - An image has no word of the heap. `load.rs` takes the present words of the globals. The texts of a file become constants of the code, as those of
   new code, and no collection moves them.

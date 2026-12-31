@@ -8,17 +8,20 @@ pub mod layout;
 pub mod processor;
 mod way_out;
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::fs::File;
 use std::io::{Error, ErrorKind, Result};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 
 pub use crate::fault::{end, end_by_fault, end_to_begin_in_order};
 pub use desk::{STOPPED_LIMIT, Seat, Work, open, serve, set_wishes, there, unwatch, was_stopped, watch, while_waiting};
 pub(crate) use desk::{is_waker, on_end, on_end_to_begin_in_order, on_fault};
-use layout::{Host, Memory, Object, Text};
+use layout::{Host, LINK_TEXT, Memory, Object, Text};
+
+use crate::below::{Below, open_top};
+use crate::files::OnDisk;
 #[cfg(target_os = "macos")]
 pub(crate) use way_out::{call, leave as leave_call};
 
@@ -32,7 +35,7 @@ pub fn is_there() -> bool {
 
 /// The host is there, with this store folder and this folder for `~/`.
 pub fn start(store: &[u8], home: Vec<u8>) {
-    *places() = Some(Places { store: [store, b"/"].concat(), home, known: HashMap::new() });
+    *places() = Some(Places { store: [store, b"/"].concat(), home, known: HashMap::new(), top: None });
     failures().clear();
     HAS_HOST.store(true, Relaxed);
 }
@@ -117,8 +120,18 @@ struct Places {
     /// With a slash at its end.
     store: Vec<u8>,
     home: Vec<u8>,
-    /// For each store object, the folder where the evaluator can read it without the host.
-    known: HashMap<Vec<u8>, Option<Vec<u8>>>,
+    /// For each store object, how the evaluator can read it without the host.
+    known: HashMap<Vec<u8>, Option<Known>>,
+    /// The folder of the store on the disk, if some files are forbidden.
+    top: Option<Arc<File>>,
+}
+
+#[derive(Clone)]
+enum Known {
+    /// The path on the disk.
+    Free(Vec<u8>),
+    /// The folder of the store.
+    Below(Arc<File>),
 }
 
 static PLACES: RwLock<Option<Places>> = RwLock::new(None);
@@ -127,36 +140,62 @@ fn places() -> std::sync::RwLockWriteGuard<'static, Option<Places>> {
     PLACES.write().expect("no panic")
 }
 
-/// The path for the system if the host lets the evaluator read it. None: only the host can.
-pub fn direct(path: &[u8]) -> Option<Cow<'_, [u8]>> {
-    let (end, known) = {
+/// The file on the disk if the host lets the evaluator read it. None: only the host can.
+pub fn direct(path: &[u8]) -> Option<OnDisk<'_>> {
+    let (start, end, known) = {
         let places = PLACES.read().expect("no panic");
         let places = places.as_ref()?;
         let rest = path.strip_prefix(&places.store[..])?;
         let end = places.store.len() + rest.iter().position(|&c| c == b'/').unwrap_or(rest.len());
-        (end, places.known.get(&path[..end]).cloned())
+        if leaves(&path[end..]) {
+            return None;
+        }
+        (places.store.len(), end, places.known.get(&path[..end]).cloned())
     };
     let object = &path[..end];
-    let place = known.unwrap_or_else(|| {
-        let place = locate(object);
+    let known = known.unwrap_or_else(|| {
+        let known = locate(object);
         if let Some(places) = places().as_mut() {
-            places.known.insert(object.to_vec(), place.clone());
+            places.known.insert(object.to_vec(), known.clone());
         }
-        place
-    })?;
-    Some(if place == object { path.into() } else { [&place[..], &path[end..]].concat().into() })
+        known
+    });
+    Some(match known? {
+        Known::Free(place) if place == object => OnDisk::Free(path.into()),
+        Known::Free(place) => OnDisk::Free([&place[..], &path[end..]].concat().into()),
+        Known::Below(top) => OnDisk::Below(Below::new(top, path[start..].to_vec())?),
+    })
 }
 
-fn locate(folder: &[u8]) -> Option<Vec<u8>> {
+/// Whether a path below a folder goes up. The host allows a folder, not what is beside it.
+fn leaves(rest: &[u8]) -> bool {
+    rest.split(|&c| c == b'/').any(|part| part == b"..")
+}
+
+fn locate(folder: &[u8]) -> Option<Known> {
     let mut found: Vec<Vec<u8>> = Vec::new();
     let ask = |host: &Host, folder| (host.locate)(host.own, folder, address(&mut found), put_text);
-    let failure = now(desk::any_with(folder, ask));
-    found.pop().filter(|_| failure == 0)
+    if now(desk::any_with(folder, ask)) != 0 {
+        return None;
+    }
+    let has_limits = found.len() > 1;
+    let place = found.into_iter().next()?;
+    if !has_limits {
+        return Some(Known::Free(place));
+    }
+    let top = PLACES.read().expect("no panic").as_ref()?.top.clone();
+    if let Some(top) = top {
+        return Some(Known::Below(top));
+    }
+    let name = folder.iter().rposition(|&c| c == b'/').map(|slash| &folder[slash..])?;
+    let top = Arc::new(open_top(place.strip_suffix(name)?).ok()?);
+    Some(Known::Below(places().as_mut()?.top.insert(top).clone()))
 }
 
 pub fn forget_places() {
     if let Some(places) = places().as_mut() {
         places.known.clear();
+        places.top = None;
     }
 }
 
@@ -171,8 +210,8 @@ pub fn kind(path: &[u8]) -> Result<i32> {
 }
 
 /// Gives the size of a file and a part of it, again and again. A file without bytes has one part, and a file with more than
-/// `most` bytes has none. Returns the size.
-pub fn read_parts(path: &[u8], most: usize, to: &mut dyn FnMut(usize, &[u8])) -> Result<usize> {
+/// `most` bytes has none. Returns the size. With `LINK_TEXT` as `most`, it is the text of a link.
+pub fn read_parts(path: &[u8], most: u64, to: &mut dyn FnMut(usize, &[u8])) -> Result<usize> {
     struct Parts<'t> {
         size: u64,
         count: usize,
@@ -188,18 +227,26 @@ pub fn read_parts(path: &[u8], most: usize, to: &mut dyn FnMut(usize, &[u8])) ->
     let all = &raw mut parts;
     // SAFETY: it is a field of `parts`.
     let size = unsafe { &raw mut (*all).size };
-    checked(desk::any_with(path, |host, path| (host.read)(host.own, path, most as u64, size, all.cast(), put)))?;
+    checked(desk::any_with(path, |host, path| (host.read)(host.own, path, most, size, all.cast(), put)))?;
     let size = parts.size as usize;
-    if parts.count == 0 && size <= most {
+    if parts.count == 0 && size as u64 <= most {
         (parts.to)(size, b"");
     }
     Ok(size)
 }
 
 pub fn read_all(path: &[u8]) -> Result<Vec<u8>> {
+    whole(path, u64::MAX)
+}
+
+pub fn read_link(path: &[u8]) -> Result<Vec<u8>> {
+    whole(path, LINK_TEXT)
+}
+
+fn whole(path: &[u8], most: u64) -> Result<Vec<u8>> {
     let mut text: Vec<u8> = Vec::new();
     let mut has_room = true;
-    read_parts(path, usize::MAX, &mut |size, part| {
+    read_parts(path, most, &mut |size, part| {
         has_room = has_room && (text.capacity() >= size || text.try_reserve_exact(size).is_ok());
         if has_room {
             text.extend_from_slice(part);
@@ -211,7 +258,7 @@ pub fn read_all(path: &[u8]) -> Result<Vec<u8>> {
 /// The size of the file. If it is over the length of `to`, the bytes are not there.
 pub fn read(path: &[u8], to: &mut [u8]) -> Result<usize> {
     let mut at = 0;
-    read_parts(path, to.len(), &mut |_, part| {
+    read_parts(path, to.len() as u64, &mut |_, part| {
         to[at..at + part.len()].copy_from_slice(part);
         at += part.len();
     })
@@ -430,5 +477,20 @@ pub mod asking {
         let (mut path, mut line, mut column): (Vec<Vec<u8>>, u32, u32) = (Vec::new(), 0, 0);
         desk::asking(|host| (host.place)(host.own, pos, address(&mut path), put_text, &mut line, &mut column));
         Some((path.pop()?, line, column))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::leaves;
+
+    #[test]
+    fn paths_that_go_up() {
+        for path in ["/..", "/../b", "/a/..", "/a/../b", "/a/b/../..", "//../"] {
+            assert!(leaves(path.as_bytes()), "{path}");
+        }
+        for path in ["", "/", "/a", "/..a/b", "/a../b", "/a/...", "/a/.b/.", "/a/b..c"] {
+            assert!(!leaves(path.as_bytes()), "{path}");
+        }
     }
 }

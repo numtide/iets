@@ -322,7 +322,7 @@ impl Vm {
             return Ok(None);
         }
         Ok(match self.access(path, false)? {
-            // For a link, a host gives the path in it as the text.
+            // Where only the host can read, a try costs a question.
             Located::Disk(real) if *real == *path && own_path(path).is_some() => self.read_text(path, true, false).ok(),
             _ => None,
         })

@@ -2,7 +2,7 @@
 
 use std::ffi::c_void;
 
-pub const EC_VERSION: u32 = 11;
+pub const EC_VERSION: u32 = 12;
 
 /// `ec_text`
 #[repr(C)]
@@ -68,6 +68,8 @@ pub const PEEK: u64 = 4;
 pub const TRY: u64 = 5;
 /// `EC_LONG_LIST`
 pub const LONG_LIST: usize = 64;
+/// `EC_LINK_TEXT`
+pub const LINK_TEXT: u64 = 1 << 63;
 /// `EC_HOST_POS`
 pub const HOST_POS: u64 = 1 << 63;
 
@@ -455,6 +457,7 @@ pub mod need {
 /// `ec_json_flag`
 pub mod json {
     pub const COPY: u32 = 1 << 0;
+    pub const META: u32 = 1 << 1;
 }
 
 /// `ec_walk`
@@ -542,6 +545,7 @@ pub struct Core {
     pub json: Option<extern "C" fn(*mut c_void, u64, u32, u64, u32, *mut c_void, Put, Put, Put) -> u64>,
     pub walk: Option<extern "C" fn(*mut c_void, u64, u32, u64, u32, *mut c_void, PutEvents) -> u64>,
     pub soon: Option<extern "C" fn(*mut c_void, *const Soon, usize, u32, u32)>,
+    pub symbol: Option<extern "C" fn(*mut c_void, Text) -> u32>,
 }
 
 // SAFETY: it never changes, and its functions can be called as `eval_core.h` says.
@@ -684,6 +688,8 @@ pub struct Functions {
     pub counts: fn() -> Vec<(&'static str, u64)>,
     /// The names that the host has made.
     pub names: fn(&[Text]),
+    /// The number for a new symbol of the host, or 0.
+    pub symbol: fn(&[u8]) -> u32,
 }
 
 #[cfg(test)]

@@ -199,12 +199,23 @@ fn damage_costs_only_time() {
     let (texts, _) = run(&files, &["a.nix"]);
     let image = files.image();
     assert_eq!(value_with(&files, &image), (texts[0].clone(), (1, 0)));
+    let code = {
+        let (_lock, vm) = files.vm(Some(Place::Bytes(bytes_of(&image).to_vec())));
+        let keys = vm.images.image.as_ref().unwrap().keys;
+        let path = files.folder.join("a.nix");
+        keys.of_code(path.to_str().unwrap().as_bytes(), TEXT.as_bytes())
+    };
+    let entries = entries_of(&image).unwrap().step_by(ENTRY_WORDS).filter(|&at| whole(&image[at..]) != code);
+    let names: Vec<Range<usize>> =
+        entries.map(|at| image[at + 8] as usize..(image[at + 8] + image[at + 9]) as usize).collect();
     let step = image.len() / 200;
     for at in (0..image.len()).step_by(step) {
         let mut other = image.clone();
         other[at] ^= 1 << (at % 32);
         let (text, (loaded, _)) = value_with(&files, &other);
-        assert_eq!((&text, loaded), (&texts[0], 0), "word {at}");
+        // The tapes of names are not counted.
+        let is_in_code = !names.iter().any(|tape| tape.contains(&at));
+        assert_eq!((&text, loaded), (&texts[0], !is_in_code as u32), "word {at}");
         let (text, (loaded, _)) = value_with(&files, &image[..at]);
         assert_eq!((&text, loaded), (&texts[0], 0), "{at} words");
     }
@@ -237,4 +248,141 @@ fn the_code_of_another_file_does_not_count() {
     assert!(most > start + 1);
     assert_eq!(operators(&["b.nix"]), (start, start + 1, 1));
     assert_eq!(operators(&["a.nix"]), (start, most, 1));
+}
+
+/// The text of an error says which name came first. `made` gives the names of the files `x.nix` and `y.nix`, in this order.
+fn write_names(files: &Files, made: [&[usize]; 2]) {
+    let set = |names: &[usize]| {
+        let names: String = names.iter().map(|i| format!("name{i} = {{ later{i} = x: x.other{i}; }}; ")).collect();
+        format!("{{ {names} }}")
+    };
+    files.write("x.nix", &set(made[0]));
+    files.write("y.nix", &set(made[1]));
+    files.write(
+        "order.nix",
+        "let x = import ./x.nix; all = builtins.seq x (x // import ./y.nix); bad = builtins.mapAttrs (name: _: throw name) all; in { result = bad == bad // { }; }",
+    );
+}
+
+/// The first name, how many lists of names came from an image, and how many did not.
+fn first_name(files: &Files, place: impl Fn() -> Option<Place>, keeps: bool) -> (String, usize, usize) {
+    let (_lock, mut vm) = files.vm(place());
+    set_place(place());
+    let text = text_of(&mut vm, &files.folder, "order.nix");
+    let (loaded, new) = vm.lists_of_names();
+    if keeps {
+        vm.keep_image_if(|new, _| new != 0);
+    }
+    set_place(None);
+    let name = text.strip_prefix("error: ").expect("an error").to_string();
+    (name, loaded, new)
+}
+
+fn in_folder(files: &Files) -> impl Fn() -> Option<Place> {
+    || Some(Place::Folder(Folder::new(files.images())))
+}
+
+#[test]
+fn names_have_the_same_order_with_an_image() {
+    let files = Files::new("names");
+    let orders: [([&[usize]; 2], &str); 4] = [
+        ([&[7, 3, 5], &[1, 2]], "name7"),
+        ([&[3, 7, 5], &[1, 2]], "name3"),
+        ([&[5, 3, 7], &[1, 5]], "name5"),
+        ([&[7, 3, 5], &[1, 2]], "name7"),
+    ];
+    for (i, (made, first)) in orders.into_iter().enumerate() {
+        write_names(&files, made);
+        let (name, loaded, new) = first_name(&files, in_folder(&files), true);
+        assert_eq!(name, first, "text {i}");
+        // The last one has the texts of the first one.
+        assert_eq!((loaded == 0, new == 0), (i < 3, i >= 3), "text {i}: {loaded} {new}");
+        let (name, loaded, new) = first_name(&files, in_folder(&files), true);
+        assert_eq!((&name[..], new), (first, 0), "text {i} again");
+        assert!(loaded > 0);
+        assert_eq!(first_name(&files, || None, false).0, first, "text {i} without an image");
+    }
+    // The same text at another place
+    std::fs::create_dir(files.folder.join("moved")).unwrap();
+    for name in ["x.nix", "y.nix", "order.nix"] {
+        std::fs::rename(files.folder.join(name), files.folder.join("moved").join(name)).unwrap();
+    }
+    files.write("order.nix", "import ./moved/order.nix");
+    let (name, loaded, new) = first_name(&files, in_folder(&files), false);
+    assert_eq!((&name[..], loaded > 0, new), ("name7", true, 0));
+}
+
+#[test]
+fn wrong_names_in_an_image_are_no_other_symbols() {
+    let files = Files::new("names-wrong");
+    write_names(&files, [&[7, 3, 5], &[1, 2]]);
+    let (first, _, new) = first_name(&files, in_folder(&files), true);
+    assert!(first == "name7" && new > 0);
+    let image = files.image();
+    let head = Head::of(image.first_chunk().unwrap()).unwrap();
+    let key = head.keys.of_names(&std::fs::read(files.folder.join("x.nix")).unwrap());
+    let entry =
+        entries_of(&image).unwrap().step_by(ENTRY_WORDS).find(|&at| whole(&image[at..]) == key).expect("the names");
+    let (at, size) = (image[entry + 8] as usize, image[entry + 9] as usize);
+    assert!(size > 3);
+    let with = |change: &dyn Fn(&mut [u32])| {
+        let mut image = image.clone();
+        change(&mut image);
+        first_name(&files, || Some(Place::Bytes(bytes_of(&image).to_vec())), false)
+    };
+    let end = head.first + head.names.count;
+    assert_eq!(with(&|_| {}), (first.clone(), new, 0));
+    // Damage
+    for word in at..at + size {
+        let (name, loaded, _) = with(&|image| image[word] ^= 1);
+        assert_eq!((name, loaded), (first.clone(), new - 1));
+    }
+    // A number that is no symbol, with right hashes
+    for bad in [end, end + 1, u32::MAX] {
+        let (name, loaded, _) = with(&|image| {
+            image[at + size - 1] = bad;
+            assert!(seal(image));
+        });
+        assert_eq!((name, loaded), (first.clone(), new - 1));
+    }
+    // The wrong names, and no names: only the order is another one.
+    for change in [|names: &mut [u32]| names.reverse(), |names: &mut [u32]| names.fill(0)] {
+        let (name, loaded, _) = with(&|image| {
+            change(&mut image[at..at + size]);
+            assert!(seal(image));
+        });
+        assert!(name.starts_with("name") && loaded == new, "{name}");
+    }
+}
+
+#[test]
+fn names_stay_when_a_full_image_starts_again() {
+    let files = Files::new("names-full");
+    write_names(&files, [&[7, 3, 5], &[1, 2]]);
+    first_name(&files, in_folder(&files), true);
+    files.write("other.nix", "1");
+    let mut bytes = Vec::new();
+    {
+        let (_lock, mut vm) = files.vm(in_folder(&files)());
+        set_place(in_folder(&files)());
+        text_of(&mut vm, &files.folder, "other.nix");
+        let image = vm.images.image.clone().unwrap();
+        assert!(vm.write_only(&image, &vm.files_for_image(), &mut |part| bytes.extend_from_slice(part)));
+        set_place(None);
+    }
+    let (name, loaded, new) = first_name(&files, || Some(Place::Bytes(bytes.clone())), false);
+    assert_eq!((&name[..], loaded > 0, new), ("name7", true, 0));
+}
+
+#[test]
+fn names_of_a_private_file_are_not_in_the_image() {
+    use std::os::unix::fs::PermissionsExt;
+    let files = Files::new("names-private");
+    write_names(&files, [&[7, 3, 5], &[1, 2]]);
+    std::fs::set_permissions(files.folder.join("x.nix"), PermissionsExt::from_mode(0o600)).unwrap();
+    first_name(&files, in_folder(&files), true);
+    let image = String::from_utf8_lossy(bytes_of(&files.image())).into_owned();
+    assert!(!image.contains("name7") && image.contains("name1"));
+    let (name, _, new) = first_name(&files, in_folder(&files), true);
+    assert_eq!((&name[..], new), ("name7", 1));
 }

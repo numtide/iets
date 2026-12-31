@@ -150,6 +150,7 @@ static FUNCTIONS: Functions = Functions {
     source: |_| (Text::new(b"/file"), 3),
     counts: || vec![("a", 1), ("b", 2)],
     names: |names| NAMES.lock().unwrap().extend(names.iter().map(|name| unsafe { name.bytes() }.to_vec())),
+    symbol: |name| name.len() as u32,
 };
 
 fn start(_: &Options) -> Result<host::Work, String> {
@@ -420,6 +421,7 @@ fn asks_answers_stops_and_ends() {
         assert_eq!(force(core, NEW_OBJECTS), Ok(3));
         (core.names)(null_mut(), [Text::new(b"a"), Text::new(b"b")].as_ptr(), 2);
         (core.names)(null_mut(), std::ptr::null(), 0);
+        assert_eq!(core.symbol.unwrap()(null_mut(), Text::new(b"abc")), 3);
 
         std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -467,6 +469,7 @@ fn asks_answers_stops_and_ends() {
     assert_eq!(class, class::DEAD);
     assert!(text.starts_with("error: invalid memory access at 0x1234, from the code at 0x"), "{text}");
     assert_eq!((force(core, PLAIN), force(core, QUICK)), (Err(1), Err(1)));
+    assert_eq!(core.symbol.unwrap()(null_mut(), Text::new(b"abc")), 0);
     (core.end)(null_mut());
     let reason = host::open(the_host, &options(), start).err();
     assert_eq!(reason.as_deref(), Some("the core of this process has ended with an error"));

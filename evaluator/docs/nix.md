@@ -34,6 +34,11 @@ And these numbers have no effect:
 - **The seam is the file.** The evaluator gets each file that Nix evaluates. Texts of the command line and of the repl stay in Nix.
 - **Values cross one level at a time.** A value of the evaluator is an ordinary thunk in Nix, and a function an ordinary `ExprLambda`. One
   value has one number, because Nix compares functions and sets by address.
+- **A symbol of Nix has the place of its name in the log of names** (`symbol`, `Vm::number_for_host`). Nix visits a set in the order of its symbols:
+  `checkMeta`, `forceValueDeep`, `==`, a missing argument, `fetchTree`, `nix flake check`, `nix eval --write-to`. But it gets only the names of the
+  values that cross, in the order in which they cross. So `SymbolTable::create` asks for the number of each new symbol. A file has room for more
+  numbers than it can have names, so nobody has to read the file for the numbers of the names after it. The holes cost address space, and nearly no
+  memory: 7,000 names of a quarter of Nixpkgs are in 160 pages.
 - **A number is good until `release`.** Nix looks for its dead numbers with its own garbage collector: only an `Env` has the number of a value. This
   has a price, so it does so when it has many numbers, when its heap is large, or when the evaluator wishes it (`Vm::note_left`). The evaluator gives
   numbers and errors of Nix back after each collection (`Vm::release_lost`).

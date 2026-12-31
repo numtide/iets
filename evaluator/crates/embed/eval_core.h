@@ -517,7 +517,8 @@ struct ec_core {
    * its start is a text of `file` or "derivation-internal.nix" of the core. The host maps it to its own text. */
   void (*source)(void *self, uint32_t file, ec_text *path, size_t *size);
   /* Nix has made these names since the last call, in this order. It calls this before `file`. Nix keeps the attributes of a
-   * set in the order of their names, so the order decides which error comes first. */
+   * set in the order of their symbols, so the order decides which error comes first. With `symbol`, it is one call before the
+   * first question, for all names of Nix: they have the numbers from 1 on. */
   void (*names)(void *self, const ec_text *names, size_t count);
   /* Files can have changed. The next import reads them again. Values that exist stay as they are. */
   void (*forget_files)(void *self);
@@ -559,6 +560,10 @@ struct ec_core {
    * begin with them. It changes no answer, and nobody can see what they do before the question for it. `need`: enum ec_need.
    * `depth` is that of the questions. The next call ends this one, and so does a failure, but see EC_NEED_SMALL. */
   void (*soon)(void *self, const ec_soon *values, size_t count, uint32_t need, uint32_t depth);
+  /* The number for a new symbol of Nix. The names that the parser of Nix would have made before this one have lower numbers, also if
+   * Nix asks for them later. Most names stay in the core, so between the numbers are holes. 0: from now on, Nix gives the numbers
+   * after the largest one itself, and does not ask again. Only on the asking thread, also inside of a function of the host. */
+  uint32_t (*symbol)(void *self, ec_text name);
 };
 
 /* Starts the core, or returns NULL and writes a reason: another version, an old processor, no room in the address space

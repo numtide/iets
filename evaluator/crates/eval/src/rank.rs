@@ -6,6 +6,9 @@
 //! `words.rs` says whether a file can have a name, and `exact.rs` reads only these files. The first searches look for the
 //! names in each text. After some of them, an index of all names costs less.
 //!
+//! Nix itself also visits sets in this order, but it gets only the names of the values that cross the border. So a symbol of
+//! Nix gets its number from its place in this log (`number_for_host`).
+//!
 //! With several threads, no log has this order. Then these functions give any order, and only inside of `Vm::unordered`.
 
 use std::cmp::Reverse;
@@ -76,6 +79,9 @@ pub struct Ranks {
     new: Vec<FileId>,
     /// No image has the names of these files.
     absent_files: HashSet<FileId>,
+    /// Where the numbers of the next event start, for the symbols of the host. Each event has room for as many as it can make.
+    /// Empty without a host.
+    numbers: Vec<u32>,
 }
 
 impl Ranks {
@@ -106,6 +112,7 @@ impl Ranks {
             files: HashMap::default(),
             new: Vec::new(),
             absent_files: HashSet::default(),
+            numbers: Vec::new(),
         }
     }
 
@@ -171,6 +178,15 @@ impl Ranks {
     /// The names that no image has.
     pub(crate) fn new_names(&self) -> impl Iterator<Item = (FileId, &[Sym])> {
         self.new.iter().map(|file| (*file, &self.files[file][..]))
+    }
+
+    /// The host has made these names, in this order, since the last call. At the first call, these are all that it has.
+    pub(crate) fn note_names_of_host(&mut self, names: &[Sym]) {
+        if !self.numbers.is_empty() {
+            return names.iter().for_each(|&name| self.note(name));
+        }
+        self.known = names.iter().zip(0..).map(|(&name, i)| (name, (0, i))).collect();
+        self.numbers = vec![names.len() as u32];
     }
 
     fn count_search(&mut self, event: u32, size: usize) {
@@ -559,12 +575,22 @@ impl Vm {
 
     /// Finds the names that the event made. No event before it made one of them.
     fn search_event(&mut self, event: u32, names: &[(Sym, u32)]) {
-        let made: HashMap<Sym, u32> = self.names_of_event(event).iter().copied().zip(0..).collect();
+        let made = self.names_of_event(event);
+        if let &[(name, _)] = names {
+            // The host asks for one name after the other, and a table of a large file for each of them costs too much.
+            let k = made.iter().position(|&other| other == name);
+            return self.note_search(event, name, k.map(|k| k as u32));
+        }
+        let made: HashMap<Sym, u32> = made.iter().copied().zip(0..).collect();
         for &(name, _) in names {
-            match made.get(&name) {
-                Some(&k) => _ = self.ranks.known.insert(name, (event, k)),
-                None => _ = self.ranks.absent.insert(name, event),
-            }
+            self.note_search(event, name, made.get(&name).copied());
+        }
+    }
+
+    fn note_search(&mut self, event: u32, name: Sym, found: Option<u32>) {
+        match found {
+            Some(k) => _ = self.ranks.known.insert(name, (event, k)),
+            None => _ = self.ranks.absent.insert(name, event),
         }
     }
 
@@ -611,6 +637,33 @@ impl Vm {
         let made = for_others(|| exact::read(self.files.text(file), dialect, &mut self.syms, &[])).made;
         self.ranks.keep_names(file, made);
         self.names_of_file(file)
+    }
+
+    /// The number for a new symbol of the host, from 0. A name that Nix makes before it has a lower one, also if the host asks for
+    /// that name later. `None`: there are no more numbers.
+    pub(crate) fn number_for_host(&mut self, name: Sym) -> Option<u32> {
+        let mut order = self.in_order_of_log([name]);
+        self.find_all(&mut order);
+        let (event, k) = self.ranks.known[&name];
+        let room = self.numbers_of_event(event)?;
+        // A file has fewer names than room, but the names of an image can be wrong.
+        room.contains(&(room.start + k)).then_some(room.start + k)
+    }
+
+    fn numbers_of_event(&mut self, event: u32) -> Option<Range<u32>> {
+        const MOST: u32 = 1 << 31;
+        while self.ranks.numbers.len() <= event as usize {
+            let room = match self.event(self.ranks.numbers.len() as u32) {
+                Event::Name(_) => 1,
+                Event::Folder(shape) => self.shapes.size(shape),
+                // Between two names is at least one byte.
+                Event::File(file) => self.files.text(file).len() as u32 / 2 + 1,
+            };
+            let start = *self.ranks.numbers.last()?;
+            self.ranks.numbers.push(start.saturating_add(room));
+        }
+        let (start, end) = (self.ranks.numbers[event.checked_sub(1)? as usize], self.ranks.numbers[event as usize]);
+        (end <= MOST).then_some(start..end)
     }
 
     /// Symbols that have the order of Nix, for all names until now.
@@ -668,6 +721,41 @@ mod tests {
             let ranks: Vec<Sym> = found.iter().map(|&name| right.intern(vm.syms.text(name))).collect();
             assert_eq!(found.len(), names.len());
             assert!(ranks.is_sorted(), "{count} files, index: {is_index}, {odd}");
+        }
+    }
+
+    #[test]
+    fn numbers_for_the_host_have_the_order_of_nix() {
+        for is_index in [false, true] {
+            let (_lock, mut vm) = vm();
+            let start = ["first", "j", "second"].map(|text| vm.syms.intern(text.as_bytes()));
+            vm.ranks.note_names_of_host(&start);
+            let mut texts = vec!["a*b<c-d", "a: b: e", "{ f.g.h.i = {}.j or 1; }", "[ x y z ]"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>();
+            texts.extend(files(60));
+            texts.iter().for_each(|text| _ = vm.eval_text(text.as_bytes(), b"/"));
+            if is_index {
+                vm.ranks.searched = usize::MAX;
+            }
+            let names =
+                (0..100).map(|i| format!("name{i}")).chain("a b c-d e f g h i x y z".split(' ').map(String::from));
+            let names: Vec<Sym> = names.map(|text| vm.syms.intern(text.as_bytes())).collect();
+            // The host asks in another order than that of the texts, and it makes a name itself.
+            let mut found: Vec<(Option<u32>, Sym)> =
+                names.iter().map(|&name| (vm.number_for_host(name), name)).collect();
+            let own = vm.syms.intern(b"only the host");
+            found.push((vm.number_for_host(own), own));
+            vm.eval_text(b"{ later = 1; }", b"/");
+            let later = vm.syms.intern(b"later");
+            found.push((vm.number_for_host(later), later));
+            assert!(found.iter().all(|&(number, _)| number.is_some_and(|number| number >= 3)));
+            found.sort_unstable();
+            assert!(found.windows(2).all(|two| two[0].0 != two[1].0));
+            let mut right = vm.symbols_of_nix();
+            let ranks: Vec<Sym> = found.iter().map(|&(_, name)| right.intern(vm.syms.text(name))).collect();
+            assert!(ranks.is_sorted(), "index: {is_index}");
         }
     }
 }

@@ -267,7 +267,7 @@ fn main_vm() -> &'static mut Vm {
     unsafe { MAIN.load(Ordering::Acquire).as_mut() }.expect("the evaluator runs")
 }
 
-static FUNCTIONS: Functions = Functions { serve: answer, quick, look, name, error, source, counts, names };
+static FUNCTIONS: Functions = Functions { serve: answer, quick, look, name, error, source, counts, names, symbol };
 
 /// Answers all questions of the host. After `last_answer`, another thread has this stack. So what follows is a call: the compiler
 /// can keep the address of data of a thread inside of one function.
@@ -332,14 +332,18 @@ fn source(file: u32) -> (Text, usize) {
     (Text::new(files.file(file - 1).shown), files.text(file - 1).len())
 }
 
-/// The host has made these names since the last call.
+/// The host has made these names since the last call. With `symbol`, there is only one call.
 fn names(names: &[Text]) {
     let vm = main_vm();
-    for text in names {
-        // SAFETY: the texts of the host stay until the return.
-        let name = vm.syms.intern(unsafe { text.bytes() });
-        vm.ranks.note(name);
-    }
+    // SAFETY: the texts of the host stay until the return.
+    let names: Vec<Sym> = names.iter().map(|text| vm.syms.intern(unsafe { text.bytes() })).collect();
+    vm.ranks.note_names_of_host(&names);
+}
+
+fn symbol(name: &[u8]) -> u32 {
+    let vm = main_vm();
+    let name = vm.syms.intern(name);
+    vm.number_for_host(name).map_or(0, |number| number + 1)
 }
 
 fn counts() -> Vec<(&'static str, u64)> {

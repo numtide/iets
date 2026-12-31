@@ -83,7 +83,7 @@ fn structs() -> Vec<String> {
             version = "version", size = "size", own = "self", values = "values", file = "file", source = "source",
             names = "names", forget_files = "forget_files", set_flags = "set_flags", statistics = "statistics", stop = "stop",
             end = "end", text = "text", wishes = "wishes", attribute = "attribute", json = "json", walk = "walk",
-            soon = "soon",
+            soon = "soon", symbol = "symbol",
         }),
     ]
     .concat()

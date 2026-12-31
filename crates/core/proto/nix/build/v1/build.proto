@@ -1,0 +1,229 @@
+// ConnectRPC protocol for planning and executing Nix build graphs.
+//
+// BuildService owns execution only; it has no storage or upload model. Input
+// store objects are referenced by store path and live in the store the builder
+// reads from (typically a nix.store.v1.StoreService, on the same endpoint or a
+// separate one). Derivations travel as typed nix.eval.v1.BuildNode records
+// with no ATerm files on the wire.
+//
+// Every uncompressed message is at most 4 MiB.
+edition = "2023";
+
+package nix.build.v1;
+
+import "nix/eval/v1/eval.proto";
+
+// Plans and executes build graphs.
+service BuildService {
+  // Returns the store directory and supported builder capabilities.
+  rpc GetBuilderInfo(GetBuilderInfoRequest) returns (GetBuilderInfoResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // Executes one or more target derivations over HTTP/2.
+  //
+  // Protocol flow:
+  // 1. The client sends one `header`.
+  // 2. The client sends zero or more `graph` batches in topological order:
+  //    every node appears once, after every node its handles reference. Input
+  //    sources appear as `SourceRef` and must already be present in the store.
+  //    Derivations whose outputs are already present in the store may appear as
+  //    `PrunedNode` stubs without their transitive inputs.
+  // 3. The client sends `start` naming the target handles and desired outputs,
+  //    and closes its send half (or keeps it open to send `cancel` or
+  //    `heartbeat`).
+  // 4. The server streams `started`, `phase`, `log`, `finished`, and
+  //    `heartbeat` messages, then closes the stream once every requested
+  //    target has finished (or been skipped after an earlier failure when
+  //    `keep_going` is false).
+  rpc Build(stream BuildRequest) returns (stream BuildResponse);
+
+  // Reports what executing the given targets would build and fetch without
+  // running any build. Builders with `supports_plan = false` reject this RPC
+  // with UNIMPLEMENTED.
+  rpc PlanBuild(stream PlanBuildRequest) returns (PlanBuildResponse);
+}
+
+message GetBuilderInfoRequest {}
+
+message GetBuilderInfoResponse {
+  // Store directory prefix without a trailing slash, such as "/nix/store".
+  string store_dir = 1;
+  // Target platforms this builder accepts, such as "x86_64-linux". Empty when
+  // the builder routes dynamically or does not advertise a fixed list.
+  repeated string platforms = 2;
+  // Features this builder provides, matching `SchedulingOptions.required_features`.
+  repeated string features = 3;
+  // Whether the builder implements `PlanBuild`.
+  bool supports_plan = 4;
+}
+
+message BuildRequest {
+  oneof message {
+    BuildHeader header = 1;
+    GraphBatch graph = 2;
+    StartTargets start = 3;
+    CancelTargets cancel = 4;
+    nix.eval.v1.Heartbeat heartbeat = 5;
+  }
+}
+
+message PlanBuildRequest {
+  oneof message {
+    BuildHeader header = 1;
+    GraphBatch graph = 2;
+    StartTargets start = 3;
+  }
+}
+
+message BuildHeader {
+  // Store directory prefix without a trailing slash, such as "/nix/store".
+  string store_dir = 1;
+  BuildOptions options = 2;
+}
+
+// Per-request execution options.
+message BuildOptions {
+  // CPU cores per build. 0 selects the builder's default.
+  uint64 cores = 1;
+  // Continue building unrelated targets after a failure.
+  bool keep_going = 2;
+  // Keep the temporary build directory of a failed build when supported.
+  bool keep_failed = 3;
+  // Allow fetching outputs from upstream stores instead of building.
+  bool allow_fetch = 4;
+  // Build a derivation when fetching from an upstream store fails.
+  bool fallback_to_build = 5;
+  // Maximum seconds without log output before aborting a build. 0 means no
+  // limit.
+  uint64 max_silent_secs = 6;
+  // Maximum wall-clock seconds per build. 0 means no limit.
+  uint64 timeout_secs = 7;
+}
+
+// Consecutive graph nodes packed into one frame for compression.
+message GraphBatch {
+  repeated GraphNode nodes = 1;
+}
+
+// One node in a build graph. Handles are stream-local, 1-based, and unique
+// across all `SourceRef`, `BuildNode`, and `PrunedNode` records in the stream.
+message GraphNode {
+  oneof node {
+    SourceRef source = 1;
+    nix.eval.v1.BuildNode build = 2;
+    nix.eval.v1.PrunedNode pruned = 3;
+  }
+}
+
+// Reference to an input store object already present in the store.
+message SourceRef {
+  uint32 handle = 1;
+  nix.eval.v1.StorePath store_path = 2;
+}
+
+message StartTargets {
+  repeated BuildTarget targets = 1;
+}
+
+// One target derivation and the outputs to produce.
+message BuildTarget {
+  // Handle of an earlier `BuildNode` or `PrunedNode`.
+  uint32 handle = 1;
+  // Output names to produce, sorted. Empty means every declared output.
+  repeated string outputs = 2;
+}
+
+message CancelTargets {
+  // Handles of previously started targets to cancel.
+  repeated uint32 handles = 1;
+}
+
+message BuildResponse {
+  oneof message {
+    BuildStarted started = 1;
+    BuildPhase phase = 2;
+    BuildLog log = 3;
+    BuildFinished finished = 4;
+    nix.eval.v1.Heartbeat heartbeat = 5;
+  }
+}
+
+message BuildStarted {
+  // Handle of the `BuildNode` that started.
+  uint32 handle = 1;
+}
+
+message BuildPhase {
+  // Handle of the `BuildNode`.
+  uint32 handle = 1;
+  string phase = 2;
+}
+
+message BuildLog {
+  // Handle of the `BuildNode`, or 0 (or unset) for an unattributed message.
+  uint32 handle = 1;
+  // Raw log bytes, not required to be valid UTF-8. May contain one or more
+  // newline-separated lines.
+  bytes data = 2;
+}
+
+message BuildFinished {
+  // Handle of the `BuildNode` or `PrunedNode`.
+  uint32 handle = 1;
+  oneof outcome {
+    BuildSuccess success = 2;
+    BuildFailure failure = 3;
+  }
+}
+
+enum SuccessKind {
+  SUCCESS_KIND_UNSPECIFIED = 0;
+  SUCCESS_KIND_BUILT = 1;
+  SUCCESS_KIND_FETCHED = 2;
+  SUCCESS_KIND_ALREADY_PRESENT = 3;
+}
+
+message BuildSuccess {
+  SuccessKind kind = 1;
+  // Produced output paths, sorted by output name. Covers input-addressed,
+  // fixed-output, floating content-addressed, and deferred outputs.
+  repeated OutputPath outputs = 2;
+}
+
+message OutputPath {
+  string name = 1;
+  nix.eval.v1.StorePath store_path = 2;
+}
+
+enum FailureKind {
+  FAILURE_KIND_UNSPECIFIED = 0;
+  FAILURE_KIND_PERMANENT = 1;
+  FAILURE_KIND_TRANSIENT = 2;
+  FAILURE_KIND_TIMED_OUT = 3;
+  FAILURE_KIND_DEPENDENCY_FAILED = 4;
+  FAILURE_KIND_UNSUPPORTED_PLATFORM = 5;
+  FAILURE_KIND_HASH_MISMATCH = 6;
+  FAILURE_KIND_CANCELLED = 7;
+  FAILURE_KIND_OUTPUT_REJECTED = 8;
+  FAILURE_KIND_NOT_DETERMINISTIC = 9;
+  FAILURE_KIND_INTERNAL = 10;
+}
+
+message BuildFailure {
+  FailureKind kind = 1;
+  string message = 2;
+}
+
+message PlanBuildResponse {
+  // Derivation paths that would be built.
+  repeated nix.eval.v1.StorePath will_build = 1;
+  // Output paths that would be fetched from upstream stores.
+  repeated nix.eval.v1.StorePath will_fetch = 2;
+  // Store paths whose availability could not be determined.
+  repeated nix.eval.v1.StorePath unknown = 3;
+  // Estimated compressed download size in bytes.
+  uint64 download_bytes = 4;
+  // Estimated unpacked size in bytes.
+  uint64 unpacked_bytes = 5;
+}

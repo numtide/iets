@@ -67,8 +67,9 @@ Evaluate an expression, a file or a locked flake and print the value.
   --raw                 print a string as it is, without quotes or newline
   --dump-drvs DIR       write the ATerm of each derivation to DIR
   --builder URL         where an import from derivation builds: daemon,
-                        unix:///path, ssh-ng://[user@]host or
-                        grpc://host:port (default: the builder setting)
+                        unix:///path, ssh-ng://[user@]host, grpc://host:port
+                        or connect+{http,https,unix}://... (default: the
+                        builder setting)
   --lint NAME=LEVEL     set a lint to off, warn or error
   --lint-root DIR       report lint sites under DIR too
   --lint-scope root|all  report sites in the lint roots only, or everywhere
@@ -85,8 +86,9 @@ build, and print the output paths ('iets help build-remotely'). A set of
 derivations is built whole, each member to its own verdict: 'iets build
 .#checks' builds the checks of this system.
 
-  --builder URL         daemon, unix:///path, ssh-ng://[user@]host or
-                        grpc://host:port (default: the builder setting)
+  --builder URL         daemon, unix:///path, ssh-ng://[user@]host,
+                        grpc://host:port or connect+{http,https,unix}://...
+                        (default: the builder setting)
   --no-build            upload the closure, do not build
   --dry-run             upload the closure, print what would be built and
                         fetched, do not build; --json: as JSON on stdout

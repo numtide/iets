@@ -10,12 +10,15 @@ mod generated {
     connectrpc::include_generated!();
 }
 
+pub use generated::nix::build::v1 as build_proto;
 pub use generated::nix::eval::v1 as proto;
+pub use generated::nix::store::v1 as store_proto;
 
 pub(crate) use inner::{
     BATCH_TARGET_BYTES, ByteSlab, EVENT_OVERHEAD, FilterHint, Filters, HandleMaps,
-    INLINE_MAX_BYTES, MAX_FRAME_BYTES, SourceWriter, encode_build_node, encode_error_bounded,
-    encode_nar, encode_outputs, encode_source_node, encode_target, frame_size, modulo_bytes,
+    INLINE_MAX_BYTES, MAX_FRAME_BYTES, SourceWriter, decode_store_path, encode_build_node,
+    encode_digest, encode_error_bounded, encode_method, encode_nar, encode_outputs,
+    encode_source_node, encode_store_path, encode_target, frame_size, modulo_bytes,
     offered_outputs, shared_bytes, store_path_digest, store_path_with_digest,
 };
 
@@ -36,7 +39,7 @@ mod inner {
     use crate::error::{Error, Result};
     use crate::jobs::line::Job;
     use crate::store::drv::{Derivation, DerivationOutput, DrvHash, DrvHashKind, InputNode};
-    use crate::store::hash::{Hash, HashAlgo, nix32_decode_fixed};
+    use crate::store::hash::{Hash, HashAlgo, nix32_decode_fixed, nix32_encode_into};
     use crate::store::nar::TreeSink;
     use crate::store::path::{IngestionMethod, StorePath};
     use crate::store::source::{Accepted, SourceKind, SourceOrigin};
@@ -142,9 +145,28 @@ mod inner {
         }
     }
 
-    fn encode_store_path(path: &StorePath, slab: &mut ByteSlab) -> Result<proto::StorePath> {
+    pub(crate) fn encode_store_path(
+        path: &StorePath,
+        slab: &mut ByteSlab,
+    ) -> Result<proto::StorePath> {
         let digest = store_path_digest(path)?;
         Ok(store_path_with_digest(path, slab.copy(&digest)))
+    }
+
+    pub(crate) fn decode_store_path(
+        digest: Option<&[u8]>,
+        name: Option<&str>,
+    ) -> Result<StorePath> {
+        let digest = digest
+            .filter(|d| d.len() == 20)
+            .ok_or_else(|| Error::Protocol("store path is missing a 20-byte digest".into()))?;
+        let name = name.ok_or_else(|| Error::Protocol("store path is missing a name".into()))?;
+        let mut base = String::with_capacity(33 + name.len());
+        nix32_encode_into(&mut base, digest);
+        base.push('-');
+        base.push_str(name);
+        StorePath::from_base_name(&base)
+            .map_err(|e| Error::Protocol(format!("invalid store path '{base}': {e}")))
     }
 
     fn encode_hash_algo(algo: HashAlgo) -> proto::HashAlgorithm {
@@ -157,7 +179,7 @@ mod inner {
         }
     }
 
-    fn encode_method(method: IngestionMethod) -> proto::ContentAddressMethod {
+    pub(crate) fn encode_method(method: IngestionMethod) -> proto::ContentAddressMethod {
         match method {
             IngestionMethod::Flat => proto::ContentAddressMethod::CONTENT_ADDRESS_METHOD_FLAT,
             IngestionMethod::Recursive => {
@@ -167,7 +189,7 @@ mod inner {
         }
     }
 
-    fn encode_digest(hash: &Hash, slab: &mut ByteSlab) -> proto::Digest {
+    pub(crate) fn encode_digest(hash: &Hash, slab: &mut ByteSlab) -> proto::Digest {
         proto::Digest {
             algorithm: Some(encode_hash_algo(hash.algo).into()),
             value: Some(slab.copy(hash.bytes())),

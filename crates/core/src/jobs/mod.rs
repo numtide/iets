@@ -11,7 +11,7 @@ pub mod emit;
 pub mod instantiate;
 pub mod line;
 #[cfg(not(target_os = "wasi"))]
-mod lower;
+pub(crate) mod lower;
 #[cfg(not(target_os = "wasi"))]
 pub use lower::proto;
 #[cfg_attr(target_os = "wasi", path = "submit_none.rs")]

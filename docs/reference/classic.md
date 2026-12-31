@@ -193,7 +193,7 @@ come before or after the subcommand.
 
 #### `nix eval [INSTALLABLE]`
 
-Flags: `--json`, `--raw`, `--expr E`, `-f`/`--file FILE`, `--impure`,
+Flags: `--json`, `--raw`, `--apply EXPR`, `--expr E`, `-f`/`--file FILE`, `--impure`,
 `--pure-eval`, `--no-pure-eval`, `-I`, `--arg`/`--argstr`, `--option`,
 `--store`, `--show-trace`, `--experimental-features` and
 `--extra-experimental-features`, `--accept-flake-config`, `--flake-registry`,
@@ -463,7 +463,7 @@ local, and any other flag.
 #### What `nix` falls back on
 
 - `--file -` to read the expression from stdin;
-- `nix eval --apply`, `--write-to`, or more than one installable;
+- `nix eval --write-to`, or more than one installable;
 - `nix build --rebuild`, `--dry-run` or `--json`;
 - `nix derivation show --stdin`;
 - a store path (`/nix/store/…`), a link to one (`./result`), or an

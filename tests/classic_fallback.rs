@@ -541,8 +541,8 @@ fn fallbacks() {
         ("nix-shell", &[script.to_str().unwrap()], "a '#!' script"),
         (
             "nix",
-            &["eval", "--apply", "x: x", "--expr", "1"],
-            "'--apply' is not implemented",
+            &["eval", "--write-to", "out", "--expr", "1"],
+            "'--write-to' is not implemented",
         ),
         (
             "nix",

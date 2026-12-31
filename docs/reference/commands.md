@@ -145,6 +145,9 @@ Evaluate and print the value. It takes the shared flags.
   is forced first, `--strict` or not, as `nix eval --json` does.
 - `--raw` turns the value into a string and prints the bytes with no
   quotes and no newline at the end.
+- `--apply EXPR` evaluates `EXPR` to a function and applies it to the
+  evaluated value before printing (including under `--json` and `--raw`).
+  When given more than once, the last one wins, as in `nix eval`.
 - `--builder URL` sets where an import from derivation builds: `daemon`,
   `unix:///path`, `ssh-ng://[user@]host` or `grpc://host:port`. The
   default is the `builder` setting.

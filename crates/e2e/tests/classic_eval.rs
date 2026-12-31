@@ -711,6 +711,42 @@ fn nix_eval_of_a_flake() {
         "nix eval --json -f FILE ATTR",
         &f.both("nix", &["eval", "--json", "-f", &multi, "outputs"]),
     );
+    let apply_json = [
+        "eval",
+        "--json",
+        "--expr",
+        "{ a = 1; b = 2; }",
+        "--apply",
+        "builtins.attrNames",
+    ];
+    c.same("nix eval --apply --json", &f.both("nix", &apply_json));
+    let why = f.reason("nix", &apply_json);
+    c.check(
+        "nix eval --apply runs natively",
+        !why.contains("falling back"),
+        &why,
+    );
+    c.same(
+        "nix eval --apply --raw",
+        &f.both(
+            "nix",
+            &[
+                "eval",
+                "--raw",
+                "--expr",
+                "1",
+                "--apply",
+                "x: toString (x + 1)",
+            ],
+        ),
+    );
+    c.same(
+        "nix eval --apply forces top-level error",
+        &f.both(
+            "nix",
+            &["eval", "--expr", r#"throw "boom""#, "--apply", "_: 42"],
+        ),
+    );
 }
 
 /// `nix` is pure unless told otherwise, `--file` is impure, and the legacy

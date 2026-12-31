@@ -898,3 +898,39 @@ fn framed_worker_keeps_a_global_option_name_as_a_value(bin: Iets) {
             .any(|line| line.contains(r#""attrs":["good"]"#))
     );
 }
+
+#[rstest]
+fn eval_apply_transforms_value_and_keys_cache(bin: Iets) {
+    let cache = tempdir().unwrap();
+    let eval = |args: &[&str]| {
+        let mut c = bin.cmd();
+        c.args(["eval", "--cache-dir"]).arg(cache.path()).args(args);
+        c.output().unwrap()
+    };
+    let o = eval(&["--expr", "1"]);
+    assert_eq!(stdout(&o), "1", "{}", stderr(&o));
+    let o = eval(&["--expr", "1", "--apply", "x: x + 1"]);
+    assert_eq!(stdout(&o), "2", "{}", stderr(&o));
+    let o = eval(&["--expr", "1", "--apply", "x: x + 2"]);
+    assert_eq!(stdout(&o), "3", "{}", stderr(&o));
+    // repeated --apply: last wins, as in nix eval
+    let o = eval(&["--expr", "1", "--apply", "x: x + 1", "--apply", "x: x * 10"]);
+    assert_eq!(stdout(&o), "10", "{}", stderr(&o));
+    let o = eval(&[
+        "--json",
+        "--expr",
+        "{ a = throw \"lazy\"; b = 2; }",
+        "--apply",
+        "builtins.attrNames",
+    ]);
+    assert_eq!(stdout(&o), r#"["a","b"]"#, "{}", stderr(&o));
+    let o = eval(&["--raw", "--expr", "1", "--apply", "x: toString (x + 1)"]);
+    assert_eq!(o.stdout, b"2", "{}", stderr(&o));
+    // top-level error is forced before applying EXPR
+    let o = eval(&["--expr", r#"throw "boom""#, "--apply", "_: 42"]);
+    assert!(!o.status.success());
+    assert!(stderr(&o).contains("boom"), "{}", stderr(&o));
+    let o = eval(&["--expr", "1", "--apply", "42"]);
+    assert!(!o.status.success());
+    assert!(stderr(&o).contains("not a function"), "{}", stderr(&o));
+}

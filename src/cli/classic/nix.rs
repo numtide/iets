@@ -64,6 +64,7 @@ pub(super) struct Nix {
     pub c: Common,
     json: bool,
     raw: bool,
+    apply: Option<String>,
     pub expr: Option<String>,
     pub file: Option<String>,
     pub installables: Vec<String>,
@@ -144,10 +145,11 @@ pub fn global_flag(c: &mut Common, a: &mut Argv, s: &str) -> Result<bool, String
 
 fn parse_eval(argv: &[String]) -> Result<Nix, String> {
     let mut n = Nix::default();
-    n.parse(argv, |n, _, s| {
+    n.parse(argv, |n, a, s| {
         match s {
             "--json" => n.json = true,
             "--raw" => n.raw = true,
+            "--apply" => n.apply = Some(a.value(s)?),
             // build logs are always shown
             "-L" | "--print-build-logs" => {}
             _ => return Ok(false),
@@ -253,6 +255,7 @@ impl Nix {
         a.strict = strict;
         a.json = json;
         a.raw = self.raw;
+        a.apply = self.apply.clone();
         Run::on(ec).cached_more(&a, subcommand, more)
     }
 }
@@ -329,6 +332,14 @@ fn eval_run(ev: &mut Evaluator, n: &Nix) -> error::Result<Vec<u8>> {
     // installables.cc: the installable's value is forced before printing,
     // so an error at the top level is reported instead of printed.
     let v = ev.force(v)?;
+    let v = match &n.apply {
+        Some(expr) => {
+            let f = ev.eval_string(expr, &cwd)?;
+            let v = ev.apply(f, &[v], Pos::NONE)?;
+            ev.force(v)?
+        }
+        None => v,
+    };
     if n.raw {
         let mut ctx = Vec::new();
         let s = ev.coerce_to_string(

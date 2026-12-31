@@ -47,6 +47,8 @@ pub struct EvalArgs {
     pub strict: bool,
     pub json: bool,
     pub raw: bool,
+    /// `--apply EXPR`: function applied to each evaluated value before printing.
+    pub apply: Option<String>,
     pub includes: Vec<(Vec<u8>, Vec<u8>)>,
     pub args: Vec<(Vec<u8>, ArgKind)>,
     pub input: Option<Input>,
@@ -95,6 +97,7 @@ impl Default for EvalArgs {
             strict: false,
             json: false,
             raw: false,
+            apply: None,
             includes: Vec::new(),
             args: Vec::new(),
             input: None,
@@ -659,6 +662,10 @@ fn cache_key(
     k.flag("strict", a.strict);
     k.flag("json", a.json);
     k.flag("raw", a.raw);
+    if let Some(apply) = &a.apply {
+        k.field("apply", apply.as_bytes());
+        needs_cwd |= has_relative_path(apply);
+    }
     cfg.configured_lints().add_to_key(&mut k);
     k.field("system", cfg.current_system().as_bytes());
     k.field("store-dir", store_dir().as_bytes());

@@ -1004,7 +1004,7 @@ impl Heap {
         }
     }
 
-    /// Room for a thunk with so many words. The next `alloc_thunk` or `new_thunk` takes it.
+    /// Room for a thunk with so many words. The next `new_thunk` takes it.
     #[inline(always)]
     pub(crate) fn thunk_room(&mut self, words: usize) {
         if words >= SMALL_WORDS || self.ends.thunks.addr() > self.thunk_limit {

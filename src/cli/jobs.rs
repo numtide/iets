@@ -409,8 +409,10 @@ pub fn cmd_eval_jobs(argv: &[String]) -> i32 {
         .add_to(k)
     };
     // the upload and an entry's tables read the ATerm text after evaluation;
-    // `--submit` keeps the typed `Derivation` directly via `keep_drv`.
-    let keep_aterm = |cached: bool| !j.opts.no_instantiate || (j.tables && cached);
+    // `--submit` keeps the typed `Derivation` via `keep_drv` and renders ATerm
+    // on demand when writing a cache entry.
+    let keep_aterm =
+        |cached: bool| !j.opts.no_instantiate || (j.tables && cached && j.submit.is_none());
     let mut run = run_for(&a);
     run.cfg = run.cfg.keep_site(j.opts.provenance);
     // imports build on the eval store. `--no-instantiate` is read-only, where

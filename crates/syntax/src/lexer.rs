@@ -192,7 +192,7 @@ pub enum PathPart {
 }
 
 /// A `# iets:` comment: its text after the marker, and the byte range of
-/// the line it covers (docs/reference/lints.md, "Silencing one site").
+/// the line it covers (docs/reference/lints.md, "Silencing one line").
 #[derive(Clone, Copy, Debug)]
 pub struct Allow {
     pub text: Span,

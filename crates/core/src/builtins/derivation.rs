@@ -763,18 +763,14 @@ fn derivation_strict_internal(
                 e
             },
         )?;
+        let attr_bytes: &[u8] = match &b.json {
+            Some(j) => &j[json_at..],
+            None if attr.sym == s.json => b.json_raw.as_deref().unwrap_or(&[]),
+            None => b.drv.env.get(env_at).map_or(&[], |e| e.1.as_slice()),
+        };
         // an attribute that ran a `__toString`, also in a thunk it forced
         if keeps_source && ev.to_string_calls != calls_at {
-            let bytes = match &b.json {
-                Some(j) => j[json_at..].to_vec(),
-                None if attr.sym == s.json => b.json_raw.clone().unwrap_or_default(),
-                None => b
-                    .drv
-                    .env
-                    .get(env_at)
-                    .map(|e| e.1.clone())
-                    .unwrap_or_default(),
-            };
+            let bytes = attr_bytes.to_vec();
             let args = b.drv.args[args_at..].to_vec();
             let ctx = b.context[before..].to_vec();
             captured.push((attr.sym, Kept { bytes, args, ctx }));
@@ -783,7 +779,9 @@ fn derivation_strict_internal(
         if replay.is_none() && ctx.iter().any(|c| !c.is_store()) {
             let fallback = fallback(ev);
             let site = coerce::drv_attr_pos(ev, attr.pos, fallback);
-            purity::marks_in_drv(ev, drv_name, key, ctx, site, attr.pos)?;
+            // a root name never matches across `\n`, so arguments stay separate
+            let text = [attr_bytes, &b.drv.args[args_at..].join(&b'\n')].concat();
+            purity::marks_in_drv(ev, drv_name, key, &text, ctx, site, attr.pos)?;
         }
     }
 

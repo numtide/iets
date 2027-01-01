@@ -640,7 +640,7 @@ mod tests {
         let none: [&str; 0] = [];
         for f in [
             "t: builtins.unsafeDiscardStringContext t.rev",
-            // an integer holds no context: docs/reference/lints.md, Limits
+            // an integer holds no context: docs/reference/lints.md, Known limitations
             "t: toString t.lastModified",
             "t: toString t.revCount",
         ] {

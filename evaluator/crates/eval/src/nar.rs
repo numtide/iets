@@ -561,7 +561,9 @@ mod tests {
             nar_hash(&[&path[..], b"/sub"].concat(), &mut Vec::new(), &mut |_: &[u8], _: FileKind| Ok(Part::In));
         let of_file = of_file.unwrap().digest;
         let link = |link| {
-            nar_hash_of(&[&path[..], b"/link"].concat(), link, &mut Vec::new(), &mut |_: &[u8], _: FileKind| Ok(Part::In))
+            nar_hash_of(&[&path[..], b"/link"].concat(), link, &mut Vec::new(), &mut |_: &[u8], _: FileKind| {
+                Ok(Part::In)
+            })
         };
         assert!(link(false).unwrap().is_none() && link(true).unwrap().is_some());
         std::fs::remove_dir_all(dir).unwrap();

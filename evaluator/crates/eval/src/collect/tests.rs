@@ -277,6 +277,20 @@ fn a_large_heap_grows_only_after_a_collection_of_all_of_it() {
 }
 
 #[test]
+fn a_program_that_keeps_most_of_its_heap_has_few_collections() {
+    let most = |live: usize, is_whole, is_single| Goal::most_after(live * MIB, 2000 * MIB, is_whole, is_single) / MIB;
+    assert_eq!(
+        [(900, true), (900, false), (1100, true), (1100, false)].map(|(live, whole)| most(live, whole, false)),
+        [1800, 1800, 4400, 2200]
+    );
+    assert_eq!(
+        [(900, true), (900, false), (1100, true), (1100, false)].map(|(live, whole)| most(live, whole, true)),
+        [2700, 1800, 4400, 2200]
+    );
+    assert_eq!(most(200, true, true), 1000);
+}
+
+#[test]
 fn each_level_of_native_code_has_its_own_goal() {
     let mut goal = Goal::default();
     goal.set(0, 500);

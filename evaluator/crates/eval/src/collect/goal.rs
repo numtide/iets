@@ -73,10 +73,21 @@ const MOST_REST: usize = 64 * FIRST_REST;
 /// Each heap up to this size is good, and a larger one if at least half of it is live. Nix would need more, but this is enough for few
 /// collections, and with helpers the parts of the evaluation that wait in several threads are in its goal, too. With one thread, no
 /// other one helps to collect. So a third is enough then, if the last collection was one of the whole heap: else, a part of what
-/// counts as live is garbage.
+/// counts as live is garbage. A program that keeps more than half of its heap will keep what it makes next, too: each collection
+/// reads much and frees little, so a quarter is enough.
 const MOST_ABOVE: usize = 1000 * MIB;
 
 impl Goal {
+    /// The largest goal after a collection of a heap of `before` bytes that left so many of them.
+    pub fn most_after(live: usize, before: usize, is_whole: bool, is_single: bool) -> usize {
+        let times = match is_whole {
+            true if live > before / 2 => 4,
+            true if is_single => 3,
+            _ => 2,
+        };
+        (times * live).max(MOST_ABOVE)
+    }
+
     /// A collection starts with so many bytes in the heap. What the threads took after the goal does not count.
     pub fn note_size(&mut self, bytes: usize) {
         self.highest = self.highest.max(bytes.min(self.bytes));
@@ -229,8 +240,8 @@ impl Vm {
         let known = self.collector.goal.known.0 as f64 * (old as f64 / settled as f64).min(1.0);
         let known = Weight(known as usize + seen.0);
         let most = known.most_heap(self.other_bytes());
-        let times = if is_whole && self.par.team.width() <= 1 { 3 } else { 2 };
-        let most = most.min((times * live).max(MOST_ABOVE));
+        let is_single = self.par.team.width() <= 1;
+        let most = most.min(Goal::most_after(live, self.collector.goal.bytes, is_whole, is_single));
         let most = most.max(self.collector.goal.highest).min(self.most_in_memory());
         self.collector.goal.known = known;
         if is_whole && (old < self.collector.goal.whole || old <= self.least_old()) {

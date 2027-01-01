@@ -1,0 +1,1330 @@
+libstore: many texts in one transaction
+
+An evaluation can make thousands of derivations. Nix adds each one alone: one transaction of the database, or one question to the daemon.
+
+- `addTextsToStore()` adds many texts at once. The evaluator core and the daemon use it.
+- The daemon adds the small texts of one `AddMultipleToStore` in groups. This helps each client that copies many derivations.
+- A transaction that adds or deletes paths takes the lock for writes at the start, and the work without the database is done before. So other
+  processes have to wait for a shorter time.
+- Ctrl-C while the connection to a daemon opens is no failure of the store. Before, `nix repl` could not use the store any more after it.
+
+The last three points help Nix without the evaluator core, too.
+
+diff --git a/src/libstore-tests/daemon.cc b/src/libstore-tests/daemon.cc
+--- a/src/libstore-tests/daemon.cc
++++ b/src/libstore-tests/daemon.cc
+@@ -4,7 +4,12 @@
+ 
+ #  include "nix/store/daemon.hh"
+ #  include "nix/store/dummy-store.hh"
++#  include "nix/store/local-store.hh"
++#  include "nix/store/worker-protocol.hh"
++#  include "nix/store/worker-protocol-impl.hh"
++#  include "nix/util/archive.hh"
+ #  include "nix/util/file-descriptor.hh"
++#  include "nix/util/file-system.hh"
+ #  include "nix/util/finally.hh"
+ #  include "nix/util/signals.hh"
+ 
+@@ -37,6 +42,74 @@ TEST(DaemonConnection, interruptedHandshakeClearsInterrupt)
+     EXPECT_FALSE(getInterrupted());
+ }
+ 
++/** What a client sends with `AddMultipleToStore`, which can be wrong. */
++class DaemonAddMultiple : public ::testing::Test
++{
++protected:
++    AutoDelete tempStoreDir{canonPath(createTempDir(), /*resolveSymlinks=*/true)};
++    StringSink group;
++
++    ref<LocalStore> openStore()
++    {
++        auto config = std::make_shared<LocalStoreConfig>(tempStoreDir.path(), StoreConfig::Params{});
++        return make_ref<LocalStore>(ref{config});
++    }
++
++    StorePath add(std::string_view contents, std::optional<uint64_t> narSize = {})
++    {
++        auto store = openStore();
++        auto info = ValidPathInfo::makeFromText(*store, "a", contents, {});
++        auto path = info.path;
++        info.narSize = narSize.value_or(info.narSize);
++        WorkerProto::write(
++            *store, WorkerProto::WriteConn{.to = group, .version = {.number = {.major = 1, .minor = 16}}}, info);
++        dumpString(contents, group);
++        return path;
++    }
++
++    /** @return the answer of the daemon to a group that says that it has `count` paths. */
++    std::string send(uint64_t count)
++    {
++        Pipe fromClient, toClient;
++        fromClient.create();
++        toClient.create();
++        {
++            FdSink client(fromClient.writeSide.get());
++            client << WORKER_MAGIC_1 << ((1 << 8) | 37) << 0 << 0;
++            client << uint64_t(WorkerProto::Op::AddMultipleToStore) << 0 << 1;
++            client << group.s.size() + 8 << count;
++            client(group.s);
++            client << 0;
++            client.flush();
++        }
++        fromClient.writeSide.close();
++        daemon::processConnection(
++            openStore(),
++            FdSource(fromClient.readSide.get()),
++            FdSink(toClient.writeSide.get()),
++            Trusted,
++            /* So nobody watches the connection: this end of it is closed. */
++            daemon::RecursiveFlag::Recursive);
++        toClient.writeSide.close();
++        return drainFD(toClient.readSide.get());
++    }
++};
++
++TEST_F(DaemonAddMultiple, pathsBeforeAnErrorAreValid)
++{
++    StorePathSet good{add("1"), add("2")};
++    EXPECT_NE(send(3).find("reached end of FramedSource"), std::string::npos);
++    EXPECT_EQ(openStore()->queryAllValidPaths(), good);
++}
++
++TEST_F(DaemonAddMultiple, wrongSize)
++{
++    StorePathSet good{add("1")};
++    add("2", 112);
++    EXPECT_NE(send(2).find("size mismatch importing path"), std::string::npos);
++    EXPECT_EQ(openStore()->queryAllValidPaths(), good);
++}
++
+ } // namespace nix
+ 
+ #endif
+diff --git a/src/libstore-tests/local-store.cc b/src/libstore-tests/local-store.cc
+--- a/src/libstore-tests/local-store.cc
++++ b/src/libstore-tests/local-store.cc
+@@ -1,10 +1,18 @@
+ #include <gtest/gtest.h>
+ 
+ #include "nix/store/local-store.hh"
++#include "nix/store/derivation/aterm.hh"
++#include "nix/store/derivation/masked.hh"
++#include "nix/store/derivations.hh"
+ #include "nix/store/globals.hh"
++#include "nix/store/sqlite.hh"
+ 
+ #include "nix/util/archive.hh"
+ #include "nix/util/memory-source-accessor.hh"
++#include "nix/util/strings.hh"
++
++#include <boost/unordered/concurrent_flat_map.hpp>
++#include <thread>
+ 
+ namespace nix {
+ 
+@@ -317,6 +325,184 @@ TEST_F(LocalStorePathInfoCacheTest, addSignaturesToInvalidPath)
+     EXPECT_FALSE(store->isValidPath(path));
+ }
+ 
++using LocalStoreAddTextsTest = LocalStorePathInfoCacheTest;
++
++TEST_F(LocalStoreAddTextsTest, sameAsOneByOne)
++{
++    StorePathSet none;
++    auto first = store->addTextsToStore(std::vector<LocalStore::Text>{{"first", "1", none}}).at(0);
++    StorePathSet references{first};
++    std::vector<LocalStore::Text> texts{{"second", "2", references}, {"first", "1", none}};
++    auto paths = store->addTextsToStore(texts);
++    EXPECT_EQ(paths.at(1), first);
++
++    AutoDelete otherDir(createTempDir());
++    LocalStore other{ref{std::make_shared<LocalStoreConfig>(otherDir.path(), StoreConfig::Params{})}};
++    for (auto & text : {texts[1], texts[0]}) {
++        StringSource source{text.contents};
++        auto path = other.addToStoreFromDump(
++            source,
++            text.name,
++            FileSerialisationMethod::Flat,
++            ContentAddressMethod::Raw::Text,
++            HashAlgorithm::SHA256,
++            text.references,
++            NoRepair);
++        auto expected = other.queryPathInfo(path);
++        auto info = openStore()->queryPathInfo(path);
++        EXPECT_EQ(info->narHash, expected->narHash);
++        EXPECT_EQ(info->narSize, expected->narSize);
++        EXPECT_EQ(info->references, expected->references);
++        EXPECT_EQ(info->ca, expected->ca);
++        EXPECT_EQ(
++            hashPath(
++                makeFSSourceAccessor(store->toRealPath(path)), FileIngestionMethod::NixArchive, HashAlgorithm::SHA256)
++                .first,
++            info->narHash);
++        auto st = lstat(store->toRealPath(path));
++        EXPECT_EQ(st.st_mode & 0777, 0444u);
++        EXPECT_EQ(st.st_mtime, 1);
++        EXPECT_FALSE(pathExists(store->toRealPath(path).string() + ".lock"));
++    }
++}
++
++TEST_F(LocalStoreAddTextsTest, allOrNone)
++{
++    StorePathSet none, missing{path};
++    std::vector<LocalStore::Text> texts{{"good", "1", none}, {"bad", "2", missing}};
++    EXPECT_THROW(store->addTextsToStore(texts), InvalidPath);
++    EXPECT_TRUE(openStore()->queryAllValidPaths().empty());
++    EXPECT_NO_THROW(store->addTextsToStore(std::span(texts).first(1)));
++}
++
++struct LocalStoreAddDerivationsTest : LocalStoreAddTextsTest
++{
++    /** A derivation and one that needs it. The second store only computes. */
++    AutoDelete otherDir{createTempDir()};
++    LocalStore other{ref{std::make_shared<LocalStoreConfig>(otherDir.path(), StoreConfig::Params{})}};
++    std::map<std::string, std::pair<StorePath, std::string>> made;
++    std::map<std::string, StorePathSet> references;
++
++    StorePath make(const std::string & name, std::set<SingleDerivedPath> inputs, StorePathSet refs)
++    {
++        Derivation drv{
++            .outputs = {{"out", DerivationOutput{DerivationOutput::Deferred{}}}},
++            .inputs = std::move(inputs),
++            .platform = "x86_64-linux",
++            .builder = "foo",
++            .env = {{"out", ""}},
++            .name = name,
++        };
++        fillInOutputPaths(drv, other);
++        auto path = other.writeDerivation(drv);
++        made.emplace(name, std::pair(path, unparse(drv, other)));
++        references.emplace(name, std::move(refs));
++        return path;
++    }
++
++    void SetUp() override
++    {
++        LocalStoreAddTextsTest::SetUp();
++        auto input = make("z-input", {}, {});
++        std::set<SingleDerivedPath> inputs;
++        inputs.insert(SingleDerivedPath::Built{makeConstantStorePathRef(input), "out"});
++        make("a-user", std::move(inputs), {input});
++    }
++
++    LocalStore::Text text(const std::string & name)
++    {
++        return {made.at(name).first.name(), made.at(name).second, references.at(name)};
++    }
++};
++
++TEST_F(LocalStoreAddDerivationsTest, inputInTheSameGroup)
++{
++    derivation::masked::hashes.clear();
++    auto paths = store->addTextsToStore(std::vector{text("a-user"), text("z-input")});
++    EXPECT_EQ(paths.at(0), made.at("a-user").first);
++    for (auto & [_, drv] : made) {
++        auto expected = other.queryPathInfo(drv.first);
++        auto info = openStore()->queryPathInfo(drv.first);
++        EXPECT_EQ(info->narHash, expected->narHash);
++        EXPECT_EQ(info->references, expected->references);
++        EXPECT_EQ(info->ca, expected->ca);
++        EXPECT_EQ(
++            openStore()->queryPartialDerivationOutputMap(drv.first), other.queryPartialDerivationOutputMap(drv.first));
++    }
++}
++
++TEST_F(LocalStoreAddDerivationsTest, wrongOutputPath)
++{
++    auto & contents = made.at("a-user").second;
++    auto out = store->printStorePath(*other.queryPartialDerivationOutputMap(made.at("a-user").first).at("out"));
++    contents =
++        replaceStrings(contents, out, store->printStorePath(StorePath{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-a-user"}));
++    EXPECT_THROW(store->addTextsToStore(std::vector{text("z-input"), text("a-user")}), Error);
++    EXPECT_TRUE(openStore()->queryAllValidPaths().empty());
++    EXPECT_NO_THROW(store->addTextsToStore(std::vector{text("z-input")}));
++}
++
++TEST_F(LocalStoreAddDerivationsTest, asksForTheHashOfAnInput)
++{
++    store->addTextsToStore(std::vector{text("z-input")});
++    derivation::masked::hashes.clear();
++    StorePathSet asked;
++    auto hash = Hash::dummy;
++    auto known = [&](const StorePath & path) -> std::optional<derivation::masked::MaskedHash> {
++        asked.insert(path);
++        return hash;
++    };
++    EXPECT_THROW(store->addTextsToStore(std::vector{text("a-user")}, known), Error);
++    EXPECT_EQ(asked, StorePathSet{made.at("z-input").first});
++    derivation::masked::hashes.clear();
++    EXPECT_NO_THROW(store->addTextsToStore(std::vector{text("a-user")}));
++}
++
++TEST_F(LocalStoreAddTextsTest, manyWriters)
++{
++    constexpr int writers = 4, groups = 25;
++    auto common = store->addTextsToStore(std::vector<LocalStore::Text>{{"common", "0", {}}}).at(0);
++    std::vector<std::thread> threads;
++    std::atomic<int> failed = 0;
++    for (int writer = 0; writer < writers; writer++)
++        threads.emplace_back([&, writer, mine = openStore()] {
++            StorePathSet references{common};
++            for (int group = 0; group < groups; group++) {
++                /* All of them write the first one. */
++                auto shared = fmt("shared %d", group), own = fmt("own %d %d", writer, group);
++                try {
++                    mine->addTextsToStore(
++                        std::vector<LocalStore::Text>{{"shared", shared, references}, {"own", own, references}});
++                } catch (...) {
++                    failed++;
++                }
++            }
++        });
++    for (auto & thread : threads)
++        thread.join();
++    EXPECT_EQ(failed, 0);
++    EXPECT_EQ(openStore()->queryAllValidPaths().size(), size_t(1 + groups + writers * groups));
++    EXPECT_FALSE(store->verifyStore(true, NoRepair));
++}
++
++TEST_F(LocalStoreAddTextsTest, referenceThatIsGone)
++{
++    StorePathSet none;
++    std::vector<LocalStore::Text> first{{"first", "1", none}};
++    StorePathSet references{store->addTextsToStore(first).at(0)};
++    store->addTextsToStore(std::vector<LocalStore::Text>{{"second", "2", references}});
++    /* As the garbage collector of another process. The row number that `store` knows is too old then. */
++    {
++        SQLite db(tempStoreDir.path() / "nix" / "var" / "nix" / "db" / "db.sqlite", {.useWAL = settings.useSQLiteWAL});
++        db.exec("delete from Refs; delete from ValidPaths;");
++    }
++    std::vector<LocalStore::Text> third{{"third", "3", references}};
++    EXPECT_THROW(store->addTextsToStore(third), InvalidPath);
++    openStore()->addTextsToStore(first);
++    auto path = store->addTextsToStore(third).at(0);
++    EXPECT_EQ(openStore()->queryPathInfo(path)->references, references);
++}
++
+ #endif
+ 
+ } // namespace nix
+diff --git a/src/libstore-tests/uds-remote-store.cc b/src/libstore-tests/uds-remote-store.cc
+--- a/src/libstore-tests/uds-remote-store.cc
++++ b/src/libstore-tests/uds-remote-store.cc
+@@ -1,6 +1,9 @@
+ #include <gtest/gtest.h>
+ 
+ #include "nix/store/uds-remote-store.hh"
++#include "nix/util/file-system.hh"
++#include "nix/util/signals.hh"
++#include "nix/util/unix-domain-socket.hh"
+ 
+ namespace nix {
+ 
+@@ -56,4 +59,30 @@ TEST(UDSRemoteStore, constructConfigWithParamsNoPath)
+     EXPECT_EQ(storeReference.params, params);
+ }
+ 
++#ifndef _WIN32
++
++/* After Ctrl-C, `nix repl` goes on with the same store. */
++TEST(UDSRemoteStore, interruptedConnectionIsNotAFailure)
++{
++    auto tmpDir = createTempDir();
++    AutoDelete delTmpDir(tmpDir, true);
++    auto store = make_ref<UDSRemoteStoreConfig>(tmpDir / "socket", StoreConfig::Params{})->openStore();
++
++    {
++        auto silentDaemon = createUnixDomainSocket(tmpDir / "socket", 0600);
++        setInterrupted(true);
++        EXPECT_THROW(store->connect(), Interrupted);
++        setInterrupted(false);
++    }
++
++    try {
++        store->connect();
++        FAIL();
++    } catch (Error & e) {
++        EXPECT_EQ(std::string(e.what()).find("previously failed"), std::string::npos) << e.what();
++    }
++}
++
++#endif
++
+ } // namespace nix
+diff --git a/src/libstore/daemon.cc b/src/libstore/daemon.cc
+--- a/src/libstore/daemon.cc
++++ b/src/libstore/daemon.cc
+@@ -10,6 +10,7 @@
+ #include "nix/store/store-cast.hh"
+ #include "nix/store/filetransfer.hh"
+ #include "nix/store/gc-store.hh"
++#include "nix/store/local-store.hh"
+ #include "nix/store/log-store.hh"
+ #include "nix/store/indirect-root-store.hh"
+ #include "nix/store/remote-store.hh"
+@@ -314,6 +315,89 @@ struct ClientSettings
+     }
+ };
+ 
++/**
++ * Small texts that one transaction adds to a local store.
++ */
++struct TextGroup
++{
++    Store & store;
++    LocalStore * local = dynamic_cast<LocalStore *>(&store);
++    std::vector<std::pair<ValidPathInfo, std::string>> texts;
++    size_t size = 0;
++
++    static constexpr size_t mostTexts = 64, mostBytes = 16 << 20, mostBytesOfText = 1 << 20;
++
++    bool canHave(const ValidPathInfo & info) const
++    {
++        return local && info.ca && info.ca->method == ContentAddressMethod::Raw::Text
++               && info.narSize <= mostBytesOfText;
++    }
++
++    /** @return false if this is not what `addTextsToStore()` would make. */
++    bool add(const ValidPathInfo & info, std::string_view nar)
++    {
++        StringSink prefix;
++        dumpString("", prefix);
++        /* The empty string has 8 bytes for its size, and the end of the archive is `)` with its size. */
++        auto start = prefix.s.size() - 16;
++        if (nar.size() < start)
++            return false;
++        StringSource rest{nar.substr(start - 8)};
++        auto length = readNum<uint64_t>(rest);
++        if (length > nar.size() - start)
++            return false;
++        std::string contents(nar.substr(start, length));
++        StringSink again;
++        dumpString(contents, again);
++        if (again.s != nar || info != ValidPathInfo::makeFromText(store, info.path.name(), contents, info.references))
++            return false;
++        size += contents.size();
++        texts.emplace_back(info, std::move(contents));
++        if (texts.size() >= mostTexts || size >= mostBytes)
++            finish();
++        return true;
++    }
++
++    void finish()
++    {
++        std::vector<Store::Text> group;
++        for (auto & [info, contents] : texts)
++            group.push_back({info.path.name(), contents, info.references});
++        if (group.empty())
++            return;
++        try {
++            local->addTextsToStore(group);
++        } catch (Error &) {
++            /* Then the first paths become valid and the error is that of one path. */
++            for (auto & text : group) {
++                StringSource source{text.contents};
++                store.addToStoreFromDump(
++                    source,
++                    text.name,
++                    FileSerialisationMethod::Flat,
++                    ContentAddressMethod::Raw::Text,
++                    HashAlgorithm::SHA256,
++                    text.references);
++            }
++        }
++        texts.clear();
++        size = 0;
++    }
++};
++
++static std::string readAtMost(Source & source, size_t size)
++{
++    std::string res(size, 0);
++    size_t done = 0;
++    try {
++        while (done < size)
++            done += source.read(res.data() + done, size - done);
++    } catch (EndOfFile &) {
++        res.resize(done);
++    }
++    return res;
++}
++
+ static void performOp(
+     TunnelLogger * logger,
+     ref<Store> store,
+@@ -551,18 +635,38 @@ static void performOp(
+         {
+             FramedSource source(conn.from);
+             auto expected = readNum<uint64_t>(source);
++            TextGroup group{*store};
+             for (uint64_t i = 0; i < expected; ++i) {
+-                auto info = WorkerProto::Serialise<ValidPathInfo>::read(
+-                    *store,
+-                    WorkerProto::ReadConn{
+-                        .from = source,
+-                        .version = {.number = {.major = 1, .minor = 16}},
+-                    });
++                auto info = [&] {
++                    try {
++                        return WorkerProto::Serialise<ValidPathInfo>::read(
++                            *store,
++                            WorkerProto::ReadConn{
++                                .from = source,
++                                .version = {.number = {.major = 1, .minor = 16}},
++                            });
++                    } catch (...) {
++                        /* The paths before the error are valid. */
++                        group.finish();
++                        throw;
++                    }
++                }();
+                 info.ultimate = false;
+-                EnsureRead wrapper{source, info.narSize};
+-                store->addToStore(info, wrapper, RepairFlag{repair}, dontCheckSigs ? NoCheckSigs : CheckSigs);
++                auto checkSigs = dontCheckSigs ? NoCheckSigs : CheckSigs;
++                std::string nar;
++                if (!repair && group.canHave(info)) {
++                    nar = readAtMost(source, info.narSize);
++                    if (nar.size() == info.narSize && group.add(info, nar))
++                        continue;
++                }
++                group.finish();
++                StringSource start{nar};
++                ChainSource all{start, source};
++                EnsureRead wrapper{all, info.narSize};
++                store->addToStore(info, wrapper, RepairFlag{repair}, checkSigs);
+                 wrapper.finish();
+             }
++            group.finish();
+         }
+         logger->stopWork();
+         break;
+diff --git a/src/libstore/include/nix/store/local-overlay-store.hh b/src/libstore/include/nix/store/local-overlay-store.hh
+--- a/src/libstore/include/nix/store/local-overlay-store.hh
++++ b/src/libstore/include/nix/store/local-overlay-store.hh
+@@ -161,6 +161,8 @@ private:
+      */
+     bool isValidPathUncached(const StorePath & path) override;
+ 
++    StorePathSet queryValidPathsUncached(const StorePathSet & paths) override;
++
+     /**
+      * Check the lower store and upper DB.
+      */
+diff --git a/src/libstore/include/nix/store/local-store.hh b/src/libstore/include/nix/store/local-store.hh
+--- a/src/libstore/include/nix/store/local-store.hh
++++ b/src/libstore/include/nix/store/local-store.hh
+@@ -5,6 +5,7 @@
+ 
+ #include "nix/store/pathlocks.hh"
+ #include "nix/store/store-api.hh"
++#include "nix/store/derivation/masked.hh"
+ #include "nix/store/indirect-root-store.hh"
+ #include "nix/util/sync.hh"
+ #include "nix/util/os-filename.hh"
+@@ -319,8 +320,26 @@ public:
+         RepairFlag repair,
+         bool filterReferences);
+ 
++    using KnownHash = std::function<std::optional<derivation::masked::MaskedHash>(const StorePath & drvPath)>;
++
++    /**
++     * Like `addToStoreFromDump()` with `ContentAddressMethod::Raw::Text` for each text, but in one transaction of the
++     * database: all of them become valid, or none. A text can refer to others of the list.
++     *
++     * @param knownHash can give the hash of an input derivation. Without it, the check of a new derivation reads its
++     * inputs.
++     */
++    std::vector<StorePath> addTextsToStore(std::span<const Text> texts, const KnownHash & knownHash = {});
++
+     void addTempRoots(const StorePathSet & paths) override;
+ 
++protected:
++
++    /**
++     * Like `isValidPathUncached()` for each path, but it reads one state of the database.
++     */
++    virtual StorePathSet queryValidPathsUncached(const StorePathSet & paths);
++
+ private:
+ 
+     void createTempRootsFile();
+@@ -506,7 +525,23 @@ private:
+ 
+     uint64_t queryValidPathId(State & state, const StorePath & path);
+ 
+-    uint64_t addValidPath(State & state, const ValidPathInfo & info);
++    /** The outputs of a derivation with a known path. */
++    using KnownOutputs = std::vector<std::pair<std::string, StorePath>>;
++
++    /** The contents of store objects that perhaps have no file yet. */
++    using Contents = std::map<StorePath, std::string_view>;
++
++    /** The checks and the work for `addValidPath()` that do not need the database. */
++    KnownOutputs
++    prepareValidPath(const ValidPathInfo & info, const Contents & contents = {}, const KnownHash & knownHash = {});
++
++    /** @param prepared has the results of `prepareValidPath()`. */
++    void registerPreparedPaths(const ValidPathInfos & infos, const std::map<StorePath, KnownOutputs> & prepared);
++
++    uint64_t addValidPath(State & state, const ValidPathInfo & info, const KnownOutputs & outputs);
++
++    /** Like `queryValidPathId()`, but it remembers the numbers. */
++    uint64_t queryValidPathIdCached(State & state, const StorePath & path);
+ 
+     void invalidatePath(State & state, const StorePath & path);
+ 
+diff --git a/src/libstore/include/nix/store/path-info.hh b/src/libstore/include/nix/store/path-info.hh
+--- a/src/libstore/include/nix/store/path-info.hh
++++ b/src/libstore/include/nix/store/path-info.hh
+@@ -220,6 +220,13 @@ struct ValidPathInfo : virtual UnkeyedValidPathInfo
+     static ValidPathInfo
+     makeFromCA(const StoreDirConfig & store, std::string_view name, ContentAddressWithReferences && ca, Hash narHash);
+ 
++    /** Of a file with `ContentAddressMethod::Raw::Text`. */
++    static ValidPathInfo makeFromText(
++        const StoreDirConfig & store,
++        std::string_view name,
++        std::string_view contents,
++        const StorePathSet & references);
++
+ private:
+     void anchor() override;
+ };
+diff --git a/src/libstore/include/nix/store/remote-store.hh b/src/libstore/include/nix/store/remote-store.hh
+--- a/src/libstore/include/nix/store/remote-store.hh
++++ b/src/libstore/include/nix/store/remote-store.hh
+@@ -106,6 +106,12 @@ public:
+         const StorePathSet & references = StorePathSet(),
+         RepairFlag repair = NoRepair) override;
+ 
++    /**
++     * Like `addToStoreFromDump()` with `ContentAddressMethod::Raw::Text` for each text, but with one question. If it
++     * fails, the daemon can have some of them.
++     */
++    std::vector<StorePath> addTextsToStore(std::span<const Text> texts);
++
+     void addToStore(const ValidPathInfo & info, Source & nar, RepairFlag repair, CheckSigsFlag checkSigs) override;
+ 
+     void
+diff --git a/src/libstore/include/nix/store/sqlite.hh b/src/libstore/include/nix/store/sqlite.hh
+--- a/src/libstore/include/nix/store/sqlite.hh
++++ b/src/libstore/include/nix/store/sqlite.hh
+@@ -156,10 +156,19 @@ struct SQLiteStmt
+  */
+ struct SQLiteTxn
+ {
++    enum struct Kind {
++        /** Takes the lock for writes at the first change. That fails if another process has changed the database since
++           the first query of this transaction. */
++        Deferred,
++        /** Takes the lock for writes at once. If another process has it, this throws `SQLiteBusy` without a wait: see
++           `retrySQLiteWrite()`. */
++        Write,
++    };
++
+     bool active = false;
+     sqlite3 * db;
+ 
+-    SQLiteTxn(sqlite3 * db);
++    SQLiteTxn(sqlite3 * db, Kind kind = Kind::Deferred);
+ 
+     void commit();
+ 
+@@ -223,4 +232,24 @@ T retrySQLite(const F & fun)
+     }
+ }
+ 
++void handleSQLiteWriteBusy(const SQLiteBusy & e, time_t & nextWarning, unsigned int & attempts);
++
++/**
++ * Like `retrySQLite()`, for a transaction of the kind `Write`. These are short, so the next attempt comes soon.
++ */
++template<typename T, typename F>
++T retrySQLiteWrite(const F & fun)
++{
++    time_t nextWarning = time(nullptr) + 1;
++    unsigned int attempts = 0;
++
++    while (true) {
++        try {
++            return fun();
++        } catch (SQLiteBusy & e) {
++            handleSQLiteWriteBusy(e, nextWarning, attempts);
++        }
++    }
++}
++
+ } // namespace nix
+diff --git a/src/libstore/include/nix/store/store-api.hh b/src/libstore/include/nix/store/store-api.hh
+--- a/src/libstore/include/nix/store/store-api.hh
++++ b/src/libstore/include/nix/store/store-api.hh
+@@ -741,6 +741,16 @@ public:
+         const StorePathSet & references = StorePathSet(),
+         RepairFlag repair = NoRepair) = 0;
+ 
++    /**
++     * A file for `addTextsToStore`.
++     */
++    struct Text
++    {
++        std::string_view name;
++        std::string_view contents;
++        const StorePathSet & references;
++    };
++
+     /**
+      * Add a mapping indicating that `deriver!outputName` maps to the output path
+      * `output`.
+diff --git a/src/libstore/local-overlay-store.cc b/src/libstore/local-overlay-store.cc
+--- a/src/libstore/local-overlay-store.cc
++++ b/src/libstore/local-overlay-store.cc
+@@ -158,6 +158,15 @@ bool LocalOverlayStore::isValidPathUncached(const StorePath & path)
+     return res;
+ }
+ 
++StorePathSet LocalOverlayStore::queryValidPathsUncached(const StorePathSet & paths)
++{
++    StorePathSet res;
++    for (auto & path : paths)
++        if (isValidPathUncached(path))
++            res.insert(path);
++    return res;
++}
++
+ void LocalOverlayStore::queryReferrers(const StorePath & path, StorePathSet & referrers)
+ {
+     LocalStore::queryReferrers(path, referrers);
+diff --git a/src/libstore/local-store.cc b/src/libstore/local-store.cc
+--- a/src/libstore/local-store.cc
++++ b/src/libstore/local-store.cc
+@@ -6,11 +6,13 @@
+ #include "nix/util/archive.hh"
+ #include "nix/store/pathlocks.hh"
+ #include "nix/store/worker-protocol.hh"
++#include "nix/store/derivation/aterm.hh"
+ #include "nix/store/derivations.hh"
+ #include "nix/store/realisation.hh"
+ #include "nix/store/references.hh"
+ #include "nix/util/callback.hh"
+ #include "nix/util/topo-sort.hh"
++#include "nix/util/thread-pool.hh"
+ #include "nix/util/compression.hh"
+ #include "nix/util/signals.hh"
+ #include "nix/store/posix-fs-canonicalise.hh"
+@@ -20,6 +22,8 @@
+ #include "nix/store/store-registration.hh"
+ #include "nix/util/system-error.hh"
+ 
++#include <boost/unordered/concurrent_flat_map.hpp>
++
+ #include <algorithm>
+ #include <cstring>
+ 
+@@ -121,6 +125,10 @@ struct LocalStore::State::Stmts
+     SQLiteStmt QueryRealisedOutput;
+     SQLiteStmt QueryPathFromHashPart;
+     SQLiteStmt QueryValidPaths;
++    SQLiteStmt QueryPathOfId;
++
++    /** The rows of paths that other paths refer to. A row can be gone, so each use looks at it again. */
++    std::map<StorePath, uint64_t> ids;
+ };
+ 
+ LocalStore::LocalStore(ref<const Config> config)
+@@ -375,6 +383,7 @@ LocalStore::LocalStore(ref<const Config> config)
+     // ensure efficient lookup.
+     state->stmts->QueryPathFromHashPart.create(state->db, "select path from ValidPaths where path >= ? limit 1;");
+     state->stmts->QueryValidPaths.create(state->db, "select path from ValidPaths");
++    state->stmts->QueryPathOfId.create(state->db, "select path from ValidPaths where id = ?;");
+     if (experimentalFeatureSettings.isEnabled(Xp::CaDerivations)) {
+         state->stmts->RegisterRealisedOutput.create(
+             state->db,
+@@ -735,13 +744,54 @@ void LocalStore::cacheDrvOutputMapping(
+     });
+ }
+ 
+-uint64_t LocalStore::addValidPath(State & state, const ValidPathInfo & info)
++LocalStore::KnownOutputs
++LocalStore::prepareValidPath(const ValidPathInfo & info, const Contents & contents, const KnownHash & knownHash)
+ {
+     if (info.ca.has_value() && !info.isContentAddressed(*this))
+         throw Error(
+             "cannot add path '%s' to the Nix store because it claims to be content-addressed but isn't",
+             printStorePath(info.path));
+ 
++    KnownOutputs res;
++    if (info.path.isDerivation()) {
++        derivation::ReadDerivation read = [&](const StorePath & drvPath) -> Derivation {
++            auto i = contents.find(drvPath);
++            if (i == contents.end())
++                return readInvalidDerivation(drvPath);
++            try {
++                return derivation::parse(*this, std::string(i->second), Derivation::nameFromPath(drvPath));
++            } catch (FormatError & e) {
++                throw Error("error parsing derivation '%s': %s", printStorePath(drvPath), e.message());
++            }
++        };
++        auto parsedDrv = read(info.path);
++
++        if (knownHash)
++            for (auto & input : parsedDrv.inputs) {
++                auto & hashes = derivation::masked::hashes;
++                auto path = input.getBaseStorePath();
++                if (path.isDerivation() && !hashes.contains(path))
++                    if (auto hash = knownHash(path))
++                        hashes.insert_or_assign(path, std::move(*hash));
++            }
++
++        /* Verify that the output paths in the derivation are correct
++           (i.e., follow the scheme for computing output paths from
++           derivations). */
++        checkInvariants(parsedDrv, *this, std::move(read), info.path);
++
++        for (auto & i : outputsAndOptPaths(parsedDrv, *this)) {
++            /* Floating CA derivations have indeterminate output paths until
++               they are built, so don't register anything in that case */
++            if (i.second.second)
++                res.emplace_back(i.first, *i.second.second);
++        }
++    }
++    return res;
++}
++
++uint64_t LocalStore::addValidPath(State & state, const ValidPathInfo & info, const KnownOutputs & outputs)
++{
+     state.stmts->RegisterValidPath.use()
+         .apply(printStorePath(info.path))
+         .apply(info.narHash.to_string(HashFormat::Base16, true))
+@@ -758,23 +808,8 @@ uint64_t LocalStore::addValidPath(State & state, const ValidPathInfo & info)
+        the database.  This is useful for the garbage collector: it can
+        efficiently query whether a path is an output of some
+        derivation. */
+-    if (info.path.isDerivation()) {
+-        auto parsedDrv = readInvalidDerivation(info.path);
+-
+-        /* Verify that the output paths in the derivation are correct
+-           (i.e., follow the scheme for computing output paths from
+-           derivations).  Note that if this throws an error, then the
+-           DB transaction is rolled back, so the path validity
+-           registration above is undone. */
+-        checkInvariants(parsedDrv, *this, info.path);
+-
+-        for (auto & i : outputsAndOptPaths(parsedDrv, *this)) {
+-            /* Floating CA derivations have indeterminate output paths until
+-               they are built, so don't register anything in that case */
+-            if (i.second.second)
+-                cacheDrvOutputMapping(state, id, i.first, *i.second.second);
+-        }
+-    }
++    for (auto & [name, path] : outputs)
++        cacheDrvOutputMapping(state, id, name, path);
+ 
+     return id;
+ }
+@@ -860,6 +895,23 @@ uint64_t LocalStore::queryValidPathId(State & state, const StorePath & path)
+     return use.getInt(0);
+ }
+ 
++uint64_t LocalStore::queryValidPathIdCached(State & state, const StorePath & path)
++{
++    auto & ids = state.stmts->ids;
++    if (auto i = ids.find(path); i != ids.end()) {
++        auto use(state.stmts->QueryPathOfId.use().apply(i->second));
++        if (use.next() && use.getStr(0) == printStorePath(path))
++            return i->second;
++        ids.erase(i);
++    }
++    auto id = queryValidPathId(state, path);
++    constexpr size_t mostIds = 10'000;
++    if (ids.size() >= mostIds)
++        ids.clear();
++    ids.emplace(path, id);
++    return id;
++}
++
+ bool LocalStore::isValidPath_(State & state, const StorePath & path)
+ {
+     return state.stmts->QueryPathInfo.use().apply(printStorePath(path)).next();
+@@ -870,6 +922,20 @@ bool LocalStore::isValidPathUncached(const StorePath & path)
+     return retrySQLite<bool>([&]() { return isValidPath_(*_state->lock(), path); });
+ }
+ 
++StorePathSet LocalStore::queryValidPathsUncached(const StorePathSet & paths)
++{
++    return retrySQLite<StorePathSet>([&]() {
++        auto state(_state->lock());
++        SQLiteTxn txn(state->db);
++        StorePathSet res;
++        for (auto & path : paths)
++            if (isValidPath_(*state, path))
++                res.insert(res.end(), path);
++        txn.commit();
++        return res;
++    });
++}
++
+ StorePathSet LocalStore::queryValidPaths(const StorePathSet & paths, SubstituteFlag maybeSubstitute)
+ {
+     StorePathSet res;
+@@ -994,36 +1060,68 @@ void LocalStore::registerValidPaths(const ValidPathInfos & infos)
+         sync();
+ #endif
+ 
+-    return retrySQLite<void>([&]() {
++    StorePathSet paths;
++    for (auto & [path, _] : infos)
++        paths.insert(paths.end(), path);
++
++    /* Not the virtual function: that one can add paths, too. */
++    auto valid = LocalStore::queryValidPathsUncached(paths);
++    std::map<StorePath, KnownOutputs> prepared;
++    for (auto & [path, info] : infos)
++        if (!valid.contains(path))
++            prepared.emplace(path, prepareValidPath(info));
++
++    registerPreparedPaths(infos, prepared);
++}
++
++/* Only one process at a time can change the database. So whatever does not need the lock for that is done before. */
++void LocalStore::registerPreparedPaths(const ValidPathInfos & infos, const std::map<StorePath, KnownOutputs> & prepared)
++{
++    StorePathSet paths;
++    for (auto & [path, info] : infos) {
++        assert(info.narHash.algo == HashAlgorithm::SHA256);
++        paths.insert(paths.end(), path);
++    }
++
++    /* Do a topological sort of the paths. Cycles can only occur when a
++       derivation has multiple outputs. */
++    const auto topoSortResult = topoSort(paths, [&](const StorePath & path) {
++        auto i = infos.find(path);
++        return i == infos.end() ? StorePathSet() : i->second.references;
++    });
++
++    return retrySQLiteWrite<void>([&]() {
+         auto state(_state->lock());
+ 
+-        SQLiteTxn txn(state->db);
+-        StorePathSet paths;
++        SQLiteTxn txn(state->db, SQLiteTxn::Kind::Write);
++        std::map<StorePath, uint64_t> ids;
++        /* What `queryPathInfoInternal()` would read. */
++        std::map<StorePath, std::shared_ptr<const ValidPathInfo>> added;
+ 
+-        for (auto & [_, i] : infos) {
+-            assert(i.narHash.algo == HashAlgorithm::SHA256);
+-            if (isValidPath_(*state, i.path))
+-                updatePathInfo(*state, i);
+-            else
+-                addValidPath(*state, i);
+-            paths.insert(i.path);
++        for (auto & [path, info] : infos) {
++            if (isValidPath_(*state, path))
++                updatePathInfo(*state, info);
++            else {
++                auto i = prepared.find(path);
++                auto now = std::make_shared<ValidPathInfo>(info);
++                if (now->registrationTime == 0)
++                    now->registrationTime = time(nullptr);
++                ids.emplace(path, addValidPath(*state, *now, i == prepared.end() ? prepareValidPath(info) : i->second));
++                added.emplace(path, std::move(now));
++            }
+         }
+ 
+-        for (auto & [_, i] : infos) {
+-            auto referrer = queryValidPathId(*state, i.path);
+-            for (auto & j : i.references)
+-                state->stmts->AddReference.use().apply(referrer).apply(queryValidPathId(*state, j)).exec();
++        auto idOf = [&](const StorePath & path) {
++            auto i = ids.find(path);
++            return i != ids.end() ? i->second : ids.emplace(path, queryValidPathIdCached(*state, path)).first->second;
++        };
++        for (auto & [path, info] : infos) {
++            auto referrer = idOf(path);
++            for (auto & reference : info.references)
++                state->stmts->AddReference.use().apply(referrer).apply(idOf(reference)).exec();
+         }
+ 
+-        /* Do a topological sort of the paths.  This will throw an
+-           error if a cycle is detected and roll back the
+-           transaction.  Cycles can only occur when a derivation
+-           has multiple outputs. */
+-        const auto topoSortResult = topoSort(paths, [&](const StorePath & path) {
+-            auto i = infos.find(path);
+-            return i == infos.end() ? StorePathSet() : i->second.references;
+-        });
+-
++        /* This rolls back the transaction. */
+         std::visit(
+             overloaded{
+                 [&](const Cycle<StorePath> & cycle) {
+@@ -1042,8 +1140,12 @@ void LocalStore::registerValidPaths(const ValidPathInfos & infos)
+            like the registration time. */
+         if (pathInfoCache) {
+             auto cache(pathInfoCache->lock());
+-            for (auto & [path, _] : infos)
+-                cache->upsert(path, PathInfoCacheValue{.value = queryPathInfoInternal(*state, path)});
++            for (auto & [path, _] : infos) {
++                auto i = added.find(path);
++                cache->upsert(
++                    path,
++                    PathInfoCacheValue{.value = i == added.end() ? queryPathInfoInternal(*state, path) : i->second});
++            }
+         }
+     });
+ }
+@@ -1429,6 +1531,133 @@ StorePath LocalStore::addToStoreFromDump(
+     return dstPath;
+ }
+ 
++/** For a few items, it is faster to start no threads. */
++static void forEachOf(size_t count, fun<void(size_t)> work)
++{
++    constexpr size_t fewest = 32, threads = 4;
++    if (count < fewest) {
++        for (size_t i = 0; i < count; i++)
++            work(i);
++        return;
++    }
++    /* The pool would print all errors after the first one. */
++    Sync<std::exception_ptr> error;
++    std::atomic<bool> hasError = false;
++    ThreadPool pool{threads};
++    for (size_t first = 0; first < threads; first++)
++        pool.enqueue([&, first] {
++            try {
++                for (size_t i = first; i < count && !hasError; i += threads)
++                    work(i);
++            } catch (...) {
++                auto e(error.lock());
++                if (!*e)
++                    *e = std::current_exception();
++                hasError = true;
++            }
++        });
++    pool.process();
++    if (auto e = *error.lock())
++        std::rethrow_exception(e);
++}
++
++std::vector<StorePath> LocalStore::addTextsToStore(std::span<const Text> texts, const KnownHash & knownHash)
++{
++    const LocalSettings & localSettings = config->getLocalSettings();
++
++    std::vector<StorePath> res;
++    ValidPathInfos infos;
++    Contents contents;
++    std::vector<std::optional<ValidPathInfo>> made(texts.size());
++    forEachOf(texts.size(), [&](size_t i) {
++        made[i] = ValidPathInfo::makeFromText(*this, texts[i].name, texts[i].contents, texts[i].references);
++    });
++    for (size_t i = 0; i < texts.size(); i++) {
++        res.push_back(made[i]->path);
++        contents.emplace(made[i]->path, texts[i].contents);
++        infos.emplace(made[i]->path, std::move(*made[i]));
++    }
++
++    auto paths = [&]() {
++        StorePathSet paths;
++        for (auto & [path, _] : infos)
++            paths.insert(paths.end(), path);
++        return paths;
++    };
++    auto forgetValid = [&]() {
++        auto valid = queryValidPathsUncached(paths());
++        std::erase_if(infos, [&](auto & i) { return valid.contains(i.first); });
++        if (!pathInfoCache || valid.empty())
++            return;
++        /* We may have a negative cache entry for these paths, so get rid of it. */
++        auto cache(pathInfoCache->lock());
++        for (auto & path : valid)
++            if (auto entry = cache->get(path); entry && !entry->didExist())
++                cache->erase(path);
++    };
++
++    addTempRoots(paths());
++
++    /* As in `addToStoreFromDump()`, the first check avoids locks. */
++    forgetValid();
++    if (infos.empty())
++        return res;
++
++    std::map<StorePath, KnownOutputs> prepared;
++    std::vector<std::pair<const ValidPathInfo *, KnownOutputs *>> preparing;
++    for (auto & [path, info] : infos)
++        preparing.emplace_back(&info, &prepared[path]);
++    forEachOf(preparing.size(), [&](size_t i) {
++        auto & [info, outputs] = preparing[i];
++        *outputs = prepareValidPath(*info, contents, knownHash);
++    });
++
++    std::set<std::filesystem::path> realPaths;
++    for (auto & [path, _] : infos)
++        realPaths.insert(toRealPath(path));
++    PathLocks outputLocks(realPaths);
++
++    /* Another process may have created them in the meantime, so check again. */
++    forgetValid();
++
++    if (!infos.empty())
++        autoGC();
++
++    std::vector<const StorePath *> missing;
++    for (auto & [path, _] : infos)
++        missing.push_back(&path);
++    forEachOf(missing.size(), [&](size_t i) {
++        auto realPath = toRealPath(*missing[i]);
++        if (pathExists(realPath))
++            deletePath(realPath);
++        StringSource source{contents.at(*missing[i])};
++        auto canonicalisingRestoreHooks =
++            makeCanonicalisingRestoreHooks(NIX_WHEN_SUPPORT_ACLS2(localSettings.ignoredAcls));
++        restorePath(
++            realPath,
++            source,
++            FileSerialisationMethod::Flat,
++            localSettings.fsyncStorePaths,
++            canonicalisingRestoreHooks.get());
++        optimisePath(realPath, NoRepair);
++        if (localSettings.fsyncStorePaths) {
++            recursiveSync(realPath);
++            syncParent(realPath);
++        }
++    });
++
++    if (!infos.empty()) {
++#ifndef _WIN32
++        if (localSettings.syncBeforeRegistering)
++            sync();
++#endif
++        registerPreparedPaths(infos, prepared);
++    }
++    outputLocks.setDeletion(true);
++
++    return res;
++}
++
+ /* Create a temporary directory in the store that won't be
+    garbage-collected until the returned FD is closed. */
+ std::pair<std::filesystem::path, AutoCloseFD> LocalStore::createTempDirInStore()
+@@ -1456,10 +1685,10 @@ void PathInUse::anchor() {}
+ 
+ void LocalStore::invalidatePathChecked(const StorePath & path)
+ {
+-    retrySQLite<void>([&]() {
++    retrySQLiteWrite<void>([&]() {
+         auto state(_state->lock());
+ 
+-        SQLiteTxn txn(state->db);
++        SQLiteTxn txn(state->db, SQLiteTxn::Kind::Write);
+ 
+         if (isValidPath_(*state, path)) {
+             StorePathSet referrers;
+diff --git a/src/libstore/path-info.cc b/src/libstore/path-info.cc
+--- a/src/libstore/path-info.cc
++++ b/src/libstore/path-info.cc
+@@ -2,6 +2,7 @@
+ 
+ #include "nix/store/path-info.hh"
+ #include "nix/store/store-api.hh"
++#include "nix/util/archive.hh"
+ #include "nix/util/json-utils.hh"
+ #include "nix/util/comparator.hh"
+ #include "nix/util/strings.hh"
+@@ -174,6 +175,21 @@ ValidPathInfo ValidPathInfo::makeFromCA(
+     return res;
+ }
+ 
++ValidPathInfo ValidPathInfo::makeFromText(
++    const StoreDirConfig & store, std::string_view name, std::string_view contents, const StorePathSet & references)
++{
++    HashSink narSink{HashAlgorithm::SHA256};
++    dumpString(contents, narSink);
++    auto narHash = narSink.finish();
++    TextInfo ca{
++        .hash = hashString(HashAlgorithm::SHA256, contents),
++        .references = references,
++    };
++    auto info = makeFromCA(store, name, std::move(ca), narHash.hash);
++    info.narSize = narHash.numBytesDigested;
++    return info;
++}
++
+ nlohmann::json
+ UnkeyedValidPathInfo::toJSON(const StoreDirConfig * store, bool includeImpureInfo, PathInfoJsonFormat format) const
+ {
+diff --git a/src/libstore/remote-store.cc b/src/libstore/remote-store.cc
+--- a/src/libstore/remote-store.cc
++++ b/src/libstore/remote-store.cc
+@@ -16,6 +16,7 @@
+ #include "nix/store/globals.hh"
+ #include "nix/store/derivations.hh"
+ #include "nix/util/pool.hh"
++#include "nix/util/topo-sort.hh"
+ #include "nix/util/finally.hh"
+ #include "nix/util/logging.hh"
+ #include "nix/util/callback.hh"
+@@ -48,6 +49,8 @@ RemoteStore::RemoteStore(const Config & config)
+                   auto conn = openConnectionWrapper();
+                   try {
+                       initConnection(*conn);
++                  } catch (Interrupted &) {
++                      throw;
+                   } catch (...) {
+                       failed = true;
+                       throw;
+@@ -79,6 +82,8 @@ ref<RemoteStore::Connection> RemoteStore::openConnectionWrapper()
+     }
+     try {
+         return openConnection();
++    } catch (Interrupted &) {
++        throw;
+     } catch (...) {
+         failed = true;
+         throw;
+@@ -441,6 +446,66 @@ StorePath RemoteStore::addToStoreFromDump(
+     return storePath;
+ }
+ 
++std::vector<StorePath> RemoteStore::addTextsToStore(std::span<const Text> texts)
++{
++    std::vector<StorePath> res;
++    std::map<StorePath, std::pair<ValidPathInfo, std::string_view>> all;
++    StorePathSet paths;
++    for (auto & text : texts) {
++        auto info = ValidPathInfo::makeFromText(*this, text.name, text.contents, text.references);
++        res.push_back(info.path);
++        paths.insert(info.path);
++        auto path = info.path;
++        all.try_emplace(std::move(path), std::move(info), text.contents);
++    }
++
++    /* The daemon wants the references of a path before the path. */
++    auto sorted = std::visit(
++        overloaded{
++            [&](const Cycle<StorePath> & cycle) -> std::vector<StorePath> {
++                throw Error("the references of '%s' have a cycle", printStorePath(cycle.path));
++            },
++            [](std::vector<StorePath> && sorted) { return std::move(sorted); }},
++        topoSort(paths, [&](const StorePath & path) {
++            auto i = all.find(path);
++            return i == all.end() ? StorePathSet() : i->second.first.references;
++        }));
++
++    std::optional<ConnectionHandle> conn(getConnection());
++    if ((*conn)->protoVersion.number < WorkerProto::Version::Number{1, 32}) {
++        conn.reset();
++        for (auto i = sorted.rbegin(); i != sorted.rend(); ++i) {
++            auto & [info, contents] = all.at(*i);
++            StringSource source{contents};
++            addToStoreFromDump(
++                source,
++                info.path.name(),
++                FileSerialisationMethod::Flat,
++                ContentAddressMethod::Raw::Text,
++                HashAlgorithm::SHA256,
++                info.references);
++        }
++        return res;
++    }
++
++    (*conn)->to << WorkerProto::Op::AddMultipleToStore << NoRepair << !CheckSigs;
++    conn->withFramedSink([&](Sink & sink) {
++        sink << sorted.size();
++        for (auto i = sorted.rbegin(); i != sorted.rend(); ++i) {
++            auto & [info, contents] = all.at(*i);
++            WorkerProto::Serialise<ValidPathInfo>::write(
++                *this, WorkerProto::WriteConn{.to = sink, .version = {.number = {.major = 1, .minor = 16}}}, info);
++            dumpString(contents, sink);
++        }
++    });
++    for (auto & path : paths) {
++        /* The remote has already temprooted the paths for us. */
++        (*conn)->tempRootsPinned.upsert(path, {});
++        invalidatePathInfoCacheFor(path);
++    }
++    return res;
++}
++
+ void RemoteStore::addToStore(const ValidPathInfo & info, Source & source, RepairFlag repair, CheckSigsFlag checkSigs)
+ {
+     auto conn(getConnection());
+diff --git a/src/libstore/sqlite.cc b/src/libstore/sqlite.cc
+--- a/src/libstore/sqlite.cc
++++ b/src/libstore/sqlite.cc
+@@ -69,6 +69,9 @@ static void traceSQL(void * x, const char * sql)
+     notice("SQL<[%1%]>", sql);
+ };
+ 
++/** In milliseconds. */
++static constexpr int busyTimeout = 60 * 60 * 1000;
++
+ SQLite::SQLite(const std::filesystem::path & path, Settings && settings)
+ {
+     // Work around a ZFS issue where SQLite's truncate() call on
+@@ -108,7 +111,7 @@ SQLite::SQLite(const std::filesystem::path & path, Settings && settings)
+         throw Error("cannot open SQLite database %s: %s", PathFmt(path), err);
+     }
+ 
+-    if (sqlite3_busy_timeout(db, 60 * 60 * 1000) != SQLITE_OK)
++    if (sqlite3_busy_timeout(db, busyTimeout) != SQLITE_OK)
+         SQLiteError::throw_(db, "setting timeout");
+ 
+     if (getEnv("NIX_DEBUG_SQLITE_TRACES") == "1") {
+@@ -259,10 +262,17 @@ bool SQLiteStmt::Use::isNull(int col)
+     return sqlite3_column_type(stmt, col) == SQLITE_NULL;
+ }
+ 
+-SQLiteTxn::SQLiteTxn(sqlite3 * db)
++SQLiteTxn::SQLiteTxn(sqlite3 * db, Kind kind)
+ {
+     this->db = db;
+-    if (sqlite3_exec(db, "begin;", 0, 0, 0) != SQLITE_OK)
++    if (kind == Kind::Write) {
++        /* The wait inside of SQLite cannot be interrupted, and its steps are longer than most transactions. */
++        sqlite3_busy_timeout(db, 0);
++        auto result = sqlite3_exec(db, "begin immediate;", 0, 0, 0);
++        sqlite3_busy_timeout(db, busyTimeout);
++        if (result != SQLITE_OK)
++            SQLiteError::throw_(db, "starting transaction");
++    } else if (sqlite3_exec(db, "begin;", 0, 0, 0) != SQLITE_OK)
+         SQLiteError::throw_(db, "starting transaction");
+     active = true;
+ }
+@@ -284,13 +294,18 @@ SQLiteTxn::~SQLiteTxn()
+     }
+ }
+ 
+-void handleSQLiteBusy(const SQLiteBusy & e, time_t & nextWarning)
++static void warnSQLiteBusy(const SQLiteBusy & e, time_t & nextWarning)
+ {
+     time_t now = time(nullptr);
+     if (now > nextWarning) {
+         nextWarning = now + 10;
+         logWarning({.msg = e.info().msg});
+     }
++}
++
++void handleSQLiteBusy(const SQLiteBusy & e, time_t & nextWarning)
++{
++    warnSQLiteBusy(e, nextWarning);
+ 
+     /* Sleep for a while since retrying the transaction right away
+        is likely to fail again. */
+@@ -299,4 +314,14 @@ void handleSQLiteBusy(const SQLiteBusy & e, time_t & nextWarning)
+     std::this_thread::sleep_for(std::chrono::milliseconds{rand() % 100});
+ }
+ 
++void handleSQLiteWriteBusy(const SQLiteBusy & e, time_t & nextWarning, unsigned int & attempts)
++{
++    warnSQLiteBusy(e, nextWarning);
++    checkInterrupt();
++    /* Between 0.1 and 5 ms. Not `rand()`: all processes would have the same numbers. */
++    auto most = std::min(++attempts, 25u) * 100;
++    auto part = std::chrono::steady_clock::now().time_since_epoch().count() / 64 % (most + 1);
++    std::this_thread::sleep_for(std::chrono::microseconds{most + part});
++}
++
+ } // namespace nix

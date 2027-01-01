@@ -1,0 +1,496 @@
+libexpr: the place where the evaluator core connects
+
+`ExprParseFile::eval()` gives each file to the core and gets an ordinary value. Other parts of the evaluator need small changes for that:
+
+- `Bindings` can have a last layer that gets its attributes from the core when somebody needs them. So `get()` and the iterator can throw.
+- The core chooses the number of a new symbol, because Nix visits sets in the order of these numbers. `ChunkedVector::addAt()` is for that.
+- An error that nobody looks at comes without its text. If somebody uses the value again, the real error comes. `ParseError` is not `final` any
+  more, because an error from the core is a class of its own below the class of Nix.
+- Nix waits for the objects that the core made before it builds them. In read-only mode, no store has them. So `derivationStrict` asks the core
+  for the derivations that it needs for its hashes (`needDerivation()`).
+- `restoreMountNamespace()` also works if the process has other threads. `setns()` fails if a thread shares the state of the file system.
+
+diff --git a/src/libexpr/eval.cc b/src/libexpr/eval.cc
+--- a/src/libexpr/eval.cc
++++ b/src/libexpr/eval.cc
+@@ -1,4 +1,5 @@
+ #include "nix/expr/eval.hh"
++#include "nix/expr/eval-core.hh"
+ #include "nix/expr/eval-error.hh"
+ #include "nix/expr/eval-settings.hh"
+ #include "nix/expr/primops.hh"
+@@ -398,6 +399,37 @@ EvalState::EvalState(
+ 
+ EvalState::~EvalState() {}
+ 
++void EvalCore::anchor() {}
++
++std::string EvalCore::pathOf(std::span<const std::string_view> names)
++{
++    return concatStringsSep(std::string_view("\0", 1), names);
++}
++
++void EvalCore::attrsSoon(EvalState & state, const Bindings & attrs, std::span<const std::string> paths, Need need)
++{
++    auto core = get(state);
++    if (!core || attrs.size() < 2)
++        return;
++    std::vector<Soon> values;
++    for (auto & attr : attrs)
++        values.push_back({attr.value, paths});
++    core->soon(values, need);
++}
++
++void IgnoredError::anchor() {}
++
++const IgnoredError * IgnoredError::from(const std::exception_ptr & e)
++{
++    try {
++        std::rethrow_exception(e);
++    } catch (const IgnoredError & ignored) {
++        return &ignored;
++    } catch (...) {
++        return nullptr;
++    }
++}
++
+ void EvalState::allowPathLegacy(const std::string & path)
+ {
+     if (auto rootFS2 = rootFS.dynamic_pointer_cast<AllowListSourceAccessor>())
+@@ -1135,6 +1167,9 @@ struct ExprParseFile : Expr, gc
+     {
+         printTalkative("evaluating file '%s'", path);
+ 
++        if (!mustBeTrivial && EvalCore::evalFile(state, path, v))
++            return;
++
+         auto e = state.parseExprFromFile(path);
+ 
+         try {
+@@ -1203,6 +1238,8 @@ void EvalState::resetFileCache()
+     inputCache->clear();
+     lookupPathResolved->clear();
+     rootFS->invalidateCache();
++    if (auto core = EvalCore::get(*this))
++        core->forgetFiles();
+ }
+ 
+ void EvalState::eval(Expr * e, Value & v)
+@@ -2257,6 +2294,8 @@ void EvalState::handleEvalExceptionForThunk(Env * env, Expr * expr, Value & v, c
+ {
+     if (!env)
+         tryFixupBlackHolePos(v, pos);
++    else if (auto core = EvalCore::get(*this))
++        core->placeAsker(pos);
+ 
+     auto e = std::current_exception();
+     Value * recovery = nullptr;
+@@ -2277,6 +2316,10 @@ void EvalState::handleEvalExceptionForThunk(Env * env, Expr * expr, Value & v, c
+                 nullptr, HintFmt(ANSI_WARNING "entering the infinite recursion" ANSI_NORMAL), TracePrint::Always);
+     } catch (const RecoverableEvalError & e) {
+         recovery = allocValue();
++    } catch (IgnoredError & ignored) {
++        if (!ignored.pos)
++            ignored.pos = pos;
++        return v.mkFailed(e, *ignored.thunk);
+     } catch (...) {
+     }
+     if (recovery) {
+@@ -2296,6 +2339,8 @@ void EvalState::handleEvalExceptionForApp(Value & v, const Value & savedApp)
+         recovery = allocValue();
+     } catch (const RecoverableEvalError & e) {
+         recovery = allocValue();
++    } catch (const IgnoredError & ignored) {
++        return v.mkFailed(e, *ignored.thunk);
+     } catch (...) {
+     }
+     if (recovery) {
+@@ -2309,8 +2354,21 @@ void EvalState::handleEvalFailed(Value & v, const PosIdx pos)
+ {
+     assert(v.isFailed());
+     if (auto recoveryValue = v.failed().recoveryValue) {
++        auto before = v;
++        auto ignored = IgnoredError::from(before.failed().exRef->ex);
+         v = *recoveryValue;
+-        forceValue(v, pos);
++        if (!ignored)
++            return forceValue(v, pos);
++        try {
++            forceValue(v, ignored->pos.value_or(pos));
++        } catch (IgnoredError &) {
++            v = before;
++            throw;
++        } catch (Error & e) {
++            for (auto & trace : std::views::reverse(ignored->info().traces))
++                e.addTrace(std::shared_ptr(trace.pos), trace.hint, trace.print);
++            throw;
++        }
+     } else {
+         v.failed().rethrow();
+     }
+@@ -3472,6 +3530,9 @@ ExprAttrs * EvalState::parseReplBindings(
+ 
+ DocComment EvalState::getDocCommentForPos(PosIdx pos)
+ {
++    if (auto core = EvalCore::get(*this))
++        pos = core->placeInNix(pos);
++
+     auto pos2 = positions[pos];
+     auto path = pos2.getSourcePath();
+     if (!path)
+diff --git a/src/libexpr/include/nix/expr/attr-set.hh b/src/libexpr/include/nix/expr/attr-set.hh
+--- a/src/libexpr/include/nix/expr/attr-set.hh
++++ b/src/libexpr/include/nix/expr/attr-set.hh
+@@ -91,7 +91,7 @@ private:
+     size_type numAttrsInChain = 0;
+ 
+     /**
+-     * Length of the layers list.
++     * Length of the layers list. 0: this is a `LateLayer`.
+      */
+     uint32_t numLayers = 1;
+ 
+@@ -114,12 +114,19 @@ private:
+     ~Bindings() = default;
+ 
+     friend class BindingsBuilder;
++    friend struct LateLayer;
+ 
+     /**
+      * Maximum length of the Bindings layer chains.
+      */
+     static constexpr unsigned maxLayers = 8;
+ 
++    /**
++     * One attribute, or all of them, of a `LateLayer`.
++     */
++    const Attr * getLate(Symbol name) const;
++    const Bindings & allLate() const;
++
+ public:
+     size_type size() const
+     {
+@@ -261,9 +268,16 @@ public:
+             return cursor;
+         }
+ 
+-        explicit iterator(const Bindings & attrs) noexcept
+-            : doMerge(attrs.baseLayer)
++        static const Bindings * known(const Bindings * layer)
++        {
++            return layer && !layer->numLayers ? &layer->allLate() : layer;
++        }
++
++        explicit iterator(const Bindings & set)
+         {
++            const Bindings & attrs = set.numAttrs ? set : *known(set.baseLayer ? set.baseLayer : &set);
++            doMerge = attrs.baseLayer;
++
+             auto pushBindings = [this, priority = unsigned{0}](const Bindings & layer) mutable {
+                 auto first = layer.attrs;
+                 push(
+@@ -288,7 +302,7 @@ public:
+             while (layer) {
+                 if (layer->numAttrs != 0)
+                     pushBindings(*layer);
+-                layer = layer->baseLayer;
++                layer = known(layer->baseLayer);
+             }
+ 
+             if (cursorHeap.empty())
+@@ -354,7 +368,7 @@ public:
+     /**
+      * Get attribute by name or nullptr if no such attribute exists.
+      */
+-    const Attr * get(Symbol name) const noexcept
++    const Attr * get(Symbol name) const
+     {
+         auto getInChunk = [key = Attr{name, nullptr}](const Bindings & chunk) -> const Attr * {
+             auto first = chunk.attrs;
+@@ -366,14 +380,16 @@ public:
+         };
+ 
+         const Bindings * currentChunk = this;
+-        while (currentChunk) {
++        while (true) {
+             const Attr * maybeAttr = getInChunk(*currentChunk);
+             if (maybeAttr)
+                 return maybeAttr;
++            if (!currentChunk->baseLayer)
++                break;
+             currentChunk = currentChunk->baseLayer;
+         }
+ 
+-        return nullptr;
++        return currentChunk->numLayers ? nullptr : currentChunk->getLate(name);
+     }
+ 
+     /**
+@@ -436,6 +452,57 @@ public:
+     friend class EvalMemory;
+ };
+ 
++/**
++ * The last layer of a set whose attributes are not here until somebody needs them. The set has one more layer, without
++ * attributes. Both functions can throw.
++ */
++struct LateLayer : Bindings
++{
++    const Attr * (*one)(LateLayer &, Symbol name);
++    const Bindings & (*all)(LateLayer &);
++
++    LateLayer(decltype(one) one, decltype(all) all)
++        : one(one)
++        , all(all)
++    {
++        numLayers = 0;
++    }
++
++    /**
++     * @param top has room for no attributes.
++     */
++    static const Bindings * cover(void * top, const LateLayer & layer, size_type size, PosIdx pos)
++    {
++        auto res = new (top) Bindings();
++        res->pos = pos;
++        res->numAttrsInChain = size;
++        res->numLayers = 2;
++        res->baseLayer = &layer;
++        return res;
++    }
++
++    /**
++     * nullptr if `set` is not from `cover`.
++     */
++    static const LateLayer * under(const Bindings & set)
++    {
++        auto layer = set.numAttrs ? nullptr : set.baseLayer;
++        return layer && !layer->numLayers ? static_cast<const LateLayer *>(layer) : nullptr;
++    }
++};
++
++inline const Attr * Bindings::getLate(Symbol name) const
++{
++    auto & layer = static_cast<LateLayer &>(const_cast<Bindings &>(*this));
++    return layer.one(layer, name);
++}
++
++inline const Bindings & Bindings::allLate() const
++{
++    auto & layer = static_cast<LateLayer &>(const_cast<Bindings &>(*this));
++    return layer.all(layer);
++}
++
+ static_assert(std::forward_iterator<Bindings::iterator>);
+ static_assert(std::ranges::forward_range<Bindings>);
+ 
+diff --git a/src/libexpr/include/nix/expr/eval-error.hh b/src/libexpr/include/nix/expr/eval-error.hh
+--- a/src/libexpr/include/nix/expr/eval-error.hh
++++ b/src/libexpr/include/nix/expr/eval-error.hh
+@@ -57,7 +57,7 @@ MakeError(TypeError, EvalError);
+ MakeError(UndefinedVarError, EvalError);
+ MakeError(MissingArgumentError, EvalError);
+ 
+-class ParseError final : public CloneableError<ParseError, Error>
++class ParseError : public CloneableError<ParseError, Error>
+ {
+     bool isUnexpectedEOF = false;
+ 
+diff --git a/src/libexpr/include/nix/expr/eval.hh b/src/libexpr/include/nix/expr/eval.hh
+--- a/src/libexpr/include/nix/expr/eval.hh
++++ b/src/libexpr/include/nix/expr/eval.hh
+@@ -57,6 +57,12 @@ namespace eval_cache {
+ class EvalCache;
+ }
+ 
++class EvalCore;
++
++namespace eval_core {
++class Exchange;
++}
++
+ /**
+  * Increments a count on construction and decrements on destruction.
+  */
+@@ -1226,6 +1232,18 @@ private:
+ 
+     friend struct Value;
+     friend class ListBuilder;
++    friend class EvalCore;
++    friend class eval_core::Exchange;
++
++#if NIX_USE_EVAL_CORE
++    /**
++     * The last member: its end comes first, because its threads use the others.
++     */
++    std::unique_ptr<EvalCore> core;
++    bool coreIsDecided = false;
++    /** See `EvalCore::IgnoreAssertions`. */
++    bool ignoresAssertions = false;
++#endif
+ };
+ 
+ struct DebugTraceStacker
+diff --git a/src/libexpr/include/nix/expr/symbol-table.hh b/src/libexpr/include/nix/expr/symbol-table.hh
+--- a/src/libexpr/include/nix/expr/symbol-table.hh
++++ b/src/libexpr/include/nix/expr/symbol-table.hh
+@@ -1,6 +1,7 @@
+ #pragma once
+ ///@file
+ 
++#include <functional>
+ #include <memory_resource>
+ #include "nix/expr/value.hh"
+ #include "nix/expr/static-string-data.hh"
+@@ -97,6 +98,9 @@ class SymbolStr
+ 
+     const Value * s;
+ 
++    /** Gives the number of a new symbol, or 0 for the next one. */
++    using NumberOf = std::function<Symbol::value_type(std::string_view)>;
++
+     struct Key
+     {
+         using HashType = boost::hash<std::string_view>;
+@@ -105,12 +109,17 @@ class SymbolStr
+         std::string_view s;
+         std::size_t hash;
+         std::pmr::memory_resource & resource;
++        const NumberOf & numberOf;
+ 
+-        Key(SymbolValueStore & store, std::string_view s, std::pmr::memory_resource & stringMemory)
++        Key(SymbolValueStore & store,
++            std::string_view s,
++            std::pmr::memory_resource & stringMemory,
++            const NumberOf & numberOf)
+             : store(store)
+             , s(s)
+             , hash(HashType{}(s))
+             , resource(stringMemory)
++            , numberOf(numberOf)
+         {
+         }
+     };
+@@ -123,7 +132,9 @@ public:
+ 
+     SymbolStr(const Key & key)
+     {
+-        const auto & [v, idx] = key.store.add(Value{});
++        auto number = key.numberOf ? key.numberOf(key.s) : 0;
++        const auto & [v, idx] = number ? std::pair<Value &, uint32_t>{key.store.addAt(number - 1, Value{}), number - 1}
++                                       : key.store.add(Value{});
+         detail::ValueBase::Symbol symbol;
+         symbol.symbol = idx + 1;
+         if (key.s.empty()) {
+@@ -281,6 +292,11 @@ private:
+     boost::concurrent_flat_set<SymbolStr, SymbolStr::Hash, SymbolStr::Equal> symbols{SymbolStr::chunkSize};
+ 
+ public:
++    /**
++     * Set by the evaluator core, which knows where the parser would have made a name. It must not use this table.
++     */
++    SymbolStr::NumberOf numberOf;
++
+     SymbolTable(const StaticSymbolTable & staticSymtab)
+     {
+         staticSymtab.copyIntoSymbolTable(*this);
+@@ -293,7 +309,7 @@ public:
+     {
+         Symbol res;
+         symbols.insert_and_cvisit(
+-            SymbolStr::Key{store, s, buffer},
++            SymbolStr::Key{store, s, buffer, numberOf},
+             [&](const auto & key) { res = Symbol(key); },
+             [&](const auto & key) { res = Symbol(key); });
+         return res;
+diff --git a/src/libexpr/primops.cc b/src/libexpr/primops.cc
+--- a/src/libexpr/primops.cc
++++ b/src/libexpr/primops.cc
+@@ -1,6 +1,7 @@
+ #include "nix/store/derivations.hh"
+ #include "nix/store/derivation/masked.hh"
+ #include "nix/store/downstream-placeholder.hh"
++#include "nix/expr/eval-core.hh"
+ #include "nix/expr/eval-inline.hh"
+ #include "nix/expr/eval.hh"
+ #include "nix/expr/eval-settings.hh"
+@@ -74,6 +75,9 @@ std::string EvalState::realiseString(Value & s, StorePathSet * storePathsOutMayb
+ 
+ StringMap EvalState::realiseContext(const NixStringContext & context, StorePathSet * maybePathsOut, bool isIFD)
+ {
++    if (auto core = EvalCore::get(*this); core && !context.empty())
++        core->finishWriting();
++
+     std::vector<DerivedPath::Built> drvs;
+     StringMap res;
+ 
+@@ -1906,6 +1910,10 @@ static void derivationStrictInternal(EvalState & state, std::string_view drvName
+             drv.outputs.insert_or_assign(i, DerivationOutput::Deferred{});
+         }
+ 
++        if (settings.readOnlyMode)
++            if (auto core = EvalCore::get(state))
++                for (auto & i : drv.inputs)
++                    core->needDerivation(i.getBaseStorePath());
+         fillInOutputPaths(drv, *state.store);
+     }
+ 
+diff --git a/src/libutil-tests/chunked-vector.cc b/src/libutil-tests/chunked-vector.cc
+--- a/src/libutil-tests/chunked-vector.cc
++++ b/src/libutil-tests/chunked-vector.cc
+@@ -44,6 +44,18 @@ TEST(ChunkedVector, ForEach)
+     ASSERT_EQ(count, v.size());
+ }
+ 
++TEST(ChunkedVector, AddAt)
++{
++    auto v = ChunkedVector<int, 2, 100>();
++    v.add(1);
++    v.addAt(150, 2);
++    v.addAt(7, 3);
++    ASSERT_EQ(v.size(), 151);
++    auto [value, idx] = v.add(4);
++    ASSERT_EQ(idx, 151);
++    ASSERT_EQ(std::tuple(v[0], v[7], v[150], v[151]), std::tuple(1, 3, 2, 4));
++}
++
+ TEST(ChunkedVector, NonTrivialType)
+ {
+     auto v = ChunkedVector<std::vector<int>, 2, 10>();
+diff --git a/src/libutil/include/nix/util/chunked-vector.hh b/src/libutil/include/nix/util/chunked-vector.hh
+--- a/src/libutil/include/nix/util/chunked-vector.hh
++++ b/src/libutil/include/nix/util/chunked-vector.hh
+@@ -117,6 +117,20 @@ public:
+         return {*p, idx};
+     }
+ 
++    /**
++     * Construct an element at an unused index. `add` continues after the largest index. Indices without an element cost
++     * only address space, but `forEach` must not be used any more.
++     */
++    template<typename... Args>
++    T & addAt(uint32_t idx, Args &&... args)
++    {
++        auto * p = new (&ensureChunk(idx / ChunkSize)[idx % ChunkSize]) T(std::forward<Args>(args)...);
++        auto size = size_.load(std::memory_order_relaxed);
++        while (size <= idx && !size_.compare_exchange_weak(size, idx + 1, std::memory_order_relaxed))
++            ;
++        return *p;
++    }
++
+     /**
+      * Unchecked subscript operator.
+      * @pre add must have been called at least idx + 1 times.
+diff --git a/src/libutil/linux/linux-namespaces.cc b/src/libutil/linux/linux-namespaces.cc
+--- a/src/libutil/linux/linux-namespaces.cc
++++ b/src/libutil/linux/linux-namespaces.cc
+@@ -174,6 +174,9 @@ void restoreMountNamespace()
+     try {
+         auto savedCwd = std::filesystem::current_path();
+ 
++        /* `setns` fails if another thread, for example of the evaluator core, shares the filesystem state. */
++        tryUnshareFilesystem();
++
+         if (setns(fdSavedMountNamespace.get(), CLONE_NEWNS) == -1)
+             throw SysError("restoring parent mount namespace");
+ 

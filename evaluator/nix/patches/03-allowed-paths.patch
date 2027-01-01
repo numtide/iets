@@ -1,0 +1,100 @@
+libfetchers: a fast check of allowed paths
+
+With a list of allowed paths, as in restricted mode, Nix looks at this list for each access to a file.
+
+- The list remembers the prefix that allowed the last path, and `CanonPath::isWithin()` makes no copy of a text. This helps Nix without the
+  evaluator core, too.
+- `isAllowedBelow()` says whether all below a path is allowed, now and later. Then the evaluator core reads a store path itself.
+
+diff --git a/src/libfetchers-tests/meson.build b/src/libfetchers-tests/meson.build
+--- a/src/libfetchers-tests/meson.build
++++ b/src/libfetchers-tests/meson.build
+@@ -53,6 +53,7 @@ subdir('nix-meson-build-support/common')
+ sources = files(
+   'access-tokens.cc',
+   'attrs.cc',
++  'filtering-source-accessor.cc',
+   'git-lfs-fetch.cc',
+   'git-utils.cc',
+   'git.cc',
+diff --git a/src/libfetchers/filtering-source-accessor.cc b/src/libfetchers/filtering-source-accessor.cc
+--- a/src/libfetchers/filtering-source-accessor.cc
++++ b/src/libfetchers/filtering-source-accessor.cc
+@@ -5,6 +5,8 @@
+ #include <boost/unordered/concurrent_flat_map.hpp>
+ #include <boost/unordered/concurrent_flat_set.hpp>
+ 
++#include <atomic>
++
+ namespace nix {
+ 
+ void FilteringSourceAccessor::anchor() {}
+@@ -99,13 +101,35 @@ public:
+     bool isAllowed(const CanonPath & path) override
+     {
+         /* Read lock is held for the duration of the full expression if the || doesn't short-circuit. */
+-        return allowedPaths.contains(path) || path.isAllowed(*allowedPrefixes.readLock());
++        return isAllowedBelow(path) || allowedPaths.contains(path) || path.isAllowed(*allowedPrefixes.readLock());
++    }
++
++    bool isAllowedBelow(const CanonPath & path) override
++    {
++        if (auto last = lastPrefix.load(std::memory_order_acquire); last && path.isWithin(*last))
++            return true;
++        auto prefixes = allowedPrefixes.readLock();
++        for (auto parent = path;; parent.pop()) {
++            if (auto i = prefixes->find(parent); i != prefixes->end()) {
++                lastPrefix.store(&*i, std::memory_order_release);
++                return true;
++            }
++            if (parent.isRoot())
++                return false;
++        }
+     }
+ 
+     void allowPrefix(CanonPath prefix) override
+     {
+         allowedPrefixes.lock()->insert(std::move(prefix));
+     }
++
++private:
++    /**
++     * The member of `allowedPrefixes` that allowed the last path: most questions are about the same tree. The pointer
++     * stays valid, because nothing leaves this set.
++     */
++    std::atomic<const CanonPath *> lastPrefix = nullptr;
+ };
+ 
+ void AllowListSourceAccessorImpl::anchor() {}
+diff --git a/src/libfetchers/include/nix/fetchers/filtering-source-accessor.hh b/src/libfetchers/include/nix/fetchers/filtering-source-accessor.hh
+--- a/src/libfetchers/include/nix/fetchers/filtering-source-accessor.hh
++++ b/src/libfetchers/include/nix/fetchers/filtering-source-accessor.hh
+@@ -91,6 +91,13 @@ public:
+      */
+     virtual void allowPrefix(CanonPath prefix) = 0;
+ 
++    /**
++     * Return `true` iff access to `path` and to everything below it is allowed,
++     * now and for the lifetime of this accessor. This says nothing about the
++     * target of a symlink below `path`.
++     */
++    virtual bool isAllowedBelow(const CanonPath & path) = 0;
++
+     static ref<AllowListSourceAccessor> create(
+         ref<SourceAccessor> next,
+         const std::set<CanonPath> & allowedPrefixes,
+diff --git a/src/libutil/canon-path.cc b/src/libutil/canon-path.cc
+--- a/src/libutil/canon-path.cc
++++ b/src/libutil/canon-path.cc
+@@ -74,9 +74,8 @@ void CanonPath::pop()
+ 
+ bool CanonPath::isWithin(const CanonPath & parent) const
+ {
+-    return !(
+-        path.size() < parent.path.size() || path.substr(0, parent.path.size()) != parent.path
+-        || (parent.path.size() > 1 && path.size() > parent.path.size() && path[parent.path.size()] != '/'));
++    return path.starts_with(parent.path)
++           && (parent.isRoot() || path.size() == parent.path.size() || path[parent.path.size()] == '/');
+ }
+ 
+ CanonPath CanonPath::removePrefix(const CanonPath & prefix) const

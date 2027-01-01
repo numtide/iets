@@ -1,0 +1,555 @@
+libexpr: printers and lists of packages know the evaluator core
+
+- A printer that does not evaluate asks the core whether a value is ready.
+- The core makes the JSON text of its values in one piece.
+- `PackageInfo::queryMetaJSON()` gives all of `meta` at once. nix-eval-jobs can use it.
+- `derivationsSoon()`, `attrsSoon()` and `PackageInfo::soon()` tell the core which values come next, so its threads can begin with them. The
+  results, their order and their errors do not change.
+
+diff --git a/src/libexpr/attr-path.cc b/src/libexpr/attr-path.cc
+--- a/src/libexpr/attr-path.cc
++++ b/src/libexpr/attr-path.cc
+@@ -1,4 +1,5 @@
+ #include "nix/expr/attr-path.hh"
++#include "nix/expr/eval-core.hh"
+ #include "nix/expr/eval-inline.hh"
+ #include "nix/util/util.hh"
+ #include "nix/util/strings-inline.hh"
+@@ -122,6 +123,28 @@ findAlongAttrPath(EvalState & state, const std::string & attrPath, const Binding
+     return {v, pos};
+ }
+ 
++void derivationsSoon(EvalState & state, const std::vector<std::pair<Value *, std::string>> & places)
++{
++    auto core = EvalCore::get(state);
++    if (!core || places.size() < 2)
++        return;
++    std::vector<std::string> paths;
++    std::vector<bool> hasPath;
++    for (auto & [root, attrPath] : places)
++        try {
++            auto names = parseAttrPath(attrPath);
++            std::vector<std::string_view> all(names.begin(), names.end());
++            paths.push_back(EvalCore::pathOf(all));
++            hasPath.push_back(!all.empty());
++        } catch (ParseError &) {
++            break;
++        }
++    std::vector<EvalCore::Soon> values;
++    for (auto [n, path] : enumerate(paths))
++        values.push_back({places[n].first, {&path, size_t(hasPath[n])}});
++    core->soon(values, EvalCore::Need::Derivation);
++}
++
+ std::pair<SourcePath, uint32_t> findPackageFilename(EvalState & state, Value & v, std::string what)
+ {
+     Value * v2;
+diff --git a/src/libexpr/eval-cache.cc b/src/libexpr/eval-cache.cc
+--- a/src/libexpr/eval-cache.cc
++++ b/src/libexpr/eval-cache.cc
+@@ -3,6 +3,7 @@
+ #include "nix/expr/eval-cache.hh"
+ #include "nix/store/sqlite.hh"
+ #include "nix/expr/eval.hh"
++#include "nix/expr/eval-core.hh"
+ #include "nix/expr/eval-inline.hh"
+ #include "nix/store/store-api.hh"
+ #include "nix/store/globals.hh"
+@@ -804,6 +805,18 @@ std::vector<Symbol> AttrCursor::getAttrs()
+     return attrs;
+ }
+ 
++void AttrCursor::attrsSoon(const std::vector<Symbol> & attrs, std::span<const std::string> paths)
++{
++    auto core = EvalCore::get(root->state);
++    if (!core || !_value || (*_value)->type() != nAttrs || attrs.size() < 2)
++        return;
++    std::vector<EvalCore::Soon> values;
++    for (auto & name : attrs)
++        if (auto attr = (*_value)->attrs()->get(name))
++            values.push_back({attr->value, paths});
++    core->soon(values, EvalCore::Need::Small);
++}
++
+ bool AttrCursor::isDerivation()
+ {
+     auto aType = maybeGetAttr("type");
+diff --git a/src/libexpr/get-drvs.cc b/src/libexpr/get-drvs.cc
+--- a/src/libexpr/get-drvs.cc
++++ b/src/libexpr/get-drvs.cc
+@@ -1,10 +1,15 @@
+ #include "nix/expr/get-drvs.hh"
++#include "nix/expr/eval-core.hh"
+ #include "nix/expr/eval-inline.hh"
++#include "nix/expr/value-to-json.hh"
+ #include "nix/store/derivations.hh"
+ #include "nix/store/store-api.hh"
+ #include "nix/store/path-with-outputs.hh"
+ 
+ #include <cstring>
++#include <sstream>
++
++#include <nlohmann/json.hpp>
+ 
+ namespace nix {
+ 
+@@ -104,6 +109,21 @@ StorePath PackageInfo::queryOutPath() const
+     return *outPath;
+ }
+ 
++void PackageInfo::soon(EvalState & state, std::span<const PackageInfo> infos, std::span<const std::string> attributes)
++{
++    auto core = EvalCore::get(state);
++    if (!core || infos.size() < 2 || attributes.empty())
++        return;
++    std::vector<Value, traceable_allocator<Value>> sets;
++    for (auto & info : infos)
++        if (info.attrs && !info.failed)
++            sets.emplace_back().mkAttrs(info.attrs);
++    std::vector<EvalCore::Soon> values;
++    for (auto & set : sets)
++        values.push_back({&set, attributes});
++    core->soon(values, EvalCore::Need::Small);
++}
++
+ PackageInfo::Outputs PackageInfo::queryOutputs(bool withPaths, bool onlyOutputsToInstall)
+ {
+     if (outputs.empty()) {
+@@ -241,6 +261,24 @@ Value * PackageInfo::queryMeta(const std::string & name)
+     return a->value;
+ }
+ 
++std::string PackageInfo::queryMetaJSON()
++{
++    if (auto core = EvalCore::get(*state); core && attrs && !meta)
++        if (auto a = attrs->get(state->s.meta))
++            if (auto text = core->printMeta(*a->value))
++                return *std::move(text);
++
++    std::ostringstream out;
++    for (auto separator = '{'; auto & name : queryMetaNames())
++        if (auto v = queryMeta(name)) {
++            NixStringContext context;
++            out << separator << nlohmann::json(name) << ':';
++            printValueAsJSON(*state, true, *v, noPos, out, context);
++            separator = ',';
++        }
++    return out.view().empty() ? "null" : std::move(out).str() + '}';
++}
++
+ std::string PackageInfo::queryMetaString(const std::string & name)
+ {
+     Value * v = queryMeta(name);
+@@ -328,6 +366,7 @@ static bool getDerivation(
+     Done & done,
+     bool ignoreAssertionFailures)
+ {
++    EvalCore::IgnoreAssertions ignore(state, ignoreAssertionFailures);
+     try {
+         state.forceValue(v, v.determinePos(noPos));
+         if (!state.isDerivation(v))
+@@ -389,6 +428,27 @@ static bool isAttrPathComponent(std::string_view symbol)
+     return true;
+ }
+ 
++/** The program calls `getDerivation` for each of these. */
++static void derivationsSoon(EvalState & state, std::span<Value * const> values)
++{
++    static const std::string paths[] = {"type", "name"};
++    auto core = EvalCore::get(state);
++    if (!core || values.size() < 2)
++        return;
++    std::vector<EvalCore::Soon> all;
++    for (auto v : values)
++        all.push_back({v, paths});
++    core->soon(all, EvalCore::Need::Small);
++}
++
++/** All values whose paths the program needs, so that the core can evaluate several of them at the same time. */
++struct NeededPaths
++{
++    EvalCore & core;
++    /** After the result of a function, nothing else may have its values. */
++    std::vector<EvalCore::Soon, traceable_allocator<EvalCore::Soon>> found;
++};
++
+ static void getDerivations(
+     EvalState & state,
+     Value & vIn,
+@@ -396,8 +456,18 @@ static void getDerivations(
+     const Bindings & autoArgs,
+     PackageInfos & drvs,
+     Done & done,
+-    bool ignoreAssertionFailures)
++    bool ignoreAssertionFailures,
++    NeededPaths * needed)
+ {
++    auto isDerivation = [&](Value & v, const std::string & path) {
++        /* `v` lives as long as the set or the list, but not the outermost value of this function. */
++        auto before = drvs.size();
++        auto isOther = getDerivation(state, v, path, drvs, done, ignoreAssertionFailures);
++        if (needed && drvs.size() > before)
++            needed->found.push_back({&v});
++        return !isOther;
++    };
++
+     auto _level = state.addCallDepth(vIn.determinePos(noPos));
+ 
+     Value v;
+@@ -418,7 +488,17 @@ static void getDerivations(
+            there are names clashes between derivations, the derivation
+            bound to the attribute with the "lower" name should take
+            precedence). */
+-        for (auto & i : v.attrs()->lexicographicOrder(state.symbols)) {
++        auto attrs = v.attrs()->lexicographicOrder(state.symbols);
++        if (needed)
++            needed->core.partsSoon(v, EvalCore::Need::Derivation);
++        else {
++            std::vector<Value *> values;
++            for (auto & i : attrs)
++                if (isAttrPathComponent(state.symbols[i->name]))
++                    values.push_back(i->value);
++            derivationsSoon(state, values);
++        }
++        for (auto & i : attrs) {
+             std::string_view symbol{state.symbols[i->name]};
+             try {
+                 debug("evaluating attribute '%1%'", symbol);
+@@ -426,8 +506,9 @@ static void getDerivations(
+                     continue;
+                 std::string pathPrefix2 = addToPath(pathPrefix, symbol);
+                 if (combineChannels)
+-                    getDerivations(state, *i->value, pathPrefix2, autoArgs, drvs, done, ignoreAssertionFailures);
+-                else if (getDerivation(state, *i->value, pathPrefix2, drvs, done, ignoreAssertionFailures)) {
++                    getDerivations(
++                        state, *i->value, pathPrefix2, autoArgs, drvs, done, ignoreAssertionFailures, needed);
++                else if (!isDerivation(*i->value, pathPrefix2)) {
+                     /* If the value of this attribute is itself a set,
+                     should we recurse into it?  => Only if it has a
+                     `recurseForDerivations = true' attribute. */
+@@ -437,7 +518,7 @@ static void getDerivations(
+                             && state.forceBool(
+                                 *j->value, j->pos, "while evaluating the attribute `recurseForDerivations`"))
+                             getDerivations(
+-                                state, *i->value, pathPrefix2, autoArgs, drvs, done, ignoreAssertionFailures);
++                                state, *i->value, pathPrefix2, autoArgs, drvs, done, ignoreAssertionFailures, needed);
+                     }
+                 }
+             } catch (Error & e) {
+@@ -449,10 +530,14 @@ static void getDerivations(
+ 
+     else if (v.type() == nList) {
+         auto listView = v.listView();
++        if (needed)
++            needed->core.partsSoon(v, EvalCore::Need::Derivation);
++        else
++            derivationsSoon(state, {listView.data(), listView.size()});
+         for (auto [n, elem] : enumerate(listView)) {
+             std::string pathPrefix2 = addToPath(pathPrefix, fmt("%d", n));
+-            if (getDerivation(state, *elem, pathPrefix2, drvs, done, ignoreAssertionFailures))
+-                getDerivations(state, *elem, pathPrefix2, autoArgs, drvs, done, ignoreAssertionFailures);
++            if (!isDerivation(*elem, pathPrefix2))
++                getDerivations(state, *elem, pathPrefix2, autoArgs, drvs, done, ignoreAssertionFailures, needed);
+         }
+     }
+ 
+@@ -466,10 +551,16 @@ void getDerivations(
+     const std::string & pathPrefix,
+     const Bindings & autoArgs,
+     PackageInfos & drvs,
+-    bool ignoreAssertionFailures)
++    bool ignoreAssertionFailures,
++    bool needsPaths)
+ {
+     Done done;
+-    getDerivations(state, v, pathPrefix, autoArgs, drvs, done, ignoreAssertionFailures);
++    std::optional<NeededPaths> needed;
++    if (auto core = needsPaths ? EvalCore::get(state) : nullptr)
++        needed.emplace(*core);
++    getDerivations(state, v, pathPrefix, autoArgs, drvs, done, ignoreAssertionFailures, needed ? &*needed : nullptr);
++    if (needed)
++        needed->core.soon(needed->found, EvalCore::Need::Derivation);
+ }
+ 
+ } // namespace nix
+diff --git a/src/libexpr/include/nix/expr/attr-path.hh b/src/libexpr/include/nix/expr/attr-path.hh
+--- a/src/libexpr/include/nix/expr/attr-path.hh
++++ b/src/libexpr/include/nix/expr/attr-path.hh
+@@ -14,6 +14,12 @@ MakeError(NoPositionInfo, Error);
+ std::pair<Value *, PosIdx>
+ findAlongAttrPath(EvalState & state, const std::string & attrPath, const Bindings & autoArgs, Value & vIn);
+ 
++/**
++ * The program needs the derivations at these paths, one after the other. This has no other effect, also if a path is wrong. See
++ * `EvalCore::soon`.
++ */
++void derivationsSoon(EvalState & state, const std::vector<std::pair<Value *, std::string>> & places);
++
+ /**
+  * Heuristic to find the filename and lineno or a nix value.
+  */
+diff --git a/src/libexpr/include/nix/expr/eval-cache.hh b/src/libexpr/include/nix/expr/eval-cache.hh
+--- a/src/libexpr/include/nix/expr/eval-cache.hh
++++ b/src/libexpr/include/nix/expr/eval-cache.hh
+@@ -164,6 +164,12 @@ public:
+ 
+     std::vector<Symbol> getAttrs();
+ 
++    /**
++     * The caller is about to visit the attributes of `getAttrs`, in this order. See `EvalCore::soon`. It does nothing for
++     * what is in the cache.
++     */
++    void attrsSoon(const std::vector<Symbol> & attrs, std::span<const std::string> paths);
++
+     bool isDerivation();
+ 
+     Value & forceValue();
+diff --git a/src/libexpr/include/nix/expr/get-drvs.hh b/src/libexpr/include/nix/expr/get-drvs.hh
+--- a/src/libexpr/include/nix/expr/get-drvs.hh
++++ b/src/libexpr/include/nix/expr/get-drvs.hh
+@@ -61,8 +61,18 @@ public:
+      */
+     Outputs queryOutputs(bool withPaths = true, bool onlyOutputsToInstall = false);
+ 
++    /**
++     * The caller is about to ask each of them for these attributes. See `EvalCore::soon`.
++     */
++    static void soon(EvalState & state, std::span<const PackageInfo> infos, std::span<const std::string> attributes);
++
+     StringSet queryMetaNames();
+     Value * queryMeta(const std::string & name);
++    /**
++     * All attributes that `queryMeta` gives, as one JSON object in the order of `queryMetaNames`. "null" if there is
++     * none.
++     */
++    std::string queryMetaJSON();
+     std::string queryMetaString(const std::string & name);
+     NixInt queryMetaInt(const std::string & name, NixInt def);
+     NixFloat queryMetaFloat(const std::string & name, NixFloat def);
+@@ -114,6 +124,8 @@ void getDerivations(
+     const std::string & pathPrefix,
+     const Bindings & autoArgs,
+     PackageInfos & drvs,
+-    bool ignoreAssertionFailures);
++    bool ignoreAssertionFailures,
++    /** The caller then asks each of them for the path of its derivation, in their order. */
++    bool needsPaths = false);
+ 
+ } // namespace nix
+diff --git a/src/libexpr/print-ambiguous.cc b/src/libexpr/print-ambiguous.cc
+--- a/src/libexpr/print-ambiguous.cc
++++ b/src/libexpr/print-ambiguous.cc
+@@ -2,6 +2,7 @@
+ #include "nix/expr/print.hh"
+ #include "nix/util/signals.hh"
+ #include "nix/expr/eval.hh"
++#include "nix/expr/eval-core.hh"
+ #include "nix/expr/eval-error.hh"
+ 
+ namespace nix {
+@@ -19,6 +20,8 @@ void printAmbiguous(
+ 
+     if (depth > state.settings.maxCallDepth)
+         state.error<StackOverflowError>().atPos(v.determinePos(noPos)).debugThrow();
++    if (auto core = EvalCore::get(state))
++        core->look(v);
+     switch (v.type()) {
+     case nInt:
+         str << v.integer();
+diff --git a/src/libexpr/print.cc b/src/libexpr/print.cc
+--- a/src/libexpr/print.cc
++++ b/src/libexpr/print.cc
+@@ -1,4 +1,5 @@
+ #include "nix/expr/print.hh"
++#include "nix/expr/eval-core.hh"
+ #include "nix/util/ansicolor.hh"
+ #include "nix/util/signals.hh"
+ #include "nix/store/store-api.hh"
+@@ -567,7 +568,8 @@ private:
+         try {
+             if (options.force) {
+                 state.forceValue(v, v.determinePos(noPos));
+-            }
++            } else if (auto core = EvalCore::get(state))
++                core->look(v);
+ 
+             switch (v.type()) {
+ 
+diff --git a/src/libexpr/value-to-json.cc b/src/libexpr/value-to-json.cc
+--- a/src/libexpr/value-to-json.cc
++++ b/src/libexpr/value-to-json.cc
+@@ -1,24 +1,87 @@
+ #include "nix/expr/value-to-json.hh"
++#include "nix/expr/eval-core.hh"
+ #include "nix/expr/eval-inline.hh"
+ #include "nix/store/store-api.hh"
+ #include "nix/util/signals.hh"
+ 
+ #include <cstdlib>
+ #include <nlohmann/json.hpp>
++#include <ranges>
+ 
+ namespace nix {
+ using json = nlohmann::json;
+ 
+-// TODO: rename. It doesn't print.
+-json printValueAsJSON(
+-    EvalState & state, bool strict, Value & v, const PosIdx pos, NixStringContext & context, bool copyToStore)
++/**
++ * The value for which the library writes `res.text` and then fails for `res.wrong`.
++ */
++static json beforeError(EvalCore::JSONText res)
++{
++    std::string open;
++    size_t lastString = 0;
++    for (size_t i = 0; i < res.text.size(); i++)
++        switch (res.text[i]) {
++        case '[':
++        case '{':
++            open += res.text[i];
++            break;
++        case ']':
++        case '}':
++            open.pop_back();
++            break;
++        case '"':
++            lastString = i;
++            while (++i < res.text.size() && res.text[i] != '"')
++                i += res.text[i] == '\\';
++        }
++    auto text = res.text.substr(0, lastString);
++    auto isName = !open.empty() && open.back() == '{' && !text.ends_with(':');
++    if (!isName)
++        text += "0";
++    else if (text.ends_with(','))
++        text.pop_back();
++    for (auto c : open | std::views::reverse)
++        text += c == '[' ? ']' : '}';
++
++    auto all = json::parse(text);
++    auto part = &all;
++    for (auto c : isName ? open.substr(0, open.size() - 1) : open)
++        part = c == '[' ? &part->back() : &std::prev(part->end()).value();
++    if (isName)
++        (*part)[res.wrong] = nullptr;
++    else
++        *part = std::move(res.wrong);
++    return all;
++}
++
++/**
++ * @param core nullptr if it cannot make the text of `v`.
++ */
++static json valueAsJSON(
++    EvalState & state,
++    bool strict,
++    Value & v,
++    const PosIdx pos,
++    NixStringContext & context,
++    bool copyToStore,
++    EvalCore * core)
+ {
+     checkInterrupt();
+ 
++    if (core && strict)
++        if (auto res = core->printAsJSON(v, pos, context, copyToStore)) {
++            if (!res->wrong.empty())
++                return beforeError(std::move(*res));
++            if (!res->text.empty())
++                return json::parse(res->text);
++            core = nullptr;
++        }
++
+     auto _level = state.addCallDepth(pos);
+ 
+     if (strict)
+         state.forceValue(v, pos);
++    else if (core)
++        core->look(v);
+ 
+     json out;
+ 
+@@ -56,7 +119,7 @@ json printValueAsJSON(
+                     // In some coercions, Nix would coerce paths to a raw string
+                     // if they came from a __toString result.
+                     auto copyToStore2 = copyToStore && !cameThroughToString;
+-                    return printValueAsJSON(state, strict, *peeled, pos, context, copyToStore2);
++                    return valueAsJSON(state, strict, *peeled, pos, context, copyToStore2, core);
+                 }
+                 // Peelable attrs handled. Returned attrs are not peelable.
+                 // Quirk: builtins.toJSON { outPath.foo = true; } == "{\"foo\":true}"
+@@ -66,7 +129,7 @@ json printValueAsJSON(
+                     try {
+                         obj.emplace(
+                             state.symbols[a->name],
+-                            printValueAsJSON(state, strict, *a->value, a->pos, context, copyToStore));
++                            valueAsJSON(state, strict, *a->value, a->pos, context, copyToStore, core));
+                     } catch (Error & e) {
+                         e.addTrace(
+                             state.positions[a->pos],
+@@ -84,7 +147,7 @@ json printValueAsJSON(
+         int i = 0;
+         for (auto elem : v.listView()) {
+             try {
+-                out.push_back(printValueAsJSON(state, strict, *elem, pos, context, copyToStore));
++                out.push_back(valueAsJSON(state, strict, *elem, pos, context, copyToStore, core));
+             } catch (Error & e) {
+                 e.addTrace(state.positions[pos], HintFmt("while evaluating list element at index %1%", i));
+                 throw;
+@@ -110,6 +173,13 @@ json printValueAsJSON(
+     return out;
+ }
+ 
++// TODO: rename. It doesn't print.
++json printValueAsJSON(
++    EvalState & state, bool strict, Value & v, const PosIdx pos, NixStringContext & context, bool copyToStore)
++{
++    return valueAsJSON(state, strict, v, pos, context, copyToStore, EvalCore::get(state));
++}
++
+ void JSONSerializationError::anchor() {}
+ 
+ void printValueAsJSON(
+@@ -121,8 +191,22 @@ void printValueAsJSON(
+     NixStringContext & context,
+     bool copyToStore)
+ {
++    auto core = EvalCore::get(state);
++    std::optional<EvalCore::JSONText> res;
++    if (core && strict)
++        res = core->printAsJSON(v, pos, context, copyToStore);
++    if (res) {
++        str << res->text;
++        core = nullptr;
++    } else if (core && strict)
++        core->partsSoon(v, EvalCore::Need::JSON);
++
+     try {
+-        str << printValueAsJSON(state, strict, v, pos, context, copyToStore);
++        if (res && !res->wrong.empty())
++            json(res->wrong).dump();
++        if (res && !res->text.empty())
++            return;
++        str << valueAsJSON(state, strict, v, pos, context, copyToStore, core);
+     } catch (nlohmann::json::exception & e) {
+         throw JSONSerializationError("JSON serialization error: %s", e.what());
+     }
+diff --git a/src/libexpr/value-to-xml.cc b/src/libexpr/value-to-xml.cc
+--- a/src/libexpr/value-to-xml.cc
++++ b/src/libexpr/value-to-xml.cc
+@@ -1,5 +1,6 @@
+ #include "nix/expr/value-to-xml.hh"
+ #include "nix/util/xml-writer.hh"
++#include "nix/expr/eval-core.hh"
+ #include "nix/expr/eval-inline.hh"
+ #include "nix/util/signals.hh"
+ 
+@@ -70,6 +71,8 @@ static void printValueAsXML(
+ 
+     if (strict)
+         state.forceValue(v, pos);
++    else if (auto core = EvalCore::get(state))
++        core->look(v);
+ 
+     switch (v.type()) {
+ 

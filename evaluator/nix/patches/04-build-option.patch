@@ -1,0 +1,141 @@
+libexpr: the build option `evaluator-core`
+
+Its value is the path of a static library with the functions of `eval_core.h`: a second evaluator, the evaluator core. It gets each file that an
+expression imports, and the file of `nix eval --file`. Nix itself evaluates the texts of a command line, and the file in the arguments of
+`nix-instantiate`, `nix-build` and `nix-shell`. Without this option, Nix evaluates all itself.
+
+The tests of the core are in the lists of the tests of Nix, and the manual describes the variable `NIX_EVAL_CORE`.
+
+diff --git a/doc/manual/source/command-ref/env-common.md b/doc/manual/source/command-ref/env-common.md
+--- a/doc/manual/source/command-ref/env-common.md
++++ b/doc/manual/source/command-ref/env-common.md
+@@ -104,6 +104,12 @@ See the [configuration file](@docroot@/command-ref/conf-file.md#configuration-fi
+   Nix expression evaluation. This is useful for profiling your Nix
+   expressions.
+ 
++- <span id="env-NIX_EVAL_CORE">[`NIX_EVAL_CORE`](#env-NIX_EVAL_CORE)</span>
++
++  If Nix was built with a second evaluator (the build option `evaluator-core`), it evaluates files with it.
++  If this variable is `off`, Nix evaluates everything itself.
++  The results are the same.
++
+ - <span id="env-GC_INITIAL_HEAP_SIZE">[`GC_INITIAL_HEAP_SIZE`](#env-GC_INITIAL_HEAP_SIZE)</span>
+ 
+   If Nix has been configured to use the Boehm garbage collector, this
+diff --git a/src/libexpr-tests/meson.build b/src/libexpr-tests/meson.build
+--- a/src/libexpr-tests/meson.build
++++ b/src/libexpr-tests/meson.build
+@@ -55,6 +55,7 @@ subdir('nix-meson-build-support/common')
+ sources = files(
+   'derived-path.cc',
+   'error_traces.cc',
++  'eval-core.cc',
+   'eval.cc',
+   'json.cc',
+   'lazy-fetcher-attr.cc',
+diff --git a/src/libexpr/include/nix/expr/meson.build b/src/libexpr/include/nix/expr/meson.build
+--- a/src/libexpr/include/nix/expr/meson.build
++++ b/src/libexpr/include/nix/expr/meson.build
+@@ -13,6 +13,7 @@ headers = [ config_pub_h ] + files(
+   'counter.hh',
+   'diagnose.hh',
+   'eval-cache.hh',
++  'eval-core.hh',
+   'eval-error.hh',
+   'eval-gc.hh',
+   'eval-inline.hh',
+diff --git a/src/libexpr/meson.build b/src/libexpr/meson.build
+--- a/src/libexpr/meson.build
++++ b/src/libexpr/meson.build
+@@ -13,6 +13,7 @@ project(
+ )
+ 
+ cxx = meson.get_compiler('cpp')
++fs = import('fs')
+ 
+ subdir('nix-meson-build-support/deps-lists')
+ 
+@@ -79,6 +80,11 @@ endif
+ # Used in public header. Affects ABI!
+ configdata_pub.set('NIX_USE_BOEHMGC', bdw_gc.found().to_int())
+ 
++# The path of a static library that implements `eval_core.h`, another evaluator.
++evaluator_core = get_option('evaluator-core')
++# Used in public header. Affects ABI!
++configdata_pub.set('NIX_USE_EVAL_CORE', (evaluator_core != '').to_int())
++
+ toml11 = dependency(
+   'toml11',
+   version : '>=3.7.0',
+@@ -173,6 +179,36 @@ sources = files(
+   'value/context.cc',
+ )
+ 
++core_link_args = []
++if evaluator_core != ''
++  sources += files(
++    'eval-core/bridge.cc',
++    'eval-core/cache.cc',
++    'eval-core/exchange.cc',
++    'eval-core/release.cc',
++    'eval-core/layout.cc',
++    'eval-core/start.cc',
++    'eval-core/texts.cc',
++    'eval-core/writer.cc',
++  )
++  # At the start, both sides compare only the version and the sizes.
++  core_header = fs.parent(evaluator_core) / '../include/eval_core.h'
++  if not fs.exists(core_header)
++    warning('nobody compares eval_core.h: the core has none at ' + core_header)
++  elif fs.hash(core_header, 'sha256') != fs.hash('eval-core/eval_core.h', 'sha256')
++    error('the core was built with another eval_core.h')
++  endif
++  if host_machine.system() == 'darwin'
++    core_link_args += '-Wl,-load_hidden,' + evaluator_core
++  else
++    core_link_args += [
++      '-Wl,--exclude-libs,' + fs.name(evaluator_core),
++      evaluator_core,
++      '-lm',
++    ]
++  endif
++endif
++
+ subdir('include/nix/expr')
+ 
+ subdir('primops')
+@@ -237,7 +273,8 @@ this_library = library(
+   soversion : nix_soversion,
+   dependencies : deps_public + deps_private + deps_public_no_pkgconfig + deps_private_no_pkgconfig,
+   include_directories : include_dirs,
+-  link_args : linker_export_flags,
++  link_args : linker_export_flags + core_link_args,
++  link_depends : evaluator_core == '' ? [] : [ evaluator_core ],
+   link_whole : [ parser_library ],
+   prelink : true, # For C++ static initializers
+   install : true,
+diff --git a/src/libexpr/meson.options b/src/libexpr/meson.options
+--- a/src/libexpr/meson.options
++++ b/src/libexpr/meson.options
+@@ -3,3 +3,10 @@ option(
+   type : 'feature',
+   description : 'enable garbage collection in the Nix expression evaluator (requires Boehm GC)',
+ )
++
++option(
++  'evaluator-core',
++  type : 'string',
++  value : '',
++  description : 'static library with another evaluator (see eval_core.h); empty: only the evaluator of Nix',
++)
+diff --git a/tests/functional/meson.build b/tests/functional/meson.build
+--- a/tests/functional/meson.build
++++ b/tests/functional/meson.build
+@@ -87,6 +87,7 @@ suites = [
+       'derivation-advanced-attributes.sh',
+       'derivation-json.sh',
+       'dump-db.sh',
++      'eval-core.sh',
+       'eval-store.sh',
+       'eval-write-to.sh',
+       'eval.sh',

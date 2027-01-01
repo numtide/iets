@@ -767,6 +767,10 @@ and `getFlake`. A repository in a directory of the root is forbidden, because
 the root, and for a `.gitmodules` that is a symlink. `git submodule
 absorbgitdirs` moves the Git directory of an older submodule.
 
+`git+file:///path?rev=SHA&submodules=1` reads each submodule from the Git
+directory of the checkout, where `git submodule update --init` puts it, and
+never from its URL. Nix fetches it from its URL.
+
 ## Daemon protocol versions
 
 Nix 2.36.0's client talks to a daemon of protocol 1.18 or newer

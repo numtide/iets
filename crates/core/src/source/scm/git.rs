@@ -463,9 +463,11 @@ fn index_stat(debug: &[u8]) -> Option<[i64; 4]> {
 }
 
 /// The directory a linked work tree shares with its main one, which holds
-/// `shallow`; its `commondir` file names it.
-fn common_dir(root: &Path) -> Option<PathBuf> {
-    let dir = git_dir(root)?;
+/// `shallow`; its `commondir` file names it. A bare repository is its own.
+pub(crate) fn common_dir(root: &Path) -> Option<PathBuf> {
+    let Some(dir) = git_dir(root) else {
+        return is_bare(root).then(|| root.to_path_buf());
+    };
     match fs::read_to_string(dir.join("commondir")) {
         // what setup.c:get_common_dir_noenv cuts off
         Ok(text) => Some(dir.join(text.trim_end_matches(['\n', '\r']))),
@@ -510,6 +512,8 @@ fn cat_blobs(root: &Path, oids: &[&[u8]]) -> Result<Option<Vec<Vec<u8>>>, String
 
 /// A submodule at a revision (git-utils.cc:GitRepoImpl::getSubmodules).
 pub struct Submodule {
+    /// The name in `.gitmodules`, which names its Git directory too.
+    pub name: String,
     pub path: Vec<u8>,
     pub url: String,
     pub branch: String,
@@ -569,6 +573,7 @@ pub fn submodules_at(root: &Path, rev: &str) -> Result<Vec<Submodule>, String> {
         .iter()
         .filter_map(|(name, path)| {
             Some(Submodule {
+                name: String::from_utf8_lossy(name).into_owned(),
                 rev: String::from_utf8_lossy(gitlinks.get(path.as_bytes())?).into_owned(),
                 path: path.as_bytes().to_vec(),
                 url: field(name, b".url"),
@@ -578,6 +583,20 @@ pub fn submodules_at(root: &Path, rev: &str) -> Result<Vec<Submodule>, String> {
         .collect();
     found.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(found)
+}
+
+/// Where `git submodule` keeps the Git directory of the submodule `name` of
+/// the repository at `repo`, a working tree or a Git directory: `modules/`
+/// of its own Git directory, which is per linked work tree, then of the one
+/// it shares with the main work tree (submodule.c:submodule_name_to_gitdir).
+pub fn module_dirs(repo: &Path, name: &str) -> Vec<PathBuf> {
+    let own = git_dir(repo).unwrap_or_else(|| repo.to_path_buf());
+    let common = common_dir(repo).unwrap_or_else(|| own.clone());
+    let mut dirs = vec![own.join("modules").join(name)];
+    if common != own {
+        dirs.push(common.join("modules").join(name));
+    }
+    dirs
 }
 
 /// libgit2's git_submodule_resolve_url: a URL starting with `./` or `../` is

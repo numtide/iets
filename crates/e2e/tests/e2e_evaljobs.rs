@@ -1241,3 +1241,390 @@ fn dump_drvs_writes_the_closure_of_each_job(bin: Iets, #[values("0", "4096")] ma
     assert_eq!(dump("jobs", jobs), ["a.drv", "b.drv", "base.drv"]);
     assert!(dump("empty", "{ }").is_empty());
 }
+
+/// nixbot evaluates a detached worktree as `git+file://WT?rev=SHA&submodules=1`
+/// after `git submodule update --init`. Each submodule is the commit that the
+/// revision names, read from the Git directory beside the worktree's, however
+/// the checkout has moved on, and a commit that is not there is not fetched.
+#[rstest]
+fn a_pinned_revision_reads_its_submodules_from_the_repository(bin: Iets) {
+    let work = tempfile::tempdir().unwrap();
+    let at = |rel: &str| work.path().join(rel);
+    let write = |rel: &str, text: &str| {
+        fs::create_dir_all(at(rel).parent().unwrap()).unwrap();
+        fs::write(at(rel), text).unwrap();
+    };
+    let commit = |dir: &str, msg: &str| {
+        e2e::git(&at(dir), &["add", "-A"]);
+        e2e::git(&at(dir), &["commit", "-qm", msg]);
+        e2e::stdout(&e2e::git(&at(dir), &["rev-parse", "HEAD"]))
+    };
+    let local = ["-c", "protocol.file.allow=always"];
+
+    write("dep/data", "first");
+    e2e::git(&at("dep"), &["init", "-q"]);
+    let first = commit("dep", "first");
+    write("dep/data", "second");
+    let second = commit("dep", "second");
+
+    let flake = r#"{
+  outputs = { self }: {
+    checks.x86_64-linux.sub = derivation {
+      name = "sub-" + builtins.readFile ./sub/data;
+      system = "x86_64-linux";
+      builder = "/bin/sh";
+    };
+  };
+}"#;
+    write("repo/flake.nix", flake);
+    e2e::git(&at("repo"), &["init", "-q"]);
+    let before = commit("repo", "before the submodule");
+    let dep = at("dep");
+    e2e::git(
+        &at("repo"),
+        &[
+            local[0],
+            local[1],
+            "submodule",
+            "add",
+            "-q",
+            dep.to_str().unwrap(),
+            "sub",
+        ],
+    );
+    e2e::git(&at("repo/sub"), &["checkout", "-q", &first]);
+    let rev = commit("repo", "pinned to the first commit");
+    // the checkout moves on: only the revision counts
+    e2e::git(&at("repo/sub"), &["checkout", "-q", &second]);
+
+    let name = |tree: &str, query: &str| {
+        let out = ok(bin
+            .cmd()
+            .args(["eval-jobs", "--no-instantiate", "--flake"])
+            .arg(format!(
+                "git+file://{}?{query}#checks.x86_64-linux",
+                at(tree).display()
+            )));
+        let row: Value = serde_json::from_slice(&out.stdout).unwrap();
+        row["name"].as_str().unwrap().to_owned()
+    };
+    let pinned = format!("rev={rev}&submodules=1");
+    assert_eq!(name("repo", &pinned), "sub-first");
+    assert_eq!(name("repo", "submodules=1"), "sub-second");
+
+    // a linked worktree keeps the Git directories of its submodules in its own
+    e2e::git(
+        &at("repo"),
+        &["worktree", "add", "-q", "--detach", "../wt", &rev],
+    );
+    e2e::git(
+        &at("wt"),
+        &[local[0], local[1], "submodule", "update", "--init", "-q"],
+    );
+    assert!(at("repo/.git/worktrees/wt/modules/sub").is_dir());
+    assert_eq!(name("wt", &pinned), "sub-first");
+
+    // the worktree's copy has the commit but not its tree: the main
+    // checkout's whole copy is read instead
+    let own = at("repo/.git/worktrees/wt/modules/sub");
+    let object = e2e::git(&own, &["cat-file", "commit", &first]).stdout;
+    for entry in fs::read_dir(own.join("objects")).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        if name == "pack" || (name.len() == 2 && name != "info") {
+            fs::remove_dir_all(&path).unwrap();
+        }
+    }
+    fs::create_dir_all(own.join("objects/pack")).unwrap();
+    let file = work.path().join("commit-object");
+    fs::write(&file, object).unwrap();
+    let written = e2e::git(
+        &own,
+        &["hash-object", "-t", "commit", "-w", file.to_str().unwrap()],
+    );
+    assert_eq!(e2e::stdout(&written), first);
+    let tree = Command::new("git")
+        .arg("-C")
+        .arg(&own)
+        .args(["cat-file", "-e", &format!("{first}^{{tree}}")])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .status()
+        .unwrap();
+    assert!(!tree.success(), "the tree is still there");
+    assert_eq!(name("wt", &pinned), "sub-first");
+
+    // a `GIT_DIR` that a hook or a caller set moves no query
+    let out = ok(bin
+        .cmd()
+        .env("GIT_DIR", ".git")
+        .args(["eval-jobs", "--no-instantiate", "--flake"])
+        .arg(format!(
+            "git+file://{}?{pinned}#checks.x86_64-linux",
+            at("repo").display()
+        )));
+    let row: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(row["name"], "sub-first");
+
+    // a commit of the submodule that no `git submodule update` fetched
+    write("dep/data", "third");
+    let third = commit("dep", "third");
+    let gitlink = format!("160000,{third},sub");
+    e2e::git(&at("repo"), &["update-index", "--cacheinfo", &gitlink]);
+    e2e::git(
+        &at("repo"),
+        &["commit", "-qm", "pinned to the third commit"],
+    );
+    let unfetched = e2e::stdout(&e2e::git(&at("repo"), &["rev-parse", "HEAD"]));
+    let out = bin
+        .cmd()
+        .args(["eval-jobs", "--no-instantiate", "--flake"])
+        .arg(format!(
+            "git+file://{}?rev={unfetched}&submodules=1#checks.x86_64-linux",
+            at("repo").display()
+        ))
+        .output()
+        .unwrap();
+    let err = stderr(&out);
+    assert!(!out.status.success());
+    assert!(
+        err.contains(&format!("revision {third} of the submodule 'sub'")),
+        "{err}"
+    );
+
+    // `inputs.self.lfs` reads the flake again, and its submodules still come
+    // from the repository: their URL is gone
+    write(
+        "repo/flake.nix",
+        &flake.replacen("{\n", "{\n  inputs.self.lfs = true;\n", 1),
+    );
+    e2e::git(&at("repo"), &["add", "flake.nix"]);
+    let gitlink = format!("160000,{first},sub");
+    e2e::git(&at("repo"), &["update-index", "--cacheinfo", &gitlink]);
+    e2e::git(&at("repo"), &["commit", "-qm", "self lfs"]);
+    let lfs = e2e::stdout(&e2e::git(&at("repo"), &["rev-parse", "HEAD"]));
+    fs::remove_dir_all(at("dep")).unwrap();
+    assert_eq!(
+        name("repo", &format!("rev={lfs}&submodules=1")),
+        "sub-first"
+    );
+
+    // a checkout from before the submodule, cleaned: its Git directory names
+    // a `core.worktree` that is gone
+    e2e::git(&at("repo"), &["checkout", "-q", "--detach", &before]);
+    e2e::git(&at("repo"), &["clean", "-qffdx"]);
+    assert!(!at("repo/sub").exists());
+    assert_eq!(name("repo", &pinned), "sub-first");
+}
+
+/// A bare repository is its own Git directory, for a revision without
+/// submodules as for one with them.
+#[rstest]
+fn a_pinned_revision_of_a_bare_repository_takes_submodules(bin: Iets) {
+    let work = tempfile::tempdir().unwrap();
+    let repo = work.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(
+        repo.join("flake.nix"),
+        r#"{
+  outputs = { self }: {
+    checks.x86_64-linux.plain = derivation {
+      name = "plain";
+      system = "x86_64-linux";
+      builder = "/bin/sh";
+    };
+  };
+}"#,
+    )
+    .unwrap();
+    e2e::git(&repo, &["init", "-q"]);
+    e2e::git(&repo, &["add", "-A"]);
+    e2e::git(&repo, &["commit", "-qm", "plain"]);
+    let rev = e2e::stdout(&e2e::git(&repo, &["rev-parse", "HEAD"]));
+    let bare = work.path().join("repo.git");
+    e2e::git(
+        work.path(),
+        &["clone", "-q", "--bare", repo.to_str().unwrap(), "repo.git"],
+    );
+    let out = ok(bin
+        .cmd()
+        .args(["eval-jobs", "--no-instantiate", "--flake"])
+        .arg(format!(
+            "git+file://{}?rev={rev}&submodules=1#checks.x86_64-linux",
+            bare.display()
+        )));
+    let row: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(row["name"], "plain");
+}
+
+/// A repository whose flake names a derivation after `expr`, with `dep` as
+/// its submodule `sub`, both committed; returns the revision.
+fn with_submodule(work: &Path, dep: &str, head: &str, expr: &str) -> String {
+    let repo = work.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(
+        repo.join("flake.nix"),
+        format!(
+            r#"{{
+  {head}
+  outputs = {{ self }}: {{
+    checks.x86_64-linux.sub = derivation {{
+      name = {expr};
+      system = "x86_64-linux";
+      builder = "/bin/sh";
+    }};
+  }};
+}}"#
+        ),
+    )
+    .unwrap();
+    e2e::git(&repo, &["init", "-q"]);
+    let dep = work.join(dep);
+    let add = ["-c", "protocol.file.allow=always", "submodule", "add", "-q"];
+    let mut args = add.to_vec();
+    args.extend([dep.to_str().unwrap(), "sub"]);
+    e2e::git(&repo, &args);
+    e2e::git(
+        &repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+            "--recursive",
+            "-q",
+        ],
+    );
+    e2e::git(&repo, &["add", "-A"]);
+    e2e::git(&repo, &["commit", "-qm", "with a submodule"]);
+    e2e::stdout(&e2e::git(&repo, &["rev-parse", "HEAD"]))
+}
+
+/// A new repository at `dir` with `files`, committed.
+fn committed(dir: &Path, files: &[(&str, &str)]) {
+    fs::create_dir_all(dir).unwrap();
+    for (name, text) in files {
+        fs::write(dir.join(name), text).unwrap();
+    }
+    e2e::git(dir, &["init", "-q"]);
+    e2e::git(dir, &["add", "-A"]);
+    e2e::git(dir, &["commit", "-qm", "files"]);
+}
+
+fn job_name(bin: &Iets, cache: Option<&Path>, flake: String) -> Result<String, String> {
+    let mut c = bin.cmd();
+    if let Some(cache) = cache {
+        c.env("XDG_CACHE_HOME", cache);
+    }
+    let out = c
+        .args(["eval-jobs", "--no-instantiate", "--flake"])
+        .arg(flake)
+        .output()
+        .unwrap();
+    if !out.status.success() {
+        return Err(stderr(&out));
+    }
+    let row: Value = serde_json::from_slice(&out.stdout).unwrap();
+    Ok(row["name"].as_str().unwrap().to_owned())
+}
+
+/// A linked worktree that initialized only the outer submodule still finds
+/// the inner one in the Git directories of the main checkout, which
+/// initialized both.
+#[rstest]
+fn a_pinned_revision_finds_nested_submodules_of_the_main_checkout(bin: Iets) {
+    let work = tempfile::tempdir().unwrap();
+    let w = work.path();
+    committed(&w.join("leaf"), &[("data", "leaf")]);
+    committed(&w.join("mid"), &[("readme", "mid")]);
+    let leaf = w.join("leaf");
+    e2e::git(
+        &w.join("mid"),
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            leaf.to_str().unwrap(),
+            "leaf",
+        ],
+    );
+    e2e::git(&w.join("mid"), &["commit", "-qm", "with leaf"]);
+    let rev = with_submodule(
+        w,
+        "mid",
+        "",
+        r#""nested-" + builtins.readFile ./sub/leaf/data"#,
+    );
+    assert!(w.join("repo/.git/modules/sub/modules/leaf").is_dir());
+
+    e2e::git(
+        &w.join("repo"),
+        &["worktree", "add", "-q", "--detach", "../wt", &rev],
+    );
+    e2e::git(
+        &w.join("wt"),
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+            "-q",
+        ],
+    );
+    assert!(w.join("repo/.git/worktrees/wt/modules/sub").is_dir());
+    assert!(
+        !w.join("repo/.git/worktrees/wt/modules/sub/modules")
+            .exists()
+    );
+    let flake = format!(
+        "git+file://{}?rev={rev}&submodules=1#checks.x86_64-linux",
+        w.join("wt").display()
+    );
+    assert_eq!(job_name(&bin, None, flake).unwrap(), "nested-leaf");
+}
+
+/// `inputs.self.lfs` smudges the files of a submodule read from the
+/// repository, from the LFS objects iets has.
+#[rstest]
+fn a_pinned_revision_smudges_its_local_submodules(bin: Iets) {
+    let work = tempfile::tempdir().unwrap();
+    let w = work.path();
+    let payload = "smudged";
+    let oid = hash_bytes(HashAlgo::Sha256, payload.as_bytes()).to_base16();
+    let pointer = format!(
+        "version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {}\n",
+        payload.len()
+    );
+    committed(
+        &w.join("dep"),
+        &[
+            (".gitattributes", "data filter=lfs -text\n"),
+            ("data", &pointer),
+        ],
+    );
+    let rev = with_submodule(
+        w,
+        "dep",
+        "inputs.self.lfs = true;",
+        r#""sub-" + builtins.readFile ./sub/data"#,
+    );
+    let flake = || {
+        format!(
+            "git+file://{}?rev={rev}&submodules=1#checks.x86_64-linux",
+            w.join("repo").display()
+        )
+    };
+    // the first run finds no object and no server, but makes the cache
+    let cache = w.join("cache");
+    assert!(job_name(&bin, Some(&cache), flake()).is_err());
+    let objects = cache.join("iets/lfs");
+    assert!(objects.is_dir(), "the LFS cache was not made");
+    fs::write(objects.join(&oid), payload).unwrap();
+    assert_eq!(
+        job_name(&bin, Some(&cache), flake()).unwrap(),
+        "sub-smudged"
+    );
+}

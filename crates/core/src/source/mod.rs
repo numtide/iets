@@ -29,7 +29,7 @@ use crate::eval::{EvalResult, Evaluator, Pos};
 use crate::store::hash::{Hash, HashAlgo};
 use crate::store::path::StorePath;
 
-pub(crate) use local::{commit_tree, path_tree, tracked_source, workdir};
+pub(crate) use local::{Submodules, commit_tree, path_tree, tracked_source, workdir};
 pub use lock::Lock;
 pub use remote::LazyStore;
 pub(crate) use remote::{
@@ -140,7 +140,10 @@ pub enum SourceRef {
     /// One revision of a local repository, which the SCM reads out of it
     /// (git.cc:getAccessorFromCommit). `git+file:///path?rev=…` names this,
     /// and it is the tree of the commit, not of the working tree beside it.
-    /// With `shallow`, the tree has no `revCount`, as in Nix.
+    /// With `shallow`, the tree has no `revCount`, as in Nix. With
+    /// `submodules` (`?submodules=1`), each submodule is the commit the
+    /// revision names, read from the Git directory that `git submodule`
+    /// keeps for it beside the repository's own.
     Commit {
         scm: &'static dyn scm::Scm,
         root: PathBuf,
@@ -148,6 +151,7 @@ pub enum SourceRef {
         r#ref: Option<String>,
         subdir: String,
         shallow: bool,
+        submodules: bool,
     },
     /// A locked input: a `narHash` is known before anything is fetched, so
     /// the tree names itself and verifies itself.
@@ -212,8 +216,9 @@ pub fn tree(ev: &mut Evaluator, r: &SourceRef, pos: Pos) -> EvalResult<Tree> {
             rev,
             subdir,
             shallow,
+            submodules,
             ..
-        } => local::commit_source(ev, *scm, root, rev, subdir, *shallow, pos),
+        } => local::commit_source(ev, *scm, root, rev, subdir, *shallow, *submodules, pos),
         SourceRef::Locked(attrs) => remote::locked(ev, attrs, pos),
     }
 }

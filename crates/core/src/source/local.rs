@@ -156,13 +156,25 @@ pub fn tracked_source(
     Ok(tree)
 }
 
+/// What a tree of a revision holds at the path of a submodule.
+#[derive(Clone, Copy)]
+pub enum Submodules<'a> {
+    /// An empty directory.
+    Skip,
+    /// The submodule, fetched from its URL. `r#ref` is the ref the commit
+    /// was asked by, for a `branch = .`. The URL may name this machine only
+    /// when `local_ok`.
+    Fetch { r#ref: &'a str, local_ok: bool },
+    /// The submodule, read from the Git directory that `git submodule` keeps
+    /// for it in the repository. Nothing is fetched.
+    Local,
+}
+
 /// The tree of `rev` in the repository at `root`
 /// (git.cc:getAccessorFromCommit), under the store `name`, without what
-/// `Scm::export_ignored` drops when `export` is set. When `submodules` is
-/// set, it holds the ref the commit was asked by, and each submodule is
-/// fetched and mounted. A submodule may be on this machine only when
-/// `local_ok`. With `lfs`, LFS files hold their objects. `None` when the
-/// repository has not got the revision.
+/// `Scm::export_ignored` drops when `export` is set, with the submodules
+/// as `submodules` says. With `lfs`, LFS files hold their objects. `None`
+/// when the repository has not got the revision.
 #[allow(clippy::too_many_arguments)]
 pub fn commit_tree(
     ev: &mut Evaluator,
@@ -171,8 +183,7 @@ pub fn commit_tree(
     rev: &str,
     name: &str,
     export: bool,
-    submodules: Option<&str>,
-    local_ok: bool,
+    submodules: Submodules,
     lfs: bool,
     pos: Pos,
 ) -> EvalResult<Option<Tree>> {
@@ -185,8 +196,15 @@ pub fn commit_tree(
             c => Ok(c),
         })
         .and_then(|c| match (c, submodules) {
-            (Some(c), Some(r#ref)) => {
+            (Some(c), Submodules::Fetch { r#ref, local_ok }) => {
                 mount_submodules(ev.trace(), root, c, r#ref, local_ok, lfs).map(Some)
+            }
+            (Some(c), Submodules::Local) => {
+                let top = git::common_dir(root).and_then(|d| sys::fs::canonicalize(&d).ok());
+                let top = top
+                    .ok_or_else(|| format!("iets: '{}' is not a Git repository", root.display()))?;
+                let repos = [root.to_path_buf()];
+                mount_local_submodules(ev.trace(), root, &top, &repos, b"", c, lfs).map(Some)
             }
             (c, _) => Ok(c),
         })
@@ -210,7 +228,10 @@ pub fn commit_tree(
             ("narHash".into(), AttrVal::Str(hash.to_sri())),
             ("rev".into(), AttrVal::Str(rev.to_string())),
             ("lastModified".into(), AttrVal::Int(last_modified)),
-            ("submodules".into(), AttrVal::Bool(submodules.is_some())),
+            (
+                "submodules".into(),
+                AttrVal::Bool(!matches!(submodules, Submodules::Skip)),
+            ),
         ]),
         subdir: String::new(),
         counter: Some((scm, root.to_path_buf())),
@@ -283,8 +304,90 @@ fn mount_submodules(
     Ok(commit)
 }
 
-/// [`commit_tree`] for a flake root, with its `subdir`. The revision has to
-/// be there: a root flake is never fetched.
+/// Puts each submodule of `commit`, a revision of `repos[0]`, at its path
+/// from the Git directories below `top`, never fetched. The other `repos`
+/// are later places of the same repository: a linked worktree's own comes
+/// before the main checkout's, which may have initialized more. `prefix`
+/// places the tree in `root`, which messages name; `lfs` smudges.
+fn mount_local_submodules(
+    trace: &Trace,
+    root: &Path,
+    top: &Path,
+    repos: &[PathBuf],
+    prefix: &[u8],
+    mut commit: Commit,
+    lfs: bool,
+) -> Result<Commit, String> {
+    let git = scm::named("git").expect("iets knows git");
+    for sub in git::submodules_at(&repos[0], &commit.rev)? {
+        let path = [prefix, &sub.path].concat();
+        let shown = String::from_utf8_lossy(&path).into_owned();
+        // submodule.c:check_submodule_name, so that the name stays in `modules/`
+        if sub.name.split(['/', '\\']).any(|c| c == "..") {
+            return Err(format!(
+                "iets: the name '{}' of the submodule '{shown}' leads out of its Git directory",
+                sub.name
+            ));
+        }
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for dir in repos.iter().flat_map(|r| git::module_dirs(r, &sub.name)) {
+            let Ok(dir) = sys::fs::canonicalize(&dir) else {
+                continue;
+            };
+            if dir.starts_with(top) && !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+        // a copy that has the commit but not all its objects gives way to a
+        // later one; its error counts only when no copy is whole
+        let mut found = None;
+        let mut unreadable = None;
+        for (i, dir) in dirs.iter().enumerate() {
+            match git.tree_at(&Trace::default(), dir, &sub.rev, false) {
+                Ok(Some(c)) => {
+                    found = Some((i, c));
+                    break;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    unreadable.get_or_insert(e);
+                }
+            }
+        }
+        if let (None, Some(e)) = (&found, unreadable) {
+            return Err(format!("iets: the submodule '{shown}': {e}"));
+        }
+        let Some((i, mut got)) = found else {
+            return Err(format!(
+                "iets: revision {} of the submodule '{shown}' is not in the Git directory of '{}', \
+                 and iets fetches no submodule of a root flake; run `git submodule update --init \
+                 --recursive` there",
+                sub.rev,
+                root.display()
+            ));
+        };
+        // the one that has the commit first, then the others, in order
+        dirs[..=i].rotate_right(1);
+        if lfs {
+            fetch::lfs::smudge(trace, &dirs[0], &sub.rev, &mut got.entries)?;
+        }
+        let prefix = [&path[..], b"/"].concat();
+        let got = mount_local_submodules(trace, root, top, &dirs, &prefix, got, lfs)?;
+        commit.entries.retain(|(p, _)| p != &sub.path);
+        if got.entries.is_empty() {
+            commit.entries.push((sub.path.clone(), Entry::Empty));
+        }
+        for (p, e) in got.entries {
+            commit.entries.push(([&sub.path[..], b"/", &p].concat(), e));
+        }
+    }
+    Ok(commit)
+}
+
+/// [`commit_tree`] for a flake root, with its `subdir`, and with each
+/// submodule read from the repository when `submodules` is set. The
+/// revision has to be there: a root flake is never fetched.
+#[allow(clippy::too_many_arguments)]
 pub fn commit_source(
     ev: &mut Evaluator,
     scm: &'static dyn Scm,
@@ -292,10 +395,14 @@ pub fn commit_source(
     rev: &str,
     subdir: &str,
     shallow: bool,
+    submodules: bool,
     pos: Pos,
 ) -> EvalResult<Tree> {
-    let Some(mut tree) = commit_tree(ev, scm, root, rev, "source", false, None, true, false, pos)?
-    else {
+    let subs = match submodules {
+        true => Submodules::Local,
+        false => Submodules::Skip,
+    };
+    let Some(mut tree) = commit_tree(ev, scm, root, rev, "source", false, subs, false, pos)? else {
         return Err(Error::boxed(
             ErrorKind::Io,
             format!(
@@ -482,6 +589,8 @@ mod tests {
 
     use std::time::{Duration, SystemTime};
 
+    #[cfg(unix)]
+    use crate::git::tests::{commit, run};
     use crate::store::hash;
     use crate::store::nar::tests::{Tree, tree};
     use rstest::rstest;
@@ -499,6 +608,67 @@ mod tests {
         assert!(!is_store_path_of(Path::new(&format!("{p}x")), &hash));
         assert!(!is_store_path_of(Path::new(&format!("{p}/sub")), &hash));
         assert!(!is_store_path_of(Path::new("/home/u/source"), &hash));
+    }
+
+    /// A submodule of a revision comes from `modules/` of the Git directory:
+    /// a name that leads out of it and a commit that is not there fail, and
+    /// name the submodule.
+    #[cfg(unix)]
+    #[rstest]
+    #[case::found("sub", true, "")]
+    #[case::not_fetched(
+        "sub",
+        false,
+        "revision 1111111111111111111111111111111111111111 of the submodule 'sub'"
+    )]
+    #[case::name_leaves_modules("../../x", true, "leads out of its Git directory")]
+    fn a_submodule_of_a_revision_is_read_from_the_git_directory(
+        #[case] name: &str,
+        #[case] there: bool,
+        #[case] error: &str,
+    ) {
+        let d = tempfile::tempdir().unwrap();
+        let (top, module) = (d.path().join("top"), d.path().join("module"));
+        fs::create_dir_all(&top).unwrap();
+        fs::create_dir_all(&module).unwrap();
+        let mut sub = commit(&module, &[("data", "in the submodule")]);
+        let gitmodules = format!("[submodule \"{name}\"]\npath = sub\nurl = ./nowhere\n");
+        commit(&top, &[(".gitmodules", &gitmodules)]);
+        if there {
+            let modules = top.join(".git/modules");
+            fs::create_dir_all(&modules).unwrap();
+            fs::rename(module.join(".git"), modules.join(name)).unwrap();
+        } else {
+            sub = "1".repeat(40);
+        }
+        run(
+            &top,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{sub},sub"),
+            ],
+        );
+        run(&top, &["commit", "-qm", "two"]);
+        let rev = run(&top, &["rev-parse", "HEAD"]);
+        let git = scm::named("git").unwrap();
+        let at = git
+            .tree_at(&Trace::default(), &top, &rev, false)
+            .unwrap()
+            .unwrap();
+        let within = sys::fs::canonicalize(&top.join(".git")).unwrap();
+        let repos = [top.clone()];
+        match mount_local_submodules(&Trace::default(), &top, &within, &repos, b"", at, false) {
+            Ok(c) => {
+                assert!(error.is_empty(), "no error, want {error}");
+                let data = c.entries.iter().find(|(p, _)| p == b"sub/data");
+                assert!(
+                    matches!(data, Some((_, Entry::File { bytes, .. })) if bytes == b"in the submodule")
+                );
+            }
+            Err(e) => assert!(!error.is_empty() && e.contains(error), "{e}"),
+        }
     }
 
     #[test]

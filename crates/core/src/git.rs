@@ -32,9 +32,32 @@ fn is_repository(dot: &Path) -> bool {
     c.output().is_ok_and(|o| o.status.success())
 }
 
+/// Whether `dir` is a Git directory rather than a work tree: no `.git` in it,
+/// and the `HEAD` and `objects` that setup.c:is_git_directory looks for.
+fn is_git_dir(dir: &Path) -> bool {
+    fs::symlink_metadata(dir.join(".git")).is_err()
+        && dir.join("HEAD").is_file()
+        && dir.join("objects").is_dir()
+}
+
+/// The variables that move git away from the repository at `dir`. libgit2,
+/// which Nix reads with, takes none of them, and `--bare` does not override
+/// a `GIT_DIR` that a hook or a caller set.
+const LOCATION: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+];
+
 fn git(dir: &Path) -> Command {
     let mut c = Command::new(sys::program(OsStr::new("git")));
     c.arg("-C").arg(dir);
+    for k in LOCATION {
+        c.env_remove(k);
+    }
     // git looks above `dir` when the `.git` there is not a repository
     if let Ok(real) = sys::fs::canonicalize(dir) {
         match env::join_paths(real.parent()) {
@@ -65,6 +88,13 @@ pub fn plumbing(dir: &Path) -> Command {
     let mut c = git(dir);
     // without it `git status` rewrites the index, which direnv watches
     c.arg("--no-optional-locks");
+    // A Git directory is read as one. The one `git submodule` keeps for a
+    // submodule names its checkout in `core.worktree`, and git fails when
+    // that is gone, as `git clean` leaves it after a checkout from before the
+    // submodule. `--bare` drops the work tree; a bare repository has none.
+    if is_git_dir(dir) {
+        c.arg("--bare");
+    }
     for setting in OFF {
         c.args(["-c", setting]);
     }

@@ -23,7 +23,7 @@ prints.
   parsed as `builtins.parseFlakeRef` parses it, with the current directory
   as the base. The fragment is percent-decoded, as in Nix.
 - **A local checkout an SCM names is also taken**:
-  `git+file:///path[?ref=NAME&rev=SHA][&shallow=1][&dir=SUB]`, which is how CI pins the
+  `git+file:///path[?ref=NAME&rev=SHA][&shallow=1][&submodules=1][&dir=SUB]`, which is how CI pins the
   tree it evaluates. With a `rev` — the 40 hex digits of a commit, and
   nothing else — the source is that revision, read out of the repository
   beside the checkout, so `self.rev`, `self.revCount` and
@@ -33,8 +33,13 @@ prints.
   without a `rev` is an error: iets resolves no reference of a root flake.
   With `shallow=1` beside a `rev`, `self.revCount` is missing, as in Nix,
   so a depth-1 clone works. `shallow` without a `rev` is an error, like
-  `ref`. Other query parameters, including `submodules` on a `git+file:`
-  root, are errors.
+  `ref`. `submodules=1` adds the submodules. Beside a `rev`, each is the
+  commit that the revision names, read from the Git directory that `git
+  submodule update --init` made for it in that of the checkout (a linked
+  worktree has its own). iets fetches no submodule of a root flake, where
+  Nix fetches it from its URL: a commit that is not there is an error that
+  names the submodule. Without a `rev` it is the checked-out submodules,
+  as with `.?submodules=1` below. Other query parameters are errors.
 - A Git flake can set `inputs.self.lfs = true` or `inputs.self.submodules = true`
   to include LFS objects or submodules in its own revision. Dirty flake roots
   use the files in the checkout. Fetching a committed submodule from a local

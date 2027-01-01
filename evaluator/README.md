@@ -4,7 +4,8 @@ It gives the values, the errors and the `.drv` paths of Nix 2.36.0, in less time
 disagree, Nix is right.
 
 It is a library with a C interface, `crates/embed/eval_core.h`. A Nix 2.36.0 with this library inside stays an ordinary Nix: see
-`docs/nix.md`. The program `nixeval` is for the tests.
+`docs/nix.md`. `nix build ..#nix` builds it from the Nix of Nixpkgs and our changes in `nix/`: see `docs/package.md`. The program `nixeval` is for
+the tests.
 
 ## Build
 
@@ -37,6 +38,7 @@ after a change, and its program needs about 23 % more instructions.
 | `ARCHITECTURE.md` | the way of a file from its text to its value, the modules, how to add something |
 | `docs/heap.md` | words, objects, sets, addresses, the collector, the rules for `unsafe` |
 | `docs/threads.md` | why several threads give the result of one, and the rules for each line of code |
+| `docs/package.md` | the packages `nix` and `libiets`: how to try and use them, and how to change the Nix side |
 | `docs/nix.md` | the evaluator inside of Nix |
 | `docs/macos.md` | what is different on macOS |
 | `docs/testing.md` | the suites, the known differences, the open points |
@@ -44,4 +46,5 @@ after a change, and its program needs about 23 % more instructions.
 
 The header of a module is the truth for this module. These documents only have what goes over more than one module.
 
-The license is LGPL-2.1-or-later, as that of Nix. Two files have parts under the MIT license: see `LICENSE.MIT`.
+The license is LGPL-2.1-or-later, as that of Nix. So it is the license of our changes to Nix in `nix/`, too. Two files have parts under the MIT
+license: see `LICENSE.MIT`.

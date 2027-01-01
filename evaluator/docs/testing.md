@@ -46,7 +46,7 @@ copies of the process, if it can make them.
 ## The library in Nix
 
 `host/run.sh LIBRARY` tests `eval_core.h`. `host/host.cc` is a small `nix-instantiate --eval` with the libraries of Nix 2.36.0 and the
-bridge `host/bridge.hh`. The bridge of the product is in the tree of Nix; this one is only as fast and as complete as the tests
+bridge `host/bridge.hh`. The bridge of the product is in `nix/files`; this one is only as fast and as complete as the tests
 need. LIBRARY is `target/release/libnixcore.a` (`cargo build --release -p embed`).
 
 - `language` and `workloads` are suites of `quick.sh`. They are good only if the log says that the evaluator did the work.

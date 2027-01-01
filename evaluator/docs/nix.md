@@ -11,7 +11,9 @@ writes, prints and has the settings.
     desk                           the same thread, on a stack of 1 GiB
     evaluator                      no effects of its own
 
-`crates/embed/eval_core.h` has the exact rules of the border. Nix has the same file, so a change needs both sides and a new `EC_VERSION`. Both
+The bridge and all other changes to Nix are in `nix/files` and `nix/patches`: see `docs/package.md`.
+
+`crates/embed/eval_core.h` has the exact rules of the border. Nix gets the same file, so a change needs both sides and a new `EC_VERSION`. Both
 sides compare the version and the sizes. `native::host::desk` moves the work between the stacks, `host.rs` answers questions, and `host/*`
 translates values, calls and errors.
 

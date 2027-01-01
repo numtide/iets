@@ -106,6 +106,9 @@ Differences and limits:
   before. In the original, they also change from run to run. The same is true for the job that has a warning in its line.
 - `stats.allocBytes` is nearly 0, because it does not know the memory of this evaluator.
 - Each worker has one thread of this evaluator, so few large jobs gain less than in `iets`, which uses all processors for them.
+- **A large job can wait for another one.** A busy worker already has its next job (`05-next-job`), and no other worker takes this job back. With 4
+  workers, two neighbours that each wait 10 s for a build need 20 s, and 10 s in the original. The evaluation ends later by at most the time of one
+  job. With as many workers as jobs, this does not occur.
 - **`--check-cache-status` can be slower than in the original**, up to 3 times: nix-eval-jobs looks at all waiting jobs in each round, and with this
   evaluator more jobs wait. `--shallow-cache-status` is faster than in the original, but its lines do not say what must be built.
 - **A dynamic derivation** (`builtins.outputOf`) with `--no-instantiate`: if its .drv file is already in the store, the worker crashes, and

@@ -50,9 +50,10 @@ static const char * className(const std::exception & e)
     CASE(InfiniteRecursionError, "Recursion")
     CASE(StackOverflowError, "Recursion")
     CASE(ParseError, "Syntax")
+    CASE(InvalidPathError, "InvalidPath")
     CASE(EvalBaseError, "Eval")
 #undef CASE
-    return "Eval";
+    return "Plain";
 }
 
 static void evaluate(Programs & programs, const std::string & program, std::ostream & out)

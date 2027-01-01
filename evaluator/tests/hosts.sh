@@ -39,7 +39,7 @@ host() {
 }
 # The first lines of the texts that a program can print
 warnings() { grep -aE '^(evaluation warning|trace):' "$1"; }
-export -f host warnings state starts_again last_error
+export -f host warnings state has_same_lines starts_again last_error
 
 numbers=("$@")
 [ $# -gt 0 ] || mapfile -t numbers < <(seq "$(wc -l <"$TARGETS/hosts.list")")

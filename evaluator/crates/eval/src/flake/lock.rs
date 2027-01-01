@@ -128,13 +128,13 @@ impl Vm {
             Ok(json) => json,
             Err(why) => {
                 let msg = Msg::new("Could not parse '").bytes(file).text("': ").bytes(&why);
-                return Err(self.failed(Class::Eval, msg));
+                return Err(self.failed(Class::Plain, msg));
             }
         };
         let version = self.member_named(json, "version").and_then(|version| self.heap.as_int(version)).unwrap_or(0);
         if !(5..=7).contains(&version) {
             let msg = Msg::new("lock file '").bytes(file).text(&format!("' has unsupported version {version}"));
-            return Err(self.failed(Class::Eval, msg));
+            return Err(self.failed(Class::Plain, msg));
         }
         let root = self.member_named(json, "root").filter(|&root| self.heap.is_string(root));
         let nodes = self.member_named(json, "nodes").filter(|&nodes| self.is_set(nodes));

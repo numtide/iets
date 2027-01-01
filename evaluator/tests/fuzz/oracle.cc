@@ -50,6 +50,7 @@ static const char * className(const std::exception & e)
     CASE(InfiniteRecursionError, "Recursion")
     CASE(StackOverflowError, "Recursion")
     CASE(ParseError, "Syntax")
+    CASE(InvalidPathError, "InvalidPath")
     CASE(EvalBaseError, "Eval")
 #undef CASE
     return "Plain";

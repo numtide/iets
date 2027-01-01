@@ -6,7 +6,7 @@ use super::Answer;
 use super::commits::Tree;
 use super::input::flag_attr;
 use super::lock::Values;
-use super::reference::{Attr, Attrs, Refused, check_url, parse, text_attr, to_text};
+use super::reference::{Attr, Attrs, check_url, parse, text_attr, to_text};
 use crate::added::Kept;
 use crate::builtins::internal_builtin;
 use crate::ctx::{Elem, tag};
@@ -150,7 +150,7 @@ impl Vm {
         let shown = to_text(reference.clone()).unwrap_or_default();
         let (expected, found) = (expected.text(Format::Sri), found.text(Format::Sri));
         let msg = format!("NAR hash mismatch in input '{shown}', expected '{expected}' but got '{found}'");
-        Err(self.failed(Class::Eval, msg))
+        Err(self.failed(Class::Plain, msg))
     }
 
     pub(super) fn nar_hash_of(&mut self, input: &Attrs) -> Result<Option<Digest>, Failed> {
@@ -243,7 +243,7 @@ impl Vm {
         } else {
             return Ok(());
         };
-        let failed = self.failed(Class::Eval, msg);
+        let failed = self.failed(Class::Plain, msg);
         self.trace(format!("while fetching the input '{url}'"), None);
         Err(failed)
     }
@@ -263,7 +263,7 @@ impl Vm {
             if !text_attr(&input, "path").is_some_and(|path| path.starts_with('/')) {
                 let shown = shown(&input);
                 let failed =
-                    self.failed(Class::Eval, format!("cannot fetch input '{shown}' because it uses a relative path"));
+                    self.failed(Class::Plain, format!("cannot fetch input '{shown}' because it uses a relative path"));
                 self.trace(format!("while fetching the input '{shown}'"), None);
                 return Err(failed);
             }
@@ -313,7 +313,7 @@ impl Vm {
         let shown = self.text_of_input(input.clone())?;
         if flag_attr(&input, "__final").map_err(|why| self.fail_reference(why))? {
             let msg = format!("input '{shown}' is not allowed to use the '__final' attribute");
-            return Err(self.failed(Class::Eval, msg));
+            return Err(self.failed(Class::Plain, msg));
         }
         Ok(input)
     }
@@ -333,8 +333,7 @@ impl Vm {
                 Ok(reference.input)
             }
             Ok(_) => Err(self.unsupported(&format!("the input '{url}'"))),
-            Err(Refused::Wrong(msg)) => Err(self.failed(Class::Plain, Msg::new(&msg))),
-            Err(Refused::Unsupported(what)) => Err(self.unsupported(&what)),
+            Err(why) => Err(self.fail_reference(why)),
         }
     }
 

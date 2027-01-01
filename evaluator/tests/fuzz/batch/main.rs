@@ -69,10 +69,10 @@ fn answer(vm: &mut Vm, number: usize, program: &[u8], dir: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The name that `oracle.cc` has for the class.
+/// The name that `oracle.cc` has for the class. `Plain` is an error that is no `EvalError`.
 fn name_of(class: Class) -> String {
     match class {
-        Class::Overflow | Class::InvalidPath | Class::Library => "Eval".to_string(),
+        Class::Overflow | Class::Library => "Eval".to_string(),
         Class::Io | Class::Usage | Class::Forbidden => "Plain".to_string(),
         class => format!("{class:?}"),
     }

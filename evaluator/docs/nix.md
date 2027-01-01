@@ -251,6 +251,3 @@ less. `EC_DEAD`: an area is full with one thread, too, the memory is full with o
   program is known that needs more than Nix with little memory, but nobody has proved that there is none.
 - The evaluator sees `MemAvailable` and the limits of control groups of version 2 that are in `/sys/fs/cgroup`. It does not see a limit of version 1,
   or one outside of the namespace. There, the system ends a program that begins again in other places. On macOS there are no such limits.
-
-The package, its documents and the scripts that compare it with Nix are in `~/tmp/nix-fast-core` and `~/tmp/nix-evaluator-seam`. They are not in this
-repository yet.

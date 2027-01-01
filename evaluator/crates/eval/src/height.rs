@@ -36,7 +36,7 @@ pub(crate) fn span_in(state: u32) -> Option<u32> {
 
 /// The state with the height of its span, after the main thread has used this.
 pub(crate) fn without_span(state: u32, height: u32) -> u32 {
-    state % UNIT | height * UNIT
+    (state % UNIT) | (height * UNIT)
 }
 
 /// The fields of `Vm` for this module, in a helper. Both are for the thunk that runs now.

@@ -205,4 +205,4 @@ of the new version.
 
 - The form for older processors, as a package. `evaluator/tests/gate.sh old-processor` tests the library.
 - A computer that started with this Nix as its `nix.package`, home-manager and nix-darwin.
-- `nix-eval-jobs` as a package on `aarch64-linux` and `aarch64-darwin`.
+- `nix-eval-jobs` with large job sets, and with Hydra, on `aarch64-linux` and `aarch64-darwin`. There, only the tests of the build ran.

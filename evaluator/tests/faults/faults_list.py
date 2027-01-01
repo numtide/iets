@@ -508,3 +508,5 @@ fault("sweep-forgets-a-span-in-a-span", "unit nixeval --lib a_sweep_keeps_what_l
       ("eval/src/effects.rs", "                        if !has_bit(&self.spans, number as usize) {\n                            self.add_span(number);\n                        }\n", "                        _ = number;\n"))
 fault("span-from-before-a-sweep", "ways messages-of-helpers messages-of-two-steps",
       ("eval/src/early.rs", "            (self.next, self.end, self.last_span) = (0, 0, None);\n            self.known.fill(Known::default());\n", ""))
+fault("useless-and-alone", "unit nixeval --lib useless_guesses_count_together",
+      ("eval/src/par/schedule.rs", "let all = waited + useless.time(signs);", "let all = waited;"))

@@ -12,6 +12,7 @@
 //! one, and the main thread puts them in order: see `Vm::walk_ahead`.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::ahead;
 use crate::builtins::messages::Kept;
@@ -233,6 +234,8 @@ impl Vm {
         steps: &mut Vec<Step>,
     ) -> Result<(), Failed> {
         let (mut has_end, mut error) = (false, None);
+        let (begin, known) = (Instant::now(), self.par.team.useless());
+        let mut first_end = None;
         for (i, &name) in names.iter().enumerate() {
             let start = self.early.size;
             // A value that two steps use counts in both.
@@ -244,6 +247,9 @@ impl Vm {
                 Err(Failed) => true,
             };
             has_end |= result == Ok(false);
+            if is_last && first_end.is_none() {
+                first_end = Some(Instant::now());
+            }
             if result.is_err() && error.is_none() {
                 error = Some(self.error.set_aside());
             }
@@ -251,6 +257,10 @@ impl Vm {
             if is_last || start != end {
                 steps.push(Step { name, start, end, is_last });
             }
+        }
+        if let Some(first_end) = first_end {
+            // The order here is mostly that of Nix.
+            self.par.team.note_useless(known, (first_end - begin) / 4 + first_end.elapsed());
         }
         match error {
             None => Ok(()),

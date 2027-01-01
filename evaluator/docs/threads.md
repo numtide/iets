@@ -110,6 +110,7 @@ different words have no order at all, also if an `if` lies between them.
 | `Signs::queued` ↔ `Signs::room` | all `SeqCst` | each side writes its own word and then reads that of the other one. An acquire and a release are not enough: both can see the old value, and nobody wakes the helper. `push` of a helper reads `queued` with `Relaxed` for its limit of tasks (`MOST_TASKS`): some more or some less change nothing |
 | `Turns`, tasks and results, with the list of `soon` | the lock of the turns or of the queue | outside of it, `ready`, `open`, `stops`, `is_over`, `heap` and `lost` are hints. The thread looks again with the lock, or asks again in the next step |
 | `guesses` | `SeqCst`, without a lock | the main thread looks again after each 5 ms of its sleep (`sleep_as_main`), so it only sees a guess one step later |
+| `Signs::useless` | `Relaxed`, only the helper writes its own | the main thread adds the change since it began to wait. With an old number, it waits one step longer |
 | `Signs::guess_counts` | `Relaxed` | it says only if this is another guess than 5 ms before. With an old number, the main thread waits one step longer or shorter |
 | the goals for many results: `Limits` | all `Relaxed`, written with the lock of the queue | who starts or ends a result does it with the lock. All others only want to know if this is a good time for a collection. With an old or mixed answer it comes too soon or too late, and it stops all helpers first (`Vm::alone`) |
 | `MADE`, `MADE_FAR`, `USED`, `FREED`, `LOST`, `HELPED`, and `DUE` in `sys.rs` | `Relaxed` | numbers for the limits of memory. Nobody finds an object through them, and a pause sets them again while all others sleep |
@@ -169,7 +170,9 @@ checks it, and `builtins/limits.rs` says for each builtin what limits it.
 - A host that asks for many small values, one after the other, says before which ones, and which attributes it reads (`soon` with
   `EC_NEED_SMALL`). The helpers do this before all that waits already. Before each question, the main thread looks if they still work on it.
 - A guess is something that a helper evaluates and Nix perhaps not, inside of a value that Nix needs: `vm.guess(|vm| ..)`. The main thread does
-  not wait for it, and makes no guess.
+  not wait for it, and makes no guess. If it needs something that its helper comes to only after a guess, it waits at most 100 ms for one guess. Many short guesses
+  do not count together: the helper makes progress, and the main thread would do all of it again. But a helper notes the time of a comparison
+  that Nix ends sooner (`Team::note_useless`), and this time counts together.
 - The main thread needs the cells that it gave away last first, because they belong to what it evaluates now. So the queue has the order of the
   main thread (`Task::order`), and a task that a cell gives away has the order of this cell, its *root*. The helpers end one test of NixOS before
   they start the next one: many halves need much memory, and a collection stops them all. As long as a root made

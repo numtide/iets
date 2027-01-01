@@ -1,14 +1,14 @@
 //! The tracing cache for one command run: the key a subcommand's arguments
 //! make, the lookup, and the entry it writes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::mem;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Instant;
 
-use crate::builtins::derivation::DrvInfo;
+use crate::builtins::derivation::{DrvInfo, DrvState};
 use crate::cachefs::{self, Shape};
 use crate::eval::{Evaluator, Known};
 use crate::ignored;
@@ -17,6 +17,9 @@ use crate::log;
 use crate::parallel::shared::SharedMap;
 use crate::remote::plan::Inputs;
 use crate::session::Session;
+#[cfg(not(target_os = "wasi"))]
+use crate::store::drv::DrvHash;
+use crate::store::drv::DrvHashCache;
 use crate::store::narinfo::Fetched;
 use crate::store::path::StorePath;
 use crate::store::source::SourceOrigin;
@@ -58,6 +61,10 @@ pub struct EvalTables {
     pub drvs: FxHashMap<StorePath, DrvInfo>,
     pub sources: HashMap<StorePath, SourceOrigin>,
     pub fetched: HashMap<StorePath, Arc<Fetched>>,
+    /// [`SharedMap::on_disk`] of the run: a confined hit may read these too.
+    pub on_disk: BTreeSet<StorePath>,
+    /// Memoized `hash_derivation_modulo` results, when the entry kept them.
+    pub drv_hashes: DrvHashCache,
 }
 
 impl EvalTables {
@@ -69,8 +76,14 @@ impl EvalTables {
         }
     }
 
-    /// `fetched` is `None` when the entry has no fetched closures.
-    pub(crate) fn decode(drvs: &[u8], sources: &[u8], fetched: Option<&[u8]>) -> Option<Self> {
+    /// `fetched` and `drv_hashes` are `None` when the entry omits those parts.
+    pub(crate) fn decode(
+        drvs: &[u8],
+        sources: &[u8],
+        fetched: Option<&[u8]>,
+        on_disk: &[u8],
+        drv_hashes: Option<&[u8]>,
+    ) -> Option<Self> {
         Some(EvalTables {
             drvs: wire::decode_drvs(drvs)?,
             sources: wire::decode_sources(sources)?,
@@ -78,7 +91,110 @@ impl EvalTables {
                 Some(b) => wire::decode_fetched(b)?,
                 None => HashMap::new(),
             },
+            on_disk: wire::decode_store_paths(on_disk)?,
+            drv_hashes: match drv_hashes {
+                Some(b) => wire::decode_drv_hashes(b)?,
+                None => DrvHashCache::new(),
+            },
         })
+    }
+}
+
+/// The source tables of a run as an evaluator holds them.
+pub(crate) fn shared_known(
+    sources: HashMap<StorePath, SourceOrigin>,
+    fetched: HashMap<StorePath, Arc<Fetched>>,
+    on_disk: BTreeSet<StorePath>,
+) -> SharedMap<StorePath, Known> {
+    let known = SharedMap::default();
+    for (p, origin) in sources {
+        known.add(p, origin);
+    }
+    for (p, f) in fetched {
+        known.add_fetched(p, f);
+    }
+    for p in on_disk {
+        known.add_on_disk(p);
+    }
+    known
+}
+
+/// A validated cache entry's tables for a `--submit` replay, with the
+/// derivations indexed in place. Decoding them all copies every ATerm of the
+/// closure, and a replay whose roots are pruned reads none of them. That copy
+/// grows with the closure, and a large nixpkgs or multi-host NixOS run has
+/// well over 10,000 derivations.
+pub struct LazyTables {
+    entry: Entry,
+    drvs: wire::DrvIndex,
+    #[cfg(not(target_os = "wasi"))]
+    hashes: Option<wire::DrvHashIndex>,
+    #[cfg(not(target_os = "wasi"))]
+    hash_cache: Mutex<DrvHashCache>,
+    #[cfg(not(target_os = "wasi"))]
+    known: SharedMap<StorePath, Known>,
+}
+
+impl LazyTables {
+    /// `None` when a table does not decode, so that the caller discards the
+    /// entry instead of failing each job that reads the table.
+    fn open(entry: &Entry) -> Option<Self> {
+        let drvs = wire::DrvIndex::build(entry.part_bytes(Part::Drvs)?)?;
+        #[cfg(not(target_os = "wasi"))]
+        let known = shared_known(
+            wire::decode_sources(entry.part_bytes(Part::Sources)?)?,
+            match entry.part_bytes(Part::Fetched) {
+                Some(b) => wire::decode_fetched(b)?,
+                None => HashMap::new(),
+            },
+            wire::decode_store_paths(entry.part_bytes(Part::OnDisk)?)?,
+        );
+        #[cfg(not(target_os = "wasi"))]
+        let hashes = match entry.part_bytes(Part::DrvHashes) {
+            Some(b) => Some(wire::DrvHashIndex::build(b)?),
+            None => None,
+        };
+        Some(Self {
+            entry: entry.clone(),
+            drvs,
+            #[cfg(not(target_os = "wasi"))]
+            hashes,
+            #[cfg(not(target_os = "wasi"))]
+            hash_cache: Mutex::new(DrvHashCache::new()),
+            #[cfg(not(target_os = "wasi"))]
+            known,
+        })
+    }
+
+    pub(crate) fn iter_drvs(&self) -> impl Iterator<Item = (StorePath, &[u8])> + '_ {
+        let bytes = self.entry.part_bytes(Part::Drvs).unwrap_or_default();
+        self.drvs.iter(bytes)
+    }
+}
+
+#[cfg(not(target_os = "wasi"))]
+impl LazyTables {
+    pub(crate) fn aterm(&self, path: &StorePath) -> Option<&[u8]> {
+        self.drvs.aterm(self.entry.part_bytes(Part::Drvs)?, path)
+    }
+
+    pub(crate) fn aterm_and_refs(&self, path: &StorePath) -> Option<(&[u8], BTreeSet<StorePath>)> {
+        self.drvs
+            .aterm_and_refs(self.entry.part_bytes(Part::Drvs)?, path)
+    }
+
+    pub(crate) fn cached_hash(&self, path: &StorePath) -> Option<Arc<DrvHash>> {
+        let idx = self.hashes.as_ref()?;
+        let bytes = self.entry.part_bytes(Part::DrvHashes)?;
+        idx.get(bytes, path).map(Arc::new)
+    }
+
+    pub(crate) fn hash_cache(&self) -> &Mutex<DrvHashCache> {
+        &self.hash_cache
+    }
+
+    pub(crate) fn known(&self) -> &SharedMap<StorePath, Known> {
+        &self.known
     }
 }
 
@@ -88,6 +204,9 @@ pub(crate) struct Tables {
     pub sources: Vec<u8>,
     /// `None` when `builtins.fetchClosure` checked nothing.
     pub fetched: Option<Vec<u8>>,
+    pub on_disk: Vec<u8>,
+    /// `None` when no derivation modulo hashes were recorded.
+    pub drv_hashes: Option<Vec<u8>>,
 }
 
 impl Tables {
@@ -95,11 +214,15 @@ impl Tables {
         drvs: &FxHashMap<StorePath, DrvInfo>,
         sources: &HashMap<StorePath, SourceOrigin>,
         fetched: &HashMap<StorePath, Arc<Fetched>>,
+        on_disk: &BTreeSet<StorePath>,
+        drv_hashes: &DrvHashCache,
     ) -> Tables {
         Tables {
             drvs: wire::encode_drvs(drvs),
             sources: wire::encode_sources(sources),
             fetched: (!fetched.is_empty()).then(|| wire::encode_fetched(fetched)),
+            on_disk: wire::encode_store_paths(on_disk),
+            drv_hashes: (!drv_hashes.is_empty()).then(|| wire::encode_drv_hashes(drv_hashes)),
         }
     }
 }
@@ -138,21 +261,31 @@ impl RecordedRun {
             }
             nix_config |= run.nix_config;
             if let Some(t) = run.tables {
-                let got = EvalTables::decode(&t.drvs, &t.sources, t.fetched.as_deref())
-                    .ok_or("unreadable tables")?;
+                let got = EvalTables::decode(
+                    &t.drvs,
+                    &t.sources,
+                    t.fetched.as_deref(),
+                    &t.on_disk,
+                    t.drv_hashes.as_deref(),
+                )
+                .ok_or("unreadable tables")?;
                 let all = tables.get_or_insert_default();
                 all.drvs.extend(got.drvs);
                 // two processes may have found one path in different places: its
                 // contents are the same, so either origin does
                 all.sources.extend(got.sources);
                 all.fetched.extend(got.fetched);
+                all.on_disk.extend(got.on_disk);
+                all.drv_hashes.absorb(got.drv_hashes);
             }
         }
         Ok(RecordedRun {
             obs: dedupe_obs(obs),
             warnings,
             nix_config,
-            tables: tables.map(|t| Tables::encode(&t.drvs, &t.sources, &t.fetched)),
+            tables: tables.map(|t| {
+                Tables::encode(&t.drvs, &t.sources, &t.fetched, &t.on_disk, &t.drv_hashes)
+            }),
         })
     }
 }
@@ -164,7 +297,7 @@ pub struct Recorder {
     trace: Trace,
     lints: Lints,
     session: Arc<Session>,
-    tables: Option<(SharedMap<StorePath, DrvInfo>, SharedMap<StorePath, Known>)>,
+    tables: Option<(DrvState, SharedMap<StorePath, Known>)>,
     before: Option<u64>,
 }
 
@@ -181,7 +314,7 @@ impl Evaluator {
             trace: self.trace().clone(),
             lints: self.lints.clone(),
             session: self.session().clone(),
-            tables: tables.then(|| (self.drv.drvs.clone(), self.known.clone())),
+            tables: tables.then(|| (self.drv.clone(), self.known.clone())),
             before: None,
         }
     }
@@ -213,8 +346,14 @@ impl Recorder {
             obs: self.trace.take(),
             warnings,
             nix_config: ignored::nix_config_was_seen(),
-            tables: self.tables.map(|(drvs, known)| {
-                Tables::encode(&drvs.lock(), &known.origins(), &known.all_fetched())
+            tables: self.tables.map(|(drv, known)| {
+                Tables::encode(
+                    &drv.drvs.lock(),
+                    &known.origins(),
+                    &known.all_fetched(),
+                    &known.on_disk(),
+                    &drv.hash_cache.lock().unwrap(),
+                )
             }),
         })
     }
@@ -439,6 +578,8 @@ impl Cache {
             Part::Drvs,
             Part::Sources,
             Part::Fetched,
+            Part::OnDisk,
+            Part::DrvHashes,
             Part::Result,
             Part::OutputSizes,
         ]
@@ -497,6 +638,10 @@ impl Cache {
             if let Some(f) = &t.fetched {
                 parts.push((Part::Fetched, f));
             }
+            parts.push((Part::OnDisk, &t.on_disk));
+            if let Some(h) = &t.drv_hashes {
+                parts.push((Part::DrvHashes, h));
+            }
         }
         if !output_sizes.is_empty() {
             parts.push((Part::OutputSizes, output_sizes));
@@ -553,9 +698,11 @@ impl Cache {
     pub fn read_tables(&self) -> Option<EvalTables> {
         let tables = (|| {
             EvalTables::decode(
-                &self.part(Part::Drvs)?,
-                &self.part(Part::Sources)?,
-                self.part(Part::Fetched).as_deref(),
+                self.part_bytes(Part::Drvs)?,
+                self.part_bytes(Part::Sources)?,
+                self.part_bytes(Part::Fetched),
+                self.part_bytes(Part::OnDisk)?,
+                self.part_bytes(Part::DrvHashes),
             )
         })();
         if tables.is_none() {
@@ -567,9 +714,24 @@ impl Cache {
         tables
     }
 
+    /// The tables of a cached entry, its derivations indexed in place.
+    pub fn read_lazy_tables(&self) -> Option<LazyTables> {
+        let tables = match self.opened() {
+            Opened::Entry(e) => LazyTables::open(e),
+            _ => None,
+        };
+        if tables.is_none() {
+            self.store.discard(&self.key, self.opened());
+            if self.timings {
+                errln!("cache: miss (unreadable tables, discarded)");
+            }
+        }
+        tables
+    }
+
     /// The roots and tables of a `build` entry.
     pub fn read_build(&self) -> Option<(Roots, EvalTables)> {
-        let Some(roots) = self.part(Part::Result).and_then(|b| wire::decode_roots(&b)) else {
+        let Some(roots) = self.part_bytes(Part::Result).and_then(wire::decode_roots) else {
             self.discard_bad();
             return None;
         };
@@ -710,7 +872,11 @@ mod tests {
         let dir = tempdir().unwrap();
         let open = || Cache::open(dir.path().to_str(), Key::new("build"), false).unwrap();
         let cache = open();
-        let parts: &[(Part, &[u8])] = &[(Part::Readset, b"old"), (Part::Fetched, b"fetched")];
+        let parts: &[(Part, &[u8])] = &[
+            (Part::Readset, b"old"),
+            (Part::Fetched, b"fetched"),
+            (Part::DrvHashes, b"hashes"),
+        ];
         assert!(cache.store.publish(&cache.key, parts).unwrap());
         let Opened::Entry(entry) = cache.opened() else {
             panic!("expected the published entry");
@@ -720,5 +886,6 @@ mod tests {
         let next = open();
         assert_eq!(next.part(Part::Readset).as_deref(), Some(&b"new"[..]));
         assert_eq!(next.part(Part::Fetched).as_deref(), Some(&b"fetched"[..]));
+        assert_eq!(next.part(Part::DrvHashes).as_deref(), Some(&b"hashes"[..]));
     }
 }

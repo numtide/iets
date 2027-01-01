@@ -455,8 +455,8 @@ pub fn valid_in_store(
         names
             .iter()
             .filter_map(|(h, _)| treestore::store_path("source", &parse_nar_hash(&h).ok()?).ok())
+            .filter(|sp| trace::stat_kind(&sp.on_disk(), true) != trace::Kind::Missing)
             .map(|sp| sp.to_full_string())
-            .filter(|p| trace::stat_kind(Path::new(p), true) != trace::Kind::Missing)
             .collect()
     };
     let registered = || {
@@ -465,7 +465,7 @@ pub fn valid_in_store(
             .unwrap_or_else(PoisonError::into_inner)
             .registered(ev.session(), &full, locked)
     };
-    match valid_kind(Path::new(&full), method, hash, registered, valid_paths::dir) {
+    match valid_kind(&sp.on_disk(), method, hash, registered, valid_paths::dir) {
         Some(kind) => {
             ev.trace().stat(full.as_bytes(), true, kind);
             true

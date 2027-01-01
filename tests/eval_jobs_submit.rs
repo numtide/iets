@@ -1233,6 +1233,320 @@ fn submit_pipelines_large_offer_wave(bin: Iets) {
 }
 
 #[rstest]
+#[case("0")]
+#[case("4096")]
+fn submit_replays_from_tracing_cache(bin: Iets, #[case] max_mem: &str) {
+    let work = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let dump = tempfile::tempdir().unwrap();
+    let src = work.path().join("f");
+    fs::write(&src, "v1").unwrap();
+    fs::write(
+        work.path().join("jobs.nix"),
+        r#"
+        let
+          leaf = derivation { name = "leaf"; system = "x86_64-linux"; builder = "/bin/sh"; src = ./f; };
+        in {
+          top = (derivation { name = "top"; system = "x86_64-linux"; builder = "/bin/sh"; dep = leaf; })
+            // { meta.description = "cached job"; };
+        }
+        "#,
+    )
+    .unwrap();
+
+    let run = |url: &str, extra: &[&str]| {
+        let mut cmd = bin.cmd();
+        cmd.current_dir(work.path()).args([
+            "eval-jobs",
+            "--impure",
+            "--timings",
+            "--meta",
+            "--provenance",
+            "--max-memory-size",
+            max_mem,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--submit",
+            url,
+        ]);
+        cmd.args(extra);
+        cmd.arg("jobs.nix");
+        ok(&mut cmd)
+    };
+
+    // Cold run writes the tracing-cache entry.
+    let first_server = TestServer::start_http(ServerBehavior::default());
+    let first = run(&first_server.url, &[]);
+    assert!(!stderr(&first).contains("cache: hit"), "{}", stderr(&first));
+    let first_streams = first_server.take_streams();
+    let find_build = |streams: &[RecordedStream], name: &str| {
+        streams
+            .iter()
+            .flat_map(|s| &s.events)
+            .find_map(|e| match e {
+                Event::Build(b) if b.drv_path.name.as_deref() == Some(name) => {
+                    let digest: [u8; 20] = b.drv_path.digest.as_deref()?.try_into().ok()?;
+                    Some((digest, b.hash_derivation_modulo.clone()))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{name} BuildNode missing"))
+    };
+    let (leaf_digest, leaf_modulo) = find_build(&first_streams, "leaf.drv");
+    let (top_digest, top_modulo) = find_build(&first_streams, "top.drv");
+    assert_eq!(leaf_modulo.as_deref().map(<[u8]>::len), Some(32));
+    assert_eq!(top_modulo.as_deref().map(<[u8]>::len), Some(32));
+
+    // Warm run against a second server that already knows `leaf`: hits the
+    // tracing cache, shares the key with `--show-input-drvs`, replays in one
+    // stream with live pruning, keeps `--meta` and `--provenance`, and writes
+    // `--dump-drvs`.
+    let mut known_drvs = HashSet::new();
+    known_drvs.insert(leaf_digest);
+    let second_server = TestServer::start_http(ServerBehavior {
+        known_drvs,
+        ..Default::default()
+    });
+    let second = run(
+        &second_server.url,
+        &[
+            "--show-input-drvs",
+            "--dump-drvs",
+            dump.path().to_str().unwrap(),
+        ],
+    );
+    assert!(second.stdout.is_empty());
+    assert!(
+        stderr(&second).contains("cache: hit"),
+        "{}",
+        stderr(&second)
+    );
+    let mut second_streams = second_server.take_streams();
+    assert_eq!(second_streams.len(), 1);
+    let rec = second_streams.pop().unwrap();
+    let leaf_pruned = rec
+        .events
+        .iter()
+        .find_map(|e| match e {
+            Event::Pruned(p) if p.drv_path.name.as_deref() == Some("leaf.drv") => Some(p),
+            _ => None,
+        })
+        .expect("leaf PrunedNode on replay");
+    assert_eq!(leaf_pruned.hash_derivation_modulo, leaf_modulo);
+    let top_build = rec
+        .events
+        .iter()
+        .find_map(|e| match e {
+            Event::Build(b) if b.drv_path.name.as_deref() == Some("top.drv") => Some(b),
+            _ => None,
+        })
+        .expect("top BuildNode on replay");
+    assert_eq!(top_build.input_builds.len(), 1);
+    assert_eq!(top_build.hash_derivation_modulo, top_modulo);
+    let target = rec
+        .events
+        .iter()
+        .find_map(|e| match e {
+            Event::Target(t) => Some(t),
+            _ => None,
+        })
+        .expect("TargetBinding on replay");
+    assert!(
+        target
+            .meta_json
+            .as_deref()
+            .is_some_and(|m| m.contains("cached job"))
+    );
+    assert!(target.position.is_set());
+    assert_eq!(fs::read_dir(dump.path()).unwrap().count(), 2);
+
+    // Fully pruned warm replay (no --dump-drvs) keeps the root modulo hash
+    // without emitting any BuildNode or SourceNode.
+    let pruned_server = TestServer::start_http(ServerBehavior {
+        known_drvs: HashSet::from([top_digest]),
+        ..Default::default()
+    });
+    let pruned_out = run(&pruned_server.url, &[]);
+    assert!(
+        stderr(&pruned_out).contains("cache: hit"),
+        "{}",
+        stderr(&pruned_out)
+    );
+    let pruned_streams = pruned_server.take_streams();
+    assert_eq!(pruned_streams.len(), 1);
+    assert!(
+        !pruned_streams[0]
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::Build(_) | Event::Source(_)))
+    );
+    let top_pruned = pruned_streams[0]
+        .events
+        .iter()
+        .find_map(|e| match e {
+            Event::Pruned(p) if p.drv_path.name.as_deref() == Some("top.drv") => Some(p),
+            _ => None,
+        })
+        .expect("top PrunedNode on fully pruned replay");
+    assert_eq!(top_pruned.hash_derivation_modulo, top_modulo);
+    assert_eq!(
+        pruned_streams[0].offers[0].nodes[0].hash_derivation_modulo,
+        top_modulo
+    );
+
+    // Cold-sink warm replay (no --dump-drvs) preserves every modulo hash.
+    let cold_sink = TestServer::start_http(ServerBehavior::default());
+    let cold_sink_out = run(&cold_sink.url, &[]);
+    assert!(
+        stderr(&cold_sink_out).contains("cache: hit"),
+        "{}",
+        stderr(&cold_sink_out)
+    );
+    let cold_sink_streams = cold_sink.take_streams();
+    assert_eq!(cold_sink_streams.len(), 1);
+    assert_eq!(
+        find_build(&cold_sink_streams, "leaf.drv"),
+        (leaf_digest, leaf_modulo)
+    );
+    assert_eq!(
+        find_build(&cold_sink_streams, "top.drv"),
+        (top_digest, top_modulo)
+    );
+
+    // Changing an input file invalidates the entry and re-evaluates.
+    fs::write(&src, "v2").unwrap();
+    let third_server = TestServer::start_http(ServerBehavior::default());
+    let third = run(&third_server.url, &[]);
+    assert!(!stderr(&third).contains("cache: hit"), "{}", stderr(&third));
+}
+
+#[rstest]
+#[case("0")]
+#[case("4096")]
+fn submit_replays_deferred_modulo_from_tracing_cache(bin: Iets, #[case] max_mem: &str) {
+    let work = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::write(
+        work.path().join("jobs.nix"),
+        r#"
+        let
+          ca = derivation {
+            name = "ca";
+            system = "x86_64-linux";
+            builder = "/bin/sh";
+            __contentAddressed = true;
+            outputHashMode = "recursive";
+            outputHashAlgo = "sha256";
+          };
+        in {
+          dep = derivation {
+            name = "dep";
+            system = "x86_64-linux";
+            builder = "/bin/sh";
+            src = ca;
+          };
+        }
+        "#,
+    )
+    .unwrap();
+    let run = |url: &str| {
+        let mut cmd = bin.cmd();
+        cmd.current_dir(work.path()).args([
+            "eval-jobs",
+            "--impure",
+            "--timings",
+            "--max-memory-size",
+            max_mem,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--submit",
+            url,
+            "jobs.nix",
+        ]);
+        ok(&mut cmd)
+    };
+    let cold_server = TestServer::start_http(ServerBehavior::default());
+    let cold = run(&cold_server.url);
+    assert!(!stderr(&cold).contains("cache: hit"), "{}", stderr(&cold));
+
+    let warm_server = TestServer::start_http(ServerBehavior::default());
+    let warm = run(&warm_server.url);
+    assert!(stderr(&warm).contains("cache: hit"), "{}", stderr(&warm));
+    let streams = warm_server.take_streams();
+    let builds: Vec<_> = streams
+        .iter()
+        .flat_map(|s| &s.events)
+        .filter_map(|e| match e {
+            Event::Build(b) => Some(b),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(builds.len(), 2);
+    for b in builds {
+        assert_eq!(b.hash_derivation_modulo, None);
+    }
+}
+
+/// Pure evaluation may read a pinned tree the store already has. It has no
+/// origin to upload it from, so a hit has to restore that permission.
+#[rstest]
+#[case("0")]
+#[case("4096")]
+fn submit_replays_a_pinned_tree_from_the_store(bin: Iets, #[case] max_mem: &str) {
+    let work = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let store = work.path().join("store");
+    let tree = work.path().join("tree");
+    fs::create_dir(&tree).unwrap();
+    fs::write(tree.join("f"), "pinned").unwrap();
+    let pin = |attr: &str| {
+        let expr = format!(
+            r#"(builtins.fetchTree {{ type = "path"; path = "{}"; }}).{attr}"#,
+            internal_string(&tree)
+        );
+        let out = ok(bin
+            .cmd()
+            .env("NIX_STORE_DIR", internal_string(&store))
+            .args(["eval", "--impure", "--raw", "--expr", &expr]));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let (out_path, hash) = (pin("outPath"), pin("narHash"));
+    let base = out_path.rsplit_once('/').unwrap().1;
+    fs::create_dir(&store).unwrap();
+    fs::rename(&tree, store.join(base)).unwrap();
+
+    let expr = format!(
+        r#"{{ a = derivation {{
+          name = "a"; system = "x"; builder = "/bin/sh";
+          src = builtins.fetchTarball {{ url = "https://example.invalid/a.tar"; sha256 = "{hash}"; }};
+        }}; }}"#
+    );
+    for hit in [false, true] {
+        let server = TestServer::start_http(ServerBehavior::default());
+        let out = ok(bin
+            .cmd()
+            .env("NIX_STORE_DIR", internal_string(&store))
+            .args(["eval-jobs", "--timings", "--max-memory-size", max_mem])
+            .arg("--cache-dir")
+            .arg(cache.path())
+            .args(["--submit", &server.url, "--expr", &expr]));
+        assert_eq!(stderr(&out).contains("cache: hit"), hit, "{}", stderr(&out));
+        let streams = server.take_streams();
+        let events = || streams.iter().flat_map(|s| &s.events);
+        let errors: Vec<_> = events()
+            .filter_map(|e| match e {
+                Event::Error(e) => e.message.as_deref(),
+                _ => None,
+            })
+            .collect();
+        assert!(errors.is_empty(), "hit: {hit}, {errors:?}");
+        assert!(
+            events().any(|e| matches!(e, Event::Source(s) if store_path(s.store_path.as_option().unwrap()).base_name() == base))
+        );
+    }
+}
+
+#[rstest]
 fn submit_ignores_cached_json_run(bin: Iets) {
     let server = TestServer::start_http(ServerBehavior::default());
     let job = r#"derivation { name = "a"; system = "x"; builder = "/bin/sh"; }"#;
@@ -1301,6 +1615,7 @@ fn submit_surfaces_server_and_protocol_errors(
 
 #[rstest]
 #[case(&["--submit", "http://127.0.0.1:1", "--apply", "x: { }"], "--apply")]
+#[case(&["--submit", "http://127.0.0.1:1", "--check-cache-status"], "--submit is incompatible with: --check-cache-status")]
 #[case(&["--submit", "http://127.0.0.1:1", "--constituents"], "--submit is incompatible with: --constituents")]
 #[case(&["--submit", "http://u:p@127.0.0.1:1"], "cleartext http://")]
 #[case(&["--submit", "http://127.0.0.1:1?token-file=/no"], "cleartext http://")]

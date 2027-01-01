@@ -206,7 +206,7 @@ pub struct DrvHash {
 }
 
 impl DrvHash {
-    fn new(hashes: BTreeMap<String, Hash>, kind: DrvHashKind) -> DrvHash {
+    pub fn new(hashes: BTreeMap<String, Hash>, kind: DrvHashKind) -> DrvHash {
         let mut all = hashes.values();
         let first = all.next();
         let hex = first.filter(|f| all.all(|h| h == *f)).map(|f| {
@@ -270,6 +270,10 @@ impl DrvHashCache {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&StorePath, &Arc<DrvHash>)> {
+        self.0.iter()
     }
 }
 

@@ -357,7 +357,11 @@ pub fn own_repository(ev: &Evaluator, path: &[u8], pos: Pos) -> EvalResult<PathB
 /// The name of the mode that refused a read, for error messages.
 /// `restrict-eval` wins because `--impure` does not turn it off.
 pub(crate) fn mode_name(ev: &Evaluator) -> &'static str {
-    match ev.restrict_eval() {
+    mode_name_for(ev.restrict_eval())
+}
+
+pub(crate) fn mode_name_for(restrict_eval: bool) -> &'static str {
+    match restrict_eval {
         true => "restricted mode",
         false => "pure evaluation mode (use '--impure' to override)",
     }

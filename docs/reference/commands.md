@@ -703,7 +703,7 @@ lines have no `stats`.
 | `--workers N` | different meaning | Worker processes (default: the cores, at most 4; nix-eval-jobs: 1), or fibers of one process with `--max-memory-size 0`. |
 | `--max-memory-size MB` | identical default | Worker processes restart above `MB`, 4096 like nix-eval-jobs. `0` is iets's own: one process with no limit. |
 | `--chunks M --chunk N`, `--chunk-depth D` | iets only | Evaluate part `N` (0 to M-1) of `M` parts of the tree, split at depth `D` (default 2). Each chunk caches independently in the tracing cache. |
-| `--no-tracing-cache`, `--no-ir-cache`, `--no-cache`, `--cache-dir DIR` | as for `eval` | See `docs/explanation/caching.md`. `--submit` never uses the tracing cache. |
+| `--no-tracing-cache`, `--no-ir-cache`, `--no-cache`, `--cache-dir DIR` | as for `eval` | See `docs/explanation/caching.md`. With `--submit`, a hit replays the cached jobs and tables in one `Submit` stream with live node negotiation. |
 | `--impure` | identical | Turns off the pure evaluation that `--flake` implies. |
 | `--show-trace` | accepted | The trace is always in the error text. With `--log-format internal-json` it also goes into the error records, as in Nix. |
 | `--option k v` | as for `eval` | `allow-import-from-derivation`, `restrict-eval`, and `allowed-uris` are applied. `eval-cache` holds on its own: iets has no Nix evaluation cache. Unimplemented client settings and every store setting (substituters) give one `ignored-setting` warning. |
@@ -790,8 +790,12 @@ that the server's `SubmissionReceipt` counts match its `EvalSummary` before
 exiting 0.
 
 Like `--no-instantiate`, `--submit` needs no daemon, writes nothing to the
-store, and does not build derivations for Import From Derivation. It refuses
-the same options as `--no-instantiate`, plus `--apply`.
+store, and does not build derivations for Import From Derivation. It accepts
+`--show-input-drvs` because every `BuildNode` already carries `input_builds`,
+and refuses `--check-cache-status`, `--constituents`, and `--apply`. A
+tracing-cache hit replays the cached jobs and derivation/source tables in one
+`Submit` stream (no `run_id`, no workers) and negotiates `OfferNodes` against
+the target endpoint.
 
 ### Instantiation
 

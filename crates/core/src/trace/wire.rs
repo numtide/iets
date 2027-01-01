@@ -1,8 +1,9 @@
 //! Binary format of the cache entry files: a tag byte per record, LEB128
 //! lengths, raw bytes. One format version byte leads every file.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::str;
 use std::sync::Arc;
@@ -10,6 +11,7 @@ use std::sync::Arc;
 use super::{Digest32, Filtered, Kind, Obs, Query};
 use crate::builtins::derivation::DrvInfo;
 use crate::fetch::http::Url;
+use crate::store::drv::{DrvHash, DrvHashCache, DrvHashKind};
 use crate::store::hash::{Hash, HashAlgo};
 use crate::store::narinfo::{Fetched, NarInfo};
 use crate::store::path::StorePath;
@@ -130,11 +132,35 @@ impl<'a> Dec<'a> {
         Ok(self.u64()? as i64)
     }
 
-    fn bytes(&mut self) -> R<&'a [u8]> {
+    fn bytes_range(&mut self) -> R<Range<usize>> {
         let n = self.count()?;
         let start = self.i;
         self.i += n;
-        Ok(&self.b[start..self.i])
+        Ok(start..self.i)
+    }
+
+    fn bytes(&mut self) -> R<&'a [u8]> {
+        let r = self.bytes_range()?;
+        Ok(&self.b[r])
+    }
+
+    fn skip_opt_bytes(&mut self) -> R<()> {
+        match self.u8()? {
+            0 => Ok(()),
+            1 => {
+                self.bytes_range()?;
+                Ok(())
+            }
+            _ => Err(()),
+        }
+    }
+
+    fn skip_list(&mut self) -> R<()> {
+        let n = self.count()?;
+        for _ in 0..n {
+            self.bytes_range()?;
+        }
+        Ok(())
     }
 
     fn vec(&mut self) -> R<Vec<u8>> {
@@ -164,6 +190,11 @@ impl<'a> Dec<'a> {
             v.push(self.vec()?);
         }
         Ok(v)
+    }
+
+    fn store_paths(&mut self) -> R<BTreeSet<StorePath>> {
+        let n = self.count()?;
+        (0..n).map(|_| store_path(self.bytes()?)).collect()
     }
 }
 
@@ -424,12 +455,7 @@ pub fn decode_drvs(b: &[u8]) -> Option<FxHashMap<StorePath, DrvInfo>> {
             .into_iter()
             .map(|o| String::from_utf8(o).ok())
             .collect::<Option<_>>()?;
-        let references: BTreeSet<StorePath> = d
-            .list()
-            .ok()?
-            .iter()
-            .map(|r| store_path(r).ok())
-            .collect::<Option<_>>()?;
+        let references = d.store_paths().ok()?;
         let aterm = d.vec().ok()?;
         let attr = match d.opt_vec().ok()? {
             Some(a) => Some(String::from_utf8(a).ok()?),
@@ -448,6 +474,245 @@ pub fn decode_drvs(b: &[u8]) -> Option<FxHashMap<StorePath, DrvInfo>> {
         );
     }
     d.done().then_some(m)
+}
+
+struct DrvSpan {
+    name: Range<usize>,
+    #[cfg(not(target_os = "wasi"))]
+    refs: usize,
+    aterm: Range<usize>,
+}
+
+/// Byte-offset index over an encoded `Part::Drvs` slice, allowing single
+/// derivations to be read without copying or decoding the rest of the table.
+pub(crate) struct DrvIndex(Vec<DrvSpan>);
+
+impl DrvIndex {
+    pub(crate) fn build(b: &[u8]) -> Option<Self> {
+        let mut d = Dec::new(b).ok()?;
+        let n = d.count().ok()?;
+        let mut spans = Vec::with_capacity(n.min(1 << 20));
+        for _ in 0..n {
+            let name = d.bytes_range().ok()?;
+            str::from_utf8(&b[name.clone()]).ok()?;
+            d.skip_list().ok()?;
+            #[cfg(not(target_os = "wasi"))]
+            let refs = d.i;
+            d.skip_list().ok()?;
+            let aterm = d.bytes_range().ok()?;
+            d.skip_opt_bytes().ok()?;
+            spans.push(DrvSpan {
+                name,
+                #[cfg(not(target_os = "wasi"))]
+                refs,
+                aterm,
+            });
+        }
+        if !d.done() {
+            return None;
+        }
+        spans.sort_unstable_by(|x, y| b[x.name.clone()].cmp(&b[y.name.clone()]));
+        Some(Self(spans))
+    }
+
+    pub(crate) fn iter<'a>(
+        &'a self,
+        b: &'a [u8],
+    ) -> impl Iterator<Item = (StorePath, &'a [u8])> + 'a {
+        self.0.iter().filter_map(|s| {
+            let path = store_path(b.get(s.name.clone())?).ok()?;
+            Some((path, b.get(s.aterm.clone())?))
+        })
+    }
+}
+
+#[cfg(not(target_os = "wasi"))]
+impl DrvIndex {
+    fn find(&self, b: &[u8], path: &StorePath) -> Option<&DrvSpan> {
+        let key = path.base_name().as_bytes();
+        let idx = self
+            .0
+            .binary_search_by(|s| b[s.name.clone()].cmp(key))
+            .ok()?;
+        self.0.get(idx)
+    }
+
+    pub(crate) fn aterm<'a>(&self, b: &'a [u8], path: &StorePath) -> Option<&'a [u8]> {
+        let span = self.find(b, path)?;
+        b.get(span.aterm.clone())
+    }
+
+    pub(crate) fn aterm_and_refs<'a>(
+        &self,
+        b: &'a [u8],
+        path: &StorePath,
+    ) -> Option<(&'a [u8], BTreeSet<StorePath>)> {
+        let span = self.find(b, path)?;
+        let mut d = Dec { b, i: span.refs };
+        let refs = d.store_paths().ok()?;
+        Some((b.get(span.aterm.clone())?, refs))
+    }
+}
+
+fn put_hash(e: &mut Enc, h: &Hash) {
+    let tag = match h.algo {
+        HashAlgo::Md5 => 0,
+        HashAlgo::Sha1 => 1,
+        HashAlgo::Sha256 => 2,
+        HashAlgo::Sha512 => 3,
+        HashAlgo::Blake3 => 4,
+    };
+    e.u8(tag);
+    e.bytes(h.bytes());
+}
+
+fn get_hash_algo(d: &mut Dec<'_>) -> R<HashAlgo> {
+    Ok(match d.u8()? {
+        0 => HashAlgo::Md5,
+        1 => HashAlgo::Sha1,
+        2 => HashAlgo::Sha256,
+        3 => HashAlgo::Sha512,
+        4 => HashAlgo::Blake3,
+        _ => return Err(()),
+    })
+}
+
+fn get_hash(d: &mut Dec<'_>) -> R<Hash> {
+    let algo = get_hash_algo(d)?;
+    Hash::from_bytes(algo, d.bytes()?).map_err(|_| ())
+}
+
+#[cfg(not(target_os = "wasi"))]
+fn skip_hash(d: &mut Dec<'_>) -> R<()> {
+    let algo = get_hash_algo(d)?;
+    let raw = d.bytes()?;
+    (raw.len() == algo.size()).then_some(()).ok_or(())
+}
+
+fn drv_hash_tag(tag: u8) -> R<(DrvHashKind, bool)> {
+    Ok(match tag {
+        0 => (DrvHashKind::Regular, false),
+        1 => (DrvHashKind::Deferred, false),
+        2 => (DrvHashKind::Regular, true),
+        3 => (DrvHashKind::Deferred, true),
+        _ => return Err(()),
+    })
+}
+
+fn get_drv_hash(d: &mut Dec<'_>) -> R<DrvHash> {
+    let (kind, shared) = drv_hash_tag(d.u8()?)?;
+    let mut hashes = BTreeMap::new();
+    if shared {
+        let names = d.list()?;
+        if names.is_empty() {
+            return Err(());
+        }
+        let hash = get_hash(d)?;
+        for name in names {
+            hashes.insert(String::from_utf8(name).map_err(|_| ())?, hash);
+        }
+    } else {
+        let n = d.count()?;
+        for _ in 0..n {
+            let name = String::from_utf8(d.vec()?).map_err(|_| ())?;
+            hashes.insert(name, get_hash(d)?);
+        }
+    }
+    Ok(DrvHash::new(hashes, kind))
+}
+
+#[cfg(not(target_os = "wasi"))]
+fn skip_drv_hash(d: &mut Dec<'_>) -> R<()> {
+    let (_, shared) = drv_hash_tag(d.u8()?)?;
+    if shared {
+        let n = d.count()?;
+        if n == 0 {
+            return Err(());
+        }
+        for _ in 0..n {
+            str::from_utf8(d.bytes()?).map_err(|_| ())?;
+        }
+        skip_hash(d)
+    } else {
+        let n = d.count()?;
+        for _ in 0..n {
+            str::from_utf8(d.bytes()?).map_err(|_| ())?;
+            skip_hash(d)?;
+        }
+        Ok(())
+    }
+}
+
+/// Memoized `hash_derivation_modulo` results, storing one digest per
+/// derivation when every output shares it.
+pub fn encode_drv_hashes(cache: &DrvHashCache) -> Vec<u8> {
+    let mut e = Enc::new();
+    let mut items: Vec<_> = cache.iter().collect();
+    items.sort_by(|a, b| a.0.cmp(b.0));
+    e.u64(items.len() as u64);
+    for (p, h) in items {
+        e.bytes(p.base_name().as_bytes());
+        let kind_bit = u8::from(h.kind == DrvHashKind::Deferred);
+        if h.hex.is_some()
+            && let Some(first) = h.hashes.values().next()
+        {
+            e.u8(kind_bit | 2);
+            e.list(h.hashes.keys().map(String::as_bytes));
+            put_hash(&mut e, first);
+        } else {
+            e.u8(kind_bit);
+            e.u64(h.hashes.len() as u64);
+            for (name, hash) in &h.hashes {
+                e.bytes(name.as_bytes());
+                put_hash(&mut e, hash);
+            }
+        }
+    }
+    e.0
+}
+
+pub fn decode_drv_hashes(b: &[u8]) -> Option<DrvHashCache> {
+    let mut d = Dec::new(b).ok()?;
+    let n = d.count().ok()?;
+    let mut out = DrvHashCache::new();
+    for _ in 0..n {
+        let p = store_path(d.bytes().ok()?).ok()?;
+        let h = get_drv_hash(&mut d).ok()?;
+        out.insert(p, Arc::new(h));
+    }
+    d.done().then_some(out)
+}
+
+/// Byte-offset index over an encoded `Part::DrvHashes` slice.
+#[cfg(not(target_os = "wasi"))]
+pub(crate) struct DrvHashIndex(Vec<(Range<usize>, usize)>);
+
+#[cfg(not(target_os = "wasi"))]
+impl DrvHashIndex {
+    pub(crate) fn build(b: &[u8]) -> Option<Self> {
+        let mut d = Dec::new(b).ok()?;
+        let n = d.count().ok()?;
+        let mut spans = Vec::with_capacity(n.min(1 << 20));
+        for _ in 0..n {
+            let name = d.bytes_range().ok()?;
+            str::from_utf8(&b[name.clone()]).ok()?;
+            let value = d.i;
+            skip_drv_hash(&mut d).ok()?;
+            spans.push((name, value));
+        }
+        if !d.done() {
+            return None;
+        }
+        spans.sort_unstable_by(|x, y| b[x.0.clone()].cmp(&b[y.0.clone()]));
+        Some(Self(spans))
+    }
+
+    pub(crate) fn get(&self, b: &[u8], path: &StorePath) -> Option<DrvHash> {
+        let key = path.base_name().as_bytes();
+        let idx = self.0.binary_search_by(|s| b[s.0.clone()].cmp(key)).ok()?;
+        let value = self.0.get(idx)?.1;
+        get_drv_hash(&mut Dec { b, i: value }).ok()
+    }
 }
 
 /// Each path `builtins.fetchClosure` checked, as its cache and narinfo text.
@@ -580,12 +845,7 @@ pub fn decode_sources(b: &[u8]) -> Option<HashMap<StorePath, SourceOrigin>> {
         let kind = match d.u8().ok()? {
             0 => SourceKind::Source,
             1 => SourceKind::Text {
-                references: d
-                    .list()
-                    .ok()?
-                    .iter()
-                    .map(|r| store_path(r).ok())
-                    .collect::<Option<_>>()?,
+                references: d.store_paths().ok()?,
             },
             2 => {
                 let algo = HashAlgo::parse(str::from_utf8(d.bytes().ok()?).ok()?)?;
@@ -606,6 +866,18 @@ pub fn decode_sources(b: &[u8]) -> Option<HashMap<StorePath, SourceOrigin>> {
         m.insert(p, SourceOrigin { at, kind, nar });
     }
     d.done().then_some(m)
+}
+
+pub fn encode_store_paths(paths: &BTreeSet<StorePath>) -> Vec<u8> {
+    let mut e = Enc::new();
+    e.store_paths(paths);
+    e.0
+}
+
+pub fn decode_store_paths(b: &[u8]) -> Option<BTreeSet<StorePath>> {
+    let mut d = Dec::new(b).ok()?;
+    let paths = d.store_paths().ok()?;
+    d.done().then_some(paths)
 }
 
 /// The roots `iets build` resolved: drv path and the output named by context.
@@ -713,6 +985,66 @@ mod tests {
         let b = encode_readset(&obs);
         assert_eq!(decode_readset(&b).unwrap(), obs);
         assert!(decode_readset(&b[..b.len() - 1]).is_none());
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[test]
+    fn drv_hashes_and_indexes_roundtrip() {
+        let p1 = StorePath::from_base_name("a3ck4d9zzk4l1r76rz5zv2wgycmpsy1y-a.drv").unwrap();
+        let p2 = StorePath::from_base_name("b3ck4d9zzk4l1r76rz5zv2wgycmpsy1y-b.drv").unwrap();
+        let p3 = StorePath::from_base_name("c3ck4d9zzk4l1r76rz5zv2wgycmpsy1y-c.drv").unwrap();
+        let missing = StorePath::from_base_name("d3ck4d9zzk4l1r76rz5zv2wgycmpsy1y-d.drv").unwrap();
+        let h1 = nar::nar_hash_of_string(b"one");
+        let h2 = nar::nar_hash_of_string(b"two");
+
+        let mut cache = DrvHashCache::new();
+        let shared = Arc::new(DrvHash::new(
+            [("dev".into(), h1), ("out".into(), h1)].into(),
+            DrvHashKind::Regular,
+        ));
+        let distinct = Arc::new(DrvHash::new(
+            [("a".into(), h1), ("b".into(), h2)].into(),
+            DrvHashKind::Regular,
+        ));
+        let deferred = Arc::new(DrvHash::new(BTreeMap::new(), DrvHashKind::Deferred));
+        cache.insert(p1.clone(), Arc::clone(&shared));
+        cache.insert(p2.clone(), Arc::clone(&distinct));
+        cache.insert(p3.clone(), Arc::clone(&deferred));
+
+        let encoded = encode_drv_hashes(&cache);
+        let decoded = decode_drv_hashes(&encoded).unwrap();
+        assert_eq!(decoded.len(), 3);
+        assert_eq!(decoded.get(&p1), Some(&shared));
+        assert_eq!(decoded.get(&p2), Some(&distinct));
+        assert_eq!(decoded.get(&p3), Some(&deferred));
+
+        let hidx = DrvHashIndex::build(&encoded).unwrap();
+        assert_eq!(hidx.get(&encoded, &p1).as_ref(), Some(shared.as_ref()));
+        assert_eq!(hidx.get(&encoded, &p2).as_ref(), Some(distinct.as_ref()));
+        assert_eq!(hidx.get(&encoded, &p3).as_ref(), Some(deferred.as_ref()));
+        assert_eq!(hidx.get(&encoded, &missing), None);
+
+        let mut drvs = FxHashMap::default();
+        drvs.insert(
+            p2.clone(),
+            DrvInfo {
+                outputs: ["out".into()].into(),
+                references: [p1.clone()].into(),
+                aterm: Some(Arc::new(b"Derive(b)".to_vec())),
+                pos: None,
+                attr: Some("b".into()),
+                source: None,
+            },
+        );
+        let drv_bytes = encode_drvs(&drvs);
+        let didx = DrvIndex::build(&drv_bytes).unwrap();
+        assert_eq!(didx.aterm(&drv_bytes, &p2), Some(&b"Derive(b)"[..]));
+        assert_eq!(didx.aterm(&drv_bytes, &missing), None);
+        assert_eq!(
+            didx.aterm_and_refs(&drv_bytes, &p2),
+            Some((&b"Derive(b)"[..], [p1].into()))
+        );
+        assert_eq!(didx.iter(&drv_bytes).count(), 1);
     }
 
     #[test]
@@ -958,13 +1290,29 @@ mod tests {
         ]
         .into_iter()
         .collect();
+        let mut hashes = DrvHashCache::new();
+        hashes.insert(
+            p.clone(),
+            Arc::new(DrvHash::new(
+                [("out".to_string(), hash)].into(),
+                DrvHashKind::Regular,
+            )),
+        );
+        let hashes = encode_drv_hashes(&hashes);
         let roots = encode_roots(&[(p.clone(), Some("out".to_string())), (p, None)]);
         let (drvs, sources) = (encode_drvs(&drvs), encode_sources(&sources));
         assert!(decode_drvs(&drvs).is_some() && decode_sources(&sources).is_some());
+        assert!(decode_drv_hashes(&hashes).is_some());
 
-        let _ = decode_drvs(&damage(&tc, &drvs));
+        let bad_drvs = damage(&tc, &drvs);
+        let _ = decode_drvs(&bad_drvs);
+        let _ = DrvIndex::build(&bad_drvs);
+        let bad_hashes = damage(&tc, &hashes);
+        let _ = decode_drv_hashes(&bad_hashes);
+        let _ = DrvHashIndex::build(&bad_hashes);
         let _ = decode_sources(&damage(&tc, &sources));
         let _ = decode_roots(&damage(&tc, &roots));
         let _ = decode_fetched(&damage(&tc, &roots));
+        let _ = decode_store_paths(&damage(&tc, &roots));
     }
 }

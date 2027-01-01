@@ -354,8 +354,16 @@ mod inner {
         job: &mut Job,
         attr_path: Vec<String>,
         handle: u32,
+        keep_extra: bool,
     ) -> proto::TargetBinding {
-        let mut extra = |key| String::from_utf8(job.extra.remove(key)?).ok();
+        let mut extra = |key| {
+            let bytes = if keep_extra {
+                job.extra.get(key)?.clone()
+            } else {
+                job.extra.remove(key)?
+            };
+            String::from_utf8(bytes).ok()
+        };
         let meta_json = extra("meta");
         let position = extra("pos").and_then(|p| position(&p));
         proto::TargetBinding {

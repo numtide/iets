@@ -1,6 +1,7 @@
 //! Turning a fault on a known address into a message and an exit.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Once, OnceLock};
 use std::{mem, ptr};
 
@@ -8,9 +9,35 @@ pub use super::Fault;
 
 static CLASSIFY: OnceLock<fn(usize) -> Option<Fault>> = OnceLock::new();
 
+struct PrevHandler {
+    handler: AtomicUsize,
+    siginfo: AtomicBool,
+}
+
+impl PrevHandler {
+    const fn new() -> Self {
+        Self {
+            handler: AtomicUsize::new(libc::SIG_DFL),
+            siginfo: AtomicBool::new(false),
+        }
+    }
+}
+
+static PREV_SEGV: PrevHandler = PrevHandler::new();
+static PREV_BUS: PrevHandler = PrevHandler::new();
+
+fn prev_for(sig: i32) -> &'static PrevHandler {
+    if sig == libc::SIGBUS {
+        &PREV_BUS
+    } else {
+        &PREV_SEGV
+    }
+}
+
 /// Replaces the runtime's fault handler. `classify` gets the faulting
 /// address and runs inside the handler, so it must not lock or allocate.
-/// A fault it declines gets the default disposition.
+/// A fault it declines chains to the previous handler (such as Wasmtime's
+/// trap handler), or falls back to the default disposition.
 pub fn install(classify: fn(usize) -> Option<Fault>) {
     static ONCE: Once = Once::new();
     let _ = CLASSIFY.set(classify);
@@ -18,10 +45,17 @@ pub fn install(classify: fn(usize) -> Option<Fault>) {
 }
 
 fn set_handler() {
-    // SAFETY: the documented use of `sigaction`, with a handler that only
-    // writes to fd 2 and ends the process.
+    // SAFETY: the documented use of `sigaction`, reading any prior handler
+    // before installing ours so `on_fault` can chain to it without a race.
     unsafe {
         for sig in [libc::SIGSEGV, libc::SIGBUS] {
+            let mut old: libc::sigaction = mem::zeroed();
+            if libc::sigaction(sig, ptr::null(), &mut old) == 0 {
+                let prev = prev_for(sig);
+                prev.siginfo
+                    .store(old.sa_flags & libc::SA_SIGINFO != 0, Ordering::Relaxed);
+                prev.handler.store(old.sa_sigaction, Ordering::Release);
+            }
             let mut sa: libc::sigaction = mem::zeroed();
             sa.sa_sigaction = on_fault as *const () as usize;
             sa.sa_flags = libc::SA_ONSTACK | libc::SA_SIGINFO;
@@ -31,7 +65,7 @@ fn set_handler() {
     }
 }
 
-extern "C" fn on_fault(sig: i32, info: *mut libc::siginfo_t, _ctx: *mut libc::c_void) {
+extern "C" fn on_fault(sig: i32, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
     // SAFETY: the kernel passes a valid siginfo for SIGSEGV/SIGBUS.
     let addr = unsafe { (*info).si_addr() } as usize;
     if let Some(f) = CLASSIFY.get().and_then(|c| c(addr)) {
@@ -44,9 +78,27 @@ extern "C" fn on_fault(sig: i32, info: *mut libc::siginfo_t, _ctx: *mut libc::c_
             libc::_exit(1);
         }
     }
-    // not ours: let the default disposition produce the usual crash
-    // SAFETY: restoring the default handler and re-raising is the standard
-    // way to report a fault we do not own.
+    // not ours: chain to the prior handler, or restore the default disposition
+    let prev = prev_for(sig);
+    let handler = prev.handler.load(Ordering::Acquire);
+    if handler == libc::SIG_IGN {
+        return;
+    }
+    if handler != libc::SIG_DFL {
+        if prev.siginfo.load(Ordering::Relaxed) {
+            // SAFETY: `handler` was recorded from `sigaction` with `SA_SIGINFO` set.
+            let f: extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void) =
+                unsafe { mem::transmute(handler) };
+            f(sig, info, ctx);
+        } else {
+            // SAFETY: `handler` was recorded from `sigaction` without `SA_SIGINFO`.
+            let f: extern "C" fn(i32) = unsafe { mem::transmute(handler) };
+            f(sig);
+        }
+        return;
+    }
+    // SAFETY: restoring the default handler is the standard way to report a
+    // fault we do not own.
     unsafe {
         libc::signal(sig, libc::SIG_DFL);
     }

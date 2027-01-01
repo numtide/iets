@@ -72,6 +72,9 @@ pub struct EvalArgs {
     pub no_tracing_cache: bool,
     /// `--no-ir-cache` or `IETS_CACHE=0`: compile every import from source.
     pub no_ir_cache: bool,
+    /// `--no-cache` or `IETS_CACHE=0`: keep the `builtins.wasm` memo in
+    /// memory only, without `<cache_root>/wasm-memo`.
+    pub no_wasm_cache: bool,
     pub cache_dir: Option<String>,
     /// `eval-jobs --flake DIR` with no fragment: the whole `callFlake` result,
     /// not its `outputs`.
@@ -112,6 +115,7 @@ impl Default for EvalArgs {
             timings: false,
             no_tracing_cache: !cache,
             no_ir_cache: !cache,
+            no_wasm_cache: !cache,
             cache_dir: None,
             flake_whole: false,
             pure: None,
@@ -151,7 +155,10 @@ impl EvalArgs {
             let _entered = base.configured_session().enter();
             self.ir_cache()
         };
-        let c = (base.ir_cache(ir_cache).search_path(includes))
+        let c = base
+            .wasm_disk_cache(!self.no_wasm_cache)
+            .ir_cache(ir_cache)
+            .search_path(includes)
             .builds(self.builds)
             .builder(self.builder.clone());
         let Some(dir) = &self.dump_drvs else {

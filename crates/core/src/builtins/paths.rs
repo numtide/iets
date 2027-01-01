@@ -556,6 +556,41 @@ fn realise_existing(
     Ok((at, shown, p))
 }
 
+/// `realise_existing` with the full link resolution `readFile` asks for.
+#[cfg(not(target_os = "wasi"))]
+pub(crate) fn realise_file(
+    ev: &mut Evaluator,
+    w: Word,
+    pos: Pos,
+) -> EvalResult<(SrcPath, Vec<u8>, Vec<u8>)> {
+    realise_existing(ev, w, Follow::Full, pos)
+}
+
+/// Reads a file's bytes with the disk path and metadata of the opened file.
+#[cfg(not(target_os = "wasi"))]
+pub(crate) fn read_file_bytes_with_meta(
+    ev: &Evaluator,
+    at: &SrcPath,
+    shown: &[u8],
+    pos: Pos,
+) -> EvalResult<store_hooks::ReadWithMeta> {
+    at.read_file_with_meta(ev)
+        .map_err(|e| read_error(e, shown, pos))
+}
+
+/// Reads an already-opened disk file, formatting errors like `readFile`.
+#[cfg(not(target_os = "wasi"))]
+pub(crate) fn read_opened_file_bytes(
+    ev: &Evaluator,
+    file: &fs::File,
+    disk: store_hooks::DiskFile,
+    shown: &[u8],
+    pos: Pos,
+) -> EvalResult<(Vec<u8>, store_hooks::DiskFile)> {
+    disk.read_opened(ev, file)
+        .map_err(|e| read_error(e, shown, pos))
+}
+
 /// Reads `st_size` bytes like `PosixSourceAccessor::readFile`, so a procfs
 /// file reads as empty.
 fn read_file(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
@@ -803,7 +838,7 @@ fn store_path(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
 
 /// The base name of a canonical path; `source` for the root, like
 /// `SourcePath::baseName`.
-fn base_name(p: &[u8]) -> &[u8] {
+pub(crate) fn base_name(p: &[u8]) -> &[u8] {
     match p.iter().rposition(|&b| b == b'/') {
         Some(i) if i + 1 < p.len() => &p[i + 1..],
         _ => b"source",

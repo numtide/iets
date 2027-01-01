@@ -10,6 +10,8 @@ use serde::{Serialize, Serializer};
 
 use super::Evaluator;
 use crate::builtins::text;
+#[cfg(not(target_os = "wasi"))]
+use crate::builtins::wasm::WasmStats;
 use crate::compile::ir::Ir;
 use crate::runtime::arena::STAT_NAMES;
 use crate::settings::StatsFormat;
@@ -31,6 +33,9 @@ struct Stats {
     ir_size: usize,
     allocations: BTreeMap<&'static str, Allocation>,
     non_arena: NonArena,
+    #[cfg(not(target_os = "wasi"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wasm: Option<WasmStats>,
     mimalloc: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     census: Option<String>,
@@ -117,6 +122,11 @@ impl Stats {
                 aterm_bytes,
                 regex_cache: text::regex_cache_len(),
             },
+            #[cfg(not(target_os = "wasi"))]
+            wasm: {
+                let w = ev.wasm_stats();
+                (w.calls > 0).then_some(w)
+            },
             mimalloc: None,
             census: None,
         }
@@ -156,6 +166,17 @@ impl Stats {
             n.aterm_bytes,
             n.regex_cache,
         );
+        #[cfg(not(target_os = "wasi"))]
+        if let Some(w) = &self.wasm {
+            errln!(
+                "wasm: calls={} hits={} (disk={}) misses={} time={:.1}ms",
+                w.calls,
+                w.cache_hits,
+                w.disk_hits,
+                w.cache_misses,
+                w.exec_ns as f64 / 1_000_000.0
+            );
+        }
     }
 }
 

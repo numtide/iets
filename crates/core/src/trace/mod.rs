@@ -57,11 +57,15 @@ impl Kind {
     }
 
     /// Only a missing path or a non-directory ancestor proves absence.
-    fn observed(r: &io::Result<fs::Metadata>) -> Result<Kind, &io::Error> {
+    pub(crate) fn observed(r: &io::Result<fs::Metadata>) -> Result<Kind, &io::Error> {
+        Kind::observed_kind(r.as_ref().map(|m| Kind::of_file_type(&m.file_type())))
+    }
+
+    /// [`Self::observed`] of a type that was not read from `Metadata`.
+    pub(crate) fn observed_kind(r: Result<Kind, &io::Error>) -> Result<Kind, &io::Error> {
         match r {
-            Ok(m) => Ok(Kind::of_file_type(&m.file_type())),
             Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Ok(Kind::Missing),
-            Err(e) => Err(e),
+            r => r,
         }
     }
 
@@ -206,6 +210,37 @@ impl Obs {
         let ends = path.iter().enumerate().filter(|(_, b)| **b == b'/');
         (ends.map(|(i, _)| i).chain([path.len()])).any(|i| roots.contains(&path[..i]))
     }
+
+    /// Kind and subject of an observation, not the observed value.
+    pub(crate) fn dedupe_key(&self) -> (u8, &[u8], u8) {
+        let (tag, flag) = match self {
+            Obs::File { .. } => (0, 0),
+            Obs::Dir { .. } => (1, 0),
+            Obs::Stat { follow, .. } => (2, u8::from(*follow)),
+            Obs::Tree { filtered, .. } => (3, u8::from(filtered.is_some())),
+            Obs::Canon { .. } => (4, 0),
+            Obs::Env { .. } => (5, 0),
+            Obs::Cmd { query, .. } => (6, query.to_u8()),
+            Obs::Input { .. } => (7, 0),
+            Obs::ReadLink { .. } => (8, 0),
+            Obs::RevMapping { .. } => (9, 0),
+        };
+        (tag, self.subject(), flag)
+    }
+
+    /// Whether a `File` observation's mtime was stable enough to trust
+    /// without re-hashing its contents.
+    #[cfg(not(target_os = "wasi"))]
+    pub(crate) fn has_trusted_mtime(&self) -> bool {
+        matches!(self, Obs::File { mtime_ns, .. } if *mtime_ns != UNTRUSTED_MTIME)
+    }
+}
+
+/// What `path` resolves to through its links now, as an `Obs::Canon` holds it.
+pub(crate) fn canon_target(path: &[u8]) -> Option<Vec<u8>> {
+    sys::fs::canonicalize(&sys::native_path(path))
+        .ok()
+        .map(|p| p.as_os_str().as_bytes().to_vec())
 }
 
 /// The queries of a working tree that a run may record. An entry holds the
@@ -436,26 +471,44 @@ impl Trace {
         self.record_bytes(path, meta, bytes, None);
     }
 
-    fn record_bytes(
+    /// Record a regular file whose bytes hashed to `hash`, as [`Self::read_with`]
+    /// would have, for a caller that kept the hash instead of the bytes.
+    pub(crate) fn file_hashed(
+        &self,
+        path: &[u8],
+        meta: &fs::Metadata,
+        hash: Digest32,
+        stamp: Option<((u64, u64), i64)>,
+    ) {
+        let Some(inner) = &self.0 else { return };
+        self.record(stamped_file_obs(
+            &sys::from_native(path),
+            meta,
+            hash,
+            stamp,
+            true,
+            inner.stable_before,
+        ));
+    }
+
+    pub(crate) fn record_bytes(
         &self,
         path: &[u8],
         meta: &fs::Metadata,
         bytes: &[u8],
         stamp: Option<((u64, u64), i64)>,
-    ) {
-        let Some(inner) = &self.0 else { return };
+    ) -> Option<Digest32> {
+        if !self.is_on() {
+            return None;
+        }
         // Streams such as procfs can change without updating their size or times.
         if bytes.len() as u64 != meta.len() {
             self.mark_uncacheable();
+            None
         } else {
-            self.record(stamped_file_obs(
-                &sys::from_native(path),
-                meta,
-                sha256(bytes),
-                stamp,
-                true,
-                inner.stable_before,
-            ));
+            let hash = sha256(bytes);
+            self.file_hashed(path, meta, hash, stamp);
+            Some(hash)
         }
     }
 
@@ -467,13 +520,27 @@ impl Trace {
         meta: &fs::Metadata,
         read: impl FnOnce(&fs::File) -> io::Result<Vec<u8>>,
     ) -> io::Result<Vec<u8>> {
+        self.read_with_stamp(path, file, meta, None, read)
+            .map(|(bytes, _)| bytes)
+    }
+
+    /// [`Self::read_with`], reusing a pre-read `stamp` when supplied and
+    /// returning the SHA-256 digest if tracing computed one.
+    pub(crate) fn read_with_stamp(
+        &self,
+        path: &[u8],
+        file: &fs::File,
+        meta: &fs::Metadata,
+        stamp: Option<Option<((u64, u64), i64)>>,
+        read: impl FnOnce(&fs::File) -> io::Result<Vec<u8>>,
+    ) -> io::Result<(Vec<u8>, Option<Digest32>)> {
         if !self.is_on() {
-            return read(file);
+            return Ok((read(file)?, None));
         }
-        let stamp = sys::fs::opened_stamp(file, meta).ok();
+        let stamp = stamp.unwrap_or_else(|| sys::fs::opened_stamp(file, meta).ok());
         let bytes = read(file)?;
-        self.record_bytes(path, meta, &bytes, stamp);
-        Ok(bytes)
+        let hash = self.record_bytes(path, meta, &bytes, stamp);
+        Ok((bytes, hash))
     }
 
     pub(crate) fn read_open_file(
@@ -510,7 +577,17 @@ impl Trace {
     /// Preserve callers' fallback for failed probes without recording an
     /// unobservable kind as evidence for that result.
     pub fn record_stat(&self, path: &[u8], follow: bool, r: &io::Result<fs::Metadata>) -> Kind {
-        match Kind::observed(r) {
+        self.record_kind(path, follow, Kind::observed(r))
+    }
+
+    /// [`Self::record_stat`] of a stat [`Kind::observed_kind`] judged.
+    pub(crate) fn record_kind(
+        &self,
+        path: &[u8],
+        follow: bool,
+        r: Result<Kind, &io::Error>,
+    ) -> Kind {
+        match r {
             Ok(kind) => {
                 self.stat(path, follow, kind);
                 kind
@@ -713,7 +790,9 @@ const RACY_NS: i64 = 2_000_000_000;
 /// A recorded mtime that requires validation by content.
 const UNTRUSTED_MTIME: i64 = i64::MIN;
 
-fn stable_before() -> i64 {
+/// The trust cutoff of a file read now: an mtime or ctime later than this
+/// can match another write in the same tick.
+pub(crate) fn stable_before() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
@@ -724,6 +803,20 @@ fn stable_before() -> i64 {
 /// A caller-supplied digest must be verified before trusting the pathname.
 pub fn file_obs(path: &[u8], meta: &fs::Metadata, hash: Digest32) -> Obs {
     stamped_file_obs(path, meta, hash, None, true, i64::MIN)
+}
+
+/// The observation of a file whose bytes hashed to `hash`, with `stamp` taken
+/// from the descriptor and `stable_before` sampled before the read: its mtime
+/// is trusted once the file had been still for a while when the read began,
+/// as a traced read's is.
+pub(crate) fn opened_file_obs(
+    path: &[u8],
+    meta: &fs::Metadata,
+    hash: Digest32,
+    stamp: Option<((u64, u64), i64)>,
+    stable_before: i64,
+) -> Obs {
+    stamped_file_obs(path, meta, hash, stamp, true, stable_before)
 }
 
 fn stamped_file_obs(

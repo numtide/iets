@@ -78,6 +78,7 @@ http = "1"
 futures = { version = "0.3", default-features = false, features = ["std"] }
 tar = { version = "0.4", default-features = false }
 flate2 = "1"
+wat = "1"
 
 [lints.rust]
 # cargo fuzz builds with `--cfg fuzzing` (src/sys/mod.rs, `elapsed`)

@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::{fs, thread};
 
 use super::{
-    Digest32, DirBuf, Kind, Obs, UNTRUSTED_MTIME, UNTRUSTED_TREE, cmd_hash, dir_hash, env_hash,
-    hash_to_digest, link_target, mtime_ns, run_query, stable_before, stamped_file_obs,
+    Digest32, DirBuf, Kind, Obs, UNTRUSTED_MTIME, UNTRUSTED_TREE, canon_target, cmd_hash, dir_hash,
+    env_hash, hash_to_digest, link_target, mtime_ns, run_query, stable_before, stamped_file_obs,
     stat_metadata, tree_fingerprint_with, tree_rehash_with,
 };
 #[cfg(test)]
@@ -267,10 +267,14 @@ fn check(o: &Obs, rehashed: &AtomicUsize, dirs: &mut DirBuf, stable_before: i64)
             })
         }
         Obs::Canon { path, target } => {
-            let now = sys::fs::canonicalize(&sys::native_path(path))
-                .ok()
-                .map(|p| p.as_os_str().as_bytes().to_vec());
-            if now == *target {
+            let same = if target.as_deref() == Some(path.as_slice())
+                && let Some(ok) = sys::confined::is_canonical_no_symlinks(path)
+            {
+                ok
+            } else {
+                canon_target(path) == *target
+            };
+            if same {
                 Outcome::Same
             } else {
                 Outcome::Changed(format!("{} resolves to a different path", lossy(path)))
@@ -345,11 +349,34 @@ pub fn validate(obs: &mut [Obs], threads: usize) -> Result<Report, Mismatch> {
     validate_with_cutoff(obs, threads, stable_before())
 }
 
+/// Validates every observation without mutating or cloning `obs`, returning
+/// any refreshed `(index, Obs)` pairs so callers copy only when something
+/// changed.
+#[cfg(not(target_os = "wasi"))]
+pub(crate) fn validate_ref(
+    obs: &[Obs],
+    threads: usize,
+) -> Result<(Report, Vec<(usize, Obs)>), Mismatch> {
+    validate_ref_with_cutoff(obs, threads, stable_before())
+}
+
 fn validate_with_cutoff(
     obs: &mut [Obs],
     threads: usize,
     stable_before: i64,
 ) -> Result<Report, Mismatch> {
+    let (report, refreshes) = validate_ref_with_cutoff(obs, threads, stable_before)?;
+    for (i, o) in refreshes {
+        obs[i] = o;
+    }
+    Ok(report)
+}
+
+fn validate_ref_with_cutoff(
+    obs: &[Obs],
+    threads: usize,
+    stable_before: i64,
+) -> Result<(Report, Vec<(usize, Obs)>), Mismatch> {
     validate_links(obs)?;
     let next = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
@@ -358,39 +385,46 @@ fn validate_with_cutoff(
     let touches = Mutex::new(Vec::new());
     let refreshes: Mutex<Vec<(usize, Obs)>> = Mutex::new(Vec::new());
     let threads = threads.clamp(1, obs.len().max(1));
-    thread::scope(|s| {
-        for _ in 0..threads {
-            s.spawn(session::bind(|| {
-                let mut mine = Vec::new();
-                let mut dirs = DirBuf::default();
-                loop {
-                    if failed.load(Ordering::Relaxed) {
-                        break;
+    let seen: &[Obs] = obs;
+    let work = || {
+        let mut mine = Vec::new();
+        let mut dirs = DirBuf::default();
+        loop {
+            if failed.load(Ordering::Relaxed) {
+                break;
+            }
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= seen.len() {
+                break;
+            }
+            match check(&seen[i], &rehashed, &mut dirs, stable_before) {
+                Outcome::Same => {}
+                Outcome::Touch => touches.lock().unwrap().push(i),
+                Outcome::Refresh(o) => mine.push((i, o)),
+                Outcome::Changed(why) => {
+                    let why = scm::changed(&seen[i]).unwrap_or(why);
+                    failed.store(true, Ordering::Relaxed);
+                    let mut lowest = first.lock().unwrap();
+                    if lowest.as_ref().is_none_or(|(j, _)| i < *j) {
+                        *lowest = Some((i, why));
                     }
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= obs.len() {
-                        break;
-                    }
-                    match check(&obs[i], &rehashed, &mut dirs, stable_before) {
-                        Outcome::Same => {}
-                        Outcome::Touch => touches.lock().unwrap().push(i),
-                        Outcome::Refresh(o) => mine.push((i, o)),
-                        Outcome::Changed(why) => {
-                            let why = scm::changed(&obs[i]).unwrap_or(why);
-                            failed.store(true, Ordering::Relaxed);
-                            let mut lowest = first.lock().unwrap();
-                            if lowest.as_ref().is_none_or(|(j, _)| i < *j) {
-                                *lowest = Some((i, why));
-                            }
-                            drop(lowest);
-                            break;
-                        }
-                    }
+                    drop(lowest);
+                    break;
                 }
-                refreshes.lock().unwrap().extend(mine);
-            }));
+            }
         }
-    });
+        refreshes.lock().unwrap().extend(mine);
+    };
+    // one thread is the caller's: a memo hit checks a handful of entries
+    if threads == 1 {
+        work();
+    } else {
+        thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(session::bind(work));
+            }
+        });
+    }
     if failed.load(Ordering::Relaxed) {
         let why = first.into_inner().unwrap().map(|(_, w)| w);
         return Err(Mismatch(why.unwrap_or_default()));
@@ -406,15 +440,12 @@ fn validate_with_cutoff(
         }
     }
     let refreshes = refreshes.into_inner().unwrap();
-    let refreshed = refreshes.len();
-    for (i, o) in refreshes {
-        obs[i] = o;
-    }
-    Ok(Report {
+    let report = Report {
         entries: obs.len(),
         rehashed: rehashed.into_inner(),
-        refreshed,
-    })
+        refreshed: refreshes.len(),
+    };
+    Ok((report, refreshes))
 }
 
 #[cfg(test)]

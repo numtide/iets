@@ -15,10 +15,14 @@ directory with no daemon and no signature.
 | Git LFS objects | `~/.cache/iets/lfs` | one file | the object's sha256 |
 | fetched revisions | `~/.cache/iets/revs` | one file | the URL of the archive |
 | build outputs | `~/.cache/iets/outputs` | one directory | the output's store path |
+| `builtins.wasm` results | `~/.cache/iets/wasm-memo` | one file | the build ID, the store directory, the effective limits, the module hash, the function, the canonical CBOR argument, and the bound path roots |
+| compiled Wasm modules | `~/.cache/iets/wasmtime` | Wasmtime-managed | the module bytes and Wasmtime engine configuration |
 
 `--no-tracing-cache` and `--no-ir-cache` turn off one cache each, and
-`--no-cache`, `IETS_CACHE=0` and the `cache` setting turn off both. Nothing
-turns off the input store, because a run needs the input's bytes.
+`--no-cache`, `IETS_CACHE=0` and the `cache` setting turn off both and the
+`builtins.wasm` disk caches ([builtins.wasm](../reference/wasm.md)). Its
+memory memo stays on. Nothing turns off the input store, because a run
+needs the input's bytes.
 `--cache-dir DIR` moves everything iets keeps there.
 
 `~/.cache/iets/roots` holds the GC roots iets owns

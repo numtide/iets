@@ -10,7 +10,7 @@
 #
 # Line 1 of a program is "# <flags for nix-instantiate> | <what it proves>". After it can come:
 #   # slow            leave it out without SLOW=1
-#   # memory race 2000    the limit for `memory` in the way `race`, in MB
+#   # memory race 2000    the limit for `memory` in the way `race`, in MB. ThreadSanitizer needs more, so there is no limit then
 #   # parallel        the state `idle` is possible
 #   # fails           Nix gives an error. A program without this line that ends with an error compares nothing: its state is `test`
 #   # again WHY       it may start again, because of WHY
@@ -61,7 +61,7 @@ check() {
       state=again
     elif has "$name" one-pass && grep -qs '^# second pass' "$dir/counts"; then
       state=again
-    elif [ -n "$limit" ] && [ "$(cat "$dir/peak")" -gt $((limit * 1000)) ]; then
+    elif [ -n "$limit" ] && [ -z "${TSAN_OPTIONS:-}" ] && [ "$(cat "$dir/peak")" -gt $((limit * 1000)) ]; then
       state=memory
     elif has "$name" parallel && [[ $way = @(threads|race)* ]] && [ "$(count tasks "$dir/counts")" -lt 100 ]; then
       state=idle

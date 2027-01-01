@@ -154,13 +154,20 @@ def once(folder, programs, threads, change, name, is_root):
     return result
 
 
+def exchange(a, b):
+    """Two files change places in one step."""
+    if sys.platform == "darwin":
+        return libc.renamex_np(a, b, 2)
+    return libc.renameat2(-100, a, -100, b, 2)
+
+
 def turn(paths, stop):
     """Two files change places until the end."""
     a, b = (os.fsencode(path) for path in paths)
     while not stop.is_set():
         for _ in range(1000):
-            if libc.renameat2(-100, a, -100, b, 2):
-                raise OSError(ctypes.get_errno(), "renameat2")
+            if exchange(a, b):
+                raise OSError(ctypes.get_errno(), "two files cannot change places")
 
 
 def turns(folder, programs, threads, what, name, is_root):
@@ -171,8 +178,8 @@ def turns(folder, programs, threads, what, name, is_root):
     program = f"""builtins.genList (i: if builtins.readFileType FILE == "regular" then {READS[name]} else "a link") {reads}"""
     program = filled(program, place.path, "${toString i}")
     stop, counts = threading.Event(), collections.Counter()
-    turner = threading.Thread(target=turn, args=((target, f"{place.disk}.other"), stop))
-    turner.start()
+    turner = concurrent.futures.ThreadPoolExecutor(1)
+    turning = turner.submit(turn, (target, f"{place.disk}.other"), stop)
     try:
         with concurrent.futures.ThreadPoolExecutor(JOBS) as pool:
             for answers, errors, is_on in pool.map(lambda number: place.run(programs, threads, program, number), range(RUNS)):
@@ -183,7 +190,8 @@ def turns(folder, programs, threads, what, name, is_root):
                     counts[f"it gave {bad[0]!r}"[:120]] += 1
     finally:
         stop.set()
-        turner.join()
+        # Without the turns, this test would prove nothing.
+        turning.result()
     remove(folder)
     return counts
 

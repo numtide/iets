@@ -13,7 +13,7 @@ use crate::maps::HashMap;
 use crate::par::MAX_THREADS;
 use crate::word::{BodyId, FileId, Sym};
 
-const CHUNK: usize = 1 << 13;
+pub(crate) const CHUNK: usize = 1 << 13;
 /// The chunks of one log.
 const LOG_CHUNKS: usize = 1 << 17;
 /// The chunks with spans. A state has no room for more numbers.

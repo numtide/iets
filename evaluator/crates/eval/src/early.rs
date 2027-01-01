@@ -219,6 +219,7 @@ impl Vm {
         let end = self.early.size;
         if end == first + 1 {
             self.early.size = first;
+            self.early.table.set_size(self.par.me, first);
         } else {
             let number = self.early.table.add_rare(self.par.me, Rare::Walk(Walk { steps, end }));
             self.early.table.replace(self.par.me, first, Effect::Rare(number));
@@ -429,5 +430,28 @@ impl Vm {
         self.put_in_order(&mut steps, |step| step.name);
         let last = steps.iter().position(|step| step.is_last).map_or(steps.len(), |last| last + 1);
         self.early.waiting.extend(steps[..last].iter().rev().map(|step| (helper, step.start, step.end)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::effects::CHUNK;
+    use crate::testing::{many, vm_with};
+    use crate::vm::Options;
+
+    /// The walk gives its place in the log back. A pause before the next effect may not take that place for the end of a part.
+    #[test]
+    fn a_pause_after_a_walk_without_effects() {
+        let (_lock, mut vm) = vm_with(Options { threads: many(2), ..Options::default() });
+        let mut helper = vm.for_helper(1).expect("a helper");
+        let last = CHUNK as u32 - 1;
+        (0..last).for_each(|name| helper.note_effect(Effect::Name(name)));
+        (10..last).for_each(|at| _ = vm.early.table.take(1, at, last - at));
+        assert_eq!(helper.walk_ahead(&[1, 2], |_, _| Ok(true)), Ok(()));
+        vm.shorten_logs();
+        helper.note_effect(Effect::Name(last));
+        let found = [0, 9, last].map(|at| vm.early.table.effect(1, at));
+        assert_eq!(found, [0, 9, last].map(Effect::Name));
     }
 }

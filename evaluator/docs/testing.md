@@ -86,7 +86,7 @@ need. LIBRARY is `target/release/libnixcore.a` (`cargo build --release -p embed`
 | `random/regexes.py SEED COUNT BIN` | regular expressions with many loops, alternatives and groups, with `match` and `split` |
 | `random/growth.py SEED COUNT BIN` | programs that make texts and lists longer and shorter, from new and from older values |
 | `random/items.py SEED COUNT BIN` | programs with many items that share values, in each way: random borders of a collector, too |
-| `random/messages.py SEED COUNT BIN` | warnings, traces, errors and printed values inside of builtins that go through many values, in the ways of `random/messages.ways` |
+| `random/messages.py SEED COUNT BIN` | warnings, traces, errors and printed values inside of builtins that go through many values, in the ways of `random/messages.ways`. All ways must also have the same order of new names |
 | `random/heap.py SEED COUNT BIN` | programs with all kinds of objects, in the ways of `random/heap.ways`: collections in many places. Also for a debug build, with `LIMIT=120` |
 | `random/threads.py SEED COUNT BIN` | short programs with many errors, with one thread and with 8, without Nix. `FUZZ=PROGRAM` takes those of `fuzz` |
 | `random/tables.py SEED COUNT BIN` | TOML documents: the order of the names. `BIG=1` makes large tables |

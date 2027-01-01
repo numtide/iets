@@ -38,6 +38,28 @@ pub struct Snapshot {
     pub gitlinks: Vec<PathBuf>,
 }
 
+/// Revision and dirtiness metadata of a working tree, computed separately from
+/// the tracked file list so a lazy root only inspects it when forced.
+#[derive(Clone, Debug)]
+pub struct WorkdirMeta {
+    pub dirty: bool,
+    pub rev: Option<String>,
+    pub last_modified: u64,
+    pub countable: bool,
+    /// Tracked paths deleted from the working tree since the index was read.
+    pub deleted: Vec<PathBuf>,
+}
+
+/// The tracked entries of a working tree before checking dirtiness or `HEAD`.
+pub struct TrackedFiles {
+    pub files: HashSet<PathBuf>,
+    pub gitlinks: Vec<PathBuf>,
+    /// A tracked entry skipped by the SCM's status check was missing on disk.
+    pub missing_skipped: bool,
+    /// Filled when the SCM already computed metadata alongside the file list.
+    pub meta: Option<WorkdirMeta>,
+}
+
 /// One entry of a revision's tree.
 pub enum Entry {
     File {
@@ -79,6 +101,43 @@ pub trait Scm: Sync {
     /// from a tracked file is recorded in `trace`, so the tracing cache
     /// asks again.
     fn snapshot(&self, trace: &Trace, root: &Path) -> Result<Snapshot, String>;
+
+    /// Lists tracked files without checking `HEAD` or dirtiness when the SCM
+    /// can separate them.
+    fn tracked_files(&self, trace: &Trace, root: &Path) -> Result<TrackedFiles, String> {
+        let s = self.snapshot(trace, root)?;
+        Ok(TrackedFiles {
+            files: s.files,
+            gitlinks: s.gitlinks,
+            missing_skipped: false,
+            meta: Some(WorkdirMeta {
+                dirty: s.dirty,
+                rev: s.rev,
+                last_modified: s.last_modified,
+                countable: s.countable,
+                deleted: Vec::new(),
+            }),
+        })
+    }
+
+    /// Computes revision and dirtiness metadata for a working tree whose
+    /// tracked entries came from [`Scm::tracked_files`].
+    fn workdir_meta(
+        &self,
+        trace: &Trace,
+        root: &Path,
+        _gitlinks: &[PathBuf],
+        _missing_skipped: bool,
+    ) -> Result<WorkdirMeta, String> {
+        let s = self.snapshot(trace, root)?;
+        Ok(WorkdirMeta {
+            dirty: s.dirty,
+            rev: s.rev,
+            last_modified: s.last_modified,
+            countable: s.countable,
+            deleted: Vec::new(),
+        })
+    }
 
     /// Absolute paths of the submodules that `.gitmodules` lists with a URL.
     /// Records `.gitmodules` in `trace`.

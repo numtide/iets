@@ -344,6 +344,10 @@ under it goes to your working tree, where only the files git tracks are
 visible. Reading an untracked file fails with Nix's `Path '...' in the
 repository ... is not tracked by Git` error.
 
-iets embeds `call-flake.nix` from Nix 2.36.0 as it is. It calls it with the
-lock file text, `{ root = { sourceInfo; dir; }; }` and
-`builtins.fetchTree`.
+iets embeds `call-flake.nix` from Nix 2.36.0, extended with an optional
+virtual `path` in each override (so importing a lazy flake root does not
+force `sourceInfo.outPath`) and returning both `result` and `outputs` (so
+selecting an output does not force `sourceInfo` unless `outputs` reads
+`self`, or a relative `path:` input, whose `sourceInfo` is the root's). It
+calls it with the lock file text, `{ root = { sourceInfo; dir; path?; }; }`
+and `builtins.fetchTree`.

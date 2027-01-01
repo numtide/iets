@@ -879,7 +879,7 @@ impl Evaluator {
             if let Some(name) = &known.flake {
                 flake(name);
             }
-            let Some(local) = known.origin.and_then(|o| o.at.local()) else {
+            let Some(local) = known.local() else {
                 break;
             };
             let mut next = sys::path_to_internal(&local);

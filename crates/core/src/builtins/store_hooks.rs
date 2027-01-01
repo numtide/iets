@@ -35,9 +35,10 @@ use std::str::from_utf8;
 use std::sync::Arc;
 
 use crate::compile::canon_path;
-use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos, bail};
+use crate::error::io_text;
+use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, MountKind, Pos, bail};
 use crate::lint::{LintId, purity};
-use crate::source::scm;
+use crate::source::{self, scm};
 use crate::store::hash::{HashAlgo, Hasher};
 use crate::store::locate::references_in;
 use crate::store::nar::{
@@ -56,10 +57,10 @@ use crate::treestore::{self, StoredTree};
 /// hash of exactly those bytes. A copied output reads its copy
 /// (`crate::build::outputs`). `None` for any other path.
 pub fn locate(ev: &Evaluator, path: &[u8]) -> Option<SrcPath> {
-    let (at, copied) = locate_in(ev, path)?;
+    let (at, kind) = locate_in(ev, path)?;
     // follow the links above the entry, which can lead out of the copy and
     // which no kernel follows for us
-    if copied
+    if kind == MountKind::Pulled
         && let Ok(to) = resolve_links(ev, path, Follow::Ancestors, Pos::NONE)
         && to != path
     {
@@ -68,21 +69,20 @@ pub fn locate(ev: &Evaluator, path: &[u8]) -> Option<SrcPath> {
     Some(at)
 }
 
-/// [`locate`] without following links, and whether the path is under a
-/// copied output.
-fn locate_in(ev: &Evaluator, path: &[u8]) -> Option<(SrcPath, bool)> {
+/// [`locate`] without following links, and how the store path is mounted.
+fn locate_in(ev: &Evaluator, path: &[u8]) -> Option<(SrcPath, MountKind)> {
     let (base, sub) = split_store_path(path)?;
     let sub = sub.strip_prefix(b"/").unwrap_or(sub);
     let base = from_utf8(base).ok()?;
     let sp = StorePath::from_base_name(base).ok()?;
-    let (at, copied) = match ev.known.at(&sp) {
+    let (at, kind) = match ev.known.at(&sp) {
         Some(at) => at,
         None if base.ends_with(".drv") => (
             SrcPath {
                 src: Src::Mem(ev.drv.aterm(&sp)?),
                 rel: Vec::new(),
             },
-            false,
+            MountKind::Origin,
         ),
         None => return None,
     };
@@ -92,7 +92,7 @@ fn locate_in(ev: &Evaluator, path: &[u8]) -> Option<(SrcPath, bool)> {
     {
         return None;
     }
-    Some((at.join(sub), copied))
+    Some((at.join(sub), kind))
 }
 
 /// [`locate`], else `path` itself on the real file system.
@@ -223,6 +223,7 @@ pub fn resolve_links(ev: &Evaluator, path: &[u8], mode: Follow, pos: Pos) -> Eva
         }
         // the links above the last component are resolved already
         let target = match locate_in(ev, &res) {
+            Some((at, MountKind::Lazy)) => at.read_link_traced(ev, &res, pos)?,
             Some((at, _)) => at.read_link(),
             None if ev.confined() => ev.trace().read_link(&res).map_err(|e| {
                 Error::boxed(
@@ -337,10 +338,10 @@ pub fn local_source(ev: &Evaluator, path: &[u8], pos: Pos) -> EvalResult<(Vec<u8
 pub fn own_repository(ev: &Evaluator, path: &[u8], pos: Pos) -> EvalResult<PathBuf> {
     if ev.pure() {
         let (res, _) = local_source(ev, path, pos)?;
-        let root = match ev.known.root_tree() {
-            Some((sp, dir)) if sp.to_full_string().as_bytes() == res => Some(dir),
-            _ => ev.is_allowed_root(&res).then(|| os(&res)),
-        };
+        let root = ev
+            .known
+            .root_dir_of(&res)
+            .or_else(|| ev.is_allowed_root(&res).then(|| os(&res)));
         // without a `.git`, git takes the root itself for a bare repository
         if let Some(dir) = root.filter(|d| d.join(".git").exists()) {
             return Ok(dir);
@@ -415,21 +416,36 @@ pub fn open(
     Ok((path, at))
 }
 
+/// The target when `at`, where a walk ended at `path` ([`located`] with
+/// [`Follow::Ancestors`]), is a link itself. Only a lazy root records it.
+pub fn final_link(
+    ev: &Evaluator,
+    path: &[u8],
+    at: &SrcPath,
+    pos: Pos,
+) -> EvalResult<Option<Vec<u8>>> {
+    match locate_in(ev, path) {
+        Some((_, MountKind::Lazy)) => at.read_link_traced(ev, path, pos),
+        _ => Ok(at.read_link()),
+    }
+}
+
 /// [`open`] of `name` in a directory where a walk ended ([`located`]). In a
 /// confined evaluation the parts of `dir` are no links and have passed the
 /// check, so only the last one is looked at.
 pub fn open_child(ev: &Evaluator, dir: Vec<u8>, name: &[u8], pos: Pos) -> EvalResult<Vec<u8>> {
     let path = [&dir, b"/".as_slice(), name].concat();
-    let at = locate(ev, &path);
-    let is_link = match &at {
-        Some(at) => at.read_link().is_some(),
+    let found = locate_in(ev, &path);
+    let is_link = match &found {
+        Some((at, MountKind::Lazy)) => at.read_link_traced(ev, &path, pos)?.is_some(),
+        Some((at, _)) => at.read_link().is_some(),
         None => ev.confined() && !matches!(ev.trace().read_link(&path), Ok(None)),
     };
     if is_link {
         return Ok(open(ev, path, Follow::Full, pos)?.0);
     }
-    if at.is_some() {
-        check(ev, at, &path, Follow::Full, pos)?;
+    if let Some((at, _)) = found {
+        check(ev, Some(at), &path, Follow::Full, pos)?;
     }
     Ok(path)
 }
@@ -614,6 +630,42 @@ impl SrcPath {
         match self.at()? {
             At::Disk(p) => Some(sys::path_to_internal(&fs::read_link(os(&p)).ok()?)),
             At::Spool(..) | At::Mem(_) => None,
+        }
+    }
+
+    /// Like [`SrcPath::read_link`], recording a `ReadLink` observation for a
+    /// disk entry of a lazy root because no whole-tree observation covers it.
+    fn read_link_traced(
+        &self,
+        ev: &Evaluator,
+        shown: &[u8],
+        pos: Pos,
+    ) -> EvalResult<Option<Vec<u8>>> {
+        let Some(At::Disk(p)) = self.at() else {
+            return Ok(self.read_link());
+        };
+        if !ev.trace().is_on() {
+            return Ok(fs::read_link(os(&p))
+                .ok()
+                .map(|t| sys::path_to_internal(&t)));
+        }
+        match ev.trace().read_link(&p) {
+            Ok(target) => Ok(target),
+            Err(e) if ev.confined() => Err(Error::boxed(
+                ErrorKind::Io,
+                format!(
+                    "resolving '{}': {}",
+                    String::from_utf8_lossy(shown),
+                    io_text(&e)
+                ),
+                pos,
+            )),
+            Err(_) => {
+                ev.trace().mark_uncacheable();
+                Ok(fs::read_link(os(&p))
+                    .ok()
+                    .map(|t| sys::path_to_internal(&t)))
+            }
         }
     }
 
@@ -804,6 +856,41 @@ pub fn copy_path_to_store(
     if let Some(sp) = ev.src_to_store.get(path) {
         return Ok(sp);
     }
+    // Copying an entire lazy root uses its real store path base name, matching
+    // an eagerly copied flake root without hashing the tree twice.
+    if let Some((base, b"")) = split_store_path(path)
+        && let Ok(base) = from_utf8(base)
+        && let Ok(mount) = StorePath::from_base_name(base)
+        && ev.known.lazy(&mount).is_some()
+    {
+        let hashed = source::force_lazy_root(ev, &mount, pos)?;
+        let origin = ev
+            .known
+            .origin(&hashed.path)
+            .expect("force_lazy_root registers the origin")
+            .at;
+        if let Some(local) = origin.local() {
+            let real = hashed.path.to_full_string();
+            let git = local.join(".git");
+            if origin.accepts(&git) && git.symlink_metadata().is_ok() {
+                purity::git_in_source(ev, real.as_bytes(), pos)?;
+            }
+            purity::large_source_copy(ev, real.as_bytes(), hashed.nar_size, pos)?;
+        }
+        let sp = treestore::store_path(hashed.path.base_name(), &hashed.hash)
+            .map_err(|e| Error::boxed(ErrorKind::Eval, e.to_string(), pos))?;
+        let full = ev.arena.alloc_bytes(sp.to_full_string().as_bytes());
+        ev.note_store_add(&sp, "tree", hashed.nar_size, &origin, pos);
+        let origin_on_disk = origin.local().is_some();
+        let o = SourceOrigin::tree(origin, hashed.hash, hashed.nar_size);
+        if origin_on_disk {
+            ev.known.add_copy(sp, o);
+        } else {
+            ev.known.add(sp, o);
+        }
+        ev.src_to_store.insert(path.to_vec(), full);
+        return Ok(full);
+    }
     // the entry is copied as it is, a link included, from where the links
     // above it lead, under a copied tree too
     let (_, at) = open(ev, path.to_vec(), Follow::Ancestors, pos)?;
@@ -864,8 +951,13 @@ pub fn copy_path_to_store(
             let git_lint = ev.lint_on(LintId::GitInSource);
             let mut saw_git = false;
             let mut fp = ev.trace().fp(&local);
+            let mut kept =
+                (accepted.is_some() && !at.rel.is_empty()).then(|| HashSet::from([local.clone()]));
             let mut filter = |p: &Path, t: FileType| {
                 let keep = at.accepts(p);
+                if keep && let Some(kept) = &mut kept {
+                    kept.insert(p.to_path_buf());
+                }
                 if let Some(fp) = &mut fp {
                     fp.entry(p, t, keep);
                 }
@@ -877,7 +969,7 @@ pub fn copy_path_to_store(
             let (hash, nar_size) =
                 nar_hash_filtered(&local, HashAlgo::Sha256, &mut filter).map_err(copy_err)?;
             let digest = trace::hash_to_digest(&hash);
-            match accepted.as_deref() {
+            match kept.as_ref().or(accepted.as_deref()) {
                 Some(set) => ev.trace().tree_external(&local, digest, set, fp),
                 None => ev.trace().tree(&local, digest, None, fp),
             }
@@ -885,7 +977,12 @@ pub fn copy_path_to_store(
                 purity::git_in_source(ev, path, pos)?;
             }
             purity::large_source_copy(ev, path, nar_size, pos)?;
-            (fixed(&hash)?, SrcPath::fs(local, accepted), hash, nar_size)
+            (
+                fixed(&hash)?,
+                SrcPath::fs(local, kept.map(Arc::new).or(accepted)),
+                hash,
+                nar_size,
+            )
         }
     };
     let full = ev.arena.alloc_bytes(sp.to_full_string().as_bytes());

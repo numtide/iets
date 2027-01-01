@@ -10,21 +10,493 @@
 
 use crate::sys::fs::mtime_secs;
 use crate::sys::{self, OsStrExt};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::{fs, io, mem, thread};
 
-use super::scm::{self, Commit, Entry, Scm, Snapshot, git};
+use super::scm::{self, Commit, Entry, Scm, Snapshot, WorkdirMeta, git};
 use super::{AttrVal, Attrs, Tree, store_commit};
 use crate::eval::{Error, ErrorKind, EvalResult, Evaluator, Pos};
-use crate::store::hash::{Hash, HashAlgo};
+use crate::store::hash::{Hash, HashAlgo, Hasher, compress_hash};
 use crate::store::nar;
-use crate::store::path::StorePath;
-use crate::store::source::{SourceOrigin, SrcPath};
+use crate::store::path::{StorePath, StorePathError, split_store_path};
+use crate::store::source::{SourceOrigin, Src, SrcPath};
+use crate::syntax::symbol::FxHashSet;
 use crate::trace::{self, Kind, Trace, TreeFp};
 use crate::treestore;
 use crate::{fetch, session};
+
+/// The real content-addressed store path produced when a [`LazyRoot`] is hashed.
+#[derive(Clone, Debug)]
+pub struct HashedRoot {
+    pub path: StorePath,
+    pub hash: Hash,
+    pub nar_size: u64,
+    /// Newest `lstat` mtime in seconds, populated for `path:` roots.
+    pub mtime: Option<i64>,
+}
+
+/// How a [`LazyRoot`] resolves its full NAR hash and metadata.
+pub enum LazyKind {
+    Path,
+    Tracked {
+        scm: &'static dyn Scm,
+        submodules: bool,
+        gitlinks: Vec<PathBuf>,
+        missing_skipped: bool,
+    },
+}
+
+/// An unhashed virtual flake root mounted at a deterministic store path.
+pub struct LazyRoot {
+    pub at: SrcPath,
+    pub kind: LazyKind,
+    hashed: Mutex<Option<HashedRoot>>,
+    meta: Mutex<Option<WorkdirMeta>>,
+}
+
+impl LazyRoot {
+    fn new(at: SrcPath, kind: LazyKind, meta: Option<WorkdirMeta>) -> Arc<LazyRoot> {
+        Arc::new(LazyRoot {
+            at,
+            kind,
+            hashed: Mutex::new(None),
+            meta: Mutex::new(meta),
+        })
+    }
+
+    /// The real store path if this root has already been hashed.
+    pub fn hashed_path(&self) -> Option<StorePath> {
+        self.hashed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|h| h.path.clone())
+    }
+}
+
+/// Whether `tree` is a lazy tracked root without its `HEAD` and dirtiness,
+/// which [`lazy_tree_with_meta`] adds.
+pub(crate) fn lacks_meta(ev: &Evaluator, tree: &Tree) -> bool {
+    !tree.attrs.contains_key("lastModified")
+        && (ev.known.lazy(&tree.path)).is_some_and(|l| matches!(l.kind, LazyKind::Tracked { .. }))
+}
+
+/// A deterministic, domain-separated virtual store path for a lazy root so
+/// `toString ./.` is stable across runs without hashing the tree.
+pub(crate) fn virtual_root_path(
+    tag: &[u8],
+    key: &[u8],
+    name: &str,
+) -> Result<StorePath, StorePathError> {
+    let mut h = Hasher::new(HashAlgo::Sha256);
+    h.update(b"iets-lazy-root\0");
+    h.update(tag);
+    h.update(b"\0");
+    h.update(key);
+    let compressed = compress_hash(&h.finish(), 20);
+    StorePath::new(&compressed, name)
+}
+
+/// Mounts a `path:` directory lazily without walking or hashing it.
+pub fn lazy_path_source(ev: &mut Evaluator, dir: &Path, pos: Pos) -> EvalResult<Tree> {
+    let key = sys::path_to_internal(dir);
+    let path = virtual_root_path(b"path", &key, "source")
+        .map_err(|e| Error::boxed(ErrorKind::Eval, e.to_string(), pos))?;
+    if ev.known.lazy(&path).is_none() {
+        ev.known.add_lazy(
+            path.clone(),
+            LazyRoot::new(SrcPath::fs(dir, None), LazyKind::Path, None),
+        );
+    }
+    let attrs = Attrs::from([
+        ("type".into(), AttrVal::Str("path".into())),
+        (
+            "path".into(),
+            AttrVal::Str(dir.to_string_lossy().into_owned()),
+        ),
+    ]);
+    Ok(Tree {
+        path,
+        attrs,
+        subdir: String::new(),
+        counter: None,
+    })
+}
+
+/// Mounts an SCM working tree lazily: reads the tracked file list, leaving
+/// `HEAD`, dirtiness (unless `submodules` is set), and the full NAR hash for
+/// when they are forced.
+pub fn lazy_tracked_source(
+    ev: &mut Evaluator,
+    scm: &'static dyn Scm,
+    root: &Path,
+    subdir: &str,
+    submodules: bool,
+    pos: Pos,
+) -> EvalResult<Tree> {
+    let tag = if submodules {
+        b"tracked-submodules".as_slice()
+    } else {
+        b"tracked".as_slice()
+    };
+    let key = sys::path_to_internal(root);
+    let path = virtual_root_path(tag, &key, "source")
+        .map_err(|e| Error::boxed(ErrorKind::Eval, e.to_string(), pos))?;
+    let lazy = match ev.known.lazy(&path) {
+        Some(lazy) => lazy,
+        None => {
+            let lazy = tracked_root(ev, scm, root, submodules, pos)?;
+            ev.known.add_lazy(path.clone(), lazy)
+        }
+    };
+    let mut attrs = workdir_base_attrs(scm, root);
+    let meta = lazy.meta.lock().unwrap_or_else(PoisonError::into_inner);
+    let counter = meta
+        .as_ref()
+        .and_then(|m| apply_workdir_meta(&mut attrs, scm, root, m));
+    drop(meta);
+    if submodules {
+        attrs.insert("submodules".into(), AttrVal::Bool(true));
+    }
+    Ok(Tree {
+        path,
+        attrs,
+        subdir: subdir.to_string(),
+        counter,
+    })
+}
+
+/// The lazy root of an SCM working tree, with the list of its tracked files.
+fn tracked_root(
+    ev: &Evaluator,
+    scm: &'static dyn Scm,
+    root: &Path,
+    submodules: bool,
+    pos: Pos,
+) -> EvalResult<Arc<LazyRoot>> {
+    let io = |e: String| Error::boxed(ErrorKind::Io, e, pos);
+    let (files, gitlinks, missing_skipped, meta) = if submodules {
+        let mut at = scm.snapshot(ev.trace(), root).map_err(io)?;
+        let within = ev.confined().then_some(root);
+        add_submodules(ev.trace(), scm, root, &mut at, within).map_err(io)?;
+        let meta = WorkdirMeta {
+            dirty: at.dirty,
+            rev: at.rev,
+            last_modified: at.last_modified,
+            countable: at.countable,
+            deleted: Vec::new(),
+        };
+        (at.files, Vec::new(), false, Some(meta))
+    } else {
+        let tracked = scm.tracked_files(ev.trace(), root).map_err(io)?;
+        (
+            tracked.files,
+            tracked.gitlinks,
+            tracked.missing_skipped,
+            tracked.meta,
+        )
+    };
+    let accepted = Arc::new(accepted_set(root, files));
+    Ok(LazyRoot::new(
+        SrcPath::fs(root, Some(accepted)),
+        LazyKind::Tracked {
+            scm,
+            submodules,
+            gitlinks,
+            missing_skipped,
+        },
+        meta,
+    ))
+}
+
+/// Resolves and caches the SCM metadata of a lazy tracked root.
+pub(crate) fn force_lazy_meta(
+    ev: &Evaluator,
+    mount: &StorePath,
+    pos: Pos,
+) -> EvalResult<WorkdirMeta> {
+    let Some(lazy) = ev.known.lazy(mount) else {
+        return Err(Error::boxed(
+            ErrorKind::Eval,
+            format!("iets: '{mount}' is not a lazy root"),
+            pos,
+        ));
+    };
+    let LazyKind::Tracked {
+        scm,
+        gitlinks,
+        missing_skipped,
+        ..
+    } = &lazy.kind
+    else {
+        return Err(Error::boxed(
+            ErrorKind::Eval,
+            format!("iets: '{mount}' is not a tracked lazy root"),
+            pos,
+        ));
+    };
+    let mut slot = lazy.meta.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(meta) = slot.as_ref() {
+        return Ok(meta.clone());
+    }
+    let root = lazy.at.local().expect("tracked lazy root is on disk");
+    let meta = scm
+        .workdir_meta(ev.trace(), &root, gitlinks, *missing_skipped)
+        .map_err(|e| Error::boxed(ErrorKind::Io, e, pos))?;
+    *slot = Some(meta.clone());
+    Ok(meta)
+}
+
+/// Builds a [`Tree`] carrying the resolved SCM metadata for a lazy tracked
+/// root while keeping `outPath` and `narHash` lazy.
+pub(crate) fn lazy_tree_with_meta(ev: &Evaluator, mount: &StorePath, pos: Pos) -> EvalResult<Tree> {
+    let Some(lazy) = ev.known.lazy(mount) else {
+        return Err(Error::boxed(
+            ErrorKind::Eval,
+            format!("iets: '{mount}' is not a lazy root"),
+            pos,
+        ));
+    };
+    let LazyKind::Tracked {
+        scm, submodules, ..
+    } = lazy.kind
+    else {
+        return Err(Error::boxed(
+            ErrorKind::Eval,
+            format!("iets: '{mount}' is not a tracked lazy root"),
+            pos,
+        ));
+    };
+    let root = lazy.at.local().expect("tracked lazy root is on disk");
+    let meta = force_lazy_meta(ev, mount, pos)?;
+    let mut attrs = workdir_base_attrs(scm, &root);
+    let counter = apply_workdir_meta(&mut attrs, scm, &root, &meta);
+    if submodules {
+        attrs.insert("submodules".into(), AttrVal::Bool(true));
+    }
+    Ok(Tree {
+        path: mount.clone(),
+        attrs,
+        subdir: String::new(),
+        counter,
+    })
+}
+
+/// Drops `deleted` files and any ancestor directories below `root` that have
+/// no remaining tracked descendants, matching `accepted_set` after removal.
+fn prune_deleted(
+    root: &Path,
+    accepted: &HashSet<PathBuf>,
+    deleted: &[PathBuf],
+) -> HashSet<PathBuf> {
+    let mut acc = accepted.clone();
+    let mut candidates = HashSet::new();
+    for d in deleted {
+        if acc.remove(d) {
+            let mut p = d.parent();
+            while let Some(dir) = p.filter(|dir| *dir != root) {
+                if !candidates.insert(dir.to_path_buf()) {
+                    break;
+                }
+                p = dir.parent();
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return acc;
+    }
+    let mut children: HashMap<PathBuf, usize> = candidates.iter().map(|c| (c.clone(), 0)).collect();
+    for p in &acc {
+        if let Some(parent) = p.parent()
+            && let Some(n) = children.get_mut(parent)
+        {
+            *n += 1;
+        }
+    }
+    let mut ordered: Vec<PathBuf> = candidates.into_iter().collect();
+    ordered.sort_by_key(|p| usize::MAX - p.as_os_str().len());
+    for dir in ordered {
+        if children.get(&dir).copied().unwrap_or(0) == 0
+            && acc.remove(&dir)
+            && let Some(parent) = dir.parent()
+            && let Some(n) = children.get_mut(parent)
+        {
+            *n = n.saturating_sub(1);
+        }
+    }
+    acc
+}
+
+/// Hashes a lazy root once, registers its real content-addressed store path in
+/// `ev.known`, and records the matching whole-tree observation.
+pub(crate) fn force_lazy_root(
+    ev: &mut Evaluator,
+    mount: &StorePath,
+    pos: Pos,
+) -> EvalResult<HashedRoot> {
+    let Some(lazy) = ev.known.lazy(mount) else {
+        return Err(Error::boxed(
+            ErrorKind::Eval,
+            format!("iets: '{mount}' is not a lazy root"),
+            pos,
+        ));
+    };
+    let mut slot = lazy.hashed.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(done) = slot.as_ref() {
+        return Ok(done.clone());
+    }
+    let flake_name = ev.known.get(mount).and_then(|k| k.flake);
+    let done = match &lazy.kind {
+        LazyKind::Path => {
+            let dir = lazy.at.local().expect("path lazy root is on disk");
+            let mut fp = ev.trace().fp(&dir);
+            let (hash, nar_size, mtime) = dump_and_max_mtime(&dir, &mut fp).map_err(|e| {
+                Error::boxed(
+                    ErrorKind::Io,
+                    format!("copying '{}' to the store: {e}", dir.display()),
+                    pos,
+                )
+            })?;
+            record_path_tree(ev.trace(), &dir, &hash, mtime, fp);
+            let path = treestore::store_path("source", &hash)
+                .map_err(|e| Error::boxed(ErrorKind::Eval, e.to_string(), pos))?;
+            ev.known.add(
+                path.clone(),
+                SourceOrigin::tree(SrcPath::fs(&dir, None), hash, nar_size),
+            );
+            HashedRoot {
+                path,
+                hash,
+                nar_size,
+                mtime: Some(mtime),
+            }
+        }
+        LazyKind::Tracked { .. } => {
+            let meta = force_lazy_meta(ev, mount, pos)?;
+            let Src::Fs { root, accepted } = &lazy.at.src else {
+                unreachable!("tracked lazy root is on disk");
+            };
+            let base = accepted.as_ref().expect("tracked lazy root is filtered");
+            let accepted = if !meta.deleted.iter().any(|d| base.contains(d)) {
+                Arc::clone(base)
+            } else {
+                Arc::new(prune_deleted(root, base, &meta.deleted))
+            };
+            let (path, hash, nar_size) = hash_tracked_tree(ev, root, "source", accepted, pos)?;
+            HashedRoot {
+                path,
+                hash,
+                nar_size,
+                mtime: None,
+            }
+        }
+    };
+    if let Some(name) = flake_name {
+        ev.known.name_flake(&done.path, name);
+    }
+    ev.note_root_hash();
+    *slot = Some(done.clone());
+    Ok(done)
+}
+
+/// If `path` is under a lazy virtual root, hashes that root and returns the
+/// real store path and `path` rewritten under it.
+pub(crate) fn materialize_lazy_path(
+    ev: &mut Evaluator,
+    path: &[u8],
+    pos: Pos,
+) -> EvalResult<Option<(StorePath, Vec<u8>)>> {
+    let Some((base, rest)) = split_store_path(path) else {
+        return Ok(None);
+    };
+    let Ok(base) = str::from_utf8(base) else {
+        return Ok(None);
+    };
+    let Ok(sp) = StorePath::from_base_name(base) else {
+        return Ok(None);
+    };
+    if ev.known.lazy(&sp).is_none() {
+        return Ok(None);
+    }
+    let hashed = force_lazy_root(ev, &sp, pos)?;
+    let mut out = hashed.path.to_full_string().into_bytes();
+    out.extend_from_slice(rest);
+    Ok(Some((hashed.path, out)))
+}
+
+fn workdir_base_attrs(scm: &dyn Scm, root: &Path) -> Attrs {
+    Attrs::from([
+        ("type".into(), AttrVal::Str(scm.name().into())),
+        (
+            "url".into(),
+            AttrVal::Str(format!(
+                "file://{}",
+                String::from_utf8_lossy(&sys::path_to_internal(root))
+            )),
+        ),
+    ])
+}
+
+fn apply_workdir_meta(
+    attrs: &mut Attrs,
+    scm: &'static dyn Scm,
+    root: &Path,
+    meta: &WorkdirMeta,
+) -> Option<(&'static dyn Scm, PathBuf)> {
+    attrs.insert("lastModified".into(), AttrVal::Int(meta.last_modified));
+    // fetchTree.cc:emitTreeAttrs: a dirty tree shows no count
+    let counts = meta.countable && !meta.dirty && meta.rev.is_some();
+    match &meta.rev {
+        Some(h) if meta.dirty => {
+            attrs.insert(
+                "dirtyShortRev".into(),
+                AttrVal::Str(format!("{}-dirty", &h[..h.len().min(7)])),
+            );
+            attrs.insert("dirtyRev".into(), AttrVal::Str(format!("{h}-dirty")));
+        }
+        Some(h) => {
+            attrs.insert("rev".into(), AttrVal::Str(h.clone()));
+        }
+        None => {}
+    }
+    counts.then(|| (scm, root.to_path_buf()))
+}
+
+fn hash_tracked_tree(
+    ev: &mut Evaluator,
+    root: &Path,
+    name: &str,
+    accepted: Arc<HashSet<PathBuf>>,
+    pos: Pos,
+) -> EvalResult<(StorePath, Hash, u64)> {
+    let mut fp = ev.trace().fp(root);
+    let mut filter = |p: &Path, t: nar::FileType| {
+        let keep = accepted.contains(p);
+        if let Some(fp) = &mut fp {
+            fp.entry(p, t, keep);
+        }
+        keep
+    };
+    let (hash, nar_size) =
+        nar::nar_hash_filtered(root, HashAlgo::Sha256, &mut filter).map_err(|e| {
+            Error::boxed(
+                ErrorKind::Io,
+                format!("copying '{}' to the store: {e}", root.display()),
+                pos,
+            )
+        })?;
+    ev.trace()
+        .tree_external(root, trace::hash_to_digest(&hash), &accepted, fp);
+    let path = treestore::store_path(name, &hash)
+        .map_err(|e| Error::boxed(ErrorKind::Eval, e.to_string(), pos))?;
+    ev.known.add(
+        path.clone(),
+        SourceOrigin::tree(SrcPath::fs(root, Some(accepted)), hash, nar_size),
+    );
+    Ok((path, hash, nar_size))
+}
 
 /// A directory copied whole, as a `path:` input.
 pub fn path_source(ev: &mut Evaluator, dir: &Path, pos: Pos) -> EvalResult<Tree> {
@@ -125,18 +597,22 @@ fn dump_and_max_mtime(dir: &Path, fp: &mut Option<TreeFp>) -> io::Result<(Hash, 
 
 /// The filter set for the NAR dump: every tracked file and the directories
 /// above it (CanonPath::isAllowed on the allow-list accessor).
-pub fn accepted_set(root: &Path, files: &HashSet<PathBuf>) -> HashSet<PathBuf> {
-    let mut acc = HashSet::with_capacity(files.len() * 2);
-    for f in files {
-        let mut p = f.as_path();
-        while p != root && acc.insert(p.to_path_buf()) {
-            match p.parent() {
-                Some(q) => p = q,
-                None => break,
+pub fn accepted_set(root: &Path, mut files: HashSet<PathBuf>) -> HashSet<PathBuf> {
+    files.remove(root);
+    let mut seen: FxHashSet<&Path> = FxHashSet::default();
+    seen.reserve(files.len() / 8);
+    for f in &files {
+        let mut p = f.parent();
+        while let Some(dir) = p.filter(|d| *d != root) {
+            if !seen.insert(dir) {
+                break;
             }
+            p = dir.parent();
         }
     }
-    acc
+    let dirs: Vec<PathBuf> = seen.into_iter().map(Path::to_path_buf).collect();
+    files.extend(dirs);
+    files
 }
 
 /// The working tree of an SCM, with the flake's `subdir` carried through.
@@ -406,7 +882,7 @@ pub fn workdir(
         let within = ev.confined().then_some(root);
         add_submodules(ev.trace(), scm, root, &mut at, within).map_err(io)?;
     }
-    let mut accepted = accepted_set(root, &at.files);
+    let mut accepted = accepted_set(root, at.files);
     if export {
         let dropped = scm
             .export_ignored(ev.trace(), root, &accepted)
@@ -417,61 +893,22 @@ pub fn workdir(
                 .any(|a| dropped.contains(a))
         });
     }
-    let mut fp = ev.trace().fp(root);
-    let mut filter = |p: &Path, t: nar::FileType| {
-        let keep = accepted.contains(p);
-        if let Some(fp) = &mut fp {
-            fp.entry(p, t, keep);
-        }
-        keep
-    };
-    let (hash, nar_size) =
-        nar::nar_hash_filtered(root, HashAlgo::Sha256, &mut filter).map_err(|e| {
-            Error::boxed(
-                ErrorKind::Io,
-                format!("copying '{}' to the store: {e}", root.display()),
-                pos,
-            )
-        })?;
-    ev.trace()
-        .tree_external(root, trace::hash_to_digest(&hash), &accepted, fp);
-    let path = treestore::store_path(name, &hash)
-        .map_err(|e| Error::boxed(ErrorKind::Eval, e.to_string(), pos))?;
-    ev.known.add(
-        path.clone(),
-        SourceOrigin::tree(SrcPath::fs(root, Some(Arc::new(accepted))), hash, nar_size),
-    );
-    let mut attrs = Attrs::new();
-    attrs.insert("type".into(), AttrVal::Str(scm.name().into()));
-    attrs.insert(
-        "url".into(),
-        AttrVal::Str(format!(
-            "file://{}",
-            String::from_utf8_lossy(&sys::path_to_internal(root))
-        )),
-    );
+    let (path, hash, _) = hash_tracked_tree(ev, root, name, Arc::new(accepted), pos)?;
+    let mut attrs = workdir_base_attrs(scm, root);
     attrs.insert("narHash".into(), AttrVal::Str(hash.to_sri()));
-    attrs.insert("lastModified".into(), AttrVal::Int(at.last_modified));
-    // fetchTree.cc:emitTreeAttrs: a dirty tree shows no count
-    let counts = at.countable && !at.dirty && at.rev.is_some();
-    match at.rev {
-        Some(h) if at.dirty => {
-            attrs.insert(
-                "dirtyShortRev".into(),
-                AttrVal::Str(format!("{}-dirty", &h[..h.len().min(7)])),
-            );
-            attrs.insert("dirtyRev".into(), AttrVal::Str(h + "-dirty"));
-        }
-        Some(h) => {
-            attrs.insert("rev".into(), AttrVal::Str(h));
-        }
-        None => {}
-    }
+    let meta = WorkdirMeta {
+        dirty: at.dirty,
+        rev: at.rev,
+        last_modified: at.last_modified,
+        countable: at.countable,
+        deleted: Vec::new(),
+    };
+    let counter = apply_workdir_meta(&mut attrs, scm, root, &meta);
     let tree = Tree {
         path,
         attrs,
         subdir: String::new(),
-        counter: counts.then(|| (scm, root.to_path_buf())),
+        counter,
     };
     Ok((tree, at.dirty))
 }
@@ -505,7 +942,7 @@ mod tests {
     fn accepted_set_adds_parent_directories() {
         let root = PathBuf::from("/r");
         let files: HashSet<PathBuf> = ["/r/a/b/c.nix", "/r/d.nix"].map(PathBuf::from).into();
-        let acc = accepted_set(&root, &files);
+        let acc = accepted_set(&root, files);
         let mut v: Vec<&str> = acc.iter().map(|p| p.to_str().unwrap()).collect();
         v.sort();
         assert_eq!(v, ["/r/a", "/r/a/b", "/r/a/b/c.nix", "/r/d.nix"]);

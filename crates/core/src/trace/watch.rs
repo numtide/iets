@@ -36,9 +36,22 @@ pub fn watched(obs: &[Obs], skip: &[&Path]) -> Vec<Watched> {
     };
     let mut out: Vec<(PathBuf, &'static str)> = Vec::new();
     let mut trees = Vec::new();
+    // a lazy root has no tree until it is hashed, so the working tree of an SCM
+    // and the directory of a `flake.nix` count as one. The import of a
+    // `flake.nix` asks whether it is a link before it reads what that names.
+    let mut roots = HashSet::new();
     for o in obs {
+        if let Some((_, dir)) = scm::owner(o) {
+            roots.insert(sys::path_from_internal(dir));
+        }
         match o {
             Obs::File { path: p, .. } => out.extend(kept(p).map(|p| (p, "content"))),
+            Obs::ReadLink { path: p, .. } => {
+                let p = sys::path_from_internal(p);
+                if p.file_name().is_some_and(|n| n == "flake.nix") {
+                    roots.extend(p.parent().map(Path::to_path_buf));
+                }
+            }
             Obs::Dir { path: p, .. } => out.extend(kept(p).map(|p| (p, "listing"))),
             // A `Stat` observed existence and kind, which an mtime does not
             // answer: a git index refresh moves `.git` while it is still a
@@ -61,8 +74,9 @@ pub fn watched(obs: &[Obs], skip: &[&Path]) -> Vec<Watched> {
     }
     let mut seen = HashSet::new();
     out.retain(|(p, _)| p.to_str().is_some() && seen.insert(p.clone()));
+    roots.extend(trees.iter().map(|(root, _)| root.clone()));
     for (root, filtered) in &trees {
-        if trees.iter().any(|(r, _)| root != r && root.starts_with(r)) {
+        if root.ancestors().skip(1).any(|dir| roots.contains(dir)) {
             members(root, *filtered, &mut out, &mut seen);
         }
     }
@@ -201,6 +215,21 @@ mod tests {
             "src/keep/a",
         ];
         assert_eq!(got, want.map(|p| at(p).to_str().unwrap().to_string()));
+
+        // A lazy root has no tree. Copies inside it follow, also one that holds
+        // another copy or a `flake.nix` of its own.
+        let link = |p: &str| Obs::ReadLink {
+            path: b(p),
+            target: Some(b"actual.nix".to_vec()),
+        };
+        let obs = [
+            link("flake.nix"),
+            link("src/flake.nix"),
+            tree("src", None),
+            tree("src/keep", None),
+        ];
+        let got = watched(&obs, &[]);
+        assert!(got.iter().any(|w| Path::new(&w.path) == at("src/drop/b")));
 
         // Enough direct reads overlap this copied tree to exhaust a budget
         // counted before deduplication. The final new member must still fit.

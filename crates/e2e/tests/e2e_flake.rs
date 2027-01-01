@@ -2037,8 +2037,8 @@ fn symlinks_in_a_working_tree() {
     newdir = import ./newdir;
     todir = import ./okdir;
     copy = builtins.readFile "${./okdir/t.txt}";
-    find = toString (builtins.findFile [ { prefix = "p"; path = ./.; } ] "p/okdir/t.txt");
-    findentry = toString (builtins.findFile [ { prefix = "p"; path = ./okdir/t.txt; } ] "p");
+    find = builtins.replaceStrings [ (toString ./.) ] [ "<root>" ] (toString (builtins.findFile [ { prefix = "p"; path = ./.; } ] "p/okdir/t.txt"));
+    findentry = builtins.replaceStrings [ (toString ./.) ] [ "<root>" ] (toString (builtins.findFile [ { prefix = "p"; path = ./okdir/t.txt; } ] "p"));
     findesc = toString (builtins.findFile [ { prefix = "p"; path = ./.; } ] "p/esc");
     findup = toString (builtins.findFile [ { prefix = "p"; path = ./.; } ] "p/up");
   };

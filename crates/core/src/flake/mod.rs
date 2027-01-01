@@ -1,6 +1,7 @@
 //! Locked flakes: `PATH#attr.path` on the command line and
 //! `builtins.getFlake`, evaluated through
-//! Nix 2.36.0's `call-flake.nix` (embedded verbatim) with `fetchTree` for
+//! Nix 2.36.0's `call-flake.nix` (with a virtual import path and separate
+//! `outputs` handle for lazy roots) with `fetchTree` for
 //! the locked inputs and the root tree copied like Nix copies it. Only a
 //! complete `flake.lock` is accepted, or none for a flake without inputs;
 //! nothing is locked or looked up in a registry. See
@@ -310,16 +311,23 @@ pub fn parse_attr_path(s: &str) -> Result<Vec<String>> {
     Ok(res)
 }
 
-/// Evaluates the top-level flake: the `callFlake` result (`_type`, `inputs`,
-/// `outputs`, `sourceInfo` and its fields), as `nix-eval-jobs --flake DIR`
-/// walks it.
-pub fn eval_flake_value(ev: &mut Evaluator, fr: &FlakeRef) -> EvalResult<Word> {
+/// The unforced `result` and `outputs` handles returned by `call-flake.nix`.
+/// Selecting from `outputs` avoids forcing `sourceInfo` unless the flake's
+/// `outputs` function inspects `self`.
+#[derive(Clone, Copy)]
+pub struct LoadedFlake {
+    pub result: Word,
+    pub outputs: Word,
+}
+
+/// Evaluates the top-level flake into its unforced `result` and `outputs`.
+pub fn eval_flake_loaded(ev: &mut Evaluator, fr: &FlakeRef) -> EvalResult<LoadedFlake> {
     load_flake(ev, fr, true)
 }
 
 /// `top`: the flake a command names, whose `nixConfig` Nix would apply;
 /// `builtins.getFlake` loads one that is not.
-fn load_flake(ev: &mut Evaluator, fr: &FlakeRef, top: bool) -> EvalResult<Word> {
+fn load_flake(ev: &mut Evaluator, fr: &FlakeRef, top: bool) -> EvalResult<LoadedFlake> {
     let pos = Pos::NONE;
     if fr.probed {
         let found = match &fr.source {
@@ -330,7 +338,7 @@ fn load_flake(ev: &mut Evaluator, fr: &FlakeRef, top: bool) -> EvalResult<Word> 
         };
         source::scm::record_detect(ev.trace(), &fr.dir, found);
     }
-    let root = source::tree(ev, &fr.source, pos)?;
+    let root = source::lazy_tree(ev, &fr.source, pos)?;
     load_flake_tree(ev, fr, root, top, true)
 }
 
@@ -340,7 +348,7 @@ fn load_flake_tree(
     root: source::Tree,
     top: bool,
     apply_self: bool,
-) -> EvalResult<Word> {
+) -> EvalResult<LoadedFlake> {
     let pos = Pos::NONE;
     let store = root.path.to_full_string();
     let base = sys::from_native(store.as_bytes());
@@ -425,7 +433,8 @@ fn load_flake_tree(
         ev.input_names.insert(hash.to_string(), name.to_string());
     }
 
-    let source_info = fetch::emit_tree_attrs(ev, &root, Some("self"), pos)?;
+    let is_lazy = ev.known.lazy(&root.path).is_some();
+    let source_info = fetch::emit_lazy_tree_attrs(ev, &root, Some("self"), pos)?;
     ev.known.name_flake(&root.path, lock.root.clone());
     if top {
         ev.known.mark_root(&root.path, fr.source.local());
@@ -444,6 +453,10 @@ fn load_flake_tree(
         (ev.sym(b"sourceInfo"), pos, source_info),
         (ev.sym(b"dir"), pos, dir_w),
     ];
+    if is_lazy {
+        let path_w = ev.mk_string(base.as_ref());
+        ov.push((ev.sym(b"path"), pos, path_w));
+    }
     let ov = ev.mk_attrs(&mut ov, pos)?;
     let mut overrides = vec![(ev.sym(lock.root.as_bytes()), pos, ov)];
     let overrides = ev.mk_attrs(&mut overrides, pos)?;
@@ -452,7 +465,19 @@ fn load_flake_tree(
     // and `call-flake.nix` needs it either way
     let fetch_sym = ev.sym(b"fetchTree");
     let fetch_tree = ev.arena.mk_primop("fetchTree", 1, fetch_tree, fetch_sym);
-    ev.apply(call_flake, &[lock_str, overrides, fetch_tree], pos)
+    let pair = ev.apply(call_flake, &[lock_str, overrides, fetch_tree], pos)?;
+    let pair = ev.force_attrs(pair, pos, "while evaluating the flake")?;
+    let result = pair
+        .get(ev.sym(b"result"))
+        .expect("call-flake.nix returns result")
+        .cell
+        .get();
+    let outputs = pair
+        .get(ev.sym(b"outputs"))
+        .expect("call-flake.nix returns outputs")
+        .cell
+        .get();
+    Ok(LoadedFlake { result, outputs })
 }
 
 /// flake-primops.cc:prim_getFlake on a local path, parsed by
@@ -510,7 +535,8 @@ pub fn get_flake(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word
         if let SourceRef::Tracked { root: real, .. } = &fr.source {
             ev.trace().canon(&sys::path_to_internal(&root), Some(real));
         }
-        return load_flake(ev, &fr, false);
+        let loaded = load_flake(ev, &fr, false)?;
+        return ev.force(loaded.result);
     }
     if matches!(
         source::str_attr(&p.input, "type"),
@@ -590,7 +616,8 @@ pub fn get_flake(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word
         subdir: String::new(),
         counter: None,
     };
-    load_flake_tree(ev, &fr, root, false, true)
+    let loaded = load_flake_tree(ev, &fr, root, false, true)?;
+    ev.force(loaded.result)
 }
 
 /// [`get_flake`] on a `github` or `gitlab` reference. Without a `rev`, the
@@ -641,7 +668,8 @@ fn fetched_flake(
         probed: false,
         lock: None,
     };
-    load_flake_tree(ev, &fr, root, false, true)
+    let loaded = load_flake_tree(ev, &fr, root, false, true)?;
+    ev.force(loaded.result)
 }
 
 /// An error outside the evaluator as an evaluation error at `pos`.
@@ -656,23 +684,15 @@ pub(crate) fn eval_error(e: Error, pos: Pos) -> Box<EvalError> {
 /// Evaluates the flake and selects `attr` from its outputs (or returns the
 /// outputs attrset for an empty path).
 pub fn eval_flake(ev: &mut Evaluator, fr: &FlakeRef) -> EvalResult<Word> {
-    let result = eval_flake_value(ev, fr)?;
-    select_output(ev, fr, result)
+    let loaded = eval_flake_loaded(ev, fr)?;
+    select_from_outputs(ev, fr, loaded.outputs)
 }
 
-/// `fr.attr` of the outputs in `result`, the value [`eval_flake_value`] gave.
-pub fn select_output(ev: &mut Evaluator, fr: &FlakeRef, result: Word) -> EvalResult<Word> {
+/// `fr.attr` of the flake's `outputs` value, without forcing `sourceInfo`.
+/// Nix merges the two, so `outputs` has to be a set for the empty path too.
+pub fn select_from_outputs(ev: &mut Evaluator, fr: &FlakeRef, outputs: Word) -> EvalResult<Word> {
     let pos = Pos::NONE;
-    let attrs = ev.force_attrs(result, pos, "while evaluating the flake")?;
-    let outputs_sym = ev.sym(b"outputs");
-    let Some(outputs) = attrs.get(outputs_sym) else {
-        return Err(EvalError::boxed(
-            ErrorKind::MissingAttr,
-            format!("flake '{}' has no attribute 'outputs'", fr.dir.display()),
-            pos,
-        ));
-    };
-    let outputs = outputs.cell.get();
+    ev.force_attrs(outputs, pos, "while evaluating the flake")?;
     let candidates = output_candidates(&fr.attr, ev.current_system());
     for path in &candidates {
         if let Some(v) = select(ev, outputs, path)? {
@@ -806,13 +826,19 @@ fn refetch_self(
         }
         _ => return Ok(None),
     };
-    if root.rev().is_none() {
+    if source::lacks_meta(ev, root) {
+        let meta = source::force_lazy_meta(ev, &root.path, pos)?;
+        if let Some(rev) = meta.rev.filter(|_| !meta.dirty) {
+            attrs.insert("rev".into(), AttrVal::Str(rev));
+        }
+    }
+    if source::str_attr(&attrs, "rev").is_none() {
         let submodules = source::bool_attr(&attrs, "submodules").unwrap_or(false);
         if submodules == source::bool_attr(&root.attrs, "submodules").unwrap_or(false) {
             return Ok(None);
         }
         let scm = source::scm::named("git").expect("Git source");
-        return source::tracked_source(ev, scm, repo, &root.subdir, submodules, pos).map(Some);
+        return source::lazy_tracked_source(ev, scm, repo, &root.subdir, submodules, pos).map(Some);
     }
     let url = source::str_attr(&attrs, "url").expect("Git source URL");
     let _entered = ev.session().enter();
@@ -1073,6 +1099,19 @@ mod tests {
     use crate::store::nar::tests::{Tree, tree};
     use rstest::rstest;
 
+    #[cfg(unix)]
+    use crate::eval::EvalConfig;
+    #[cfg(unix)]
+    use crate::git::tests::run as git;
+    #[cfg(unix)]
+    use crate::store::nar;
+    #[cfg(unix)]
+    use crate::trace::validate::validate;
+    #[cfg(unix)]
+    use crate::trace::{Obs, Query};
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+
     #[test]
     fn attr_paths() {
         assert_eq!(
@@ -1214,5 +1253,234 @@ mod tests {
             let m = bad(&format!("{url}?rev={r}"));
             assert!(m.contains("is not a revision"), "{r}: {m}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lazy_path_root_hashes_only_when_forced_and_tracks_touched_files() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("fl");
+        let outside = d.path().join("outside.txt");
+        fs::write(&outside, b"secret").unwrap();
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::create_dir_all(root.join("other")).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join("sub/a"), b"hello").unwrap();
+        fs::write(root.join("sub/b"), b"world").unwrap();
+        fs::write(root.join("sub/a.nix"), "\"hello\"").unwrap();
+        fs::write(root.join("sub/b.nix"), "\"world\"").unwrap();
+        symlink("a", root.join("sub/link")).unwrap();
+        symlink("a.nix", root.join("sub/nix")).unwrap();
+        symlink("../outside.txt", root.join("escape")).unwrap();
+        fs::write(root.join("other/unused"), b"v1").unwrap();
+        fs::write(root.join(".git/blob"), b"ignored").unwrap();
+        fs::write(
+            root.join("flake.nix"),
+            r#"{
+  outputs = { self }: {
+    read = builtins.readFile ./sub/a;
+    linked = builtins.readFile ./sub/link;
+    imported = import ./sub/nix;
+    rel = builtins.replaceStrings [ (toString ./.) ] [ "" ] (toString ./sub);
+    subCopy = "${./sub}";
+    subPath = builtins.path { path = ./sub; name = "sub"; };
+    filtered = builtins.path {
+      path = ./.;
+      name = "only-a";
+      filter = p: _: p == toString ./sub || p == toString ./sub/a;
+    };
+    esc = builtins.readFile ./escape;
+    out = self.outPath;
+    nar = self.narHash;
+    dotCopy = "${./.}";
+    bpDot = builtins.path { path = ./.; };
+    bpFilter = builtins.path { path = ./.; filter = _: _: true; };
+    fsDot = builtins.filterSource (_: _: true) ./.;
+  };
+}
+"#,
+        )
+        .unwrap();
+        let flake = format!("path:{}", internal_string(&root));
+        let eval_attr = |ev: &mut Evaluator, attr: &str| {
+            let fr = parse_flake_ref(&format!("{flake}#{attr}"), b"/", None).unwrap();
+            eval_flake(ev, &fr)
+        };
+
+        let mut ev = EvalConfig::new().pure(true).trace(true).build();
+        for attr in ["read", "linked", "rel", "subCopy", "subPath", "filtered"] {
+            let w = eval_attr(&mut ev, attr).unwrap();
+            assert!(w.as_string().is_some(), "{attr}");
+        }
+        assert_eq!(ev.counts().root_hashes, 0);
+        assert!(eval_attr(&mut ev, "esc").is_err());
+        assert_eq!(ev.counts().root_hashes, 0);
+
+        let mut obs = ev.trace().take();
+        assert!(
+            !obs.iter().any(|o| matches!(o, Obs::File { path, .. } if path.ends_with(b"unused") || path.ends_with(b"blob"))),
+            "untouched files were observed: {obs:?}"
+        );
+        // Editing an untouched sibling file keeps the read set valid.
+        fs::write(root.join("other/unused"), b"v2").unwrap();
+        assert!(validate(&mut obs, 1).is_ok());
+
+        // Retargeting a symlink inside a lazy root invalidates the read set.
+        for (attr, link, to) in [("linked", "link", "b"), ("imported", "nix", "b.nix")] {
+            let mut link_ev = EvalConfig::new().pure(true).trace(true).build();
+            let w = eval_attr(&mut link_ev, attr).unwrap();
+            assert_eq!(w.as_string().unwrap().bytes, b"hello");
+            let mut link_obs = link_ev.trace().take();
+            assert!(validate(&mut link_obs, 1).is_ok());
+            fs::remove_file(root.join("sub").join(link)).unwrap();
+            symlink(to, root.join("sub").join(link)).unwrap();
+            assert!(validate(&mut link_obs, 1).is_err(), "{attr}");
+        }
+
+        // Forcing outPath, narHash, "${./.}", and unnamed builtins.path hashes once
+        // and matches the eager NAR hash.
+        let mut force_ev = EvalConfig::new().pure(true).build();
+        let want_hash = nar::nar_hash(&root).unwrap();
+        let want_sp = treestore::store_path("source", &want_hash).unwrap();
+        let want_dot = treestore::store_path(want_sp.base_name(), &want_hash).unwrap();
+        let out = eval_attr(&mut force_ev, "out").unwrap();
+        let nar_w = eval_attr(&mut force_ev, "nar").unwrap();
+        let dot = eval_attr(&mut force_ev, "dotCopy").unwrap();
+        assert_eq!(
+            out.as_string().unwrap().bytes,
+            want_sp.to_full_string().as_bytes()
+        );
+        assert_eq!(
+            nar_w.as_string().unwrap().bytes,
+            want_hash.to_sri().as_bytes()
+        );
+        assert_eq!(
+            dot.as_string().unwrap().bytes,
+            want_dot.to_full_string().as_bytes()
+        );
+        for attr in ["bpDot", "bpFilter", "fsDot"] {
+            let copy = eval_attr(&mut force_ev, attr).unwrap();
+            let want = want_dot.to_full_string();
+            assert_eq!(copy.as_string().unwrap().bytes, want.as_bytes(), "{attr}");
+        }
+        assert_eq!(force_ev.counts().root_hashes, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lazy_tracked_root_defers_status_and_hides_deleted_dirs() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::create_dir_all(root.join("other")).unwrap();
+        fs::create_dir_all(root.join("gone")).unwrap();
+        fs::create_dir_all(root.join("pkg")).unwrap();
+        fs::write(root.join("sub/a"), b"ok").unwrap();
+        fs::write(root.join("other/b"), b"v1").unwrap();
+        fs::write(root.join("gone/x"), b"bye").unwrap();
+        fs::write(
+            root.join("flake.nix"),
+            r#"{
+  outputs = { self }: {
+    a = builtins.readFile ./sub/a;
+    ls = builtins.toJSON (builtins.attrNames (builtins.readDir ./.));
+    headRev = self.rev or self.dirtyRev;
+    nar = self.narHash;
+    root = self.outPath;
+    untracked = builtins.readFile ./untracked.txt;
+  };
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("pkg/flake.nix"),
+            "{ outputs = _: { v = builtins.readFile ../sub/a; }; }\n",
+        )
+        .unwrap();
+        git(root, &["init", "-q"]);
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-qm", "init"]);
+        fs::write(root.join("untracked.txt"), b"nope").unwrap();
+
+        let url = format!("git+file://{}", internal_string(root));
+        let mut ev = EvalConfig::new().pure(true).trace(true).build();
+        let fr = parse_flake_ref(&format!("{url}#a"), b"/", None).unwrap();
+        let w = eval_flake(&mut ev, &fr).unwrap();
+        assert_eq!(w.as_string().unwrap().bytes, b"ok");
+        assert_eq!(ev.counts().root_hashes, 0);
+        let mut obs = ev.trace().take();
+        assert!(
+            !obs.iter().any(|o| matches!(
+                o,
+                Obs::Cmd {
+                    query: Query::GitStatus | Query::GitStatusAlone | Query::GitHead,
+                    ..
+                }
+            )),
+            "status/HEAD ran without forcing self: {obs:?}"
+        );
+        // Editing an unrelated tracked file keeps the read set valid.
+        fs::write(root.join("other/b"), b"v2").unwrap();
+        assert!(validate(&mut obs, 1).is_ok());
+
+        // Subdir flake stays lazy and untracked file stays blocked.
+        let mut sub_ev = EvalConfig::new().pure(true).build();
+        let fr = parse_flake_ref(&format!("{url}?dir=pkg#v"), b"/", None).unwrap();
+        assert_eq!(
+            eval_flake(&mut sub_ev, &fr)
+                .unwrap()
+                .as_string()
+                .unwrap()
+                .bytes,
+            b"ok"
+        );
+        assert_eq!(sub_ev.counts().root_hashes, 0);
+        let fr = parse_flake_ref(&format!("{url}#untracked"), b"/", None).unwrap();
+        let err = eval_flake(&mut sub_ev, &fr).unwrap_err();
+        assert!(err.msg.contains("is not tracked by Git"), "{}", err.msg);
+
+        // Removing the only tracked file in gone/ hides gone/ from readDir,
+        // and forcing self.dirtyRev still does not hash the whole root.
+        fs::remove_file(root.join("gone/x")).unwrap();
+        let mut del_ev = EvalConfig::new().pure(true).build();
+        let fr = parse_flake_ref(&format!("{url}#ls"), b"/", None).unwrap();
+        let ls = eval_flake(&mut del_ev, &fr).unwrap();
+        assert_eq!(
+            ls.as_string().unwrap().bytes,
+            br#"["flake.nix","other","pkg","sub"]"#
+        );
+        let fr = parse_flake_ref(&format!("{url}#headRev"), b"/", None).unwrap();
+        let rev = eval_flake(&mut del_ev, &fr).unwrap();
+        assert!(rev.as_string().unwrap().bytes.ends_with(b"-dirty"));
+        assert_eq!(del_ev.counts().root_hashes, 0);
+        let fr = parse_flake_ref(&format!("{url}#nar"), b"/", None).unwrap();
+        assert!(eval_flake(&mut del_ev, &fr).is_ok());
+        // a second load of the flake keeps the hash of the first
+        let fr = parse_flake_ref(&format!("{url}#root"), b"/", None).unwrap();
+        assert!(eval_flake(&mut del_ev, &fr).is_ok());
+        assert_eq!(del_ev.counts().root_hashes, 1);
+
+        // Nor is there a tracked file below a link that took a directory's place.
+        fs::write(root.join("sub/b"), b"untracked").unwrap();
+        fs::remove_dir_all(root.join("other")).unwrap();
+        symlink("sub", root.join("other")).unwrap();
+        let mut link_ev = EvalConfig::new().pure(true).build();
+        let fr = parse_flake_ref(&format!("{url}#ls"), b"/", None).unwrap();
+        let ls = eval_flake(&mut link_ev, &fr).unwrap();
+        assert_eq!(
+            ls.as_string().unwrap().bytes,
+            br#"["flake.nix","pkg","sub"]"#
+        );
+
+        // `inputs.self` asks for the metadata early, and `self` still has it.
+        fs::write(
+            root.join("flake.nix"),
+            "{ inputs.self.submodules = false; outputs = { self }: { v = self.dirtyRev + self.lastModifiedDate; }; }\n",
+        )
+        .unwrap();
+        let mut self_ev = EvalConfig::new().pure(true).build();
+        let fr = parse_flake_ref(&format!("{url}#v"), b"/", None).unwrap();
+        assert!(eval_flake(&mut self_ev, &fr).is_ok());
     }
 }

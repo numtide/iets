@@ -68,7 +68,19 @@ let
 
       outPath = subdirBase + (if subdir == "" then "" else "/" + subdir);
 
-      flake = import (outPath + "/flake.nix");
+      # Import from an override's virtual mount path when given, so loading a
+      # lazy flake (or a relative subflake) does not force sourceInfo.outPath.
+      importBase =
+        if hasOverride && overrides.${key} ? path then
+          overrides.${key}.path
+        else if !hasOverride && isRelative then
+          parentNode.importPath + (if node.locked.path == "" then "" else "/" + node.locked.path)
+        else
+          sourceInfo.outPath;
+
+      importPath = importBase + (if subdir == "" then "" else "/" + subdir);
+
+      flake = import (importPath + "/flake.nix");
 
       inputs = mapAttrs (inputName: inputSpec: allNodes.${resolveInput inputSpec}.result) (
         node.inputs or { }
@@ -103,9 +115,15 @@ let
         else
           sourceInfo // { inherit sourceInfo outPath; };
 
-      inherit outPath sourceInfo;
+      outputs =
+        assert builtins.isFunction flake.outputs;
+        outputs;
+
+      inherit outPath importPath sourceInfo;
     }
   ) lockFile.nodes;
 
 in
-allNodes.${lockFile.root}.result
+{
+  inherit (allNodes.${lockFile.root}) result outputs;
+}

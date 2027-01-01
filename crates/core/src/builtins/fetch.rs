@@ -13,11 +13,11 @@ use crate::lint::purity::{self, tree_level};
 use crate::lint::{Level, LintId};
 use crate::runtime::{AttrsObj, Ctx, Taint, Value, Word};
 use crate::source::{
-    self, AttrVal, Attrs, SourceRef, Tree, attrs_to_json, bool_attr, int_attr, last_modified_date,
-    parse_nar_hash, scm, str_attr, to_url,
+    self, AttrVal, Attrs, LazyKind, SourceRef, Tree, attrs_to_json, bool_attr, int_attr,
+    last_modified_date, parse_nar_hash, scm, str_attr, to_url,
 };
 use crate::store::hash::{Hash, HashAlgo};
-use crate::store::path::{IngestionMethod, check_name, split_store_path};
+use crate::store::path::{IngestionMethod, StorePath, check_name, split_store_path};
 use crate::syntax::symbol::Sym;
 use crate::{print, provenance, sys, treestore};
 
@@ -461,6 +461,85 @@ fn url_base_name(url: &str) -> &str {
 }
 
 const COUNT: &str = "revCountRaw";
+const LAZY_OUT_PATH: &str = "lazyOutPathRaw";
+const LAZY_NAR_HASH: &str = "lazyNarHashRaw";
+const LAZY_LAST_MODIFIED: &str = "lazyLastModifiedRaw";
+const LAZY_LAST_MODIFIED_DATE: &str = "lazyLastModifiedDateRaw";
+const LAZY_SOURCE_INFO: &str = "lazySourceInfoRaw";
+
+fn parse_mount(ev: &mut Evaluator, w: Word, pos: Pos) -> EvalResult<StorePath> {
+    let s = ev.force_string(w, pos, "")?;
+    let base = str::from_utf8(s.bytes)
+        .map_err(|_| Error::boxed(ErrorKind::Eval, "iets: invalid lazy root path", pos))?;
+    StorePath::from_base_name(base).map_err(|e| Error::boxed(ErrorKind::Eval, e.to_string(), pos))
+}
+
+fn meta_string(ev: &mut Evaluator, source: Option<&[u8]>, name: &[u8], v: &str) -> Word {
+    match source {
+        Some(s) => {
+            let m = ev.arena.alloc_concat(&[s, b".", name]);
+            ev.arena
+                .mk_string_ctx(v.as_bytes(), &[Ctx::Impure(Taint::Meta(m))])
+        }
+        None => ev.mk_string(v.as_bytes()),
+    }
+}
+
+fn lazy_out_path(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
+    let mount = parse_mount(ev, args[0], pos)?;
+    let hashed = source::force_lazy_root(ev, &mount, pos)?;
+    Ok(paths::store_path_string(ev, &hashed.path))
+}
+
+fn lazy_nar_hash(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
+    let mount = parse_mount(ev, args[0], pos)?;
+    let source = args[1].as_string().map(|s| s.bytes);
+    let hashed = source::force_lazy_root(ev, &mount, pos)?;
+    Ok(meta_string(ev, source, b"narHash", &hashed.hash.to_sri()))
+}
+
+fn lazy_last_modified(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
+    let mount = parse_mount(ev, args[0], pos)?;
+    let hashed = source::force_lazy_root(ev, &mount, pos)?;
+    Ok(ev.mk_int(hashed.mtime.unwrap_or(0).max(0)))
+}
+
+fn lazy_last_modified_date(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
+    let mount = parse_mount(ev, args[0], pos)?;
+    let source = args[1].as_string().map(|s| s.bytes);
+    let hashed = source::force_lazy_root(ev, &mount, pos)?;
+    let date = last_modified_date(hashed.mtime.unwrap_or(0).max(0));
+    Ok(meta_string(ev, source, b"lastModifiedDate", &date))
+}
+
+fn lazy_source_info(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
+    let mount = parse_mount(ev, args[0], pos)?;
+    let source = args[1]
+        .as_string()
+        .map(|s| String::from_utf8_lossy(s.bytes).into_owned());
+    let tree = source::lazy_tree_with_meta(ev, &mount, pos)?;
+    emit_tree_attrs(ev, &tree, source.as_deref(), pos)
+}
+
+/// Like [`emit_tree_attrs`], returning a thunk when `tree` is a lazy tracked
+/// root that came without its SCM metadata.
+pub(crate) fn emit_lazy_tree_attrs(
+    ev: &mut Evaluator,
+    tree: &Tree,
+    source: Option<&str>,
+    pos: Pos,
+) -> EvalResult<Word> {
+    if source::lacks_meta(ev, tree) {
+        let mount = ev.mk_string(tree.path.base_name().as_bytes());
+        let name = source.map_or(Word::NULL, |s| ev.mk_string(s.as_bytes()));
+        let sym = ev.sym(LAZY_SOURCE_INFO.as_bytes());
+        let op = ev
+            .arena
+            .mk_primop(LAZY_SOURCE_INFO, 2, lazy_source_info, sym);
+        return Ok(ev.arena.mk_thunk_app2(op, mount, name));
+    }
+    emit_tree_attrs(ev, tree, source, pos)
+}
 
 /// `f` is the function of the thunk that `emit_tree_attrs` makes for
 /// `revCount`. No builtin has the name, so no expression can make one.
@@ -507,41 +586,76 @@ pub fn emit_tree_attrs(
     pos: Pos,
 ) -> EvalResult<Word> {
     let (sp, a) = (&tree.path, &tree.attrs);
+    let lazy = ev.known.lazy(sp);
     let mut entries: Vec<(Sym, Pos, Word)> = Vec::with_capacity(10);
-    let out_path = paths::store_path_string(ev, sp);
-    entries.push((ev.s.out_path, pos, out_path));
     let counted = source.filter(|s| tree_level(ev, LintId::RevCount, s) != Level::Off);
     let source = source.filter(|s| tree_level(ev, LintId::TreeMetaInDrv, s) != Level::Off);
-    let mut push_str = |ev: &mut Evaluator, name: &[u8], v: &str| {
-        let w = match source {
-            Some(s) => {
-                let m = ev.arena.alloc_concat(&[s.as_bytes(), b".", name]);
-                ev.arena
-                    .mk_string_ctx(v.as_bytes(), &[Ctx::Impure(Taint::Meta(m))])
-            }
-            None => ev.mk_string(v.as_bytes()),
-        };
-        entries.push((ev.sym(name), pos, w));
+    let mount_word = lazy
+        .as_ref()
+        .map(|_| ev.mk_string(sp.base_name().as_bytes()));
+    let source_word = source.map_or(Word::NULL, |s| ev.mk_string(s.as_bytes()));
+    let out_path = match mount_word {
+        Some(mount) => {
+            let sym = ev.sym(LAZY_OUT_PATH.as_bytes());
+            let op = ev.arena.mk_primop(LAZY_OUT_PATH, 1, lazy_out_path, sym);
+            ev.arena.mk_thunk_app(op, mount)
+        }
+        None => paths::store_path_string(ev, sp),
     };
+    entries.push((ev.s.out_path, pos, out_path));
+    let push_str =
+        |ev: &mut Evaluator, entries: &mut Vec<(Sym, Pos, Word)>, name: &[u8], v: &str| {
+            let w = meta_string(ev, source.map(str::as_bytes), name, v);
+            entries.push((ev.sym(name), pos, w));
+        };
     if let Some(h) = str_attr(a, "narHash") {
-        push_str(ev, b"narHash", h);
+        push_str(ev, &mut entries, b"narHash", h);
+    } else if let Some(mount) = mount_word {
+        let sym = ev.sym(LAZY_NAR_HASH.as_bytes());
+        let op = ev.arena.mk_primop(LAZY_NAR_HASH, 2, lazy_nar_hash, sym);
+        let w = ev.arena.mk_thunk_app2(op, mount, source_word);
+        entries.push((ev.sym(b"narHash"), pos, w));
     }
     if let Some(rev) = str_attr(a, "rev") {
-        push_str(ev, b"rev", rev);
-        push_str(ev, b"shortRev", &rev[..rev.len().min(7)]);
+        push_str(ev, &mut entries, b"rev", rev);
+        push_str(ev, &mut entries, b"shortRev", &rev[..rev.len().min(7)]);
     }
     if let Some(d) = str_attr(a, "dirtyRev") {
-        push_str(ev, b"dirtyRev", d);
+        push_str(ev, &mut entries, b"dirtyRev", d);
         push_str(
             ev,
+            &mut entries,
             b"dirtyShortRev",
             str_attr(a, "dirtyShortRev").unwrap_or(""),
         );
     }
     if let Some(t) = int_attr(a, "lastModified") {
-        push_str(ev, b"lastModifiedDate", &last_modified_date(t as i64));
+        push_str(
+            ev,
+            &mut entries,
+            b"lastModifiedDate",
+            &last_modified_date(t as i64),
+        );
         let w = ev.mk_int(t as i64);
         entries.push((ev.sym(b"lastModified"), pos, w));
+    } else if let (Some(mount), Some(lazy)) = (mount_word, &lazy)
+        && matches!(lazy.kind, LazyKind::Path)
+    {
+        let date_sym = ev.sym(LAZY_LAST_MODIFIED_DATE.as_bytes());
+        let date_op = ev.arena.mk_primop(
+            LAZY_LAST_MODIFIED_DATE,
+            2,
+            lazy_last_modified_date,
+            date_sym,
+        );
+        let date_w = ev.arena.mk_thunk_app2(date_op, mount, source_word);
+        entries.push((ev.sym(b"lastModifiedDate"), pos, date_w));
+        let lm_sym = ev.sym(LAZY_LAST_MODIFIED.as_bytes());
+        let lm_op = ev
+            .arena
+            .mk_primop(LAZY_LAST_MODIFIED, 1, lazy_last_modified, lm_sym);
+        let lm_w = ev.arena.mk_thunk_app(lm_op, mount);
+        entries.push((ev.sym(b"lastModified"), pos, lm_w));
     }
     let of = match (&tree.counter, tree.rev()) {
         (Some((scm, root)), Some(rev)) => {

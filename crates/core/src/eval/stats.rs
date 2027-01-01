@@ -23,6 +23,7 @@ struct Stats {
     calls: u64,
     drvs: u64,
     store_adds: u64,
+    root_hashes: u64,
     arena_bytes: u64,
     arena_mapped: u64,
     rss_kb: u64,
@@ -100,6 +101,7 @@ impl Stats {
             calls: c.calls,
             drvs: c.derivations,
             store_adds: c.store_adds,
+            root_hashes: c.root_hashes,
             arena_bytes: a.bytes,
             arena_mapped: a.mapped,
             rss_kb,
@@ -124,12 +126,13 @@ impl Stats {
 
     fn print_plain(&self) {
         errln!(
-            "files={} thunks={} calls={} drvs={} store_adds={} arena_bytes={} arena_mapped={} rss_kb={} compile={:?} ir_size={}",
+            "files={} thunks={} calls={} drvs={} store_adds={} root_hashes={} arena_bytes={} arena_mapped={} rss_kb={} compile={:?} ir_size={}",
             self.files,
             self.thunks,
             self.calls,
             self.drvs,
             self.store_adds,
+            self.root_hashes,
             self.arena_bytes,
             self.arena_mapped,
             self.rss_kb,

@@ -786,6 +786,9 @@ fn store_path(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
             p = sys::path_to_internal(&resolved);
         }
     }
+    if let Some((_, real)) = source::materialize_lazy_path(ev, &p, pos)? {
+        p = real;
+    }
     let sp = match to_store_path(&p) {
         Some((Ok(sp), _)) => sp,
         _ => bail!(
@@ -968,6 +971,9 @@ fn add_path_inner(
         }
     };
     let mut accepted: Option<HashSet<PathBuf>> = filter.map(|_| HashSet::new());
+    let mut kept_parent: Option<HashSet<PathBuf>> =
+        (on_disk && filter.is_none() && parent.is_some() && !at.rel.is_empty())
+            .then(|| HashSet::from([resolved.clone()]));
     let (hash, size, flat) = match method {
         // only `outputHashMode` reaches it, never a path added to the store
         IngestionMethod::Text => unreachable!("a source tree is not text addressed"),
@@ -1010,6 +1016,9 @@ fn add_path_inner(
                 } else {
                     true
                 };
+                if keep && let Some(kept) = &mut kept_parent {
+                    kept.insert(p.to_path_buf());
+                }
                 if let Some(fp) = &mut fp {
                     fp.entry(p, t, keep);
                 }
@@ -1030,7 +1039,10 @@ fn add_path_inner(
                 let hash = trace::hash_to_digest(&h);
                 match (accepted.as_ref(), parent.as_deref()) {
                     // The parent already observed the filter that produced this set.
-                    (None, Some(set)) => ev.trace().tree_external(&resolved, hash, set, fp),
+                    (None, Some(set)) => {
+                        let set = kept_parent.as_ref().unwrap_or(set);
+                        ev.trace().tree_external(&resolved, hash, set, fp);
+                    }
                     (filter, _) => ev.trace().tree(&resolved, hash, filter, fp),
                 }
             }
@@ -1064,7 +1076,7 @@ fn add_path_inner(
     } else {
         ev.note_store_add(&sp, "tree", size, &at, pos);
         let tree = if on_disk {
-            SrcPath::fs(resolved, accepted.map(Arc::new).or(parent))
+            SrcPath::fs(resolved, accepted.or(kept_parent).map(Arc::new).or(parent))
         } else {
             // The root of a spool origin is a member even though no filter saw it.
             if let Some(a) = &mut accepted {
@@ -1082,6 +1094,15 @@ fn add_path_inner(
     Ok(sp)
 }
 
+/// The path Nix has for `p` when that is a whole lazy root, whose hash is then
+/// in the default name of a copy.
+fn real_root(ev: &mut Evaluator, p: &[u8], pos: Pos) -> EvalResult<Option<Vec<u8>>> {
+    if !matches!(split_store_path(p), Some((_, b""))) {
+        return Ok(None);
+    }
+    Ok(source::materialize_lazy_path(ev, p, pos)?.map(|(_, real)| real))
+}
+
 fn filter_source(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
     let mut ctx = Vec::new();
     let p = coerce_to_path(
@@ -1096,7 +1117,8 @@ fn filter_source(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word
         pos,
         "while evaluating the first argument passed to builtins.filterSource",
     )?;
-    let name = base_name(&p).to_vec();
+    let real = real_root(ev, &p, pos)?;
+    let name = base_name(real.as_deref().unwrap_or(&p)).to_vec();
     let sp = add_path(
         ev,
         pos,
@@ -1189,15 +1211,24 @@ fn path(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word> {
             ),
         }
     }
-    let Some(p) = p else {
+    let Some(mut p) = p else {
         bail!(
             ErrorKind::Eval,
             pos,
             "missing required 'path' attribute in the first argument to 'builtins.path'"
         );
     };
+    let default;
     if name.is_empty() {
-        name = base_name(&p);
+        let real = real_root(ev, &p, pos)?;
+        default = base_name(real.as_deref().unwrap_or(&p)).to_vec();
+        name = &default;
+        // a filter gets the paths below `./.` as `toString` spells them
+        if let Some(real) = real
+            && filter.is_none()
+        {
+            p = real;
+        }
     }
     let in_store = in_store(ev, &p, &ctx);
     let sp = add_path(ev, pos, name, &p, filter, method, expected, in_store)?;

@@ -261,7 +261,7 @@ A line that starts with `#` is for people. Without these counts, a setting that 
   for a large heap. If nothing is new at such a place, the next one with something new gets a collection, too. After 200,000 safe
   points, 10,000 collections or 4 GiB of collected parts, only the size of the heap counts. Cases with an error have the state `again` then.
 - `NIXEVAL_WORKERS=8 quick.sh BIN` and other settings of the evaluator go to each evaluation.
-- `SLOWER=30` makes each limit of time longer, for a build with a sanitizer.
+- `SLOWER=30` makes each limit of time longer, for a build with a sanitizer. `LARGER=8` does the same for the limits of memory in `ways`.
 - `SLOW=1 ways/run.sh` adds the programs that need much time. `WAYS=FILE` is another file of ways.
 - `FIRST` and `NEXT` are options for the first run of a case with edits and for the others; `@` is the folder of the cache.
 - `REFS=FOLDER` keeps the results of Nix that take long. `LOOSE=1` ignores the hash of a store path in `nixpkgs.sh`.

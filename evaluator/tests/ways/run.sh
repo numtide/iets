@@ -61,7 +61,7 @@ check() {
       state=again
     elif has "$name" one-pass && grep -qs '^# second pass' "$dir/counts"; then
       state=again
-    elif [ -n "$limit" ] && [ "$(cat "$dir/peak")" -gt $((limit * 1000)) ]; then
+    elif [ -n "$limit" ] && [ "$(cat "$dir/peak")" -gt $((limit * 1000 * ${LARGER:-1})) ]; then
       state=memory
     elif has "$name" parallel && [[ $way = @(threads|race)* ]] && [ "$(count tasks "$dir/counts")" -lt 100 ]; then
       state=idle

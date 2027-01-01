@@ -53,7 +53,8 @@ run_with_threads() {
   export TSAN_OPTIONS="exitcode=0 log_path=$races/race ${symbolizer:+external_symbolizer_path=$symbolizer}"
   # The others have one thread, or add nothing to these two.
   grep -E '^(race|stops) ' "$tests/ways/ways" >"$OUT/thread/ways"
-  export WAYS=$OUT/thread/ways SLOWER=30 NIXEVAL_WORKERS=${WORKERS:-8} NIXEVAL_START=0 NIXEVAL_BATCH=1 QUICK=$OUT/thread/quick
+  # ThreadSanitizer needs up to ten times the memory of the program.
+  export WAYS=$OUT/thread/ways SLOWER=30 LARGER=8 NIXEVAL_WORKERS=${WORKERS:-8} NIXEVAL_START=0 NIXEVAL_BATCH=1 QUICK=$OUT/thread/quick
   "$tests/quick.sh" "$bin" || code=1
   cat "$races"/* 2>/dev/null | sed -n 's/^SUMMARY: ThreadSanitizer: //p' | sort | uniq -c | sort -rn
   echo "$(find "$races" -type f | wc -l) programs had a race. The details are in $races"

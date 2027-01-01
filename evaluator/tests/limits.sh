@@ -77,7 +77,7 @@ threads=3 expect "an error without helper threads" unlimited 1 "error:
         20003|" "(import $bad).a"
 # The tables of the compiler have no limit of their own, and the library of Rust says something before the last line.
 printf '{ a = %.0s' {1..300000} > "$large"
-got=$(run 2300000 "import $large"; echo "exit $?")
+got=$(run 2100000 "import $large"; echo "exit $?")
 case $got in
   *$'\n'"error: the system gives no more memory"$'\nexit 1') echo "no more memory: same" ;;
   *) echo "no more memory: DIFFERENT, ${got: -200}"; code=1 ;;

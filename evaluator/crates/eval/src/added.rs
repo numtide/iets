@@ -601,6 +601,23 @@ impl Vm {
         }
     }
 
+    /// Nix asks the store about each object that it imports. The answer changes nothing, but without a daemon it is an error, and
+    /// mostly that of the whole evaluation. One answer is enough.
+    pub(crate) fn need_store(&mut self, path: &[u8]) -> Result<(), Failed> {
+        if !native::host::is_there() || self.is_helper() {
+            return Ok(());
+        }
+        let has_answered = {
+            let _lock = self.files.lock();
+            !self.files.added.stored.is_empty()
+        };
+        if !has_answered {
+            let object = self.syms.intern(path);
+            self.is_stored(object)?;
+        }
+        Ok(())
+    }
+
     /// Whether the host knows the object only from this evaluation, and does not write it.
     fn is_only_named(&mut self, path: Sym) -> Result<bool, Failed> {
         Ok(self.options.read_only && self.is_given(path) && !self.host_has_object(path)?)

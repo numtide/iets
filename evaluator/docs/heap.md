@@ -116,6 +116,8 @@ With a host, all these numbers are smaller if there is little free memory (`sys:
 
 - Nix needs three to five times the bytes of the same live values, so its memory alone is a bad goal. A heap of more than 1000 MiB is only good
   if at least half of it is live, or a third with one thread.
+- If a collection of all of the heap leaves more than half of it, a quarter is enough: the program will keep what it makes next, too, and each
+  collection reads much and frees little. All jobs of Nixpkgs need 5 collections then in place of 8, and a quarter of the time less.
 - The heap may always become as large again as it was: the process has had this memory, and fewer collections need less time.
 - It becomes larger only after a collection of all of it. A collection of the new part counts the old garbage as live, and the goal would be
   twice of that.

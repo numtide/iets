@@ -378,6 +378,8 @@ fault("one-goal-for-each-memory", "host small",
       ("eval/src/sys.rs", "    bytes.min(most / 100 * percent)", "    _ = (most, percent);\n    bytes"))
 fault("goal-for-half-a-result", "unit nixeval --lib a_collection_inside_of_a_large_result_does_not_make_the_heap_large",
       ("eval/src/collect/goal.rs", "let most = if is_inside { most.min(par::room_to_end()) } else { most };", "_ = is_inside;"))
+fault("keeper-collects-often", "unit nixeval --lib a_program_that_keeps_most_of_its_heap_has_few_collections",
+      ("eval/src/collect/goal.rs", "true if live > before / 2 => 4,", "true if live > before => 4,"))
 fault("half-a-result-is-settled", "unit nixeval --lib a_collection_inside_of_a_large_result_does_not_make_the_heap_large",
       ("eval/src/collect/goal.rs", "is_inside && is_program || is_larger", "is_inside && is_program && false || is_larger"))
 fault("caught-any-class", "host ignored",

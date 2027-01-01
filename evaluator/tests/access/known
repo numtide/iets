@@ -3,3 +3,7 @@
 # Nix shows a file of a flake in a Git repository by its place in the repository. The evaluator knows only the store path, because
 # neither side has the function `shown` of eval_core.h yet.
 name access/git/*
+
+# A FIFO without a writer: both programs wait, and the limit of time ends them. So the evaluator has no answer yet.
+off access/impure/fifo
+off access/repl/fifo

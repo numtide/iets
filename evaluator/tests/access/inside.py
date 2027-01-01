@@ -1,5 +1,5 @@
 """Runs the rows in the small machine that run.sh makes. inside.py MODES RESULTS [ROW..]    REAL has the programs of Nix 2.36.0"""
-import gzip, hashlib, http.server, io, json, os, shutil, subprocess, sys, tarfile, threading
+import gzip, hashlib, http.server, io, json, os, re, shutil, subprocess, sys, tarfile, threading
 from rows import ROWS
 
 CASE, IN, OUT = "/work/case", "/work/case/in", "/work/case/out"
@@ -157,6 +157,8 @@ for address in ["127.0.0.1", "127.0.0.2"]:
 words = make_files()
 rows = [(name, text) for name, text in ROWS if not only or name in only]
 for name, text in rows:
+    # A digit before the sign: the name of a user in a URL.
+    text = re.sub(r"(?<!\d)@", CASE, text)
     for word, meaning in words.items():
         text = text.replace(word, meaning)
     write(f"{IN}/x-{name}.nix", text + "\n")

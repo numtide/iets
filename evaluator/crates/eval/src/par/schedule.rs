@@ -1587,6 +1587,7 @@ mod tests {
 
     #[test]
     fn useless_guesses_count_together() {
+        const MOST: usize = 2000;
         let (_lock, mut vm) = vm_with(Options { threads: many(4), ..Options::default() });
         let (first, second, mut area) = (owned(&mut vm, 1), owned(&mut vm, 2), vm.take_area());
         let team = &mut vm.par.team;
@@ -1596,22 +1597,29 @@ mod tests {
         signs.note_useless(0, Duration::from_millis(3));
         signs.note_useless(0, Duration::from_millis(5));
         assert_eq!(signs.useless(), 5000);
-        let waited = std::thread::scope(|scope| {
-            scope.spawn(move || {
-                // None of them is there when the main thread looks.
-                for _ in 0..40 {
+        let is_over = &AtomicBool::new(false);
+        let (waited, noted) = std::thread::scope(|scope| {
+            let notes = scope.spawn(move || {
+                // None of them is there when the main thread looks. A sleep can take much longer, so the number counts and not the time.
+                let note = |_: &usize| {
                     std::thread::sleep(Duration::from_millis(5));
                     signs.note_useless(signs.useless(), Duration::from_millis(5));
-                }
+                    !is_over.load(Ordering::Relaxed)
+                };
+                (0..MOST).take_while(note).count()
             });
-            let start = Instant::now();
-            (team.wait(first, &mut area), start.elapsed())
+            let waited = team.wait(first, &mut area);
+            is_over.store(true, Ordering::Relaxed);
+            (waited, notes.join().unwrap())
         });
-        assert!(matches!(waited.0, Waited::Cycle) && waited.1 < Duration::from_millis(190), "{:?}", waited.1);
-        assert!(team.patience() < MOST_PATIENCE);
-        let _lock = team.turns.lock();
-        team.turns.waits[1] = 0;
+        let counted = team.waited;
+        {
+            let _lock = team.turns.lock();
+            team.turns.waits[1] = 0;
+        }
         vm.set_area(area);
+        assert!(matches!(waited, Waited::Cycle) && noted < MOST, "{noted}");
+        assert!(counted >= MOST_PATIENCE, "{counted:?}");
     }
 
     /// A helper that compares many sets makes one guess after the other. If they counted together, the main thread would run its whole

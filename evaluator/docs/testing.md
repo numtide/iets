@@ -308,7 +308,8 @@ The random programs and the review found wrong values that no test had noticed. 
   (`docs/decisions.md`, 1). A program that never ends does not report such an error.
 - With several threads, a command can write its traces and warnings in another order than Nix (`docs/threads.md`). Which ones, and how often, is exact.
 - **An error a second time.** If a value fails in `tryEval` and then again, the second trace has no lines "while calling the
-  'X' builtin" from the first time. The same is true for a second import of a file with an error.
+  'X' builtin" from the first time. The same is true for a second import of a file with an error. If Nix itself evaluates this `tryEval`, the
+  second trace also has no lines of the way from the value to it.
 - **The heap has a limit**: 16 GiB for objects and 8 GiB for thunks that are live, or that a collection cannot free. A text or list
   that a loop makes longer grows in place (`heap/views.rs`), so it needs little memory.
 - **Positions.** The position of a set after `removeAttrs` or `intersectAttrs` that keep all names, and of some sets with

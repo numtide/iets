@@ -72,9 +72,9 @@ And these numbers have no effect:
 - **An empty set** says with `attrs` NULL that it is the one constant of the language. A printer shows only this one as `«repeated»`.
 - **The place of a question for JSON** is that of `printValueAsJSON`, and 0 is no place. For all other questions, 0 means that only Nix knows the place.
 - An error is data: class, text, position, traces. Nix throws its own exception of the same class. An error of Nix comes back by its number.
-- **A copy of an exception keeps its text** (`copy_of`). If a value fails a second time, Nix throws a copy of the first exception, and it gets other
-  traces. But somebody has perhaps called `what()` of the first one, which stores the whole text, and the copy says the same. `nix-eval-jobs` does so for
-  each error that is no `EvalError`. So the evaluator says of which error the new one is a copy.
+- **A copy of an exception starts with what the first one has** (`copy_of`). If a value fails a second time, Nix throws a copy of the first exception.
+  This copy has the traces that Nix itself has added to the first one. And somebody has perhaps asked the first one for its text (`what()`, `msg()`), which
+  stores the whole text: then the copy says the same. The evaluator knows neither. So it says of which error the new one is a copy, and the bridge looks.
 - The evaluator never prints. `message` gets each text on the asking thread, each one as often as in Nix. The text of a helper waits until the asking
   thread uses its value. A message is never a reason for a new start (`docs/threads.md`).
 - `add` gets each object for the store one time, references first. The writer thread of the bridge writes them, and Nix waits for it after

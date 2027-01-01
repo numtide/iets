@@ -289,6 +289,8 @@ struct Signs {
     guesses: AtomicU64,
     /// How many guesses each helper has started.
     guess_counts: [AtomicU32; MAX_THREADS],
+    /// See `Team::note_useless`, in microseconds. Only the helper writes it.
+    useless: [AtomicU32; MAX_THREADS],
     /// See `Team::set_room`.
     heap: AtomicUsize,
     results: Limits,
@@ -310,12 +312,38 @@ pub struct Team {
     caught: Shared<HashMap<Word, Option<u64>>>,
     signs: Shared<Signs>,
     started: Instant,
-    /// How long the main thread has waited for guesses that did not end.
+    /// How long the main thread has waited for guesses that did not end, or that Nix perhaps does not need.
     waited: Duration,
 }
 
 /// The main thread waits no longer for one guess.
 const MOST_PATIENCE: Duration = Duration::from_millis(100);
+
+/// What those whom the main thread waits for have noted with `Team::note_useless` since it waits.
+struct Useless {
+    /// A bit for each of these threads.
+    threads: u64,
+    before: [u32; MAX_THREADS],
+}
+
+impl Useless {
+    fn new(signs: &Signs) -> Useless {
+        Useless { threads: 0, before: std::array::from_fn(|thread| signs.useless[thread].load(Ordering::Relaxed)) }
+    }
+
+    /// The thunk can have another owner now, or this one waits for another one.
+    fn add(&mut self, turns: &Turns, thunk: Word) {
+        turns.owners(thunk).for_each(|owner| self.threads |= 1 << owner);
+    }
+
+    fn time(&self, signs: &Signs) -> Duration {
+        let time = |thread: u32| {
+            let thread = thread as usize;
+            signs.useless[thread].load(Ordering::Relaxed).wrapping_sub(self.before[thread])
+        };
+        Duration::from_micros(threads_in(self.threads).map(|thread| time(thread) as u64).sum())
+    }
+}
 
 impl Turns {
     /// Lets a thread run that sleeps, with the turn of the caller.
@@ -470,6 +498,7 @@ impl Team {
             is_over: AtomicBool::new(false),
             guesses: AtomicU64::new(0),
             guess_counts: [const { AtomicU32::new(0) }; MAX_THREADS],
+            useless: [const { AtomicU32::new(0) }; MAX_THREADS],
             heap: AtomicUsize::new(usize::MAX),
             results: Limits::new(),
         };
@@ -542,6 +571,11 @@ impl Team {
     /// Helpers are of no use until the end of this evaluation.
     pub fn need_no_help(&self) {
         self.signs.too_deep.store(MOST_TOO_DEEP, Ordering::Relaxed);
+    }
+
+    /// The contrary, when its reason is gone.
+    pub fn need_help_again(&self) {
+        self.signs.too_deep.store(0, Ordering::Relaxed);
     }
 
     /// See `Turns::serves_main`.
@@ -619,6 +653,21 @@ impl Team {
     pub fn end_guess(&mut self, is_new: bool) {
         if is_new {
             self.signs.guesses.fetch_and(!(1 << self.me), Ordering::SeqCst);
+        }
+    }
+
+    /// For `note_useless`.
+    pub fn useless(&self) -> u32 {
+        self.signs.useless[self.me as usize].load(Ordering::Relaxed)
+    }
+
+    /// A guess of this helper has ended, and Nix perhaps does not need what took so long in it. `known` is `useless` at its start: what
+    /// other guesses inside of it have noted does not count two times.
+    pub fn note_useless(&self, known: u32, time: Duration) {
+        let all = known.wrapping_add(time.as_micros() as u32);
+        let now = self.useless();
+        if all.wrapping_sub(known) > now.wrapping_sub(known) {
+            self.signs.useless[self.me as usize].store(all, Ordering::Relaxed);
         }
     }
 
@@ -1058,7 +1107,9 @@ impl Team {
         }
         let me = self.me;
         let patience = if me == 0 { self.patience() } else { Duration::ZERO };
+        let mut useless = Useless::new(&self.signs);
         let needs_no_sleep = self.arrange(|turns, signs| {
+            useless.add(turns, thunk);
             if turns.is_cycle(me, thunk) || me == 0 && patience.is_zero() && turns.guess_for(thunk, signs).is_some() {
                 return Some(Waited::Cycle);
             }
@@ -1074,7 +1125,9 @@ impl Team {
         });
         needs_no_sleep.unwrap_or_else(|| {
             if me == 0 {
-                return self.sleep_as_main(patience, area);
+                let waited = self.sleep_as_main(patience, &mut useless, area);
+                self.waited += useless.time(&self.signs);
+                return waited;
             }
             *area = self.sleep().expect("no helper waits when all of them end");
             Waited::Changed
@@ -1088,8 +1141,9 @@ impl Team {
     }
 
     /// The main thread sleeps until its thunk has changed. A guess can go on for ever, so it waits only so long for one. Then it
-    /// takes the thunk, as after a `Cycle`.
-    fn sleep_as_main(&mut self, patience: Duration, area: &mut Area) -> Waited {
+    /// takes the thunk, as after a `Cycle`. It does the same if many short guesses were useless together. All others do not count
+    /// together: a helper that compares many sets makes one guess after the other, and the main thread would do all this again.
+    fn sleep_as_main(&mut self, patience: Duration, useless: &mut Useless, area: &mut Area) -> Waited {
         const STEP: Duration = Duration::from_millis(5);
         let (mut waited, mut guess) = (Duration::ZERO, None);
         loop {
@@ -1101,8 +1155,14 @@ impl Team {
             native::host::while_waiting();
             let own = self.arrange(|turns, signs| {
                 let before = std::mem::replace(&mut guess, turns.guess_for(turns.waits[0], signs));
-                waited = if guess == before { waited + STEP } else { STEP };
-                if guess.is_none() || waited < patience {
+                waited = match guess {
+                    None => Duration::ZERO,
+                    _ if guess == before => waited + STEP,
+                    _ => STEP,
+                };
+                useless.add(turns, turns.waits[0]);
+                let all = waited + useless.time(signs);
+                if all.is_zero() || all < patience {
                     return None;
                 }
                 turns.waits[0] = 0;
@@ -1460,6 +1520,12 @@ mod tests {
         team.resume();
         let left: Vec<_> = std::iter::from_fn(|| team.take()).map(|task| (task.source, task.stops)).collect();
         assert_eq!(left, [(3, 1)]);
+        // Nobody knows now if the value of a root is live.
+        team.push(Task { root: 1, ..Task::new(How::Value, 3, 0..1) });
+        assert!(team.pause().is_some());
+        team.move_words(&Some);
+        team.resume();
+        assert!(team.take().is_none());
     }
 
     fn owned(vm: &mut crate::vm::Vm, owner: u32) -> Word {
@@ -1497,6 +1563,35 @@ mod tests {
         team.signs.guesses.store(0, Ordering::SeqCst);
         (team.turns.waits[0], team.turns.waits[1]) = (0, 0);
         assert_eq!(serves, [[true, true, false], [true, false, false], [false; 3]]);
+    }
+
+    #[test]
+    fn useless_guesses_count_together() {
+        let (_lock, mut vm) = vm_with(Options { threads: many(4), ..Options::default() });
+        let (first, second, mut area) = (owned(&mut vm, 1), owned(&mut vm, 2), vm.take_area());
+        let team = &mut vm.par.team;
+        team.turns.waits[1] = second;
+        let signs = team.again(2);
+        // What lies inside of another one counts one time.
+        signs.note_useless(0, Duration::from_millis(3));
+        signs.note_useless(0, Duration::from_millis(5));
+        assert_eq!(signs.useless(), 5000);
+        let waited = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                // None of them is there when the main thread looks.
+                for _ in 0..40 {
+                    std::thread::sleep(Duration::from_millis(5));
+                    signs.note_useless(signs.useless(), Duration::from_millis(5));
+                }
+            });
+            let start = Instant::now();
+            (team.wait(first, &mut area), start.elapsed())
+        });
+        assert!(matches!(waited.0, Waited::Cycle) && waited.1 < Duration::from_millis(190), "{:?}", waited.1);
+        assert!(team.patience() < MOST_PATIENCE);
+        let _lock = team.turns.lock();
+        team.turns.waits[1] = 0;
+        vm.set_area(area);
     }
 
     /// A helper that compares many sets makes one guess after the other. If they counted together, the main thread would run its whole

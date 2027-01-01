@@ -4,6 +4,9 @@
 A helper keeps the messages of its values, and the main thread says them when it uses the value. So each message comes as often as in
 Nix, and none comes from a value that Nix does not reach. Each program puts values with messages, caught errors and shared values into
 builtins that go through many values, and half of them show which parts of a value Nix has evaluated.
+
+The names of all ways are compared, too: Nix gives a number to a name when it first meets it, and some names here are computed. This
+order decides which pair of two sets Nix compares first. The first way has one thread, and is the measure for the others.
 WAYS=FILE has the ways (default messages.ways). `messages.py show SEED COUNT` prints the programs."""
 
 import os
@@ -38,6 +41,8 @@ VALUES = [
     'let r = { x = work I; y = r.x; z = b.warn "z${toString I}" r.y; }; in r',
     'b.length (b.attrNames (b.listToAttrs [ { name = "n${toString I}"; value = b.trace "lazy" 1; } ]))',
     'let s = { "k${toString (work I)}" = b.trace "k" I; }; in s',
+    'b.attrNames { "${"y" + toString I}" = 1; "${"v" + toString (work I)}" = 2; }',
+    'let s = { "${"u" + toString I}" = work I; "${"e" + toString I}" = b.trace "e" I; k = 1; }; in s == { k = 2; } // s',
     'b.fromJSON (b.toJSON { a = b.trace "j${toString I}" I; })',
     '(b.tryEval (b.head (b.filter (x: x > 5) (b.genList (x: b.trace "g${toString I}-${toString x}" x) 4 ++ [ (throw "e") ])))).success',
     'if I > 3 then b.warn "big ${toString I}" "s${toString I}" else "small"',
@@ -116,11 +121,17 @@ def program(seed):
     def value():
         return pick.choice(ERRORS if pick.random() < 0.06 else VALUES).replace("I", str(pick.randint(1, 9)))
 
+    def computed(name):
+        number = pick.randint(1, 9)
+        forms = [f'"${{"{name}" + "{number}"}}"', f'"${{b.seq (work {number}) "{name}{number}"}}"', f'"{name}${{toString (work {number})}}"']
+        return pick.choice(forms) if pick.random() < 0.3 else name
+
     def part():
         values = [value() for _ in range(pick.randint(1, 6))]
         names = pick.sample(NAMES, len(values))
+        places = [names[0], *(computed(name) for name in names[1:])]
         items = f"[ {' '.join(f'({value})' for value in values)} ]"
-        pairs = f"{{ {' '.join(f'{name} = {value};' for name, value in zip(names, values))} }}"
+        pairs = f"{{ {' '.join(f'{name} = {value};' for name, value in zip(places, values))} }}"
         around = pick.choice(AROUND).replace("NAME", names[0]).replace("COUNT", str(len(values)))
         return around.replace("LIST", items).replace("SET", pairs)
 
@@ -130,6 +141,13 @@ def program(seed):
         body = "{\n" + "".join(f"  {name} = {part};\n" for name, part in zip("pazgc", parts)) + "}"
     flags = ["--strict"] if pick.random() < 0.5 else []
     return flags, HEAD % (pick.choice([3, 300, 5000]), SHARED) + body
+
+
+def run_with_names(command, folder, variables):
+    names = f"{folder}.names"
+    result = common.run(command, folder, variables | {"NIXEVAL_NAMES": names})
+    with open(names, errors="replace") as file:
+        return result, file.read().replace("\0", "")
 
 
 def main(arguments):
@@ -144,12 +162,15 @@ def main(arguments):
         flags = ["--eval", "--readonly-mode", "--show-trace", *flags, "-E", text]
         with common.Folder() as folder:
             expected = common.run([common.NIX, *flags], folder)
-            return expected, [common.run([binary, *flags], folder, way.variables(f"{seed} {number}")) for way in WAYS]
+            return expected, [run_with_names([binary, *flags], folder, way.variables(f"{seed} {number}")) for way in WAYS]
 
     for number, (expected, found) in enumerate(common.in_parallel(compare, range(count))):
         values += expected.code == 0
-        for way, result in zip(WAYS, found):
-            report.add(common.state(expected, result), way.name, f"{seed} {number}", expected, result)
+        for way, (result, names) in zip(WAYS, found):
+            state = common.state(expected, result)
+            report.add(state, way.name, f"{seed} {number}", expected, result)
+            if state in ("ok", "order") and not result.counts["again"] and names != found[0][1]:
+                report.add("names", way.name, f"{seed} {number}", expected._replace(out=found[0][1]), result._replace(out=names))
     again = ", ".join(f"{way.name} {report.sums[way.name]['again']}" for way in WAYS)
     return report.finish(f"{count} programs, {values} give a value, started again: {again}", WAYS)
 

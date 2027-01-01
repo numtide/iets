@@ -273,6 +273,9 @@ impl<const MANY: bool> Marker<'_, MANY> {
                     let thunk = at(w);
                     if *thunk & 3 == state::DONE && !self.ground.is_new(*thunk) {
                         self.root(thunk.add(1));
+                        if *thunk >= FIRST_IMMEDIATE {
+                            self.old_span(*thunk);
+                        }
                     } else if *thunk == state::FAILED {
                         self.ground.note_failure(*thunk.add(1));
                     } else if is_mixed {

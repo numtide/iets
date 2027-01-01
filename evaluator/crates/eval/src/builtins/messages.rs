@@ -53,6 +53,14 @@ impl Message<'_> {
 }
 
 impl Kept {
+    pub(crate) fn bytes(&self) -> usize {
+        match self {
+            Kept::Trace(text) | Kept::Evaluation(text) | Kept::Warning(text, _) => text.len(),
+            Kept::WarningWhile(doing, text, _) => doing.len() + text.len(),
+            Kept::Plain(text) => text.len(),
+        }
+    }
+
     pub(crate) fn message(&self) -> Message<'_> {
         match self {
             Kept::Trace(text) => Message::Trace(text),

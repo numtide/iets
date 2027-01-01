@@ -47,9 +47,14 @@ The log of Nix (`_NIX_EVAL_CORE_LOG`) has the line of the evaluator that asked f
 - So code that a helper runs may not ask for a value again after it failed: with two questions in each level of a chain, 50 levels never end.
 - A name or a file that the main thread has in its log already is not noted (`Known` in `rank.rs`). That keeps the logs small.
 - `effects.rs` has the logs. All threads read them without a lock: a helper writes the state of the thunk after its effects. An effect needs 4 bytes
-  and a span 8. What the main thread has used goes away in the next pause (`Table::shorten`): 2 bytes for the height of each span stay until the end
-  of the evaluation. A full table is no error: the helper gives its thunk back. It is full after 67 million spans. One system of nixpkgs needs 24
-  million, and `release-small.nix` up to 60 million.
+  and a span 8. What the main thread has used goes away in the next pause (`Table::shorten`), and 2 bytes for the height of each span stay.
+- The rest goes away in a *sweep* (`effects::Needed`). Then the collector notes the number of the span in the state of each live thunk, and follows
+  the spans inside of them. All other entries and messages are freed, and the numbers of whole chunks come again. If the main thread has used the span of a
+  live thunk, the state gets the height. Two words of the old part that only look like a thunk can keep a span, and nobody writes to them.
+  So no thread may keep the number of a span over a pause (`Early::forget_before_sweep`).
+- A sweep comes with a collection if there are 4 million new spans, or 64 MB of messages that nobody has used. A table can have 67 million spans. At three
+  quarters of it, the next collection is one of the whole heap. A full table is no error: the helpers give their thunks back and stop until the
+  next sweep. 50 NixOS systems in one evaluation take 19 million numbers.
 - A literal that a helper read is `DONE` and not `EARLY`, because Nix has no thunk there.
 - **`EARLY` does not say that Nix has a thunk.** Perhaps the main thread used another value for which the helper made this one. Only a printer can see
   the difference, so it asks `vm.known_value(cell)`, and this is a reason for `need_order`.
@@ -97,13 +102,15 @@ different words have no order at all, also if an `if` lies between them.
 | shape and `BOUND` of an overlay | `publish` → `read`, one after the other | who sees the shape also finds its entry. `BOUND` is an upper limit, and an old one is only larger |
 | an entry of a log, and a span (`effects.rs`) | `Relaxed`; the state of the thunk after it: `Release` → `Acquire` | a helper writes its own log, and the number of a span comes only with the state of its thunk. After that, only the main thread changes the entry. Rare effects and large spans are in a table with a lock |
 | the place of a chunk (`effects.rs`) | `Release` → `Acquire` | the thread that makes the chunk writes it one time. In a pause, the main thread can put the short form of a used chunk there and free the long one: no helper evaluates anything then, and it wakes with the lock of the turns |
-| `Table::span_chunks`, `Log::size` | `Relaxed` | they are only numbers |
+| `Table::span_chunks`, `taken`, `texts`, `Log::size` | `Relaxed` | they are only numbers. The list of free chunks has a `Mutex` |
+| `Table::sweeps`, and the place of a chunk that a sweep has freed | `Relaxed` | only the main thread writes it in a pause, and a helper reads it after it woke with the lock of the turns |
 | `Known::names`, `Known::files` (`rank.rs`) | `Relaxed`, only the main thread writes | a bit that a helper sees too late costs one more entry. If it sees the bit, the main thread noted the name before it can use a value of this helper |
 | what a `Lock` protects, also each part of a `Parts` | CAS `SeqCst` ↔ store `Release` | the next owner sees all that the last one wrote |
 | `units_end` | `Release` → `Acquire` | who reads it (`all_units`) has ended all helpers before |
 | `Signs::queued` ↔ `Signs::room` | all `SeqCst` | each side writes its own word and then reads that of the other one. An acquire and a release are not enough: both can see the old value, and nobody wakes the helper. `push` of a helper reads `queued` with `Relaxed` for its limit of tasks (`MOST_TASKS`): some more or some less change nothing |
 | `Turns`, tasks and results, with the list of `soon` | the lock of the turns or of the queue | outside of it, `ready`, `open`, `stops`, `is_over`, `heap` and `lost` are hints. The thread looks again with the lock, or asks again in the next step |
 | `guesses` | `SeqCst`, without a lock | the main thread looks again after each 5 ms of its sleep (`sleep_as_main`), so it only sees a guess one step later |
+| `Signs::useless` | `Relaxed`, only the helper writes its own | the main thread adds the change since it began to wait. With an old number, it waits one step longer |
 | `Signs::guess_counts` | `Relaxed` | it says only if this is another guess than 5 ms before. With an old number, the main thread waits one step longer or shorter |
 | the goals for many results: `Limits` | all `Relaxed`, written with the lock of the queue | who starts or ends a result does it with the lock. All others only want to know if this is a good time for a collection. With an old or mixed answer it comes too soon or too late, and it stops all helpers first (`Vm::alone`) |
 | `MADE`, `MADE_FAR`, `USED`, `FREED`, `LOST`, `HELPED` in `ahead.rs`, and `DUE` in `sys.rs` | `Relaxed` | numbers for the limits of memory. Nobody finds an object through them, and a pause sets them again while all others sleep |
@@ -163,7 +170,9 @@ checks it, and `builtins/limits.rs` says for each builtin what limits it.
 - A host that asks for many small values, one after the other, says before which ones, and which attributes it reads (`soon` with
   `EC_NEED_SMALL`). The helpers do this before all that waits already. Before each question, the main thread looks if they still work on it.
 - A guess is something that a helper evaluates and Nix perhaps not, inside of a value that Nix needs: `vm.guess(|vm| ..)`. The main thread does
-  not wait for it, and makes no guess.
+  not wait for it, and makes no guess. If it needs something that its helper comes to only after a guess, it waits at most 100 ms for one guess. Many short guesses
+  do not count together: the helper makes progress, and the main thread would do all of it again. But a helper notes the time of a comparison
+  that Nix ends sooner (`Team::note_useless`), and this time counts together.
 - The main thread needs the cells that it gave away last first, because they belong to what it evaluates now. So the queue has the order of the
   main thread (`Task::order`), and a task that a cell gives away has the order of this cell, its *root*. The helpers end one test of NixOS before
   they start the next one: many halves need much memory, and a collection stops them all. As long as a root made

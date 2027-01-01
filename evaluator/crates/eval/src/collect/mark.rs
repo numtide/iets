@@ -20,8 +20,10 @@ use super::team::{Crew, Pool};
 use super::uses::{Uses, locked};
 use crate::alias::Aliases;
 use crate::code::Code;
+use crate::effects::Table;
 use crate::heap::views::{View, items_in_buffer, items_in_list, size_of_buffer, size_of_list, size_of_text, view_at};
 use crate::heap::{SLOTS, at, header, kind_at, read_pair, read_shared, state};
+use crate::height::{span_in, without_span};
 use crate::origin::{OriginEntry, Origins};
 use crate::par;
 use crate::set::{COUNT, FLAT, LAYERS};
@@ -64,6 +66,10 @@ pub(super) struct Ground<'v> {
     failures: Vec<AtomicU8>,
     /// By the numbers of the shapes: whether something has it. Only if this collection frees shapes and pairs of origins.
     used_shapes: Option<Vec<AtomicU8>>,
+    /// The logs of the helpers, if this collection looks for what nobody needs of them: see `effects::Needed`.
+    logs: Option<&'v Table>,
+    /// The spans that live thunks still need.
+    spans: Mutex<Vec<u32>>,
     seen: AtomicUsize,
 }
 
@@ -99,8 +105,9 @@ pub(super) struct Marker<'v, const MANY: bool> {
     last: Vec<u64>,
     /// New frames around old ones: see `old.rs`.
     pub(super) whole_frames: HashSet<Word>,
-    /// The weight of what this marker saw and did not add to `Ground::seen`.
+    /// What this marker saw and did not add to `Ground::seen` and `Ground::spans`.
     weight: usize,
+    spans: Vec<u32>,
 }
 
 /// Removes the last `count` entries of a list, and gives them to `run`.
@@ -152,6 +159,7 @@ impl<'v> Ground<'v> {
         readers: [Word; 2],
         failures: usize,
         frees_shapes: bool,
+        logs: Option<&'v Table>,
     ) -> Ground<'v> {
         let unseen = |count: usize| {
             // SAFETY: a zero is a number of this type, and the system gives a large part without a write.
@@ -169,6 +177,8 @@ impl<'v> Ground<'v> {
             cuts: Mutex::default(),
             failures: unseen(failures),
             used_shapes: frees_shapes.then(|| unseen(shapes.len())),
+            logs,
+            spans: Mutex::default(),
             seen: AtomicUsize::new(0),
         }
     }
@@ -201,6 +211,11 @@ impl<'v> Ground<'v> {
     /// Whether something has the shape, by its number. `None` if nobody looked.
     pub fn used_shapes(&mut self) -> Option<Vec<AtomicU8>> {
         self.used_shapes.take()
+    }
+
+    /// `None` if this collection does not look for them.
+    pub fn spans(&mut self) -> Option<Vec<u32>> {
+        self.logs.map(|_| std::mem::take(&mut *locked(&self.spans)))
     }
 
     pub fn used_origins(&mut self) -> Vec<AtomicU8> {
@@ -241,6 +256,7 @@ impl<'v, const MANY: bool> Marker<'v, MANY> {
             last: vec![0; LAST],
             whole_frames: HashSet::new(),
             weight: 0,
+            spans: Vec::new(),
         }
     }
 
@@ -444,6 +460,33 @@ impl<'v, const MANY: bool> Marker<'v, MANY> {
 
     fn add_weight(&mut self) {
         self.ground.seen.fetch_add(std::mem::take(&mut self.weight), Ordering::Relaxed);
+        if !self.spans.is_empty() {
+            locked(&self.ground.spans).append(&mut self.spans);
+        }
+    }
+
+    /// A live thunk of the new part has a span. If the main thread has used that, only the height counts.
+    #[cold]
+    #[inline(never)]
+    unsafe fn span(&mut self, w: Word, state: u32) {
+        if let (Some(logs), Some(number)) = (self.ground.logs, span_in(state)) {
+            let span = logs.span(number);
+            if logs.is_used(span) {
+                // SAFETY: only this marker looks at the thunk. Another one can read its state.
+                unsafe { par::publish(at(w), without_span(state, span.height)) };
+            } else {
+                self.spans.push(number);
+            }
+        }
+    }
+
+    /// The same for a thunk of the old part, or for two arguments that look like one. Nobody may write to these.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn old_span(&mut self, state: u32) {
+        if self.ground.logs.is_some() {
+            self.spans.extend(span_in(state));
+        }
     }
 
     /// Does its own work, and gives parts of it to those that have none.
@@ -545,6 +588,9 @@ impl<'v, const MANY: bool> Marker<'v, MANY> {
         if state & 3 == state::DONE {
             ground.thunks.cover::<MANY>(w, 1);
             self.word(second);
+            if state >= FIRST_IMMEDIATE {
+                unsafe { self.span(w, state) };
+            }
         } else if state & 3 == state::APPLY || state & state::BUSY_APPLY != 0 {
             unsafe { self.application(w, par::argument_count(state) as usize) };
         } else {

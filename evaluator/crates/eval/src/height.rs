@@ -28,6 +28,17 @@ const MOST: u32 = (FIRST_OBJECT - HIGH) / UNIT - 1;
 const SPAN: u32 = FIRST_IMMEDIATE;
 const _: () = assert!(SPAN.is_multiple_of(UNIT));
 
+/// The number of the span in a state. Two arguments of an application can look like such a state, with any number.
+#[inline(always)]
+pub(crate) fn span_in(state: u32) -> Option<u32> {
+    (state >= SPAN && state & (state::EARLY | 3) == state::EARLY | state::DONE).then(|| (state - SPAN) / UNIT)
+}
+
+/// The state with the height of its span, after the main thread has used this.
+pub(crate) fn without_span(state: u32, height: u32) -> u32 {
+    state % UNIT | height * UNIT
+}
+
 /// The fields of `Vm` for this module, in a helper. Both are for the thunk that runs now.
 #[derive(Default)]
 pub(crate) struct Heights {

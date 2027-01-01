@@ -504,3 +504,33 @@ fault("failure-two-times", "ways failed-chain-of-derivations",
       ("eval/src/drv/content.rs", "if has_failed && self.is_helper() {", "if has_failed && self.par.stopped {"))
 fault("failure-of-another", "ways caught-failure-in-derivation",
       ("eval/src/drv/content.rs", "std::mem::replace(&mut self.drafts.has_failed, outer);", "self.drafts.has_failed;"))
+fault("known-before-forget", "ways*8 messages-of-two-steps",
+      ("eval/src/early.rs", "known.place >= self.early.last.max(self.early.start)", "known.place >= self.early.start"))
+fault("steps-share-a-value", "ways*8 messages-of-two-steps",
+      ("eval/src/early.rs", "            // A value that two steps use counts in both.\n            self.early.last = start;\n", ""))
+fault("message-in-a-span", "ways*8 messages-of-values-from-others",
+      ("eval/src/early.rs", "            if span.has_message {\n                self.early.said = self.early.size;\n            }\n", ""))
+fault("place-with-effects", "ways*8 same-value-in-two-places",
+      ("eval/src/ops.rs", "if !is_equal || self.early.size != before {\n            self.need_main()?;", "if !is_equal {\n            _ = before;\n            self.need_main()?;"))
+fault("useless-comparison-says", "ways*8 messages-of-values-from-others",
+      ("eval/src/ops.rs", "        self.forget_effects(before);\n        self.restore_literals();\n        if !self.knows_order() {\n            let size",
+       "        self.restore_literals();\n        if !self.knows_order() {\n            let size"))
+fault("noted-by-a-helper", "random messages 400",
+      ("eval/src/rank.rs", "            self.note_name_ahead(name);\n            return true;",
+       "            self.note_name_ahead(name);\n            self.ranks.set_noted(name);\n            return true;"))
+fault("slots-forgotten", "ways*8 messages-of-values-from-others",
+      ("eval/src/ops.rs", "            if self.forget_effects(effects) {\n                slots = (0..self.shapes.size(shape)).collect();\n            }", "            self.forget_effects(effects);"))
+fault("task-of-a-root-stays", "unit nixeval --lib a_pause_keeps_the_tasks_for_live_values",
+      ("eval/src/par/schedule.rs", "task.is_kept || task.root == 0 && stays(task)", "task.is_kept || stays(task)"))
+fault("search-for-each-name", "unit nixeval --lib many_names_need_few_searches",
+      ("eval/src/rank.rs", "if order.searches > FEW && order.unknown.len() > FEW {", "if false && order.searches > FEW {"))
+fault("useless-and-alone", "unit nixeval --lib useless_guesses_count_together",
+      ("eval/src/par/schedule.rs", "let all = waited + useless.time(signs);", "let all = waited;"))
+fault("sweep-forgets-the-new-part", "ways messages-of-helpers messages-of-two-steps",
+      ("eval/src/collect/mark.rs", "                self.spans.push(number);\n", ""))
+fault("sweep-forgets-the-old-part", "ways messages-of-helpers messages-of-two-steps",
+      ("eval/src/collect/mark.rs", "            self.spans.extend(span_in(state));\n", "            _ = span_in(state);\n"))
+fault("sweep-forgets-a-span-in-a-span", "unit nixeval --lib a_sweep_keeps_what_live_thunks_need",
+      ("eval/src/effects.rs", "                        if !has_bit(&self.spans, number as usize) {\n                            self.add_span(number);\n                        }\n", "                        _ = number;\n"))
+fault("span-from-before-a-sweep", "ways messages-of-helpers messages-of-two-steps",
+      ("eval/src/early.rs", "            (self.next, self.end, self.last_span) = (0, 0, None);\n            self.known.fill(Known::default());\n", ""))

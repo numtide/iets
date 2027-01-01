@@ -483,10 +483,12 @@ impl Vm {
         let (first, fence, births) = self.fence();
         let closed = fence;
         self.collector.goal.bytes = self.collector.goal.at(first);
+        let needs_all = self.sweeps_logs(true);
         let wants_all = self.collector.wants_all;
         let is_program = matches!(active, Active::Native { caller: None, .. });
         let is_full = self.is_memory_full(bytes_before(fence));
-        let fence = if wants_all || is_full { fence } else { self.fence_after_survivors(fence, all, is_program) };
+        let fence =
+            if wants_all || needs_all || is_full { fence } else { self.fence_after_survivors(fence, all, is_program) };
         let old = bytes_before(fence);
         let is_due = is_full || wants_all || self.is_due(first);
         let (is_test, is_test_due) = self.look_in_test(all, old);
@@ -691,14 +693,32 @@ impl Vm {
         let are_needed = !self.options.read_only && !native::host::is_there();
         let frees_shapes = self.frees_shapes();
         let mut fp = 0;
-        let (seen, used);
+        let (seen, used, spans);
         self.swap_failed();
         self.host.shorten_cells(&self.heap);
-        let Vm { shapes, code, origins, heap, machine, files, drvs, error, aliases, collector, par, host, ops, .. } =
-            self;
+        let sweeps = self.sweeps_logs(false);
+        let Vm {
+            shapes,
+            code,
+            origins,
+            heap,
+            machine,
+            files,
+            drvs,
+            error,
+            aliases,
+            collector,
+            par,
+            host,
+            ops,
+            early,
+            ..
+        } = self;
         let uses = collector.uses.get_or_insert_with(|| Uses::new(code));
         let areas = (Area::new(fence.objects, end.objects), Area::new(fence.thunks, end.thunks));
-        let mut ground = Ground::new((shapes, code, origins), uses, areas, readers, error.numbers(), frees_shapes);
+        let logs = sweeps.then(|| early.table());
+        let mut ground =
+            Ground::new((shapes, code, origins), uses, areas, readers, error.numbers(), frees_shapes, logs);
         let slide = unsafe {
             let mut marker = Marker::<MANY>::new(&ground);
             match &mut active {
@@ -773,6 +793,7 @@ impl Vm {
             let failures = ground.failures();
             error.free_unused(|number| failures[number as usize]);
             used = ground.used_shapes().map(|shapes| (shapes, ground.used_origins()));
+            spans = ground.spans();
             let (areas, moves) = ground.end();
             let (slide, ends) = Slide::new(areas, moves, heap.root_frame, crew);
             clean_stack(&slide, segment, machine.sp, &roots);
@@ -794,6 +815,9 @@ impl Vm {
             }
             slide
         };
+        if let Some(spans) = spans {
+            self.sweep_logs(spans);
+        }
         if let Some((of_shapes, of_origins)) = used {
             let is_used = |used: &[AtomicU8], number: u32| used[number as usize].load(Ordering::Relaxed) != 0;
             let is_test = cfg!(debug_assertions) || self.options.collect_stress != 0;

@@ -1,5 +1,7 @@
 //! What Nix does with values: comparison, arithmetic, text of a value, deep evaluation.
 
+use std::time::Instant;
+
 use crate::ahead::{Pace, SMALL};
 use crate::code::desc::{self, Desc};
 use crate::code::{length_of, op, part};
@@ -361,7 +363,9 @@ impl Vm {
         }
         // If they are one cell for Nix, it does not look at the value.
         let before = self.early.size;
+        let (begin, known) = (Instant::now(), self.par.team.useless());
         let is_equal = self.guess(|vm| vm.objects_eq(value, value, Caller::Any))?;
+        self.par.team.note_useless(known, begin.elapsed() / 4);
         if !is_equal || self.early.size != before {
             self.need_main()?;
         }

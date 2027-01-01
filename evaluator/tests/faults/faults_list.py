@@ -70,7 +70,7 @@ fault("searches-old", "ways searches-after-garbage",
 fault("hashes-old", "ways hashes-after-garbage",
       ("eval/src/by_word.rs", "        hashes.clear();\n",
        "        let _ = hashes;\n"))
-fault("stack-dirty", "stress lang-iets",
+fault("stack-dirty", "checked*2 error-at-the-end",
       ("eval/src/collect.rs", "            clean_stack(&slide, segment, machine.sp, &roots);\n",
        "            let _ = (segment, clean_stack as unsafe fn(_, _, _, _));\n"))
 fault("owner-free", "unit nixeval --lib an_old_view_keeps_a_new_owner",
@@ -195,10 +195,10 @@ fault("old-source", "none",
 fault("frame-words", "none",
       ("eval/src/collect/old.rs", "if is_mixed && kind == Kind::Frame as u8 {",
        "if false && is_mixed && kind == Kind::Frame as u8 {"))
-fault("crossings", "checked*8 error-at-the-end",
+fault("crossings", "unit nixeval --lib only_new_and_crossing_pieces_are_mixed",
       ("eval/src/collect/old.rs", "let crossing = pieces.into_iter().filter(|piece| piece.crosses.load(Ordering::Relaxed));",
        "let crossing = pieces.into_iter().filter(|piece| piece.crosses.load(Ordering::Relaxed) && !piece.is_mixed);"))
-fault("late-fences", "ways*12 forgotten-function error-at-the-end",
+fault("late-fences", "unit nixeval --lib only_new_and_crossing_pieces_are_mixed",
       ("eval/src/collect/old.rs", "self.0.retain(|known| known.fence.objects <= fence.objects && known.fence.thunks <= fence.thunks);",
        "let _ = fence;"))
 fault("reader-unmarked", "ways origin-in-a-reader",
@@ -234,10 +234,10 @@ fault("old-names", "ways names-that-go-away",
 fault("old-readers", "ways positions-of-pairs",
       ("eval/src/collect/old.rs", "} else if self.ground.frees_shapes() && self.ground.readers",
        "} else if false && self.ground.readers"))
-fault("plans-stay", "ways names-that-go-away",
+fault("plans-stay", "ways names-that-go-away positions-that-come-again results-with-new-tables",
       ("eval/src/shape.rs", "        self.forget_lists();\n        self.forget_plans();\n",
        "        self.forget_lists();\n"))
-fault("helper-plans", "ways*4 names-that-go-away",
+fault("helper-plans", "ways*4 names-that-go-away positions-that-come-again positions-of-pairs",
       ("eval/src/collect/pause.rs", "            self.shapes.forget_plans();\n",
        ""))
 fault("steps-old", "ways errors-that-wait error-that-waited",
@@ -341,7 +341,7 @@ fault("host-numbers-no-root", "host numbers",
 fault("host-cells-old", "host numbers",
       ("eval/src/host.rs", "new.map(|new| *word = new).or_else(",
        "new.map(|_| ()).or_else("))
-fault("host-numbers-old", "host numbers",
+fault("host-numbers-old", "host numbers collections",
       ("eval/src/host.rs", "numbers.filter_map(|(word, number)| Some((renew(word)?, number)))",
        "numbers.filter_map(|(word, number)| renew(word).map(|_| (word, number)))"))
 fault("host-answers-old", "host answers",
@@ -355,7 +355,7 @@ fault("host-value-early", "host numbers",
 fault("host-function-early", "host numbers",
       ("eval/src/host.rs", "        self.functions.retain_mut(|(function, id)| stays(*id, function));\n",
        "        self.functions.clear();\n"))
-fault("host-error-early", "host collections",
+fault("host-error-early", "host numbers collections",
       ("eval/src/host/errors.rs", "raised.chain(kept).chain(self.host.calls.errors())",
        "raised.take(0).chain(kept).chain(self.host.calls.errors())"))
 fault("host-numbers-stay", "host collections",
@@ -374,7 +374,8 @@ fault("host-argument-early", "host numbers",
       ("eval/src/host.rs", " && !self.host.arguments.contains(number)", ""))
 fault("names-overflow", "ways more-names-than-room",
       ("eval/src/quick/names.rs", "entry.defined.wrapping_add(1)", "entry.defined + 1"))
-fault("one-goal-for-each-memory", "host small",
+# `host small` does not find it any more: a goal is also at most half of what the heap can have (`most_in_memory`).
+fault("one-goal-for-each-memory", "unit nixeval --lib a_part_of_the_memory_is_never_all_of_it",
       ("eval/src/sys.rs", "    bytes.min(most / 100 * percent)", "    _ = (most, percent);\n    bytes"))
 fault("goal-for-half-a-result", "unit nixeval --lib a_collection_inside_of_a_large_result_does_not_make_the_heap_large",
       ("eval/src/collect/goal.rs", "let most = if is_inside { most.min(par::room_to_end()) } else { most };", "_ = is_inside;"))
@@ -427,7 +428,7 @@ fault("next-session-before-the-end", "unit*40 native --test host asks_answers",
 fault("asker-waits-for-a-lost-helper", "host abort",
       ("eval/src/par/schedule.rs", "            native::host::while_waiting();\n            let own", "            let own"))
 fault("patience-for-all-guesses", "unit nixeval --lib the_main_thread_waits_for_many_short_guesses",
-      ("eval/src/par/schedule.rs", "waited = if guess == before { waited + STEP } else { STEP };", "waited += STEP;"))
+      ("eval/src/par/schedule.rs", "_ if guess == before => waited + STEP,", "_ if guess == before || true => waited + STEP,"))
 fault("walk-has-nothing-left", "names",
       ("eval/src/early.rs", "Effect::Name(name) if self.ranks.has_in_log(name) => 1,", "Effect::Name(_) => 1,"),
       ("eval/src/early.rs", "Effect::Span(number) if table.is_used(table.span(number)) => 1,", "Effect::Span(_) => 1,"))

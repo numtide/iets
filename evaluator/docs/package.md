@@ -126,6 +126,5 @@ of the new version.
 
 ## Not tested
 
-- Only `x86_64-linux` has built these two flake packages. `evaluator/docs/testing.md` says what ran on the other systems.
 - The form for older processors, as a package. `evaluator/tests/gate.sh old-processor` tests the library.
 - A computer that started with this Nix as its `nix.package`, home-manager and nix-darwin.

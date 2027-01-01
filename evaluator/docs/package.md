@@ -75,14 +75,17 @@ Time of 3 runs and the median of the memory of all processes, on a busy computer
 | `nixos/release-small.nix`: 112 jobs | 182 to 252 s, 11.8 GiB | 34 to 48 s, 12.6 GiB | 19 to 38 s, 5.9 GiB |
 | a flake with 7 NixOS systems and 6 other jobs (memory not measured) | 22 to 34 s | 5 to 7 s | 13 to 16 s |
 
-The programs of Nixpkgs that use nix-eval-jobs take it as an argument: `hydra`, `nix-fast-build`, `nixpkgs-review` and `colmena`. In the
-configuration of NixOS above, this is Hydra with this package:
+The programs of Nixpkgs that use nix-eval-jobs are `hydra`, `nix-fast-build`, `nixpkgs-review`, `colmena` and `npb`. In the configuration of NixOS
+above, this overlay gives all of them this package:
 
-    services.hydra.package = pkgs.hydra.override {
-      nix-eval-jobs = inputs.iets.packages.${pkgs.stdenv.hostPlatform.system}.nix-eval-jobs;
-    };
+    nixpkgs.overlays = [
+      (final: prev: {
+        inherit (inputs.iets.packages.${final.stdenv.hostPlatform.system}) nix-eval-jobs;
+      })
+    ];
 
-The Nix and the daemon of the computer can stay as they are.
+For Hydra, `hydra.override { nix-eval-jobs = ...; }` is not enough: it changes only the version that Hydra shows, and Hydra still starts the
+nix-eval-jobs of Nixpkgs. The test `nixosTests.hydra` of Nixpkgs is good with the overlay. The Nix and the daemon of the computer can stay as they are.
 
 `evaluator/nix-eval-jobs/patches` has our changes. They and the package are under the license of nix-eval-jobs, GPL-3.0 (`LICENSE.GPL`).
 
@@ -105,8 +108,8 @@ Differences and limits:
 - Each worker has one thread of this evaluator, so few large jobs gain less than in `iets`, which uses all processors for them.
 - **`--check-cache-status` can be slower than in the original**, up to 3 times: nix-eval-jobs looks at all waiting jobs in each round, and with this
   evaluator more jobs wait. `--shallow-cache-status` is faster than in the original, but its lines do not say what must be built.
-- **A dynamic derivation** (`builtins.outputOf`) with `--no-instantiate`: the worker crashes, and nix-eval-jobs ends with status 1. Use
-  `NIX_EVAL_CORE=off`, or leave `--no-instantiate` out.
+- **A dynamic derivation** (`builtins.outputOf`) with `--no-instantiate`: if its .drv file is already in the store, the worker crashes, and
+  nix-eval-jobs ends with status 1. Use `NIX_EVAL_CORE=off`, or leave `--no-instantiate` out.
 
 ## Change nix-eval-jobs
 
@@ -125,7 +128,8 @@ The message of each commit is the path of its patch. Change the commits, for exa
     done
 
 - Each patch starts with a text that says what it changes and why. Change this text in the patch itself.
-- For a new patch, first write a file with this text and an empty line at the end. Then make the commit with its path.
+- For a new patch, first write a file with this text and an empty line at the end. Then make the commit with its path. At the end, `git add` the file
+  in this repository: a flake does not see a new file before this.
 - For a new version, `git rebase --onto vNEW v2.36.0`, and write the patches again with `vNEW..`. Write NEW into `evaluator/nix-eval-jobs/version`.
   Then `nix build .#nix-eval-jobs` stops, and says the new `hash` for `nix/nix-eval-jobs-with-libiets.nix`.
 - NEW must be a version for the Nix in `evaluator/nix/version`.
@@ -198,4 +202,4 @@ of the new version.
 
 - The form for older processors, as a package. `evaluator/tests/gate.sh old-processor` tests the library.
 - A computer that started with this Nix as its `nix.package`, home-manager and nix-darwin.
-- `nix-eval-jobs` as a package on `aarch64-linux` and `aarch64-darwin`, and a Hydra that uses it.
+- `nix-eval-jobs` as a package on `aarch64-linux` and `aarch64-darwin`.

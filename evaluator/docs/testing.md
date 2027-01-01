@@ -142,6 +142,8 @@ Some parts still say BAD there, and no value is wrong:
 - `errors-of-a-loop` of `garbage` needs more memory than its limit, and on macOS also `set-equal`, `set-names` and `text-trim`, and with 8 threads sometimes `loop-try` (75 to 80 MB, the limit is 76);
 - `ways/copies/equal-with-large-results` says "crash" in the part `collections`: a collection and a copy at each place need more than 8 minutes, and the
   limit is 4. It is the same on x86-64;
+- also in the part `collections` (x86-64), `ways/copies/many-useless-comparisons` needs 230 s, and the limit is 240 s. With 8 threads,
+  `eval-fail-derivation-structuredAttrs-stack-overflow` needs 18 s alone, and the limit is 40 s. On a busy computer, both say "crash";
 - `host/run.sh small` with 8 threads sometimes says "evaluator memory is full": 6 of 60 times on x86-64, and 28 of 120 times on the Neoverse N1. A
   package then starts again with one thread. With one thread it was good in 60 of 60 runs;
 - `edits/time` says "value" or "test" if its first runs need more than 3 seconds, as on a busy computer;

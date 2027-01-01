@@ -500,3 +500,11 @@ fault("failure-two-times", "ways failed-chain-of-derivations",
       ("eval/src/drv/content.rs", "if has_failed && self.is_helper() {", "if has_failed && self.par.stopped {"))
 fault("failure-of-another", "ways caught-failure-in-derivation",
       ("eval/src/drv/content.rs", "std::mem::replace(&mut self.drafts.has_failed, outer);", "self.drafts.has_failed;"))
+fault("sweep-forgets-the-new-part", "ways messages-of-helpers messages-of-two-steps",
+      ("eval/src/collect/mark.rs", "                self.spans.push(number);\n", ""))
+fault("sweep-forgets-the-old-part", "ways messages-of-helpers messages-of-two-steps",
+      ("eval/src/collect/mark.rs", "            self.spans.extend(span_in(state));\n", "            _ = span_in(state);\n"))
+fault("sweep-forgets-a-span-in-a-span", "unit nixeval --lib a_sweep_keeps_what_live_thunks_need",
+      ("eval/src/effects.rs", "                        if !has_bit(&self.spans, number as usize) {\n                            self.add_span(number);\n                        }\n", "                        _ = number;\n"))
+fault("span-from-before-a-sweep", "ways messages-of-helpers messages-of-two-steps",
+      ("eval/src/early.rs", "            (self.next, self.end, self.last_span) = (0, 0, None);\n            self.known.fill(Known::default());\n", ""))

@@ -45,6 +45,21 @@ impl Vm {
         Some(result)
     }
 
+    /// Whether the next collection frees what nobody needs of the logs, and whether it has to be one of the whole heap then. With a copy
+    /// of the heap, old numbers of spans can come back.
+    pub(super) fn sweeps_logs(&self, of_all: bool) -> bool {
+        let is_test = self.options.collect_stress != 0 && !of_all;
+        par::is_on() && self.collector.copy.is_none() && (is_test || self.early.table().needs_sweep(of_all))
+    }
+
+    pub(super) fn sweep_logs(&mut self, live: Vec<u32>) {
+        let was_full = self.early.table().is_full();
+        self.early.sweep(live);
+        if was_full && !self.early.table().is_full() {
+            self.par.team.need_help_again();
+        }
+    }
+
     /// The helpers may work until the heap has so many bytes, and some more: the main thread needs time to come to a safe point
     /// where a collection is of use.
     pub(super) fn let_helpers_use(&mut self, bytes: usize) {
@@ -63,6 +78,7 @@ impl Vm {
         if self.par.team.is_other_pause(&mut self.collector.last_pause) {
             // Its caches went away with its area.
             self.heap.forget_pieces();
+            self.early.forget_before_sweep();
             self.error = Errors::new();
             self.shapes.forget_plans();
             self.slow.forget_plans();

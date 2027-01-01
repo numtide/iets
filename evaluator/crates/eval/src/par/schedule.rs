@@ -544,6 +544,11 @@ impl Team {
         self.signs.too_deep.store(MOST_TOO_DEEP, Ordering::Relaxed);
     }
 
+    /// The contrary, when its reason is gone.
+    pub fn need_help_again(&self) {
+        self.signs.too_deep.store(0, Ordering::Relaxed);
+    }
+
     /// See `Turns::serves_main`.
     pub fn serves_main(&self) -> bool {
         let _lock = self.turns.lock();

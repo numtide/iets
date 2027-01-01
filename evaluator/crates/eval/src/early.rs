@@ -13,8 +13,9 @@
 
 use std::sync::Arc;
 
+use crate::ahead;
 use crate::builtins::messages::Kept;
-use crate::effects::{Effect, Rare, Span, Step, Table, Walk};
+use crate::effects::{Effect, Needed, Rare, Span, Step, Table, Walk};
 use crate::error::Failed;
 use crate::vm::Vm;
 use crate::word::{BodyId, FileId, Sym};
@@ -42,6 +43,8 @@ pub(crate) struct Early {
     said: u32,
     /// What the main thread still has to look at: a log, and a part of it.
     waiting: Vec<(u32, u32, u32)>,
+    /// `Table::sweeps` when this thread looked last.
+    sweeps: u32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -61,7 +64,7 @@ impl Early {
     /// For a helper thread. One with the same number can have been there before.
     pub(crate) fn again(&self, helper: u32) -> Early {
         let size = self.table.size(helper);
-        Early { size, ..Early::with(self.table.clone()) }
+        Early { size, sweeps: self.table.sweeps(), ..Early::with(self.table.clone()) }
     }
 
     fn with(table: Arc<Table>) -> Early {
@@ -76,6 +79,30 @@ impl Early {
             known: Box::new([Known::default(); KNOWN]),
             said: 0,
             waiting: Vec::new(),
+            sweeps: 0,
+        }
+    }
+
+    pub(crate) fn table(&self) -> &Table {
+        &self.table
+    }
+
+    /// For a collection that looks for what nobody needs: the numbers of the spans in the states of live thunks.
+    pub(crate) fn sweep(&mut self, live: impl IntoIterator<Item = u32>) {
+        debug_assert!(self.waiting.is_empty(), "no collection comes while the main thread uses a span");
+        let mut needed = Needed::new(&self.table);
+        live.into_iter().for_each(|number| needed.add(number));
+        needed.sweep();
+        self.forget_before_sweep();
+    }
+
+    /// The numbers of spans from before a sweep can be those of others now.
+    pub(crate) fn forget_before_sweep(&mut self) {
+        let sweeps = self.table.sweeps();
+        if self.sweeps != sweeps {
+            self.sweeps = sweeps;
+            (self.next, self.end, self.last_span) = (0, 0, None);
+            self.known.fill(Known::default());
         }
     }
 
@@ -117,18 +144,13 @@ impl Vm {
     }
 
     fn note_rare(&mut self, rare: Rare) {
-        let number = self.new_rare(rare);
+        let number = self.early.table.add_rare(self.par.me, rare);
         self.note_effect(Effect::Rare(number));
     }
 
-    fn new_rare(&mut self, rare: Rare) -> u32 {
-        let mut all = self.early.table.rare(self.par.me);
-        all.push(Some(rare));
-        all.len() as u32 - 1
-    }
-
-    /// This helper would print a message.
+    /// This helper would print a message. Its text is work ahead, too.
     pub(crate) fn keep_message(&mut self, message: Kept) {
+        ahead::note_made(message.bytes(), self.heap.root);
         self.note_rare(Rare::Message(message));
         self.early.said = self.early.size;
     }
@@ -197,7 +219,7 @@ impl Vm {
         if end == first + 1 {
             self.early.size = first;
         } else {
-            let number = self.new_rare(Rare::Walk(Walk { steps, end }));
+            let number = self.early.table.add_rare(self.par.me, Rare::Walk(Walk { steps, end }));
             self.early.table.replace(self.par.me, first, Effect::Rare(number));
         }
         self.early.last = self.early.size;
@@ -290,6 +312,8 @@ impl Vm {
             return Ok(Some(number));
         }
         let Some(number) = self.early.new_span(span) else {
+            // What the helpers do would be lost. After a sweep, they go on.
+            self.par.team.need_no_help();
             self.stop();
             return Err(Failed);
         };
@@ -366,7 +390,7 @@ impl Vm {
     /// `rest` is what comes after it in the log.
     fn need_rare(&mut self, rest: (u32, u32, u32), number: u32) {
         let (helper, _, end) = rest;
-        let rare = self.early.table.rare(helper)[number as usize].take();
+        let rare = self.early.table.take_rare(helper, number);
         let Some(Rare::Walk(Walk { mut steps, end: end_of_walk })) = rare else {
             self.early.waiting.push(rest);
             return match rare {

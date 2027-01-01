@@ -252,6 +252,7 @@ impl Vm {
             + self.error.bytes_of_kept() * ERRORS
             + self.shapes.bytes_made().0
             + self.slow.bytes_made()
+            + self.early.table().bytes_of_texts()
             + if native::host::is_there() { self.host.bytes(2 * ERRORS) } else { 0 }
     }
 

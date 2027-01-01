@@ -580,6 +580,40 @@ fn cache_key(
     let conf = cfg.configured_session().nix_conf.get()?;
     let cwd = cwd();
     let mut k = Key::new(subcommand);
+    // Every field is named here, so a new one does not compile until it is
+    // placed: in the key below, or in this list of what cannot change a
+    // result.
+    let EvalArgs {
+        strict: _,
+        json: _,
+        raw: _,
+        apply: _,
+        includes: _, // through `cfg.configured_search_path()`
+        args: _,
+        input: _,
+        more: _,      // the caller passes them as `more`
+        dump_drvs: _, // `setup_cache_with` decides
+        attr: _,
+        attrs: _,
+        lints: _, // these three through `cfg.configured_lints()`
+        lint_roots: _,
+        lint_scope: _,
+        workers: _,
+        timings: _,
+        no_tracing_cache: _,
+        no_ir_cache: _,
+        cache_dir: _,
+        flake_whole: _, // on for `eval-jobs` alone, and the command is in the key
+        pure: _,        // through `cfg.is_pure()`
+        reference_lock_file: _,
+        builds: _,  // through `cfg.is_building()`
+        builder: _, // where a build runs, not what it gives
+        env: _,     // the lint configuration, which is in the key
+    } = a;
+    // a run that may not build refuses an import whose output is missing
+    if !cfg.is_building() {
+        k.field("no-builds", b"");
+    }
     if cfg.is_pure() {
         k.field("pure-eval", b"1");
         // the root the evaluator enforces, which an embedder may have set

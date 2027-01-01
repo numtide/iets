@@ -241,7 +241,10 @@ A derivation output the run built, and anything read below it, is not an
 observation. The derivation fixes the output, and the derivation follows
 from what the run did observe. So a hit needs no output and no builder, even
 after a garbage collection. This assumes, as Nix does, that a rebuild gives
-the same files. `--no-tracing-cache` evaluates and builds again.
+the same files. `--no-tracing-cache` evaluates and builds again. A run that
+may not build is the exception: it cannot make the output again, so the
+output and what it reads below it stay observations, and its entry is no hit
+once the output is gone. The same holds for a copy in the outputs cache.
 
 A fetch records the kind of its store path only after it checked that the
 path is valid. A hit only stats the path again and asks no daemon: a valid
@@ -280,9 +283,11 @@ The key is computed from the command *before* evaluation: the build id, the
 subcommand, the expression, or the path of the file or the flake directory,
 the `--arg` pairs, `-A`, `--strict`, `--json`, `--raw`, the lint levels, the
 search path, `builtins.currentSystem`, `builtins.storeDir`, and the working
-directory only when a relative path literal can reach it. `--workers`,
-`--builder`, `--timings` and `--dry-run` are not in the key: they do not
-change the answer.
+directory only when a relative path literal can reach it. A run that may
+not build what an import from derivation needs, such as one with
+`--readonly-mode`, has that in its key too: it fails where a run that builds
+gives a value. `--workers`, `--builder`, `--timings` and `--dry-run` are not
+in the key: they do not change the answer.
 
 The key names the file by its path, and the same goes for a flake's
 `flake.nix` and `flake.lock`. They are in the read set like any other file,

@@ -265,6 +265,109 @@ fn a_cache_hit_needs_no_output() {
     assert!(Path::new(path).exists());
 }
 
+/// A read-only run builds nothing. After a recorded run built the output and
+/// the output is gone, a read-only run must refuse as it does with no cache.
+#[test]
+fn a_read_only_run_does_not_replay_a_build() {
+    let s = store!();
+    fixture(&s);
+    s.write(
+        "import.nix",
+        r#"let d = import ./drv.nix "rocache.nix" "echo 7 > $out"; in { v = import d; p = d.outPath; }"#,
+    );
+    let args = ["--json", "--strict", "--timings", "import.nix"];
+    let cold = eval(&s, &args);
+    let v: serde_json::Value = serde_json::from_str(&out(cold)).unwrap();
+    let path = v["p"].as_str().unwrap();
+    s.nix_store(&["--delete", path]);
+    assert!(!Path::new(path).exists());
+
+    let fresh = eval(
+        &s,
+        &[&["--readonly-mode", "--no-tracing-cache"], &args[..]].concat(),
+    );
+    assert!(
+        !fresh.status.success(),
+        "fresh read-only run: {}",
+        stderr(&fresh)
+    );
+
+    let cached = eval(&s, &[&["--readonly-mode"], &args[..]].concat());
+    let err = stderr(&cached);
+    assert!(
+        !cached.status.success(),
+        "a read-only run with the cache printed {} ({err})",
+        stdout(&cached)
+    );
+}
+
+/// A read-only run that found the output records that it read it: its own
+/// entry is a hit while the output is there, and no longer once it is gone.
+#[test]
+fn a_read_only_run_does_not_replay_itself_without_the_output() {
+    let s = store!();
+    fixture(&s);
+    s.write(
+        "import.nix",
+        r#"let d = import ./drv.nix "roself.nix" "echo 7 > $out"; in { v = import d; p = d.outPath; }"#,
+    );
+    let args = ["--json", "--strict", "--timings", "import.nix"];
+    let built = out(eval(&s, &args));
+    let v: serde_json::Value = serde_json::from_str(&built).unwrap();
+    let path = v["p"].as_str().unwrap();
+
+    let read_only = || eval(&s, &[&["--readonly-mode"], &args[..]].concat());
+    assert_eq!(out(read_only()), built);
+    let again = read_only();
+    let err = stderr(&again);
+    assert_eq!(out(again), built);
+    assert!(err.contains("cache: hit"), "{err}");
+
+    s.nix_store(&["--delete", path]);
+    assert!(!Path::new(path).exists());
+    let gone = read_only();
+    let err = stderr(&gone);
+    assert!(
+        !gone.status.success(),
+        "a read-only run without the output printed {} ({err})",
+        stdout(&gone)
+    );
+}
+
+/// A path seen missing below an output is still missing once the output
+/// is gone, so the entry has to hold that the output itself was there.
+#[test]
+fn a_read_only_run_that_saw_a_path_missing_needs_the_output() {
+    let s = store!();
+    fixture(&s);
+    s.write(
+        "import.nix",
+        r#"let d = import ./drv.nix "romiss" "mkdir $out"; in { v = builtins.pathExists "${d}/nothing"; p = d.outPath; }"#,
+    );
+    let args = ["--json", "--strict", "--timings", "import.nix"];
+    let built = out(eval(&s, &args));
+    let v: serde_json::Value = serde_json::from_str(&built).unwrap();
+    assert_eq!(v["v"], false);
+    let path = v["p"].as_str().unwrap();
+
+    let read_only = || eval(&s, &[&["--readonly-mode"], &args[..]].concat());
+    assert_eq!(out(read_only()), built);
+    let again = read_only();
+    let err = stderr(&again);
+    assert_eq!(out(again), built);
+    assert!(err.contains("cache: hit"), "{err}");
+
+    s.nix_store(&["--delete", path]);
+    assert!(!Path::new(path).exists());
+    let gone = read_only();
+    let err = stderr(&gone);
+    assert!(
+        !gone.status.success(),
+        "a read-only run without the output printed {} ({err})",
+        stdout(&gone)
+    );
+}
+
 /// primops.cc:realiseContext allows the whole closure.
 #[test]
 fn a_pure_evaluation_reads_the_closure_of_an_output() {
@@ -501,6 +604,38 @@ in {
     let err = stderr(&hit);
     assert_eq!(out(hit), cold);
     assert!(err.contains("cache: hit"), "{err}");
+}
+
+/// A read-only run that read the copy has no hit once the copy is gone.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_read_only_run_does_not_replay_itself_without_the_copy() {
+    let s = store!();
+    fixture(&s);
+    let b = s.builder("rofar", &[]);
+    s.write(
+        "far.nix",
+        r#"import (import ./drv.nix "rofar.nix" "echo 7 > $out")"#,
+    );
+    let url = b.url();
+    let args = ["--builder", &url, "--timings", "far.nix"];
+    assert_eq!(out(eval(&s, &args)), "7");
+
+    let read_only = || eval(&s, &[&["--readonly-mode"], &args[..]].concat());
+    assert_eq!(out(read_only()), "7");
+    let again = read_only();
+    let err = stderr(&again);
+    assert_eq!(out(again), "7");
+    assert!(err.contains("cache: hit"), "{err}");
+
+    fs::remove_dir_all(s.dir().join("cache/iets/outputs")).unwrap();
+    let gone = read_only();
+    let err = stderr(&gone);
+    assert!(
+        !gone.status.success(),
+        "a read-only run without the copy printed {} ({err})",
+        stdout(&gone)
+    );
 }
 
 /// A pure evaluation reads the closure of a copied output, also where the

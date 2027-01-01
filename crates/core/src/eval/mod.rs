@@ -814,6 +814,12 @@ impl EvalConfig {
         self
     }
 
+    /// The value [`EvalConfig::builds`] settled on. The tracing-cache key
+    /// needs it: a command may turn builds on or off after its arguments.
+    pub fn is_building(&self) -> bool {
+        self.builds
+    }
+
     /// `--builder`. `None` falls back to the `builder` setting, then to
     /// nix.conf's `store`.
     pub fn builder(mut self, url: Option<String>) -> EvalConfig {

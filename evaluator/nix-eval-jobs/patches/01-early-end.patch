@@ -1,0 +1,80 @@
+collector: a worker that ends before its signal is no error
+
+If all workers together need more than the memory budget, the collector ends the largest busy worker and tries its job again. That worker can end by
+itself at the same moment, because it finished its job and needs more than its share. Then the whole evaluation stopped with "evaluation worker
+exited with 0".
+
+Needs no change to Nix.
+
+diff --git a/src/nix-eval-jobs.cc b/src/nix-eval-jobs.cc
+index 4e9aa9e5834bbb2b4c9b2f0918d1f5948bcb95d3..685706dd2051555d97684a0c113d9c6f09f05246 100644
+--- a/src/nix-eval-jobs.cc
++++ b/src/nix-eval-jobs.cc
+@@ -482,6 +482,10 @@ class Scheduler {
+             resetWorker(idx);
+             return;
+         }
++        if (w.phase == Phase::Killed) { // or it ended before the signal
++            onKilled(idx);
++            return;
++        }
+         const std::string doing =
+             w.running() ? "evaluating '" + joinAttrPath(w.attrPath) + "'"
+                         : "starting worker";
+diff --git a/tests-functional/test_eval.py b/tests-functional/test_eval.py
+index 88bc146aececb1233e50b905a3bfc91d06ace8ed..1c037ab2736a637505da087ceb64c3bc4af6ae9c 100644
+--- a/tests-functional/test_eval.py
++++ b/tests-functional/test_eval.py
+@@ -8,8 +8,10 @@ import http.server
+ import json
+ import os
+ import shutil
++import signal
+ import subprocess
+ import threading
++import time
+ from pathlib import Path
+ from tempfile import TemporaryDirectory
+ from typing import Any
+@@ -1065,6 +1067,41 @@ def test_workers_do_not_race_flake_fetch(tmp_path: Path) -> None:
+     assert "waiting for another Nix process" not in res.stderr, res.stderr
+ 
+ 
++def test_worker_ends_before_it_is_killed() -> None:
++    """A worker above its share ends after its job. If the memory budget is
++    exceeded at that moment, the worker is chosen, but the signal is late."""
++    expr = """{
++      job = builtins.seq (builtins.trace "started" null) (derivation {
++        name = "job-${toString (builtins.length (builtins.genList (x: x) 1000000))}";
++        system = "x86_64-linux";
++        builder = "/bin/sh";
++      });
++    }"""
++    with subprocess.Popen(
++        [
++            str(BIN),
++            "--max-memory-size",
++            "1",
++            "--no-instantiate",
++            *COMMON_FLAGS,
++            "--expr",
++            expr,
++        ],
++        text=True,
++        stdout=subprocess.PIPE,
++        stderr=subprocess.PIPE,
++    ) as proc:
++        assert proc.stdout is not None and proc.stderr is not None
++        assert any("started" in line for line in proc.stderr)
++        proc.send_signal(signal.SIGSTOP)
++        time.sleep(1)  # the worker ends
++        proc.send_signal(signal.SIGCONT)
++        stdout, stderr = proc.communicate()
++    assert proc.returncode == 0, stderr
++    assert "killing worker" in stderr
++    assert [json.loads(line)["attr"] for line in stdout.splitlines()] == ["job"]
++
++
+ def test_memory_budget_evicts_and_reports_fat_attr() -> None:
+     """A job that cannot fit the budget even alone becomes a per-attr
+     error instead of aborting the whole run. Siblings still succeed."""

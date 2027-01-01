@@ -1,0 +1,648 @@
+worker: no JSON trees for text that it only prints
+
+The worker printed each value of `meta` as JSON, parsed this text, copied the tree two times and printed it again. It did the same with the result of
+`--apply`. Now these values stay text. The lines do not change: the names in them are sorted as before.
+
+Needs no change to Nix.
+
+diff --git a/src/drv.cc b/src/drv.cc
+index 17f0cb9c830f1913170c4d0e097ea0cd169d6a72..be70e2a138b079e0f0501eeb5ff3438224ced87f 100644
+--- a/src/drv.cc
++++ b/src/drv.cc
+@@ -75,8 +75,8 @@ auto queryOutputs(nix::PackageInfo &packageInfo, nix::EvalState &state,
+ }
+ 
+ auto queryMeta(nix::PackageInfo &packageInfo, nix::EvalState &state)
+-    -> std::optional<nlohmann::json> {
+-    nlohmann::json meta_;
++    -> JsonFields {
++    JsonFields meta;
+     for (const auto &metaName : packageInfo.queryMetaNames()) {
+         nix::NixStringContext context;
+         std::stringstream stream;
+@@ -90,9 +90,9 @@ auto queryMeta(nix::PackageInfo &packageInfo, nix::EvalState &state)
+         nix::printValueAsJSON(state, true, *metaValue, nix::noPos, stream,
+                               context);
+ 
+-        meta_[metaName] = nlohmann::json::parse(stream.str());
++        meta.emplace(metaName, std::move(stream).str());
+     }
+-    return meta_;
++    return meta;
+ }
+ 
+ auto queryInputDrvs(const nix::Derivation &drv)
+@@ -109,8 +109,24 @@ auto queryInputDrvs(const nix::Derivation &drv)
+     return drvs;
+ }
+ 
++auto dump(const nlohmann::json &value) -> std::string { return value.dump(); }
++
+ } // namespace
+ 
++auto dumpFields(const JsonFields &fields) -> std::string {
++    std::string text = "{";
++    for (const auto &[name, value] : fields) {
++        if (text.size() > 1) {
++            text += ',';
++        }
++        text += dump(name);
++        text += ':';
++        text += value;
++    }
++    text += '}';
++    return text;
++}
++
+ /* The fields of a derivation that are printed in json form */
+ auto Drv::fromPackageInfo(std::string &attrPath, nix::EvalState &state,
+                           nix::PackageInfo &packageInfo, MyArgs &args,
+@@ -167,43 +183,26 @@ auto Drv::fromPackageInfo(std::string &attrPath, nix::EvalState &state,
+     return result;
+ }
+ 
+-namespace nlohmann {
+-
+-using nix::get;
+-using nix::getBoolean;
+-using nix::getObject;
+-using nix::getString;
+-using nix::valueAt;
+-
+-void adl_serializer<Constituents>::to_json(json &res, const Constituents &val) {
+-    res = json{
+-        {"constituents", val.constituents},
+-        {"namedConstituents", val.namedConstituents},
+-        {"globConstituents", val.globConstituents},
++auto jsonFields(const Constituents &val) -> JsonFields {
++    return {
++        {"constituents", dump(val.constituents)},
++        {"globConstituents", dump(val.globConstituents)},
++        {"namedConstituents", dump(val.namedConstituents)},
+     };
+ }
+ 
+-auto adl_serializer<Constituents>::from_json(const json &_json)
+-    -> Constituents {
+-    const auto &json = getObject(_json);
+-
+-    Constituents result;
+-    if (const auto *constituents = get(json, "constituents")) {
+-        result.constituents = *constituents;
+-    }
+-    if (const auto *named = get(json, "namedConstituents")) {
+-        result.namedConstituents = *named;
+-    }
+-    if (const auto *glob = get(json, "globConstituents")) {
+-        result.globConstituents = getBoolean(*glob);
+-    }
+-    return result;
+-}
++auto jsonFields(const Drv &drv) -> JsonFields {
++    const nix::StoreDirConfig storeDirConfig{drv.storeDir};
+ 
+-void adl_serializer<Drv>::to_json(json &res, const Drv &drv) {
+-    nix::StoreDirConfig const storeDirConfig{drv.storeDir};
++    auto printPaths = [&](const auto &paths) -> std::string {
++        auto res = nlohmann::json::array();
++        for (const auto &path : paths) {
++            res.push_back(storeDirConfig.printStorePath(path));
++        }
++        return res.dump();
++    };
+ 
+-    json outputs;
++    nlohmann::json outputs;
+     for (const auto &[name, optPath] : drv.outputs) {
+         if (optPath) {
+             outputs[name] = storeDirConfig.printStorePath(*optPath);
+@@ -212,59 +211,81 @@ void adl_serializer<Drv>::to_json(json &res, const Drv &drv) {
+         }
+     }
+ 
+-    res = json{
+-        {"name", drv.name},
+-        {"storeDir", drv.storeDir},
+-        {"system", drv.system},
+-        {"drvPath", storeDirConfig.printStorePath(drv.drvPath)},
+-        {"outputs", std::move(outputs)},
+-    };
+-
+-    if (drv.meta.has_value()) {
+-        res["meta"] = drv.meta.value();
+-    }
++    auto res = jsonFields(drv.constituents);
++    res["drvPath"] = dump(storeDirConfig.printStorePath(drv.drvPath));
+     if (drv.inputDrvs) {
+-        json inputDrvs = json::object();
++        auto inputDrvs = nlohmann::json::object();
+         for (const auto &[path, outputNames] : *drv.inputDrvs) {
+             inputDrvs[storeDirConfig.printStorePath(path)] = outputNames;
+         }
+-        res["inputDrvs"] = std::move(inputDrvs);
++        res["inputDrvs"] = inputDrvs.dump();
+     }
+-
++    if (drv.meta) {
++        res["meta"] = drv.meta->empty() ? "null" : dumpFields(*drv.meta);
++    }
++    res["name"] = dump(drv.name);
++    res["outputs"] = outputs.dump();
+     if (drv.requiredSystemFeatures) {
+-        res["requiredSystemFeatures"] = drv.requiredSystemFeatures.value();
++        res["requiredSystemFeatures"] = dump(*drv.requiredSystemFeatures);
+     }
+-
+-    res.update(json(drv.constituents));
++    res["storeDir"] = dump(drv.storeDir);
++    res["system"] = dump(drv.system);
+ 
+     if (drv.cacheStatus != Drv::CacheStatus::Unknown) {
+         // Deprecated field
+-        res["isCached"] = drv.cacheStatus == Drv::CacheStatus::Cached ||
+-                          drv.cacheStatus == Drv::CacheStatus::Local;
++        res["isCached"] = dump(drv.cacheStatus == Drv::CacheStatus::Cached ||
++                               drv.cacheStatus == Drv::CacheStatus::Local);
+ 
+         switch (drv.cacheStatus) {
+         case Drv::CacheStatus::Cached:
+-            res["cacheStatus"] = "cached";
++            res["cacheStatus"] = dump("cached");
+             break;
+         case Drv::CacheStatus::Local:
+-            res["cacheStatus"] = "local";
++            res["cacheStatus"] = dump("local");
+             break;
+         default:
+-            res["cacheStatus"] = "notBuilt";
++            res["cacheStatus"] = dump("notBuilt");
+             break;
+         }
+-        res["neededBuilds"] = json::array();
+-        for (const auto &path : drv.neededBuilds) {
+-            res["neededBuilds"].push_back(storeDirConfig.printStorePath(path));
+-        }
+-        res["neededSubstitutes"] = json::array();
+-        for (const auto &path : drv.neededSubstitutes) {
+-            res["neededSubstitutes"].push_back(
+-                storeDirConfig.printStorePath(path));
+-        }
++        res["neededBuilds"] = printPaths(drv.neededBuilds);
++        res["neededSubstitutes"] = printPaths(drv.neededSubstitutes);
+         // TODO: is it useful to include "unknown" paths at all?
+-        // res["unknown"] = drv.unknownPaths;
++        // res["unknown"] = printPaths(drv.unknownPaths);
++    }
++    return res;
++}
++
++namespace nlohmann {
++
++using nix::get;
++using nix::getBoolean;
++using nix::getObject;
++using nix::getString;
++using nix::valueAt;
++
++auto adl_serializer<Constituents>::from_json(const json &_json)
++    -> Constituents {
++    const auto &json = getObject(_json);
++
++    Constituents result;
++    if (const auto *constituents = get(json, "constituents")) {
++        result.constituents = *constituents;
++    }
++    if (const auto *named = get(json, "namedConstituents")) {
++        result.namedConstituents = *named;
++    }
++    if (const auto *glob = get(json, "globConstituents")) {
++        result.globConstituents = getBoolean(*glob);
++    }
++    return result;
++}
++
++static auto dumpEach(const json &object) -> JsonFields {
++    JsonFields fields;
++    for (const auto &[name, value] : object.items()) {
++        fields.emplace(name, value.dump());
+     }
++    return fields;
+ }
+ 
+ auto adl_serializer<Drv>::from_json(const json &_json) -> Drv {
+@@ -297,7 +318,7 @@ auto adl_serializer<Drv>::from_json(const json &_json) -> Drv {
+     };
+ 
+     if (const auto *meta = get(json, "meta")) {
+-        drv.meta = *meta;
++        drv.meta = dumpEach(*meta);
+     }
+     if (const auto *inputDrvsJson = get(json, "inputDrvs")) {
+         std::map<nix::StorePath, std::set<std::string>> inputDrvs;
+diff --git a/src/drv.hh b/src/drv.hh
+index 12b5523eb917a9870c9087c7630994d3fb635c09..2ee2bfe4c3692195c952ed46603d8e7aabf32d5a 100644
+--- a/src/drv.hh
++++ b/src/drv.hh
+@@ -19,6 +19,12 @@
+ 
+ #include "eval-args.hh"
+ 
++/* An object whose values are JSON text. nlohmann::json sorts the names of an
++   object, and so does this. */
++using JsonFields = std::map<std::string, std::string>;
++
++auto dumpFields(const JsonFields &fields) -> std::string;
++
+ namespace nix {
+ class EvalState;
+ struct PackageInfo;
+@@ -68,7 +74,8 @@ struct Drv {
+         Unknown
+     } cacheStatus = CacheStatus::Unknown;
+ 
+-    std::optional<nlohmann::json> meta = std::nullopt;
++    /* Text, because nobody looks into it on its way to the output. */
++    std::optional<JsonFields> meta = std::nullopt;
+ 
+     /**
+      * Aggregate job constituents.
+@@ -81,5 +88,10 @@ struct Drv {
+     bool operator==(const Drv &) const = default;
+ };
+ 
+-JSON_IMPL(Constituents)
+-JSON_IMPL(Drv)
++auto jsonFields(const Constituents &val) -> JsonFields;
++auto jsonFields(const Drv &drv) -> JsonFields;
++
++namespace nlohmann {
++template <> JSON_IMPL_INNER_FROM(Constituents);
++template <> JSON_IMPL_INNER_FROM(Drv);
++} // namespace nlohmann
+diff --git a/src/nix-eval-jobs.cc b/src/nix-eval-jobs.cc
+index 680aecd07bbf55b1eb694a653ed45b9af08d05ef..d484ead6265d7716dd139606bf533eadc6e3b1a5 100644
+--- a/src/nix-eval-jobs.cc
++++ b/src/nix-eval-jobs.cc
+@@ -134,7 +134,7 @@ void emitLine(nix::Sync<JobMap> &jobs, const std::string &attr,
+ 
+ void emitResponse(nix::Sync<JobMap> &jobs, const Response &response) {
+     emitLine(jobs, response.attr, summarize(response),
+-             nlohmann::json(response).dump());
++             dumpFields(jsonFields(response)));
+ }
+ 
+ void emitError(nix::Sync<JobMap> &jobs, const nlohmann::json &attrPath,
+diff --git a/src/response.cc b/src/response.cc
+index 176f7e5d88d4e60aa40a3f1c2bd17507ec56eb44..711fe7e968974f57217a11e3f4ef81864d66406e 100644
+--- a/src/response.cc
++++ b/src/response.cc
+@@ -80,53 +80,55 @@ auto summarize(const Response &response) -> nlohmann::json {
+         response.payload);
+ }
+ 
+-namespace nlohmann {
++auto jsonFields(const Response &response) -> JsonFields {
++    using nlohmann::json;
+ 
+-using nix::get;
+-using nix::getBoolean;
+-using nix::getObject;
+-using nix::getString;
+-using nix::getUnsigned;
+-using nix::overloaded;
+-using nix::valueAt;
+-
+-void adl_serializer<Response>::to_json(json &res, const Response &response) {
+-    res = json{
+-        {"attr", response.attr},
+-        {"attrPath", response.attrPath},
++    JsonFields res{
++        {"attr", json(response.attr).dump()},
++        {"attrPath", json(response.attrPath).dump()},
+     };
+-    if (!response.warnings.empty()) {
+-        res["warnings"] = response.warnings;
+-    }
+-    if (!response.traces.empty()) {
+-        res["traces"] = response.traces;
+-    }
+-    if (response.stats) {
+-        res["stats"] = json{
+-            {"wallMs", response.stats->wallMs},
+-            {"allocBytes", response.stats->allocBytes},
+-        };
+-    }
+-
+-    std::visit(overloaded{
++    std::visit(nix::overloaded{
+                    [&](const Response::Job &job) -> void {
+                        // Merge Drv fields at the top level (flat structure)
+-                       res.update(json(job.drv));
++                       res.merge(jsonFields(job.drv));
+                        if (job.extraValue) {
+                            res["extraValue"] = *job.extraValue;
+                        }
+                    },
+                    [&](const Response::Attrs &attrs) -> void {
+-                       res["attrs"] = attrs.attrs;
++                       res["attrs"] = json(attrs.attrs).dump();
+                    },
+                    [&](const Response::Error &error) -> void {
+-                       res["error"] = error.error;
+-                       res["fatal"] = error.fatal;
++                       res["error"] = json(error.error).dump();
++                       res["fatal"] = json(error.fatal).dump();
+                    },
+                },
+                response.payload);
++    if (response.stats) {
++        const json stats{
++            {"wallMs", response.stats->wallMs},
++            {"allocBytes", response.stats->allocBytes},
++        };
++        res["stats"] = stats.dump();
++    }
++    if (!response.traces.empty()) {
++        res["traces"] = json(response.traces).dump();
++    }
++    if (!response.warnings.empty()) {
++        res["warnings"] = json(response.warnings).dump();
++    }
++    return res;
+ }
+ 
++namespace nlohmann {
++
++using nix::get;
++using nix::getBoolean;
++using nix::getObject;
++using nix::getString;
++using nix::getUnsigned;
++using nix::valueAt;
++
+ auto adl_serializer<Response>::from_json(const json &_json) -> Response {
+     const auto &json = getObject(_json);
+ 
+@@ -168,9 +170,9 @@ auto adl_serializer<Response>::from_json(const json &_json) -> Response {
+     }
+     if (get(json, "drvPath") != nullptr) {
+         auto drv = adl_serializer<Drv>::from_json(_json);
+-        std::optional<nlohmann::json> extraValue;
++        std::optional<std::string> extraValue;
+         if (const auto *extra = get(json, "extraValue")) {
+-            extraValue = *extra;
++            extraValue = extra->dump();
+         }
+         return makeResponse(Response::Job{
+             std::move(drv),
+diff --git a/src/response.hh b/src/response.hh
+index 73b5872da8aabff7a0c6419cfe39aac31e0629b2..c47a021f3d6d1664d814a4030cd886a6704582a3 100644
+--- a/src/response.hh
++++ b/src/response.hh
+@@ -28,7 +28,7 @@ struct Response {
+ 
+     struct Job {
+         Drv drv;
+-        std::optional<nlohmann::json> extraValue;
++        std::optional<std::string> extraValue; // JSON text
+         bool operator==(const Job &) const = default;
+     };
+ 
+@@ -81,4 +81,9 @@ auto joinAttrPath(const nlohmann::json &attrPath) -> std::string;
+    does. */
+ auto summarize(const Response &response) -> nlohmann::json;
+ 
+-JSON_IMPL(Response)
++/* The line that is printed for a response. */
++auto jsonFields(const Response &response) -> JsonFields;
++
++namespace nlohmann {
++template <> JSON_IMPL_INNER_FROM(Response);
++} // namespace nlohmann
+diff --git a/src/worker.cc b/src/worker.cc
+index 05ba59defab2068287bd273498b4669b1c1fa054..c0ac7421303ebde8378299a8ff2bc44f51d73093 100644
+--- a/src/worker.cc
++++ b/src/worker.cc
+@@ -186,11 +186,7 @@ auto extractConstituents(nix::EvalState &state, nix::Value *value,
+ }
+ 
+ auto applyExprToValue(nix::EvalState &state, nix::Value *value,
+-                      const std::string &applyExpr) -> nlohmann::json {
+-    if (applyExpr.empty()) {
+-        return nlohmann::json{};
+-    }
+-
++                      const std::string &applyExpr) -> std::string {
+     auto *expr = state.parseExprFromString(applyExpr, state.rootPath("."));
+ 
+     nix::Value vApply;
+@@ -204,7 +200,7 @@ auto applyExprToValue(nix::EvalState &state, nix::Value *value,
+     std::stringstream stream;
+     nix::printValueAsJSON(state, true, vRes, nix::noPos, stream, context);
+ 
+-    return nlohmann::json::parse(stream.str());
++    return std::move(stream).str();
+ }
+ 
+ auto registerGCRoot(nix::EvalState &state, const Drv &drv, const MyArgs &args)
+@@ -258,7 +254,7 @@ auto processDerivation(nix::EvalState &state, nix::Value *value,
+ 
+     auto constituents = extractConstituents(state, value, args);
+ 
+-    std::optional<nlohmann::json> extraValue;
++    std::optional<std::string> extraValue;
+     if (!args.applyExpr.empty()) {
+         extraValue = applyExprToValue(state, value, args.applyExpr);
+     }
+@@ -410,7 +406,7 @@ auto processJobRequest(Evaluator &evaluator, LineReader &fromReader,
+         .traces = std::move(logs.traces),
+         .stats = stats,
+     };
+-    auto answer = nlohmann::json(response).dump();
++    auto answer = dumpFields(jsonFields(response));
+     if (!std::holds_alternative<Response::Attrs>(response.payload)) {
+         answer = summarize(response).dump() + MSG_SUMMARY_END + answer;
+     }
+diff --git a/tests-functional/assets/odd-meta.nix b/tests-functional/assets/odd-meta.nix
+new file mode 100644
+index 0000000000000000000000000000000000000000..e70f1517f4f1621f7a06443a96ca40f3f3f8b501
+--- /dev/null
++++ b/tests-functional/assets/odd-meta.nix
+@@ -0,0 +1,46 @@
++let
++  mk =
++    name: meta:
++    derivation {
++      inherit name;
++      system = "x86_64-linux";
++      builder = "/bin/sh";
++    }
++    // {
++      inherit meta;
++    };
++in
++{
++  values = mk "values" {
++    text = "quote \" backslash \\ tab \t newline \n é 漢 😀";
++    "key \" é" = "";
++    floats = [
++      0.1
++      1.0
++      (-0.0)
++      1.0e100
++    ];
++    big = 9223372036854775807;
++    nested = {
++      z = [
++        [ ]
++        { }
++        true
++        false
++      ];
++      a = 1;
++    };
++  };
++  skipped = mk "skipped" {
++    function = x: x;
++    nothing = null;
++    list = [ null ];
++    kept = "yes";
++  };
++  only-skipped = mk "only-skipped" { nothing = null; };
++  failing = mk "failing" {
++    a = 1;
++    b = throw "meta failed";
++  };
++  no-meta = removeAttrs (mk "no-meta" null) [ "meta" ];
++}
+diff --git a/tests-functional/test_eval.py b/tests-functional/test_eval.py
+index 1c037ab2736a637505da087ceb64c3bc4af6ae9c..c24e20937caca6c2448af0fb3618e7fb50898120 100644
+--- a/tests-functional/test_eval.py
++++ b/tests-functional/test_eval.py
+@@ -151,6 +151,31 @@ def test_odd_attribute_names_and_cycles() -> None:
+     assert "cycle.again.ok" not in results
+ 
+ 
++def test_lines_are_sorted_compact_json() -> None:
++    res = run_plain(
++        "odd-meta.nix", "--meta", "--apply", """drv: { version = 1.5; name = "é ${drv.name}"; }"""
++    )
++    assert res.returncode == 0, res.stderr
++    lines = res.stdout.splitlines()
++    for line in lines:
++        assert line == json.dumps(
++            json.loads(line), sort_keys=True, separators=(",", ":"), ensure_ascii=False
++        )
++    results = {r["attr"]: r for r in map(json.loads, lines)}
++    assert results["values"]["extraValue"] == {"name": "é values", "version": 1.5}
++    assert results["values"]["meta"] == {
++        "text": 'quote " backslash \\ tab \t newline \n é 漢 😀',
++        'key " é': "",
++        "floats": [0.1, 1.0, -0.0, 1e100],
++        "big": 9223372036854775807,
++        "nested": {"z": [[], {}, True, False], "a": 1},
++    }
++    assert results["skipped"]["meta"] == {"kept": "yes"}
++    assert results["only-skipped"]["meta"] is None
++    assert results["no-meta"]["meta"] is None
++    assert "meta failed" in results["failing"]["error"]
++
++
+ def test_closed_stdout_aborts() -> None:
+     proc = subprocess.Popen(
+         [str(BIN), "--workers", "1", str(TEST_ROOT / "assets" / "odd-names.nix")],
+diff --git a/tests-unit/json.cc b/tests-unit/json.cc
+index b1b92b8d7b6ef2b494a3b3b12d4b9b896dbdf068..96acba7a50582dee86a48998bbfb197783babb6c 100644
+--- a/tests-unit/json.cc
++++ b/tests-unit/json.cc
+@@ -1,11 +1,13 @@
+ #include <filesystem>
+ #include <gtest/gtest.h>
+ 
++#include <nix/util/file-system.hh>
+ #include <nix/util/tests/characterization.hh>
+ #include <nix/util/tests/json-characterization.hh>
+ #include <nix/util/tests/test-data.hh>
+ #include <nlohmann/json_fwd.hpp>
+ #include <optional>
++#include <string>
+ #include <string_view>
+ #include <utility>
+ 
+@@ -14,6 +16,23 @@
+ 
+ using nlohmann::json;
+ 
++namespace {
++/* Like nix::writeJsonTest, for text. nlohmann::json is the reference for
++   the order of the names and for the format of the values. */
++void writeTextTest(nix::CharacterizationTest &test, std::string_view testStem,
++                   const JsonFields &fields) {
++    test.writeTest(
++        std::string(testStem) + ".json",
++        [&]() -> std::string { return dumpFields(fields); },
++        [](const auto &file) -> std::string {
++            return json::parse(nix::readFile(file)).dump();
++        },
++        [](const auto &file, const auto &got) -> void {
++            nix::writeFile(file, json::parse(got).dump(2) + "\n");
++        });
++}
++} // namespace
++
+ /* --------------------------------------------------------------------------
+  * Constituents
+  * --------------------------------------------------------------------------*/
+@@ -41,7 +60,7 @@ TEST_F(ConstituentsJsonTest, roundTrip) {
+         .globConstituents = true,
+     };
+     readJsonTest("full", val);
+-    writeJsonTest("full", val);
++    writeTextTest(*this, "full", jsonFields(val));
+ }
+ 
+ /* --------------------------------------------------------------------------
+@@ -70,7 +89,7 @@ TEST_P(DrvJsonTest, fromJson) {
+ 
+ TEST_P(DrvJsonTest, toJson) {
+     const auto &[name, value] = GetParam();
+-    writeJsonTest(name, value);
++    writeTextTest(*this, name, jsonFields(value));
+ }
+ 
+ INSTANTIATE_TEST_SUITE_P(
+@@ -169,9 +188,9 @@ INSTANTIATE_TEST_SUITE_P(
+                 .unknownPaths = {},
+                 .cacheStatus = Drv::CacheStatus::Local,
+                 .meta =
+-                    json{
+-                        {"description", "A package"},
+-                        {"license", "MIT"},
++                    JsonFields{
++                        {"description", R"("A package")"},
++                        {"license", R"("MIT")"},
+                     },
+                 .constituents =
+                     {
+@@ -208,7 +227,7 @@ TEST_P(ResponseJsonTest, fromJson) {
+ 
+ TEST_P(ResponseJsonTest, toJson) {
+     const auto &[name, value] = GetParam();
+-    writeJsonTest(name, value);
++    writeTextTest(*this, name, jsonFields(value));
+ }
+ 
+ INSTANTIATE_TEST_SUITE_P(
+@@ -267,11 +286,7 @@ INSTANTIATE_TEST_SUITE_P(
+                                 .unknownPaths = {},
+                                 .constituents = {},
+                             },
+-                        .extraValue =
+-                            json{
+-                                {"version", "1.0"},
+-                                {"custom", true},
+-                            },
++                        .extraValue = R"({"custom":true,"version":"1.0"})",
+                     },
+             },
+         },

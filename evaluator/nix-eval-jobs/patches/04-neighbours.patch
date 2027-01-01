@@ -1,0 +1,249 @@
+collector: each worker evaluates jobs that are neighbours
+
+Neighbours in the tree of attributes share most of their dependencies. The collector gave the next job to any free worker, so all workers evaluated
+the same dependencies.
+
+Now each worker has a queue of its own. The children of a set go into the queue of the worker that evaluated the set. A worker without jobs takes the
+second half of the longest queue. One worker alone still visits all jobs in sorted order. Few and large jobs gain nothing.
+
+Needs no change to Nix.
+
+diff --git a/README.md b/README.md
+index 425ebcb0db37cb7dfd07f44147d19e8d29ef1663..674d3b76d29b1c0121ee5eae1685df992db1e7dd 100644
+--- a/README.md
++++ b/README.md
+@@ -159,7 +159,9 @@ $ nix-eval-jobs --force-recurse pkgs/top-level/release.nix
+ By default nix-eval-jobs spawns one worker with `--max-memory-size` 4096 MiB.
+ Workers keep their evaluation cache between attributes, so more memory per
+ worker means fewer restarts and less re-evaluation of shared dependencies. More
+-`--workers` means more parallelism but also more duplicated evaluation.
++`--workers` means more parallelism but also more duplicated evaluation. To keep
++that small, each worker evaluates a run of neighbouring attributes, because they
++usually share the most.
+ 
+ `workers * max-memory-size` is treated as one budget for all workers combined,
+ so you can size it to the memory you actually want to give the run (e.g. a
+diff --git a/spec/scheduler.qnt b/spec/scheduler.qnt
+index d3ee6ce56ff39728f7402c44227f541d5fce85c0..139a848106464d85d1a9258d58ee882a2c6d1954 100644
+--- a/spec/scheduler.qnt
++++ b/spec/scheduler.qnt
+@@ -5,7 +5,8 @@
+ //   quint test spec/scheduler.qnt --main noOomKiller
+ //
+ // Workers, todo/solo queues, Mode and memory are modelled. The JSON
+-// protocol is reduced to the events the scheduler reacts to. Each event
++// protocol is reduced to the events the scheduler reacts to. `todo` is one
++// set here: the queue of each worker only decides which job it takes. Each event
+ // is a guard `canX` and a transition `doX` on the whole State so the
+ // deadlock check can reuse the guards.
+ module scheduler {
+diff --git a/src/nix-eval-jobs.cc b/src/nix-eval-jobs.cc
+index d484ead6265d7716dd139606bf533eadc6e3b1a5..1766ba693b42643ef6e231c7a8c201dee1b17bd2 100644
+--- a/src/nix-eval-jobs.cc
++++ b/src/nix-eval-jobs.cc
+@@ -7,8 +7,10 @@
+ #include <csignal>
+ #include <poll.h>
+ #include <cstdlib>
++#include <deque>
+ #include <exception>
+ #include <filesystem>
++#include <iterator>
+ #include <map>
+ #include <memory>
+ #include <nix/cmd/common-eval-args.hh>
+@@ -34,7 +36,6 @@
+ #include <nlohmann/json.hpp>
+ #include <nlohmann/json_fwd.hpp>
+ #include <optional>
+-#include <set>
+ #include <span>
+ #include <string>
+ #include <string_view>
+@@ -165,14 +166,20 @@ auto parseLine(std::string_view line) -> nlohmann::json {
+    still grow by `estimate` (decayed max of observed job RSS growth)
+    within the budget. If the budget is exceeded anyway the largest busy
+    worker is SIGKILLed and its job queued for Mode::Solo: all workers are
+-   torn down and a single fresh one retries it. Sizes in MiB. */
++   torn down and a single fresh one retries it. Sizes in MiB.
++
++   Order: neighbouring attributes share most of their dependencies, and a
++   worker keeps what it evaluated. So each worker has its own queue with a
++   run of neighbours, and takes a half of the longest queue when its own is
++   empty. */
+ class Scheduler {
+   public:
+     Scheduler(const MyArgs &args, const WorkerSpawnConfig &spawn,
+               CacheStatusResolver *cacheStatusResolver, nix::Sync<JobMap> &jobs)
+         : spawn(spawn), cacheStatusResolver(cacheStatusResolver), jobs(jobs),
+-          budget(args.nrWorkers * args.maxMemorySize), workers(args.nrWorkers) {
+-        todo.insert(nlohmann::json::array());
++          todo(args.nrWorkers), budget(args.nrWorkers * args.maxMemorySize),
++          workers(args.nrWorkers) {
++        todo.front().push_back(nlohmann::json::array());
+     }
+ 
+     void run() {
+@@ -212,7 +219,8 @@ class Scheduler {
+     CacheStatusResolver *cacheStatusResolver;
+     nix::Sync<JobMap> &jobs;
+ 
+-    std::set<nlohmann::json> todo;
++    using Queue = std::deque<nlohmann::json>;
++    std::vector<Queue> todo; // one for each entry of `workers`
+     std::vector<nlohmann::json> solo;
+     Mode mode = Mode::Parallel;
+     const size_t budget;
+@@ -225,8 +233,16 @@ class Scheduler {
+             workers, [](const Worker &w) -> bool { return w.running(); }));
+     }
+ 
++    [[nodiscard]] auto queued() const -> size_t {
++        size_t sum = 0;
++        for (const auto &queue : todo) {
++            sum += queue.size();
++        }
++        return sum;
++    }
++
+     [[nodiscard]] auto finished() const -> bool {
+-        return todo.empty() && solo.empty() && running() == 0;
++        return queued() == 0 && solo.empty() && running() == 0;
+     }
+ 
+     [[nodiscard]] auto totalRss() const -> size_t {
+@@ -254,7 +270,22 @@ class Scheduler {
+             }));
+     }
+ 
+-    auto takeJob(Worker &w) -> std::optional<nlohmann::json> {
++    auto takeQueued(size_t idx) -> nlohmann::json {
++        auto &own = todo[idx];
++        if (own.empty()) {
++            auto &longest = *std::ranges::max_element(todo, {}, &Queue::size);
++            const auto kept =
++                static_cast<Queue::difference_type>(longest.size() / 2);
++            const auto half = longest.begin() + kept;
++            std::move(half, longest.end(), std::back_inserter(own));
++            longest.erase(half, longest.end());
++        }
++        auto attrPath = std::move(own.front());
++        own.pop_front();
++        return attrPath;
++    }
++
++    auto takeJob(size_t idx) -> std::optional<nlohmann::json> {
+         if (running() > 0 && (mode == Mode::Solo || !solo.empty())) {
+             return std::nullopt; // one at a time / drain before Solo
+         }
+@@ -262,13 +293,12 @@ class Scheduler {
+         if (mode == Mode::Solo) {
+             attrPath = solo.back();
+             solo.pop_back();
+-        } else if (solo.empty() && !todo.empty() && fitsBudget()) {
+-            attrPath = *todo.begin();
+-            todo.erase(todo.begin());
++        } else if (solo.empty() && queued() > 0 && fitsBudget()) {
++            attrPath = takeQueued(idx);
+         } else {
+             return std::nullopt;
+         }
+-        w.startRss = w.rss;
++        workers[idx].startRss = workers[idx].rss;
+         return attrPath;
+     }
+ 
+@@ -333,7 +363,7 @@ class Scheduler {
+         if (mode == Mode::Solo) {
+             spawnable = anyWorkerAlive() ? 0 : 1;
+         } else if (solo.empty()) {
+-            spawnable = todo.size();
++            spawnable = queued();
+             spawnable -= std::min(spawnable,
+                                   count(Phase::Starting) + count(Phase::Idle));
+         }
+@@ -344,7 +374,7 @@ class Scheduler {
+                 (void)w.proc->sendLine(MSG_EXIT);
+                 w.phase = Phase::Exiting;
+             } else if (w.phase == Phase::Idle) {
+-                if (auto attrPath = takeJob(w)) {
++                if (auto attrPath = takeJob(idx)) {
+                     w.attrPath = std::move(*attrPath);
+                     w.phase = Phase::Busy;
+                     if (!w.proc->sendLine(std::string(MSG_DO) +
+@@ -452,11 +482,14 @@ class Scheduler {
+         auto summary = parseLine(response.substr(0, end));
+ 
+         if (summary.contains("attrs")) {
++            Queue children;
+             for (auto &attr : summary["attrs"]) {
+-                auto child = w.attrPath;
+-                child.emplace_back(std::move(attr));
+-                todo.insert(std::move(child));
++                children.push_back(w.attrPath);
++                children.back().emplace_back(std::move(attr));
+             }
++            todo[idx].insert(todo[idx].begin(),
++                             std::make_move_iterator(children.begin()),
++                             std::make_move_iterator(children.end()));
+         } else if (end == std::string_view::npos) {
+             throw nix::Error("unexpected response from worker: '%s'", response);
+         } else {
+diff --git a/tests-functional/assets/shared-values.nix b/tests-functional/assets/shared-values.nix
+new file mode 100644
+index 0000000000000000000000000000000000000000..158e03754814fa535fa5ef2b7f010d3bc5960be9
+--- /dev/null
++++ b/tests-functional/assets/shared-values.nix
+@@ -0,0 +1,29 @@
++let
++  attrs =
++    prefix: count: f:
++    builtins.listToAttrs (
++      builtins.genList (i: {
++        name = "${prefix}-${toString i}";
++        value = f (toString i);
++      }) count
++    );
++  # Some milliseconds, so that all workers have started long before the end.
++  work = n: builtins.foldl' (acc: x: acc + x) n (builtins.genList (x: x) 50000);
++in
++attrs "set" 20 (
++  set:
++  let
++    shared = builtins.trace "evaluating the shared value of set ${set}" "shared-${set}";
++  in
++  {
++    recurseForDerivations = true;
++  }
++  // attrs "job" 10 (
++    job:
++    derivation {
++      name = "${shared}-${job}-${toString (work 0)}";
++      system = "x86_64-linux";
++      builder = "/bin/sh";
++    }
++  )
++)
+diff --git a/tests-functional/test_eval.py b/tests-functional/test_eval.py
+index c24e20937caca6c2448af0fb3618e7fb50898120..f572e0885704de10d370f1c4c64f0d3b66194fb2 100644
+--- a/tests-functional/test_eval.py
++++ b/tests-functional/test_eval.py
+@@ -1127,6 +1127,18 @@ def test_worker_ends_before_it_is_killed() -> None:
+     assert [json.loads(line)["attr"] for line in stdout.splitlines()] == ["job"]
+ 
+ 
++def test_workers_evaluate_runs_of_neighbours() -> None:
++    """Each set of jobs shares a value that traces when a worker evaluates it.
++    So the traces count the workers of each set."""
++    sets, jobs = 20, 10
++    res = run_plain("shared-values.nix", "--workers", "2", "--no-instantiate")
++    assert res.returncode == 0, res.stderr
++    results = [json.loads(line) for line in res.stdout.splitlines()]
++    assert len({r["attr"] for r in results}) == len(results) == sets * jobs
++    evaluated = sum(len(r.get("traces", [])) for r in results)
++    assert sets <= evaluated < 1.5 * sets
++
++
+ def test_memory_budget_evicts_and_reports_fat_attr() -> None:
+     """A job that cannot fit the budget even alone becomes a per-attr
+     error instead of aborting the whole run. Siblings still succeed."""

@@ -1,0 +1,280 @@
+collector: print the lines of the workers and do not parse them
+
+The collector parsed each line of a worker and kept the JSON tree of each job until the end, also without `--constituents`. In a large job set, all
+workers waited for this one thread, and it needed some GiB of memory.
+
+Now the worker puts a short summary before the line: the `.drv` path, or the error. The collector parses only this, and keeps it only for
+`--constituents`. It still keeps the whole line of an aggregate that waits for its constituents.
+
+Needs no change to Nix.
+
+diff --git a/src/nix-eval-jobs.cc b/src/nix-eval-jobs.cc
+index 685706dd2051555d97684a0c113d9c6f09f05246..680aecd07bbf55b1eb694a653ed45b9af08d05ef 100644
+--- a/src/nix-eval-jobs.cc
++++ b/src/nix-eval-jobs.cc
+@@ -117,27 +117,24 @@ void handleConstituents(std::map<std::string, nlohmann::json> &jobs,
+ 
+ using JobMap = std::map<std::string, nlohmann::json>;
+ 
+-/* Record a finished job/error and print it, unless it is an aggregate
+-   that still awaits its constituents (handleConstituents prints it
+-   later). Also called from the CacheStatusResolver thread. */
+-void emitResponse(nix::Sync<JobMap> &jobs, const Response &response,
+-                  nlohmann::json json, std::string_view dumped) {
+-    jobs.lock()->insert_or_assign(response.attr, std::move(json));
+-
+-    bool hasPendingConstituents = false;
+-    if (const auto *job = std::get_if<Response::Job>(&response.payload)) {
+-        hasPendingConstituents =
+-            !job->drv.constituents.namedConstituents.empty();
++/* Print the line of a finished job/error, unless it is an aggregate that
++   still awaits its constituents (handleConstituents prints it later). Also
++   called from the CacheStatusResolver thread. */
++void emitLine(nix::Sync<JobMap> &jobs, const std::string &attr,
++              nlohmann::json summary, std::string_view line) {
++    const bool pending = summary.contains("pending");
++    if (myArgs.constituents) {
++        jobs.lock()->insert_or_assign(
++            attr, pending ? nlohmann::json::parse(line) : std::move(summary));
+     }
+-    if (!hasPendingConstituents) {
+-        getCoutLock().lock() << dumped << "\n";
++    if (!pending) {
++        getCoutLock().lock() << line << "\n";
+     }
+ }
+ 
+ void emitResponse(nix::Sync<JobMap> &jobs, const Response &response) {
+-    nlohmann::json json = response;
+-    auto dumped = json.dump();
+-    emitResponse(jobs, response, std::move(json), dumped);
++    emitLine(jobs, response.attr, summarize(response),
++             nlohmann::json(response).dump());
+ }
+ 
+ void emitError(nix::Sync<JobMap> &jobs, const nlohmann::json &attrPath,
+@@ -151,12 +148,9 @@ void emitError(nix::Sync<JobMap> &jobs, const nlohmann::json &attrPath,
+     emitResponse(jobs, response);
+ }
+ 
+-auto parseResponse(std::string_view line)
+-    -> std::pair<Response, nlohmann::json> {
++auto parseLine(std::string_view line) -> nlohmann::json {
+     try {
+-        auto json = nlohmann::json::parse(line);
+-        auto response = json.get<Response>();
+-        return {std::move(response), std::move(json)};
++        return nlohmann::json::parse(line);
+     } catch (const nlohmann::json::exception &e) {
+         throw nix::Error("Received invalid JSON from worker: %s\n json: '%s'",
+                          e.what(), line);
+@@ -452,28 +446,41 @@ class Scheduler {
+         }
+     }
+ 
+-    void onResponse(size_t idx, std::string_view line) {
+-        auto [response, json] = parseResponse(line);
++    void onResponse(size_t idx, std::string_view response) {
++        Worker &w = workers[idx];
++        const auto end = response.find(MSG_SUMMARY_END);
++        auto summary = parseLine(response.substr(0, end));
+ 
+-        if (auto *attrs = std::get_if<Response::Attrs>(&response.payload)) {
+-            for (const auto &attr : attrs->attrs) {
+-                nlohmann::json child(response.attrPath);
+-                child.emplace_back(attr);
++        if (summary.contains("attrs")) {
++            for (auto &attr : summary["attrs"]) {
++                auto child = w.attrPath;
++                child.emplace_back(std::move(attr));
+                 todo.insert(std::move(child));
+             }
+-        } else if (cacheStatusResolver != nullptr &&
+-                   std::holds_alternative<Response::Job>(response.payload)) {
+-            // The resolver fills in cacheStatus and emits via its sink.
+-            cacheStatusResolver->push(std::move(response));
++        } else if (end == std::string_view::npos) {
++            throw nix::Error("unexpected response from worker: '%s'", response);
+         } else {
+-            emitResponse(jobs, response, std::move(json), line);
+-            if (auto *error = std::get_if<Response::Error>(&response.payload);
+-                error != nullptr && error->fatal) {
+-                throw nix::Error("%s", error->error);
+-            }
++            onResult(w, std::move(summary), response.substr(end + 1));
+         }
+ 
+-        jobFinished(workers[idx]);
++        jobFinished(w);
++    }
++
++    void onResult(const Worker &w, nlohmann::json summary,
++                  std::string_view line) {
++        if (cacheStatusResolver != nullptr && summary.contains("drvPath")) {
++            // The resolver fills in cacheStatus and emits via its sink.
++            cacheStatusResolver->push(parseLine(line).get<Response>());
++            return;
++        }
++        std::optional<std::string> fatal;
++        if (summary.value("fatal", false)) {
++            fatal = summary["error"];
++        }
++        emitLine(jobs, joinAttrPath(w.attrPath), std::move(summary), line);
++        if (fatal) {
++            throw nix::Error("%s", *fatal);
++        }
+     }
+ 
+     void onEof(size_t idx) {
+diff --git a/src/response.cc b/src/response.cc
+index 31878ad7d3955ba507ce13771ca469fcf3ee7713..176f7e5d88d4e60aa40a3f1c2bd17507ec56eb44 100644
+--- a/src/response.cc
++++ b/src/response.cc
+@@ -2,6 +2,7 @@
+ #include <algorithm>
+ #include <cctype>
+ #include <string_view>
++#include <nix/store/store-dir-config.hh>
+ #include <nix/util/json-utils.hh>
+ #include <nix/util/util.hh> // for overloaded
+ #include <nlohmann/json_fwd.hpp>
+@@ -56,6 +57,29 @@ auto joinAttrPath(const nlohmann::json &attrPath) -> std::string {
+     return joined;
+ }
+ 
++auto summarize(const Response &response) -> nlohmann::json {
++    return std::visit(
++        nix::overloaded{
++            [](const Response::Job &job) -> nlohmann::json {
++                const nix::StoreDirConfig storeDirConfig{job.drv.storeDir};
++                nlohmann::json res{
++                    {"drvPath", storeDirConfig.printStorePath(job.drv.drvPath)},
++                };
++                if (!job.drv.constituents.namedConstituents.empty()) {
++                    res["pending"] = true;
++                }
++                return res;
++            },
++            [](const Response::Attrs &attrs) -> nlohmann::json {
++                return {{"attrs", attrs.attrs}};
++            },
++            [](const Response::Error &error) -> nlohmann::json {
++                return {{"error", error.error}, {"fatal", error.fatal}};
++            },
++        },
++        response.payload);
++}
++
+ namespace nlohmann {
+ 
+ using nix::get;
+diff --git a/src/response.hh b/src/response.hh
+index d8935fc7d03ebfc9b69336d3b87b6a14cd5b4d46..73b5872da8aabff7a0c6419cfe39aac31e0629b2 100644
+--- a/src/response.hh
++++ b/src/response.hh
+@@ -70,4 +70,15 @@ struct Response {
+    contain dots are quoted. */
+ auto joinAttrPath(const nlohmann::json &attrPath) -> std::string;
+ 
++/* The part of a response that the collector looks at itself:
++
++     Job   - `drvPath`, and `pending` if it has named constituents
++     Attrs - `attrs`
++     Error - `error` and `fatal`
++
++   The worker sends it in front of the line to print, which can then stay
++   text: parsing it would cost more than everything else the collector
++   does. */
++auto summarize(const Response &response) -> nlohmann::json;
++
+ JSON_IMPL(Response)
+diff --git a/src/worker.cc b/src/worker.cc
+index b84d6c12e4e72906b4bfd542fc7c30fb442768cd..05ba59defab2068287bd273498b4669b1c1fa054 100644
+--- a/src/worker.cc
++++ b/src/worker.cc
+@@ -410,7 +410,11 @@ auto processJobRequest(Evaluator &evaluator, LineReader &fromReader,
+         .traces = std::move(logs.traces),
+         .stats = stats,
+     };
+-    if (tryWriteLine(toParent.get(), nlohmann::json(response).dump()) < 0) {
++    auto answer = nlohmann::json(response).dump();
++    if (!std::holds_alternative<Response::Attrs>(response.payload)) {
++        answer = summarize(response).dump() + MSG_SUMMARY_END + answer;
++    }
++    if (tryWriteLine(toParent.get(), std::move(answer)) < 0) {
+         return Next::Exit;
+     }
+     return shouldRestart(evaluator.args) ? Next::Restart : Next::Job;
+diff --git a/src/worker.hh b/src/worker.hh
+index c1570390998905aee78f2dd4015c5686e09dd555..ed581d015de75add80c5d385a0139f7d6f7f2377 100644
+--- a/src/worker.hh
++++ b/src/worker.hh
+@@ -19,6 +19,9 @@ constexpr std::string_view MSG_NEXT = "next";
+ constexpr std::string_view MSG_RESTART = "restart";
+ constexpr std::string_view MSG_EXIT = "exit";
+ constexpr std::string_view MSG_DO = "do ";
++/* After the summary of a response, before the line to print. JSON text has
++   no raw tab. */
++constexpr char MSG_SUMMARY_END = '\t';
+ 
+ /* Pipe ends inherited by the exec'ed worker process. */
+ constexpr int WORKER_OUT_FD = 3; // worker -> collector
+diff --git a/tests-unit/json.cc b/tests-unit/json.cc
+index 9dba170ceb90d98e28e5a836bb527f0e8f49503b..b1b92b8d7b6ef2b494a3b3b12d4b9b896dbdf068 100644
+--- a/tests-unit/json.cc
++++ b/tests-unit/json.cc
+@@ -311,4 +311,54 @@ INSTANTIATE_TEST_SUITE_P(
+             },
+         }));
+ 
++TEST(SummarizeTest, job) {
++    Response response{
++        .attr = "hello",
++        .attrPath = {"hello"},
++        .payload =
++            Response::Job{
++                .drv =
++                    Drv{
++                        .name = "hello",
++                        .storeDir = "/nix/store",
++                        .system = "x86_64-linux",
++                        .drvPath = {"00000000000000000000000000000000-"
++                                    "hello.drv"},
++                        .outputs = {},
++                        .neededBuilds = {},
++                        .neededSubstitutes = {},
++                        .unknownPaths = {},
++                        .constituents = {},
++                    },
++                .extraValue = std::nullopt,
++            },
++    };
++    json expected{
++        {"drvPath", "/nix/store/00000000000000000000000000000000-hello.drv"},
++    };
++    EXPECT_EQ(summarize(response), expected);
++
++    std::get<Response::Job>(response.payload)
++        .drv.constituents.namedConstituents = {"other"};
++    expected["pending"] = true;
++    EXPECT_EQ(summarize(response), expected);
++}
++
++TEST(SummarizeTest, attrsAndError) {
++    const Response attrs{
++        .attr = "pkgs",
++        .attrPath = {"pkgs"},
++        .payload = Response::Attrs{.attrs = {"foo"}},
++    };
++    EXPECT_EQ(summarize(attrs), json::parse(R"({"attrs": ["foo"]})"));
++
++    const Response error{
++        .attr = "broken",
++        .attrPath = {"broken"},
++        .payload = Response::Error{.error = "tab\t", .fatal = true},
++        .warnings = {"not needed"},
++    };
++    EXPECT_EQ(summarize(error).dump(), R"({"error":"tab\t","fatal":true})");
++}
++
+ // NOLINTEND(google-readability-avoid-underscore-in-googletest-name)

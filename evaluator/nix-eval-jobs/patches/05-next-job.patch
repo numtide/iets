@@ -1,0 +1,411 @@
+collector: a busy worker already has its next job
+
+After each job, a worker slept until the collector had read the answer and had sent the next job. Now a worker gets its next job while it still
+evaluates. If it ends first, the job goes back into its queue.
+
+The collector checks the memory budget when it sends a job, and not again when the job starts. A worker that needs more than its share still ends
+before the next job. One worker alone works as before.
+
+Needs no change to Nix.
+
+diff --git a/spec/scheduler.qnt b/spec/scheduler.qnt
+index 139a848106464d85d1a9258d58ee882a2c6d1954..3e5957d1f20b4b307de2d550f1c8a9b990ea71b2 100644
+--- a/spec/scheduler.qnt
++++ b/spec/scheduler.qnt
+@@ -24,6 +24,7 @@ module scheduler {
+   type Worker = {
+     phase: Phase,
+     job: str,       // "" when none
++    ahead: str,     // next job, already in the pipe of the worker
+     rss: int,
+     startRss: int,
+     heap: int,      // retained after jobs, Boehm never shrinks
+@@ -40,7 +41,7 @@ module scheduler {
+     externalKills: int,
+   }
+ 
+-  pure val noWorker: Worker = { phase: PNone, job: "", rss: 0, startRss: 0, heap: 0 }
++  pure val noWorker: Worker = { phase: PNone, job: "", ahead: "", rss: 0, startRss: 0, heap: 0 }
+   pure val freshWorker: Worker = { ...noWorker, phase: Starting, rss: BASE, heap: BASE }
+   pure val ids: Set[int] = 0.to(N_WORKERS - 1)
+   pure def imax(a: int, b: int): int = if (a > b) a else b
+@@ -57,7 +58,9 @@ module scheduler {
+   pure def nAlive(s: State): int = s.count(alive)
+   pure def nPhase(s: State, p: Phase): int = s.count(x => x.phase == p)
+   pure def totalRss(s: State): int = ids.fold(0, (acc, i) => acc + s.w(i).rss)
+-  pure def finished(s: State): bool = s.todo == Set() and length(s.solo) == 0 and s.nRunning() == 0
++  pure def aheadJobs(s: State): Set[str] = ids.map(i => s.w(i).ahead).exclude(Set(""))
++  pure def finished(s: State): bool =
++    s.todo == Set() and s.aheadJobs() == Set() and length(s.solo) == 0 and s.nRunning() == 0
+   pure def terminated(s: State): bool = s.finished() and s.nAlive() == 0
+   pure def fitsBudget(s: State): bool =
+     s.nRunning() == 0 or s.totalRss() + (s.nRunning() + 1) * s.estimate <= BUDGET
+@@ -78,7 +81,7 @@ module scheduler {
+   pure def canEnterSolo(s: State): bool =
+     not(s.finished()) and s.mode == Parallel and length(s.solo) > 0 and s.nRunning() == 0
+   pure def doEnterSolo(s: State): State =
+-    { ...s, workers: ids.mapBy(_ => noWorker), mode: Solo }
++    { ...s, workers: ids.mapBy(_ => noWorker), mode: Solo, todo: s.todo.union(s.aheadJobs()) }
+ 
+   pure def canTakeSolo(s: State, i: int): bool =
+     not(s.finished()) and s.w(i).phase == Idle and s.mode == Solo and
+@@ -97,22 +100,36 @@ module scheduler {
+     { ...s.setW(i, { ...s.w(i), phase: Busy, job: job, startRss: s.w(i).rss }),
+       todo: s.todo.exclude(Set(job)) }
+ 
++  pure def canSendAhead(s: State, i: int): bool =
++    s.w(i).phase == Busy and s.w(i).ahead == "" and s.mode == Parallel and length(s.solo) == 0 and
++    s.todo.size() >= N_WORKERS and s.fitsBudget()
++  pure def doSendAhead(s: State, i: int, job: str): State =
++    { ...s.setW(i, { ...s.w(i), ahead: job }), todo: s.todo.exclude(Set(job)) }
++
++  // The process is gone. What was in its pipe goes back.
++  pure def drop(s: State, i: int): State =
++    { ...s.setW(i, noWorker), todo: s.todo.union(Set(s.w(i).ahead).exclude(Set(""))) }
++
+   // ---- worker output --------------------------------------------------
+   // "next"
+   pure def canStarted(s: State, i: int): bool = s.w(i).phase == Starting
+-  pure def doStarted(s: State, i: int): State = s.setW(i, { ...s.w(i), phase: Idle })
++  pure def doStarted(s: State, i: int): State = {
++    val x = s.w(i)
++    if (x.ahead == "") s.setW(i, { ...x, phase: Idle })
++    else s.setW(i, { ...x, phase: Busy, job: x.ahead, ahead: "", startRss: x.rss })
++  }
+ 
+   // "restart": rss > max-memory-size after a job
+   pure def canRestarted(s: State, i: int): bool =
+     s.w(i).phase == Starting and s.w(i).heap > BUDGET / N_WORKERS
+-  pure def doRestarted(s: State, i: int): State = s.setW(i, noWorker)
++  pure def doRestarted(s: State, i: int): State = s.drop(i)
+ 
+   // response line
+   pure def canFinish(s: State, i: int): bool = s.w(i).phase == Busy and s.w(i).rss == s.w(i).peak()
+   pure def doFinish(s: State, i: int): State = {
+     val x = s.w(i)
+     val retained = x.heap + (x.peak() - x.heap) / 2
+-    { ...s.setW(i, { ...noWorker, phase: Starting, heap: retained, rss: retained }),
++    { ...s.setW(i, { ...noWorker, phase: Starting, ahead: x.ahead, heap: retained, rss: retained }),
+       estimate: imax(s.estimate * 98 / 100, retained - x.startRss),
+       done: s.done.union(Set(x.job)),
+       mode: Parallel }
+@@ -128,7 +145,7 @@ module scheduler {
+     (alive(s.w(i)) and s.w(i).phase != Exiting and s.externalKills < EXTERNAL_KILLS)
+   pure def doKilledEof(s: State, i: int): State = {
+     val x = s.w(i)
+-    val s1 = { ...s.setW(i, noWorker),
++    val s1 = { ...s.drop(i),
+                mode: Parallel,
+                externalKills: if (x.phase == Killed) s.externalKills else s.externalKills + 1 }
+     if (not(running(x))) s1
+@@ -175,6 +192,7 @@ module scheduler {
+       guarded(st.canEnterSolo(),  st.doEnterSolo()),
+       guarded(st.canTakeSolo(i),  st.doTakeSolo(i)),
+       guarded(st.canTakeTodo(i) and job != "", st.doTakeTodo(i, job)),
++      guarded(st.canSendAhead(i) and job != "", st.doSendAhead(i, job)),
+       guarded(st.canStarted(i),   st.doStarted(i)),
+       guarded(st.canRestarted(i), st.doRestarted(i)),
+       guarded(st.canFinish(i),    st.doFinish(i)),
+@@ -197,12 +215,13 @@ module scheduler {
+ 
+   // Every job is in exactly one place.
+   val conservation =
+-    JOBS == st.todo.union(soloJobs).union(runningJobs).union(st.done).union(st.errored) and
+-    JOBS.size() == st.todo.size() + length(st.solo) + st.nRunning() + st.done.size() + st.errored.size()
++    JOBS == st.todo.union(soloJobs).union(runningJobs).union(st.aheadJobs()).union(st.done).union(st.errored) and
++    JOBS.size() == st.todo.size() + length(st.solo) + st.nRunning() + st.count(x => x.ahead != "") +
++      st.done.size() + st.errored.size()
+ 
+   // Solo means one fresh worker and nothing else.
+   val soloAlone = st.mode == Solo implies (
+-    st.nAlive() <= 1 and
++    st.nAlive() <= 1 and st.aheadJobs() == Set() and
+     ids.forall(i => running(st.w(i)) implies st.w(i).heap == BASE))
+ 
+   // Solo is left as soon as its job ends, so it always has work.
+diff --git a/src/nix-eval-jobs.cc b/src/nix-eval-jobs.cc
+index 1766ba693b42643ef6e231c7a8c201dee1b17bd2..898df0b31a1ae61f7cf5401e76035b784c72888a 100644
+--- a/src/nix-eval-jobs.cc
++++ b/src/nix-eval-jobs.cc
+@@ -171,7 +171,14 @@ auto parseLine(std::string_view line) -> nlohmann::json {
+    Order: neighbouring attributes share most of their dependencies, and a
+    worker keeps what it evaluated. So each worker has its own queue with a
+    run of neighbours, and takes a half of the longest queue when its own is
+-   empty. */
++   empty.
++
++   One job ahead: a busy worker already gets its next job, so that it does
++   not sleep between two jobs. The budget is checked when the job is sent,
++   and not again when it starts, but a worker above its share ends before
++   that. The last jobs stay in the queues for idle workers. One worker alone
++   gets none: it keeps the order of the attributes, and an attribute set is
++   only known after its evaluation. */
+ class Scheduler {
+   public:
+     Scheduler(const MyArgs &args, const WorkerSpawnConfig &spawn,
+@@ -198,6 +205,7 @@ class Scheduler {
+         std::unique_ptr<Proc> proc;
+         Phase phase = Phase::None;
+         nlohmann::json attrPath;
++        std::optional<nlohmann::json> ahead;
+         size_t rss = 0;
+         size_t startRss = 0;
+ 
+@@ -206,6 +214,11 @@ class Scheduler {
+         }
+ 
+         void sampleRss() { rss = proc ? residentMemoryMiB(proc->pid()) : 0; }
++        void startJob(nlohmann::json job) {
++            attrPath = std::move(job);
++            startRss = rss;
++            phase = Phase::Busy;
++        }
+         [[nodiscard]] auto growth() const -> size_t {
+             return rss > startRss ? rss - startRss : 0;
+         }
+@@ -241,8 +254,14 @@ class Scheduler {
+         return sum;
+     }
+ 
++    [[nodiscard]] auto anyAhead() const -> bool {
++        return std::ranges::any_of(workers, [](const Worker &w) -> bool {
++            return w.ahead.has_value();
++        });
++    }
++
+     [[nodiscard]] auto finished() const -> bool {
+-        return queued() == 0 && solo.empty() && running() == 0;
++        return queued() == 0 && !anyAhead() && solo.empty() && running() == 0;
+     }
+ 
+     [[nodiscard]] auto totalRss() const -> size_t {
+@@ -295,10 +314,7 @@ class Scheduler {
+             solo.pop_back();
+         } else if (solo.empty() && queued() > 0 && fitsBudget()) {
+             attrPath = takeQueued(idx);
+-        } else {
+-            return std::nullopt;
+         }
+-        workers[idx].startRss = workers[idx].rss;
+         return attrPath;
+     }
+ 
+@@ -306,13 +322,31 @@ class Scheduler {
+        around: drop every worker, dispatch() spawns one, and Solo ends
+        with that job so the next retry starts over. */
+     void enterSolo() {
+-        for (auto &w : workers) {
+-            w = Worker{};
++        for (size_t idx = 0; idx < workers.size(); idx++) {
++            resetWorker(idx);
+         }
+         mode = Mode::Solo;
+     }
+ 
+-    void resetWorker(size_t idx) { workers[idx] = Worker{}; }
++    void resetWorker(size_t idx) {
++        if (auto &ahead = workers[idx].ahead) {
++            todo[idx].push_front(std::move(*ahead));
++        }
++        workers[idx] = Worker{};
++    }
++
++    void sendAhead(size_t idx) {
++        Worker &w = workers[idx];
++        if (workers.size() == 1 || w.ahead || mode == Mode::Solo ||
++            !solo.empty() || todo[idx].empty() || queued() < workers.size() ||
++            !fitsBudget()) {
++            return;
++        }
++        if (w.proc->sendLine(std::string(MSG_DO) + todo[idx].front().dump())) {
++            w.ahead = std::move(todo[idx].front());
++            todo[idx].pop_front();
++        }
++    }
+ 
+     void jobFinished(Worker &w) {
+         w.sampleRss();
+@@ -375,8 +409,7 @@ class Scheduler {
+                 w.phase = Phase::Exiting;
+             } else if (w.phase == Phase::Idle) {
+                 if (auto attrPath = takeJob(idx)) {
+-                    w.attrPath = std::move(*attrPath);
+-                    w.phase = Phase::Busy;
++                    w.startJob(std::move(*attrPath));
+                     if (!w.proc->sendLine(std::string(MSG_DO) +
+                                           w.attrPath.dump())) {
+                         onEof(idx);
+@@ -388,6 +421,9 @@ class Scheduler {
+                 w.sampleRss();
+                 spawnable--;
+             }
++            if (w.phase == Phase::Busy) {
++                sendAhead(idx);
++            }
+         }
+     }
+ 
+@@ -446,7 +482,11 @@ class Scheduler {
+         switch (workers[idx].phase) {
+         case Phase::Starting:
+             if (line == MSG_NEXT) {
+-                workers[idx].phase = Phase::Idle;
++                Worker &w = workers[idx];
++                w.phase = Phase::Idle;
++                if (auto job = std::exchange(w.ahead, std::nullopt)) {
++                    w.startJob(std::move(*job));
++                }
+             } else if (line == MSG_RESTART) {
+                 nix::logger->log(
+                     nix::lvlDebug,
+diff --git a/src/worker.cc b/src/worker.cc
+index c0ac7421303ebde8378299a8ff2bc44f51d73093..e70642eb13ad199faf0fcb80a3fb6348c61e2432 100644
+--- a/src/worker.cc
++++ b/src/worker.cc
+@@ -354,8 +354,6 @@ struct Evaluator {
+     }
+ };
+ 
+-enum class Next { Job, Exit, Restart };
+-
+ auto gcAllocatedBytes() -> uint64_t {
+ #if NIX_USE_BOEHMGC
+     GC_word heapSize = 0;
+@@ -367,16 +365,13 @@ auto gcAllocatedBytes() -> uint64_t {
+ #endif
+ }
+ 
+-/* One request/response round with the collector. */
++/* False if there is no next job. The request for one goes out in the same
++   write as the response, so that the collector wakes up only once. */
+ auto processJobRequest(Evaluator &evaluator, LineReader &fromReader,
+-                       nix::AutoCloseFD &toParent) -> Next {
+-    if (tryWriteLine(toParent.get(), std::string(MSG_NEXT)) < 0) {
+-        return Next::Exit;
+-    }
+-
++                       nix::AutoCloseFD &toParent) -> bool {
+     auto line = fromReader.readLine();
+     if (!line || *line == MSG_EXIT) {
+-        return Next::Exit;
++        return false;
+     }
+     if (!line->starts_with(MSG_DO)) {
+         throw nix::Error("worker received invalid command '%s'", *line);
+@@ -410,10 +405,10 @@ auto processJobRequest(Evaluator &evaluator, LineReader &fromReader,
+     if (!std::holds_alternative<Response::Attrs>(response.payload)) {
+         answer = summarize(response).dump() + MSG_SUMMARY_END + answer;
+     }
+-    if (tryWriteLine(toParent.get(), std::move(answer)) < 0) {
+-        return Next::Exit;
+-    }
+-    return shouldRestart(evaluator.args) ? Next::Restart : Next::Job;
++    const bool restart = shouldRestart(evaluator.args);
++    answer += '\n';
++    answer += restart ? MSG_RESTART : MSG_NEXT;
++    return tryWriteLine(toParent.get(), std::move(answer)) == 0 && !restart;
+ }
+ 
+ } // namespace
+@@ -468,11 +463,8 @@ void worker(
+         .logCapture = EvalLogCapture::install(),
+     };
+ 
+-    auto next = Next::Job;
+-    while (next == Next::Job) {
+-        next = processJobRequest(evaluator, fromReader, toParent);
+-    }
+-    if (next == Next::Restart) {
+-        (void)tryWriteLine(toParent.get(), std::string(MSG_RESTART));
++    bool more = tryWriteLine(toParent.get(), std::string(MSG_NEXT)) == 0;
++    while (more) {
++        more = processJobRequest(evaluator, fromReader, toParent);
+     }
+ }
+diff --git a/tests-functional/assets/memory-hog-with-neighbours.nix b/tests-functional/assets/memory-hog-with-neighbours.nix
+new file mode 100644
+index 0000000000000000000000000000000000000000..4364ccdcdb31962f6762c1f75a81ea6949b7e5c1
+--- /dev/null
++++ b/tests-functional/assets/memory-hog-with-neighbours.nix
+@@ -0,0 +1,15 @@
++{
++  system ? "x86_64-linux",
++}:
++let
++  inherit (import ./memory-hog.nix { inherit system; }) small fat;
++  neighbours =
++    prefix:
++    builtins.listToAttrs (
++      builtins.genList (i: {
++        name = "${prefix}${toString i}";
++        value = small;
++      }) 50
++    );
++in
++neighbours "a" // { inherit fat; } // neighbours "z"
+diff --git a/tests-functional/test_eval.py b/tests-functional/test_eval.py
+index f572e0885704de10d370f1c4c64f0d3b66194fb2..ccc4a93bb3c03c49627ac2aff8577345856d3140 100644
+--- a/tests-functional/test_eval.py
++++ b/tests-functional/test_eval.py
+@@ -1164,3 +1164,61 @@ def test_memory_budget_evicts_and_reports_fat_attr() -> None:
+         assert "drvPath" in results["small"], results
+         assert "memory budget" in results["fat"].get("error", ""), results
+         assert "killing worker" in res.stderr
++
++
++def test_worker_does_not_wait_for_the_collector(tmp_path: Path) -> None:
++    expr = """builtins.listToAttrs (map (name: {
++      inherit name;
++      value = builtins.trace "begin ${name}" (derivation {
++        name = "job-${toString (builtins.length (builtins.genList (x: x) 1000000))}";
++        system = "x86_64-linux";
++        builder = "/bin/sh";
++      });
++    }) [ "a" "b" "c" ])"""
++    log = tmp_path / "log"
++    with (
++        log.open("w") as stderr,
++        subprocess.Popen(
++            [str(BIN), "--workers", "2", "--no-instantiate", *COMMON_FLAGS, "--expr", expr],
++            text=True,
++            stdout=subprocess.PIPE,
++            stderr=stderr,
++        ) as proc,
++    ):
++        while "begin a" not in log.read_text() and proc.poll() is None:
++            time.sleep(0.001)
++        proc.send_signal(signal.SIGSTOP)
++        time.sleep(1)
++        begun = log.read_text()
++        proc.send_signal(signal.SIGCONT)
++        stdout, _ = proc.communicate()
++    assert proc.returncode == 0
++    assert "begin b" in begun
++    assert sorted(json.loads(line)["attr"] for line in stdout.splitlines()) == ["a", "b", "c"]
++
++
++@pytest.mark.parametrize("workers", [1, 2])
++def test_killed_worker_loses_no_jobs(workers: int) -> None:
++    """The jobs that a worker already got when it is killed go to others."""
++    res = subprocess.run(
++        [
++            str(BIN),
++            "--workers",
++            str(workers),
++            "--max-memory-size",
++            str(300 // workers),
++            "--no-instantiate",
++            *COMMON_FLAGS,
++            "memory-hog-with-neighbours.nix",
++        ],
++        cwd=TEST_ROOT.joinpath("assets"),
++        text=True,
++        capture_output=True,
++    )
++    assert res.returncode == 0, res.stderr
++    assert "killing worker" in res.stderr
++    results = [json.loads(line) for line in res.stdout.splitlines()]
++    assert sorted(r["attr"] for r in results) == sorted(
++        ["fat", *(f"{p}{i}" for p in "az" for i in range(50))]
++    )
++    assert [r["attr"] for r in results if "error" in r] == ["fat"]

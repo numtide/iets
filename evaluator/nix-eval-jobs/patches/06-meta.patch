@@ -1,0 +1,117 @@
+drv: ask for all of `meta` at once
+
+`PackageInfo::queryMetaJSON()` writes the whole `meta` as one text while it evaluates. So there is no value of Nix for each part of it. A name that is
+not UTF-8 is an error of the whole evaluation, as before.
+
+Needs our Nix: the function is in `evaluator/nix/patches/06-results.patch`.
+
+diff --git a/src/drv.cc b/src/drv.cc
+index be70e2a138b079e0f0501eeb5ff3438224ced87f..95bf3f5aff10e06f82793cbc76b678d31c24e33f 100644
+--- a/src/drv.cc
++++ b/src/drv.cc
+@@ -33,6 +33,7 @@
+ #include <sstream>
+ #include <string>
+ #include <utility>
++#include <variant>
+ #include <vector>
+ 
+ #include "drv.hh"
+@@ -75,7 +76,14 @@ auto queryOutputs(nix::PackageInfo &packageInfo, nix::EvalState &state,
+ }
+ 
+ auto queryMeta(nix::PackageInfo &packageInfo, nix::EvalState &state)
+-    -> JsonFields {
++    -> Drv::Meta {
++    try {
++        return packageInfo.queryMetaJSON();
++    } catch (const nlohmann::json::exception &) {
++        /* A name is not UTF-8. This is an error of the whole evaluation, when
++           the response is written, and not one of this attribute. */
++    }
++
+     JsonFields meta;
+     for (const auto &metaName : packageInfo.queryMetaNames()) {
+         nix::NixStringContext context;
+@@ -221,7 +229,14 @@ auto jsonFields(const Drv &drv) -> JsonFields {
+         res["inputDrvs"] = inputDrvs.dump();
+     }
+     if (drv.meta) {
+-        res["meta"] = drv.meta->empty() ? "null" : dumpFields(*drv.meta);
++        res["meta"] = std::visit(
++            nix::overloaded{
++                [](const std::string &text) -> std::string { return text; },
++                [](const JsonFields &fields) -> std::string {
++                    return fields.empty() ? "null" : dumpFields(fields);
++                },
++            },
++            *drv.meta);
+     }
+     res["name"] = dump(drv.name);
+     res["outputs"] = outputs.dump();
+@@ -280,14 +295,6 @@ auto adl_serializer<Constituents>::from_json(const json &_json)
+     return result;
+ }
+ 
+-static auto dumpEach(const json &object) -> JsonFields {
+-    JsonFields fields;
+-    for (const auto &[name, value] : object.items()) {
+-        fields.emplace(name, value.dump());
+-    }
+-    return fields;
+-}
+-
+ auto adl_serializer<Drv>::from_json(const json &_json) -> Drv {
+     const auto &json = getObject(_json);
+ 
+@@ -318,7 +325,7 @@ auto adl_serializer<Drv>::from_json(const json &_json) -> Drv {
+     };
+ 
+     if (const auto *meta = get(json, "meta")) {
+-        drv.meta = dumpEach(*meta);
++        drv.meta = meta->dump();
+     }
+     if (const auto *inputDrvsJson = get(json, "inputDrvs")) {
+         std::map<nix::StorePath, std::set<std::string>> inputDrvs;
+diff --git a/src/drv.hh b/src/drv.hh
+index 2ee2bfe4c3692195c952ed46603d8e7aabf32d5a..3bfaa2113dd17f08550d185fc86ff5e996b0f94a 100644
+--- a/src/drv.hh
++++ b/src/drv.hh
+@@ -15,6 +15,7 @@
+ #include <set>
+ #include <string>
+ #include <utility>
++#include <variant>
+ #include <vector>
+ 
+ #include "eval-args.hh"
+@@ -74,8 +75,10 @@ struct Drv {
+         Unknown
+     } cacheStatus = CacheStatus::Unknown;
+ 
+-    /* Text, because nobody looks into it on its way to the output. */
+-    std::optional<JsonFields> meta = std::nullopt;
++    /* JSON text of the whole object or of each attribute, because nobody
++       looks into it on its way to the output. */
++    using Meta = std::variant<std::string, JsonFields>;
++    std::optional<Meta> meta = std::nullopt;
+ 
+     /**
+      * Aggregate job constituents.
+diff --git a/tests-unit/json.cc b/tests-unit/json.cc
+index 96acba7a50582dee86a48998bbfb197783babb6c..0705a8d6e228be04201d0fb376732dd05d26d866 100644
+--- a/tests-unit/json.cc
++++ b/tests-unit/json.cc
+@@ -187,11 +187,7 @@ INSTANTIATE_TEST_SUITE_P(
+                 .neededSubstitutes = {},
+                 .unknownPaths = {},
+                 .cacheStatus = Drv::CacheStatus::Local,
+-                .meta =
+-                    JsonFields{
+-                        {"description", R"("A package")"},
+-                        {"license", R"("MIT")"},
+-                    },
++                .meta = R"({"description":"A package","license":"MIT"})",
+                 .constituents =
+                     {
+                         .constituents = {"/nix/store/child.drv"},

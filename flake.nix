@@ -49,6 +49,8 @@
           # runs in a browser (docs/explanation/webassembly.md)
           ietsWasi = (scopeFor pkgs.pkgsCross.wasi32).iets;
           classic = final.callPackage ./nix/classic.nix { };
+          # the evaluator of evaluator/ as a library
+          libiets = final.callPackage ./nix/libiets.nix { };
           devShell = final.callPackage (
             {
               lib,
@@ -138,7 +140,11 @@
         pkgs: iets: nix:
         pkgs.callPackage ./nix/classic.nix { inherit iets nix; };
       packages = lib.recursiveUpdate (forAll (
-        scope: onLinux scope (scope.callPackages ./nix/packages.nix { }) { default = scope.iets; }
+        scope:
+        {
+          inherit (scope) iets libiets;
+        }
+        // onLinux scope (scope.callPackages ./nix/packages.nix { }) { default = scope.iets; }
       )) {
         x86_64-linux = {
           inherit release;

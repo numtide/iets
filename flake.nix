@@ -51,6 +51,8 @@
           classic = final.callPackage ./nix/classic.nix { };
           # the evaluator of evaluator/ as a library
           libiets = final.callPackage ./nix/libiets.nix { };
+          # its name is not `nix`, which is the reference Nix in many files here
+          nixWithLibiets = final.callPackage ./nix/nix-with-libiets.nix { };
           devShell = final.callPackage (
             {
               lib,
@@ -143,6 +145,7 @@
         scope:
         {
           inherit (scope) iets libiets;
+          nix = scope.nixWithLibiets;
         }
         // onLinux scope (scope.callPackages ./nix/packages.nix { }) { default = scope.iets; }
       )) {

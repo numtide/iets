@@ -1262,6 +1262,8 @@ fn submit_replays_from_tracing_cache(bin: Iets, #[case] max_mem: &str) {
             "--timings",
             "--meta",
             "--provenance",
+            "--apply",
+            "drv: { tag = drv.name; }",
             "--max-memory-size",
             max_mem,
             "--cache-dir",
@@ -1358,6 +1360,7 @@ fn submit_replays_from_tracing_cache(bin: Iets, #[case] max_mem: &str) {
             .is_some_and(|m| m.contains("cached job"))
     );
     assert!(target.position.is_set());
+    assert_eq!(target.extra_value_json.as_deref(), Some(r#"{"tag":"top"}"#));
     assert_eq!(fs::read_dir(dump.path()).unwrap().count(), 2);
 
     // Fully pruned warm replay (no --dump-drvs) keeps the root modulo hash
@@ -1571,7 +1574,11 @@ fn submit_ignores_cached_json_run(bin: Iets) {
     ]));
     assert!(out.stdout.is_empty());
     let rec = server.take_streams().pop().unwrap();
-    assert!(rec.events.iter().any(|e| matches!(e, Event::Target(_))));
+    assert!(
+        rec.events
+            .iter()
+            .any(|e| matches!(e, Event::Target(t) if t.extra_value_json.is_none()))
+    );
 }
 
 #[rstest]
@@ -1614,7 +1621,6 @@ fn submit_surfaces_server_and_protocol_errors(
 }
 
 #[rstest]
-#[case(&["--submit", "http://127.0.0.1:1", "--apply", "x: { }"], "--apply")]
 #[case(&["--submit", "http://127.0.0.1:1", "--check-cache-status"], "--submit is incompatible with: --check-cache-status")]
 #[case(&["--submit", "http://127.0.0.1:1", "--constituents"], "--submit is incompatible with: --constituents")]
 #[case(&["--submit", "http://u:p@127.0.0.1:1"], "cleartext http://")]

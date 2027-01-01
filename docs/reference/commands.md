@@ -792,7 +792,10 @@ exiting 0.
 Like `--no-instantiate`, `--submit` needs no daemon, writes nothing to the
 store, and does not build derivations for Import From Derivation. It accepts
 `--show-input-drvs` because every `BuildNode` already carries `input_builds`,
-and refuses `--check-cache-status`, `--constituents`, and `--apply`. A
+carries `--apply` in `TargetBinding.extra_value_json`, and refuses
+`--check-cache-status` and `--constituents`. A job with an `--apply` result
+near 4 MiB or larger is an error, because one message holds the whole result.
+A store path that only this result names is not sent. A
 tracing-cache hit replays the cached jobs and derivation/source tables in one
 `Submit` stream (no `run_id`, no workers) and negotiates `OfferNodes` against
 the target endpoint.

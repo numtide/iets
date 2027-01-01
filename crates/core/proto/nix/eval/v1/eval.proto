@@ -475,6 +475,9 @@ message TargetBinding {
   string meta_json = 3;
   // Set with `--provenance`. Holds where the derivation is defined.
   SourcePosition position = 4;
+  // Set with `--apply`. Holds the returned attribute set as JSON. A store path
+  // that only this value names is not sent.
+  string extra_value_json = 5;
 }
 
 // A 1-based source location.

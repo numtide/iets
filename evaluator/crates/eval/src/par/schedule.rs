@@ -1345,6 +1345,12 @@ impl Team {
         self.open();
     }
 
+    /// A helper found no memory. Without this, one helper after the other takes its task and stops at the same place, until the
+    /// main thread calls `set_room`.
+    pub fn end_room(&self) {
+        self.signs.heap.store(0, Ordering::Relaxed);
+    }
+
     pub fn has_room(&self) -> bool {
         let most = self.signs.heap.load(Ordering::Relaxed);
         ahead::heap_bytes() <= most || most != 0 && self.waits_for_result()
@@ -1500,6 +1506,20 @@ mod tests {
         assert_eq!(team.queue.tasks.len(), MOST_TASKS as usize);
         assert!(team.queue.tasks.iter().any(|task| task.is_kept));
         assert!(team.take().is_some_and(|task| task.how == How::Work), "it does not wait without an end");
+    }
+
+    #[test]
+    fn no_helper_takes_a_task_when_one_found_no_memory() {
+        let (_lock, mut vm) = vm_with(Options { threads: many(2), ..Options::default() });
+        let team = &mut vm.par.team;
+        team.set_room(usize::MAX);
+        team.push(Task::new(How::Value, 1, 0..1));
+        let first = team.take().expect("a task");
+        team.end_room();
+        team.put_back(first);
+        assert!(team.take().is_none());
+        team.set_room(usize::MAX);
+        assert!(team.take().is_some());
     }
 
     #[test]

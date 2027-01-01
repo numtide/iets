@@ -163,7 +163,11 @@ impl Vm {
 
     /// The derivation of a path that is the file of one.
     fn drv_at(&mut self, path: &[u8]) -> Result<Option<Sym>, Failed> {
-        if !path.ends_with(b".drv") || !spath::is_store_path(&self.options.store_dir, path) {
+        if !spath::is_store_path(&self.options.store_dir, path) {
+            return Ok(None);
+        }
+        if !path.ends_with(b".drv") {
+            self.need_store(path)?;
             return Ok(None);
         }
         let drv = self.syms.intern(path);

@@ -139,7 +139,8 @@ nothing else has words, so a collection comes there, too: it can free what the l
   safe point does it.
 - The cells for values of Nix (`HostState::cells`) are not roots. If one has its value, the value takes its place. If nothing has the cell, its number
   goes back to Nix. Only a function, a list or a set keeps the number for its value, because it can go to Nix again.
-- With little memory, the goal is at most one half of what the heap can have, and the helpers stop when two thirds are full. If only 1 part in 16 is
+- With little memory, the goal is at most one half of what the heap can have, and the helpers stop when two thirds are full.
+  What a collection left empty in the process is no used memory for them. After the first one finds no memory, none starts until the next collection. If only 1 part in 16 is
   free, the next safe point collects if an eighth of the heap is new after its fence (`Vm::is_memory_full`), what it freed goes back to the system,
   and the helpers rest for some collections. Without the rule for the new part, a program that needs nearly all memory would only collect.
   `docs/nix.md` says what a full memory means, and `sys::need_memory` is for each large step between two safe points.

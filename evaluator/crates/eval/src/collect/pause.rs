@@ -66,6 +66,7 @@ impl Vm {
         let is_resting = self.collector.goal.is_resting(crate::ahead::all_bytes());
         self.collector.is_resting = is_resting;
         let mut most = bytes.saturating_add(bytes / 16);
+        crate::sys::note_touched(self.heap.resident());
         if let Some(all) = crate::sys::most_for_helpers() {
             most = most.min(all.saturating_sub(self.other_bytes()));
         }

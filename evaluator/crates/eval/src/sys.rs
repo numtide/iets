@@ -226,7 +226,12 @@ fn is_memory_after(full: Full, bytes: usize) -> bool {
     if all == usize::MAX {
         return false;
     }
-    let Some(own) = private_bytes().map(|own| own.saturating_add(bytes)) else { return false };
+    // What a collection left empty is in the process, and the helpers fill it again.
+    let kept = match full {
+        Full::ForHelpers => HEAP_TOUCHED.load(Ordering::Relaxed).saturating_sub(crate::ahead::heap_bytes()),
+        Full::Yes | Full::Lost => 0,
+    };
+    let Some(own) = private_bytes().map(|own| own.saturating_add(bytes).saturating_sub(kept)) else { return false };
     if own < NEXT_QUESTION.load(Ordering::Relaxed) && !is_over(own, all) {
         return false;
     }
@@ -952,6 +957,13 @@ pub unsafe fn zero(from: usize, to: usize) {
     unsafe { std::ptr::write_bytes(pointer(from), 0, to - from) };
 }
 
+/// `Heap::resident` at the last look of the main thread.
+static HEAP_TOUCHED: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn note_touched(bytes: usize) {
+    HEAP_TOUCHED.store(bytes, Ordering::Relaxed);
+}
+
 pub(crate) fn set_heap_goal(bytes: usize, threads: usize) {
     HEAP_GOAL.store(bytes, Ordering::Relaxed);
     HEAP_THREADS.store(threads, Ordering::Relaxed);
@@ -1547,6 +1559,23 @@ mod tests {
         assert!(!ends_slow(&[(24, 120), (32, 7), (24, 120)]));
         assert!(!ends_slow(&[(100, 60), (-90, 9), (90, 60), (-90, 9), (90, 60)]));
         assert!(!ends_slow(&[(32, 20); 1000]));
+    }
+
+    #[test]
+    fn what_a_collection_left_empty_is_free_for_helpers() {
+        let (_lock, _vm) = crate::testing::vm();
+        const MORE: usize = 1 << 30;
+        let own = private_bytes().expect("a number") + MORE;
+        *LAST_QUESTION.lock().unwrap() = Some(Instant::now() + Duration::from_secs(1000));
+        ALL_MEMORY.store(own / 4 * 5, Ordering::Relaxed);
+        note_touched(0);
+        let is_full = is_memory_after(Full::ForHelpers, MORE);
+        note_touched(crate::ahead::heap_bytes() + own / 2);
+        let is_full_with_room = is_memory_after(Full::ForHelpers, MORE);
+        note_touched(0);
+        ALL_MEMORY.store(usize::MAX, Ordering::Relaxed);
+        *LAST_QUESTION.lock().unwrap() = None;
+        assert!(is_full && !is_full_with_room);
     }
 
     #[test]

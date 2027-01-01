@@ -39,6 +39,8 @@ in
   ];
 
   doInstallCheck = true;
+  # some tests have an HTTP server
+  __darwinAllowLocalNetworking = true;
   nativeInstallCheckInputs = [
     python3.pkgs.pytest
     components.nix-cli

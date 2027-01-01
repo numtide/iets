@@ -1,10 +1,11 @@
 # Nix with this evaluator
 
-The flake of this repository has two packages with this evaluator, for `x86_64-linux`, `aarch64-linux` and `aarch64-darwin`:
+The flake of this repository has three packages with this evaluator, for `x86_64-linux`, `aarch64-linux` and `aarch64-darwin`:
 
 - `nix` is the complete Nix 2.36.0, as Nixpkgs builds it, with all outputs, libraries and tests. All commands and settings are those of Nix. It works
   with the store and the daemon that you have, so you can go back to another Nix at any time. `evaluator/docs/nix.md` says what the evaluator does
   in it, and `evaluator/docs/testing.md` has the known differences.
+- `nix-eval-jobs` is nix-eval-jobs 2.36.0 with the libraries of `nix` and some changes. A CI uses it to evaluate many jobs with several processes.
 - `libiets` is the evaluator as a library: `lib/libnixcore.a` and `include/eval_core.h`. `nix` uses exactly this package. **The library has no stable
   interface yet**: each version can change the header. The program `iets` does not use it yet, and has an evaluator of its own.
 
@@ -58,12 +59,81 @@ processor:
 
     nix.override { libiets = libiets.override { processor = "x86-64-v2"; }; }
 
+## Use nix-eval-jobs
+
+    nix build .#nix-eval-jobs
+    result/bin/nix-eval-jobs --workers 4 --flake FLAKE#hydraJobs
+
+All options are those of nix-eval-jobs 2.36.0. Each job has the same line, except `stats`. `_NIX_EVAL_CORE_LOG` and `NIX_EVAL_CORE=off` work as in
+`nix`. The build runs all unit tests and functional tests of nix-eval-jobs, and one more test that fails if the evaluator did no work.
+
+Time of 3 runs and the median of the memory of all processes, on a busy computer with 32 threads, with 4 workers, 2027-01-01:
+
+| Jobs | nix-eval-jobs 2.36.0 | `iets eval-jobs` 0.5.1 | this package |
+|---|---|---|---|
+| `pkgs/top-level/release.nix`, x86_64-linux, without .drv files: 83,865 jobs | 101 to 154 s, 11.4 GiB | 39 to 41 s, 10.9 GiB | 20 to 34 s, 10.2 GiB |
+| `nixos/release-small.nix`: 112 jobs | 182 to 252 s, 11.8 GiB | 34 to 48 s, 12.6 GiB | 19 to 38 s, 5.9 GiB |
+| a flake with 7 NixOS systems and 6 other jobs (memory not measured) | 22 to 34 s | 5 to 7 s | 13 to 16 s |
+
+The programs of Nixpkgs that use nix-eval-jobs take it as an argument: `hydra`, `nix-fast-build`, `nixpkgs-review` and `colmena`. In the
+configuration of NixOS above, this is Hydra with this package:
+
+    services.hydra.package = pkgs.hydra.override {
+      nix-eval-jobs = inputs.iets.packages.${pkgs.stdenv.hostPlatform.system}.nix-eval-jobs;
+    };
+
+The Nix and the daemon of the computer can stay as they are.
+
+`evaluator/nix-eval-jobs/patches` has our changes. They and the package are under the license of nix-eval-jobs, GPL-3.0 (`LICENSE.GPL`).
+
+| Patch | Effect | Needs our changes to Nix |
+|---|---|---|
+| `01-early-end` | a worker that ends before its signal does not stop the evaluation | no |
+| `02-lines` | the process that prints the lines does not parse them: it needs less time and memory | no |
+| `03-json-text` | `meta` and the result of `--apply` stay text | no |
+| `04-neighbours` | each worker evaluates jobs that are neighbours, because they share dependencies | no |
+| `05-next-job` | a busy worker already has its next job | no |
+| `06-meta` | one question for all of `meta` | yes |
+
+Differences and limits:
+
+- **The order of the lines.** With several workers, it is not that of the original. There, it also changes from run to run. With
+  `--check-cache-status`, both programs change it with one worker, too.
+- **The trace of an error.** With several workers, the lines before the message can be different, because they depend on what the worker evaluated
+  before. In the original, they also change from run to run. The same is true for the job that has a warning in its line.
+- `stats.allocBytes` is nearly 0, because it does not know the memory of this evaluator.
+- Each worker has one thread of this evaluator, so few large jobs gain less than in `iets`, which uses all processors for them.
+- **`--check-cache-status` can be slower than in the original**, up to 3 times: nix-eval-jobs looks at all waiting jobs in each round, and with this
+  evaluator more jobs wait. `--shallow-cache-status` is faster than in the original, but its lines do not say what must be built.
+- **A dynamic derivation** (`builtins.outputOf`) with `--no-instantiate`: the worker crashes, and nix-eval-jobs ends with status 1. Use
+  `NIX_EVAL_CORE=off`, or leave `--no-instantiate` out.
+
+## Change nix-eval-jobs
+
+Each patch is one commit in a clone of nix-eval-jobs. ROOT is the absolute path of this repository:
+
+    git clone --branch v2.36.0 https://github.com/NixOS/nix-eval-jobs.git TREE
+    cd TREE
+    for patch in ROOT/evaluator/nix-eval-jobs/patches/*.patch; do git apply --index $patch && git commit -qm $patch; done
+
+The message of each commit is the path of its patch. Change the commits, for example with `git commit --fixup COMMIT` and
+`git rebase -i --autosquash v2.36.0`. Then write the patches again:
+
+    for commit in $(git rev-list v2.36.0..); do
+      patch=$(git log -1 --format=%s $commit)
+      { sed '/^diff --git /,$d' $patch; git diff-tree -p --full-index $commit^ $commit; } >new && mv new $patch
+    done
+
+- Each patch starts with a text that says what it changes and why. Change this text in the patch itself.
+- For a new patch, first write a file with this text and an empty line at the end. Then make the commit with its path.
+- For a new version, `git rebase --onto vNEW v2.36.0`, and write the patches again with `vNEW..`. Write NEW into `evaluator/nix-eval-jobs/version`.
+  Then `nix build .#nix-eval-jobs` stops, and says the new `hash` for `nix/nix-eval-jobs-with-libiets.nix`.
+- NEW must be a version for the Nix in `evaluator/nix/version`.
+
 ## Use the libraries
 
-`nix.components` has the libraries of this Nix, for programs that use them. Such a program must be a version for Nix 2.36. nix-eval-jobs 2.36.0
-is one. Nixpkgs has nix-eval-jobs 2.35.4, which does not compile with Nix 2.36.0, also without our changes.
-
-    (pkgs.nix-eval-jobs.override { nixComponents = nix.components; }).overrideAttrs { version = "2.36.0"; src = SOURCE; }
+`nix.components` has the libraries of this Nix, for programs that use them. Such a program must be a version for Nix 2.36.
+`nix/nix-eval-jobs-with-libiets.nix` is an example.
 
 A program can also use `libiets` without Nix. On Linux:
 
@@ -128,3 +198,4 @@ of the new version.
 
 - The form for older processors, as a package. `evaluator/tests/gate.sh old-processor` tests the library.
 - A computer that started with this Nix as its `nix.package`, home-manager and nix-darwin.
+- `nix-eval-jobs` as a package on `aarch64-linux` and `aarch64-darwin`, and a Hydra that uses it.

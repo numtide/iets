@@ -38,7 +38,7 @@ after a change, and its program needs about 23 % more instructions.
 | `ARCHITECTURE.md` | the way of a file from its text to its value, the modules, how to add something |
 | `docs/heap.md` | words, objects, sets, addresses, the collector, the rules for `unsafe` |
 | `docs/threads.md` | why several threads give the result of one, and the rules for each line of code |
-| `docs/package.md` | the packages `nix` and `libiets`: how to try and use them, and how to change the Nix side |
+| `docs/package.md` | the packages `nix`, `nix-eval-jobs` and `libiets`: how to try, use and change them |
 | `docs/nix.md` | the evaluator inside of Nix |
 | `docs/macos.md` | what is different on macOS |
 | `docs/testing.md` | the suites, the known differences, the open points |
@@ -47,4 +47,5 @@ after a change, and its program needs about 23 % more instructions.
 The header of a module is the truth for this module. These documents only have what goes over more than one module.
 
 The license is LGPL-2.1-or-later, as that of Nix. So it is the license of our changes to Nix in `nix/`, too. Two files have parts under the MIT
-license: see `LICENSE.MIT`.
+license: see `LICENSE.MIT`. Our changes to nix-eval-jobs in `nix-eval-jobs/` are under GPL-3.0, as that program: see
+`nix-eval-jobs/LICENSE.GPL`.

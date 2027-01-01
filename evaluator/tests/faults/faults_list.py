@@ -522,6 +522,10 @@ fault("search-for-each-name", "unit nixeval --lib many_names_need_few_searches",
       ("eval/src/rank.rs", "if order.searches > FEW && order.unknown.len() > FEW {", "if false && order.searches > FEW {"))
 fault("useless-and-alone", "unit nixeval --lib useless_guesses_count_together",
       ("eval/src/par/schedule.rs", "let all = waited + useless.time(signs);", "let all = waited;"))
+fault("empty-heap-is-full", "unit nixeval --lib what_a_collection_left_empty_is_free_for_helpers",
+      ("eval/src/sys.rs", "own.saturating_add(bytes).saturating_sub(kept)", "own.saturating_add(bytes)"))
+fault("no-memory-ends-one-helper", "unit nixeval --lib no_helper_takes_a_task_when_one_found_no_memory",
+      ("eval/src/par/schedule.rs", "        self.signs.heap.store(0, Ordering::Relaxed);\n    }\n\n    pub fn has_room", "    }\n\n    pub fn has_room"))
 fault("sweep-forgets-the-new-part", "ways messages-of-helpers messages-of-two-steps",
       ("eval/src/collect/mark.rs", "                self.spans.push(number);\n", ""))
 fault("sweep-forgets-the-old-part", "ways messages-of-helpers messages-of-two-steps",

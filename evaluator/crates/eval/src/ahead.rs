@@ -633,7 +633,14 @@ impl Vm {
         if self.par.has_small_result && self.heap.task_bytes() >= LARGE && !self.grow_result() {
             return false;
         }
-        self.waits_for_share(0) && self.heap.take_parts(Some(Full::ForHelpers))
+        if !self.waits_for_share(0) {
+            return false;
+        }
+        let has_room = self.heap.take_parts(Some(Full::ForHelpers));
+        if !has_room {
+            self.par.team.end_room();
+        }
+        has_room
     }
 
     /// The small result that this helper evaluates is a large one. False if too many have started: this one has to wait.

@@ -31,12 +31,19 @@ fn url_path(p: &Path) -> String {
 /// local flake names itself in a message.
 pub fn url(fr: &FlakeRef) -> String {
     match &fr.source {
-        SourceRef::Tracked { scm, root, subdir } => {
-            let dir = match subdir.as_str() {
-                "" => String::new(),
-                d => format!("?dir={d}"),
+        SourceRef::Tracked {
+            scm,
+            root,
+            subdir,
+            shallow,
+        } => {
+            let query = match (subdir.as_str(), *shallow == Some(true)) {
+                ("", false) => String::new(),
+                ("", true) => "?shallow=1".into(),
+                (d, false) => format!("?dir={d}"),
+                (d, true) => format!("?dir={d}&shallow=1"),
             };
-            format!("{}+file://{}{dir}", scm.name(), url_path(root))
+            format!("{}+file://{}{query}", scm.name(), url_path(root))
         }
         SourceRef::Submodules { root, subdir } => {
             let dir = match subdir.as_str() {

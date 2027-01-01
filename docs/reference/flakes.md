@@ -31,10 +31,11 @@ prints.
   tree changes nothing. Without a `rev` the working tree is the source, as
   the plain path would be. A `ref` beside a `rev` is advisory. A `ref`
   without a `rev` is an error: iets resolves no reference of a root flake.
-  With `shallow=1` beside a `rev`, `self.revCount` is missing, as in Nix,
-  so a depth-1 clone works. `shallow` without a `rev` is an error, like
-  `ref`. Other query parameters, including `submodules` on a `git+file:`
-  root, are errors.
+  With `shallow=1`, with or without a `rev`, `self.revCount` is missing, as
+  in Nix, so a depth-1 clone works. The URL of a depth-1 clone without
+  `shallow=1` has the attribute, and reading it is an error; a plain path to
+  the clone has none. Other query parameters, including `submodules` on a
+  `git+file:` root, are errors.
 - A Git flake can set `inputs.self.lfs = true` or `inputs.self.submodules = true`
   to include LFS objects or submodules in its own revision. Dirty flake roots
   use the files in the checkout. Fetching a committed submodule from a local

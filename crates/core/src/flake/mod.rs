@@ -135,12 +135,12 @@ pub fn parse_flake_ref(arg: &str, cwd: &[u8], home: Option<&[u8]>) -> Result<Fla
     let mut fr = local_flake(&full, !p.bare, parse_attr_path(&p.fragment)?)?;
     if submodules {
         fr.source = match &fr.source {
-            SourceRef::Tracked { scm, root, subdir } if scm.name() == "git" => {
-                SourceRef::Submodules {
-                    root: root.clone(),
-                    subdir: subdir.clone(),
-                }
-            }
+            SourceRef::Tracked {
+                scm, root, subdir, ..
+            } if scm.name() == "git" => SourceRef::Submodules {
+                root: root.clone(),
+                subdir: subdir.clone(),
+            },
             _ => {
                 return Err(Error::Unsupported(
                     "'submodules=1' needs a local Git checkout".into(),
@@ -193,6 +193,7 @@ fn scm_flake(
         )));
     }
     let dir = root.join(&p.dir);
+    let shallow = source::bool_attr(&p.input, "shallow").unwrap_or(false);
     let source = if let Some(rev) = source::str_attr(&p.input, "rev") {
         if !flakeref::is_rev(rev) {
             return Err(Error::Flake(format!(
@@ -205,15 +206,12 @@ fn scm_flake(
             rev: rev.to_string(),
             r#ref: source::str_attr(&p.input, "ref").map(str::to_owned),
             subdir: p.dir.clone(),
-            shallow: source::bool_attr(&p.input, "shallow").unwrap_or(false),
+            shallow,
         }
     } else {
-        if let Some(k) = ["ref", "shallow"]
-            .into_iter()
-            .find(|k| p.input.contains_key(*k))
-        {
+        if p.input.contains_key("ref") {
             return Err(Error::Unsupported(format!(
-                "flake reference '{loc}' names a '{k}' but no 'rev'; iets resolves no reference of a root flake, so name the rev or the directory"
+                "flake reference '{loc}' names a 'ref' but no 'rev'; iets resolves no reference of a root flake, so name the rev or the directory"
             )));
         }
         if !scm.root_marker(&root).exists() {
@@ -226,6 +224,7 @@ fn scm_flake(
             scm,
             root: sys::fs::canonicalize(&root).unwrap_or(root),
             subdir: p.dir.clone(),
+            shallow: Some(shallow),
         }
     };
     Ok(FlakeRef {
@@ -269,6 +268,7 @@ fn local_flake(full: &[u8], explicit_path: bool, attr: Vec<String>) -> Result<Fl
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_default(),
                 root,
+                shallow: None,
             },
         )
     };
@@ -617,13 +617,14 @@ fn forge_flake(ev: &mut Evaluator, p: flakeref::Parsed, s: &str, pos: Pos) -> Ev
 }
 
 /// A `git` reference that [`get_flake`] gets from the fetcher: a repository
-/// that is not a local directory, or a `ref` or `shallow` without a `rev`.
-/// The other local references are read in place (`scm_flake`).
+/// that is not a local directory, or a reference without a `rev` that has an
+/// option other than `shallow`. The other local references are read in place
+/// (`scm_flake`).
 fn git_is_fetched(input: &source::Attrs) -> bool {
     let url = source::str_attr(input, "url").unwrap_or("");
     let local = flakeref::file_url_path(url).is_some_and(|r| r.starts_with('/'));
-    !local
-        || (!input.contains_key("rev") && ["ref", "shallow"].iter().any(|k| input.contains_key(*k)))
+    let in_place = |k: &String| ["type", "url", "shallow"].contains(&k.as_str());
+    !local || (!input.contains_key("rev") && !input.keys().all(in_place))
 }
 
 /// The flake in `dir` of the tree that a fetcher gave for `input`.
@@ -791,18 +792,13 @@ fn refetch_self(
         tree.subdir.clone_from(&root.subdir);
         return Ok(Some(tree));
     }
-    let (repo, shallow) = match &fr.source {
-        SourceRef::Tracked { root, .. } | SourceRef::Submodules { root, .. } => (root, false),
-        SourceRef::Commit {
-            root,
-            shallow,
-            r#ref,
-            ..
-        } => {
+    let repo = match &fr.source {
+        SourceRef::Tracked { root, .. } | SourceRef::Submodules { root, .. } => root,
+        SourceRef::Commit { root, r#ref, .. } => {
             if let Some(name) = r#ref {
                 attrs.insert("ref".into(), AttrVal::Str(name.clone()));
             }
-            (root, *shallow)
+            root
         }
         _ => return Ok(None),
     };
@@ -817,7 +813,7 @@ fn refetch_self(
     let url = source::str_attr(&attrs, "url").expect("Git source URL");
     let _entered = ev.session().enter();
     let mut tree = fetch_git::from_commit(ev, &attrs, url, Some(repo), pos)?;
-    if shallow {
+    if root.counter.is_none() {
         tree.counter = None;
     }
     tree.subdir.clone_from(&root.subdir);
@@ -1185,22 +1181,25 @@ mod tests {
         );
 
         // no rev: the working tree, as a plain path resolves to
-        let r = parse_flake_ref(&url, b"/", None).unwrap();
-        assert_eq!(
-            r.source,
-            SourceRef::Tracked {
-                scm: git,
-                root: d.clone(),
-                subdir: String::new(),
-            }
-        );
+        for (query, shallow) in [("", false), ("?shallow=0", false), ("?shallow=1", true)] {
+            let r = parse_flake_ref(&format!("{url}{query}"), b"/", None).unwrap();
+            assert_eq!(
+                r.source,
+                SourceRef::Tracked {
+                    scm: git,
+                    root: d.clone(),
+                    subdir: String::new(),
+                    shallow: Some(shallow),
+                },
+                "{query}"
+            );
+        }
 
         let unsupported = |r: &str| match parse_flake_ref(r, b"/", None) {
             Err(Error::Unsupported(m)) => m,
             other => panic!("{r}: {other:?}"),
         };
         assert!(unsupported(&format!("{url}?ref=main")).contains("no 'rev'"));
-        assert!(unsupported(&format!("{url}?shallow=1")).contains("no 'rev'"));
         assert!(unsupported(&format!("{url}?submodules=1")).contains("'submodules'"));
         assert!(unsupported("git+https://x.org/a").contains("only local paths"));
 

@@ -53,6 +53,7 @@
           libiets = final.callPackage ./nix/libiets.nix { };
           # its name is not `nix`, which is the reference Nix in many files here
           nixWithLibiets = final.callPackage ./nix/nix-with-libiets.nix { };
+          nixEvalJobsWithLibiets = final.callPackage ./nix/nix-eval-jobs-with-libiets.nix { };
           devShell = final.callPackage (
             {
               lib,
@@ -146,6 +147,7 @@
         {
           inherit (scope) iets libiets;
           nix = scope.nixWithLibiets;
+          nix-eval-jobs = scope.nixEvalJobsWithLibiets;
         }
         // onLinux scope (scope.callPackages ./nix/packages.nix { }) { default = scope.iets; }
       )) {

@@ -23,7 +23,7 @@ LIMIT = int(os.environ.get("LIMIT", "0")) or 30 * int(os.environ.get("SLOWER", "
 MEMORY = int(os.environ.get("MEMORY", "2000"))
 
 # These differences are wrong results. The others are the order of texts, positions, and work that was done again.
-WRONG = ("crash", "exit", "value", "message", "stderr", "test")
+WRONG = ("crash", "exit", "value", "message", "stderr", "test", "names")
 
 # The way of a tool that has no way `plain`
 WITHOUT_SETTINGS = {"edits": "edits"}

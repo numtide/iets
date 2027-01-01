@@ -1520,6 +1520,12 @@ mod tests {
         team.resume();
         let left: Vec<_> = std::iter::from_fn(|| team.take()).map(|task| (task.source, task.stops)).collect();
         assert_eq!(left, [(3, 1)]);
+        // Nobody knows now if the value of a root is live.
+        team.push(Task { root: 1, ..Task::new(How::Value, 3, 0..1) });
+        assert!(team.pause().is_some());
+        team.move_words(&Some);
+        team.resume();
+        assert!(team.take().is_none());
     }
 
     fn owned(vm: &mut crate::vm::Vm, owner: u32) -> Word {

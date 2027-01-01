@@ -370,7 +370,8 @@ fault("host-argument-early", "host numbers",
       ("eval/src/host.rs", " && !self.host.arguments.contains(number)", ""))
 fault("names-overflow", "ways more-names-than-room",
       ("eval/src/quick/names.rs", "entry.defined.wrapping_add(1)", "entry.defined + 1"))
-fault("one-goal-for-each-memory", "host small",
+# `host small` does not find it any more: a goal is also at most half of what the heap can have (`most_in_memory`).
+fault("one-goal-for-each-memory", "unit nixeval --lib a_part_of_the_memory_is_never_all_of_it",
       ("eval/src/sys.rs", "    bytes.min(most / 100 * percent)", "    _ = (most, percent);\n    bytes"))
 fault("goal-for-half-a-result", "unit nixeval --lib a_collection_inside_of_a_large_result_does_not_make_the_heap_large",
       ("eval/src/collect/goal.rs", "let most = if is_inside { most.min(par::room_to_end()) } else { most };", "_ = is_inside;"))
@@ -423,7 +424,7 @@ fault("next-session-before-the-end", "unit*40 native --test host asks_answers",
 fault("asker-waits-for-a-lost-helper", "host abort",
       ("eval/src/par/schedule.rs", "            native::host::while_waiting();\n            let own", "            let own"))
 fault("patience-for-all-guesses", "unit nixeval --lib the_main_thread_waits_for_many_short_guesses",
-      ("eval/src/par/schedule.rs", "waited = if guess == before { waited + STEP } else { STEP };", "waited += STEP;"))
+      ("eval/src/par/schedule.rs", "_ if guess == before => waited + STEP,", "_ if guess == before || true => waited + STEP,"))
 fault("walk-has-nothing-left", "names",
       ("eval/src/early.rs", "Effect::Name(name) if self.ranks.has_in_log(name) => 1,", "Effect::Name(_) => 1,"),
       ("eval/src/early.rs", "Effect::Span(number) if table.is_used(table.span(number)) => 1,", "Effect::Span(_) => 1,"))

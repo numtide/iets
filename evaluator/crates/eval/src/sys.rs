@@ -1519,6 +1519,12 @@ mod tests {
     }
 
     #[test]
+    fn a_part_of_the_memory_is_never_all_of_it() {
+        assert!(part_of_memory(usize::MAX, 50) <= usize::MAX / 2);
+        assert_eq!(part_of_memory(1, 50), 1);
+    }
+
+    #[test]
     fn what_a_collection_left_empty_is_free_for_helpers() {
         let (_lock, _vm) = crate::testing::vm();
         const MORE: usize = 1 << 30;

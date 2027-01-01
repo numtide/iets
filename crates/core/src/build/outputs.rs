@@ -15,7 +15,6 @@ use std::sync::Arc;
 use crate::cachefs::{self, Shape};
 use crate::error::{Error, Result};
 use crate::store::path::StorePath;
-use crate::trace;
 
 const REFS: &str = "refs";
 
@@ -32,11 +31,7 @@ fn store() -> Option<PathBuf> {
 }
 
 fn entry(root: &Path, out: &StorePath) -> PathBuf {
-    let key: String = trace::sha256(out.base_name().as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    root.join(key)
+    root.join(blake3::hash(out.base_name().as_bytes()).to_hex().as_str())
 }
 
 fn read(dir: &Path, out: &StorePath) -> Option<Pulled> {

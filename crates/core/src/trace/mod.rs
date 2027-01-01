@@ -21,6 +21,7 @@ use std::env::var_os;
 use std::ffi::OsStr;
 use std::io::ErrorKind::{NotADirectory, NotFound};
 use std::io::Read;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -32,7 +33,6 @@ use crate::git;
 use crate::source::scm;
 use crate::store::hash::{Hash, HashAlgo};
 use crate::store::nar::{self, FileType};
-use sha2::{Digest, Sha256};
 
 pub type Digest32 = [u8; 32];
 
@@ -305,10 +305,10 @@ pub fn run_query(dir: &Path, q: Query) -> io::Result<(i32, Vec<u8>)> {
 }
 
 pub fn cmd_hash(status: i32, stdout: &[u8]) -> Digest32 {
-    let mut h = Sha256::new();
-    h.update(status.to_le_bytes());
+    let mut h = blake3::Hasher::new();
+    h.update(&status.to_le_bytes());
     h.update(stdout);
-    h.finalize().into()
+    *h.finalize().as_bytes()
 }
 
 /// Zero denotes a tree that no recorder has observed. A new read set never
@@ -451,7 +451,7 @@ impl Trace {
             self.record(stamped_file_obs(
                 &sys::from_native(path),
                 meta,
-                sha256(bytes),
+                digest(bytes),
                 stamp,
                 true,
                 inner.stable_before,
@@ -685,8 +685,8 @@ pub fn dedupe_obs(all: Vec<Obs>) -> Vec<Obs> {
         .collect()
 }
 
-pub fn sha256(bytes: &[u8]) -> Digest32 {
-    Sha256::digest(bytes).into()
+pub fn digest(bytes: &[u8]) -> Digest32 {
+    *blake3::hash(bytes).as_bytes()
 }
 
 /// What an `Env` observation records: the keyed hash of the value of `name`,
@@ -763,17 +763,39 @@ pub(crate) fn stat_metadata(p: &Path, follow: bool) -> io::Result<fs::Metadata> 
     }
 }
 
-/// sha256 of the sorted `(name, type)` listing of a directory, as `readDir`
+/// Buffers small updates before feeding `blake3::Hasher`, which only buffers
+/// one 1 KiB chunk internally and needs multi-chunk slices for wide SIMD.
+struct BufferedHasher(BufWriter<blake3::Hasher>);
+
+impl Default for BufferedHasher {
+    fn default() -> Self {
+        Self(BufWriter::with_capacity(16 * 1024, blake3::Hasher::new()))
+    }
+}
+
+impl BufferedHasher {
+    fn update(&mut self, bytes: &[u8]) {
+        // `blake3::Hasher`'s `Write` impl is infallible.
+        let _ = self.0.write_all(bytes);
+    }
+
+    fn finalize(mut self) -> Digest32 {
+        let _ = self.0.flush();
+        *self.0.get_ref().finalize().as_bytes()
+    }
+}
+
+/// BLAKE3 of the sorted `(name, type)` listing of a directory, as `readDir`
 /// reports it.
 pub fn dir_listing_hash(entries: &mut [(Vec<u8>, Kind)]) -> Digest32 {
     entries.sort();
-    let mut h = Sha256::new();
+    let mut h = BufferedHasher::default();
     for (name, kind) in entries.iter() {
-        h.update((name.len() as u64).to_le_bytes());
+        h.update(&(name.len() as u64).to_le_bytes());
         h.update(name);
-        h.update([kind.to_u8()]);
+        h.update(&[kind.to_u8()]);
     }
-    h.finalize().into()
+    h.finalize()
 }
 
 /// Scratch for [`dir_hash`], reused across the directories of one walk: every
@@ -815,13 +837,13 @@ pub fn dir_hash(p: &Path, buf: &mut DirBuf) -> io::Result<Digest32> {
     let DirBuf { names, ents } = buf;
     let name_of = |e: &Ent| &names[e.at as usize..(e.at + e.len) as usize];
     ents.sort_unstable_by(|a, b| name_of(a).cmp(name_of(b)).then(a.kind.cmp(&b.kind)));
-    let mut h = Sha256::new();
+    let mut h = BufferedHasher::default();
     for e in ents.iter() {
-        h.update((e.len as u64).to_le_bytes());
+        h.update(&(e.len as u64).to_le_bytes());
         h.update(name_of(e));
-        h.update([e.kind]);
+        h.update(&[e.kind]);
     }
-    Ok(h.finalize().into())
+    Ok(h.finalize())
 }
 
 pub fn read_dir_kinds(p: &Path) -> io::Result<Vec<(Vec<u8>, Kind)>> {
@@ -851,11 +873,17 @@ pub struct TreeFp {
     /// A regular file newer than this cutoff may still change within its timestamp tick.
     stable_before: i64,
     trusted: bool,
-    stat_h: Sha256,
-    seen_h: Sha256,
+    /// Boxed so `Option<TreeFp>` stays small on callers' stacks when tracing is off.
+    hashers: Box<TreeHashers>,
     /// The newest mtime among the root and the accepted entries, in seconds.
     newest: i64,
     ok: bool,
+}
+
+#[derive(Default)]
+struct TreeHashers {
+    stat: BufferedHasher,
+    seen: BufferedHasher,
 }
 
 impl TreeFp {
@@ -878,8 +906,7 @@ impl TreeFp {
             root_len: nar::walk_root(root).len(),
             stable_before,
             trusted: true,
-            stat_h: Sha256::new(),
-            seen_h: Sha256::new(),
+            hashers: Box::default(),
             newest: i64::MIN,
             ok: true,
         };
@@ -891,7 +918,7 @@ impl TreeFp {
     /// answered. Rejected entries reach `seen_hash` only, as in `walk_fp`.
     pub fn entry(&mut self, p: &Path, t: FileType, accepted: bool) {
         let rel = &p.as_os_str().as_bytes()[self.root_len..];
-        hash_tree_entry(&mut self.seen_h, rel, nar_kind(t));
+        hash_tree_entry(&mut self.hashers.seen, rel, nar_kind(t));
         if accepted {
             self.stat(p, rel);
         }
@@ -903,7 +930,7 @@ impl TreeFp {
             return;
         };
         self.newest = self.newest.max(mtime_secs(&st));
-        match hash_tree_stat(&mut self.stat_h, p, rel, &st) {
+        match hash_tree_stat(&mut self.hashers.stat, p, rel, &st) {
             Ok((Kind::Regular, last_change)) => self.trusted &= last_change < self.stable_before,
             Ok(_) => {}
             Err(_) => self.ok = false,
@@ -920,18 +947,18 @@ impl TreeFp {
     /// and the fingerprint would not be the tree's.
     pub fn finish(self) -> Option<(Digest32, Digest32)> {
         self.ok
-            .then(|| (self.stat_h.finalize().into(), self.seen_h.finalize().into()))
+            .then(|| (self.hashers.stat.finalize(), self.hashers.seen.finalize()))
     }
 }
 
-fn hash_tree_entry(h: &mut Sha256, rel: &[u8], kind: Kind) {
-    h.update((rel.len() as u64).to_le_bytes());
+fn hash_tree_entry(h: &mut BufferedHasher, rel: &[u8], kind: Kind) {
+    h.update(&(rel.len() as u64).to_le_bytes());
     h.update(rel);
-    h.update([kind.to_u8()]);
+    h.update(&[kind.to_u8()]);
 }
 
 fn hash_tree_stat(
-    h: &mut Sha256,
+    h: &mut BufferedHasher,
     path: &Path,
     rel: &[u8],
     st: &fs::Metadata,
@@ -949,7 +976,7 @@ fn hash_tree_stat(
         ino.to_le_bytes(),
     ];
     h.update(fields.as_flattened());
-    h.update(exec_bit(st).to_le_bytes());
+    h.update(&exec_bit(st).to_le_bytes());
     if kind == Kind::Symlink {
         h.update(fs::read_link(path)?.as_os_str().as_bytes());
     }
@@ -979,19 +1006,20 @@ fn tree_fingerprint_with(
     accept: &mut dyn FnMut(&Path) -> bool,
     hash_names: bool,
 ) -> io::Result<(Digest32, Digest32)> {
-    let mut stat_h = Sha256::new();
-    let mut seen_h = Sha256::new();
-    let mut names = hash_names.then_some(&mut seen_h);
+    let mut stat_h = BufferedHasher::default();
+    let mut seen_h = hash_names.then(BufferedHasher::default);
+    let mut names = seen_h.as_mut();
     walk_fp(root, &mut Vec::new(), accept, &mut stat_h, &mut names, 0)?;
-    Ok((stat_h.finalize().into(), seen_h.finalize().into()))
+    let seen = seen_h.map_or_else(|| digest(b""), BufferedHasher::finalize);
+    Ok((stat_h.finalize(), seen))
 }
 
 fn walk_fp(
     path: &Path,
     rel: &mut Vec<u8>,
     accept: &mut dyn FnMut(&Path) -> bool,
-    stat_h: &mut Sha256,
-    seen_h: &mut Option<&mut Sha256>,
+    stat_h: &mut BufferedHasher,
+    seen_h: &mut Option<&mut BufferedHasher>,
     depth: usize,
 ) -> io::Result<()> {
     if depth > 64 {

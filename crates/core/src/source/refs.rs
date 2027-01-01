@@ -1,6 +1,6 @@
 //! The commit a forge said a reference names, kept for `tarball-ttl`, as
 //! Nix's fetcher cache does. One file per API URL under
-//! `<cache root>/refs/`, named by the sha256 of the URL.
+//! `<cache root>/refs/`, named by the BLAKE3 of the URL.
 //!
 //! Like `revs`, entries are not verified.
 

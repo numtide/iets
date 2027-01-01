@@ -1,8 +1,6 @@
 //! The cache key: a hash of everything about the command that can change
 //! the result, computed before evaluation.
 
-use sha2::{Digest, Sha256};
-
 use crate::syntax;
 use crate::syntax::ast::{Expr, FileId, PathKind};
 use crate::syntax::symbol::Interner;
@@ -11,12 +9,14 @@ use crate::syntax::symbol::Interner;
 pub const BUILD_ID: &str = env!("IETS_BUILD_ID");
 
 pub struct Key {
-    h: Sha256,
+    h: blake3::Hasher,
 }
 
 impl Key {
     pub fn new(subcommand: &str) -> Key {
-        let mut k = Key { h: Sha256::new() };
+        let mut k = Key {
+            h: blake3::Hasher::new(),
+        };
         k.field("build", BUILD_ID.as_bytes());
         k.field("cmd", subcommand.as_bytes());
         k
@@ -24,9 +24,9 @@ impl Key {
 
     /// One tagged, length-prefixed field; the order of calls is part of the key.
     pub fn field(&mut self, tag: &str, value: &[u8]) {
-        self.h.update((tag.len() as u64).to_le_bytes());
+        self.h.update(&(tag.len() as u64).to_le_bytes());
         self.h.update(tag.as_bytes());
-        self.h.update((value.len() as u64).to_le_bytes());
+        self.h.update(&(value.len() as u64).to_le_bytes());
         self.h.update(value);
     }
 
@@ -35,11 +35,7 @@ impl Key {
     }
 
     pub fn finish(self) -> String {
-        self.h
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
+        self.h.finalize().to_hex().to_string()
     }
 }
 

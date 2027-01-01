@@ -17,7 +17,7 @@ use crate::store::source::{Accepted, SourceKind, SourceOrigin, Src, SrcPath};
 use crate::syntax::symbol::FxHashMap;
 use crate::sys::OsStringExt;
 
-const VERSION: u8 = 7;
+const VERSION: u8 = 8;
 
 struct Enc(Vec<u8>);
 
@@ -645,12 +645,12 @@ mod tests {
 
     #[test]
     fn trace_count_must_fit_the_remaining_payload() {
-        assert!(decode_readset(&[7, 0x80, 0]).unwrap().is_empty());
+        assert!(decode_readset(&[VERSION, 0x80, 0]).unwrap().is_empty());
         let mut overflow = vec![VERSION];
         overflow.extend([0x80; 9]);
         overflow.push(2); // 2^64 records would wrap to an empty readset
         assert!(decode_readset(&overflow).is_none());
-        let mut d = Dec::new(&[7, 0x80, 0x80, 0x40]).unwrap();
+        let mut d = Dec::new(&[VERSION, 0x80, 0x80, 0x40]).unwrap();
         assert!(d.count().is_err());
     }
 

@@ -75,6 +75,7 @@ And these numbers have no effect:
 - **A copy of an exception starts with what the first one has** (`copy_of`). If a value fails a second time, Nix throws a copy of the first exception.
   This copy has the traces that Nix itself has added to the first one. And somebody has perhaps asked the first one for its text (`what()`, `msg()`), which
   stores the whole text: then the copy says the same. The evaluator knows neither. So it says of which error the new one is a copy, and the bridge looks.
+  An exception that goes through the evaluator and comes back is the same object, because Nix perhaps keeps it with a value.
 - The evaluator never prints. `message` gets each text on the asking thread, each one as often as in Nix. The text of a helper waits until the asking
   thread uses its value. A message is never a reason for a new start (`docs/threads.md`).
 - `add` gets each object for the store one time, references first. The writer thread of the bridge writes them, and Nix waits for it after

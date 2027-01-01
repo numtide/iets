@@ -1,6 +1,6 @@
 /* eval_core.h: the border between Nix (the host) and an evaluator (the core). C11 and C++17.
  *
- * The core only evaluates. Nix reads files, fetches, builds, writes to the store and prints. SPEC.md has the reasons.
+ * The core only evaluates. Nix reads files, fetches, builds, writes to the store and prints.
  *
  * Words used here
  *   asking thread   the thread of Nix that is inside a function of ec_core

@@ -242,7 +242,14 @@ pub(crate) struct InOrder {
     /// The first one is the last entry.
     known: Vec<(Reverse<Rank>, u32)>,
     unknown: Vec<(Sym, u32)>,
+    /// The events up to this one made no name of `unknown`.
+    clear: u32,
+    /// How often `next_made` has searched.
+    searches: usize,
 }
+
+/// A search looks at all names that are left. For more names or searches than this, one search for all of them costs less.
+const FEW: usize = 16;
 
 impl Vm {
     /// The symbol of a text that is a name from now on.
@@ -266,12 +273,11 @@ impl Vm {
             }
         }
         known.sort_unstable();
-        InOrder { known, unknown }
+        InOrder { known, unknown, clear: 0, searches: 0 }
     }
 
     /// Whether the order of these names needs no search.
     pub(crate) fn knows_order_of(&self, shape: ShapeId) -> bool {
-        const FEW: usize = 16;
         let names = self.shapes.names(shape);
         self.knows_order() && names.len() <= FEW && names.iter().all(|name| self.ranks.known.contains_key(name))
     }
@@ -295,10 +301,21 @@ impl Vm {
         while !order.unknown.is_empty() {
             let limit = order.known.last().map(|(Reverse(rank), _)| rank.0);
             let end = limit.unwrap_or(self.ranks.end());
+            if limit.is_some() && end <= order.clear {
+                break;
+            }
+            order.searches += 1;
+            if order.searches > FEW && order.unknown.len() > FEW {
+                self.find_all(order);
+                break;
+            }
             match self.next_event(end, &order.unknown) {
                 Some(event) => self.search_event(event, &order.unknown),
                 None if limit.is_none() => self.add_unknown(&order.unknown),
-                None => break,
+                None => {
+                    order.clear = end;
+                    break;
+                }
             }
             self.move_known(order);
         }
@@ -322,9 +339,8 @@ impl Vm {
         order.known.iter().rev().map(|&(_, i)| slots[i as usize]).collect()
     }
 
-    /// Finds the ranks of all names. `next_made` looks at all of them for each one, so the time would grow with the square.
+    /// Finds the ranks of all names.
     fn find_all(&mut self, order: &mut InOrder) {
-        const FEW: usize = 16;
         let end = self.ranks.end();
         let mut is_end = false;
         while !is_end && order.unknown.len() > FEW && self.ranks.searched <= MAX_SEARCHES * self.ranks.size {
@@ -626,6 +642,20 @@ mod tests {
                 format!("{{ {}inherit ({{ {} = 1; }}) {}; }}", sets.collect::<String>(), name(i + 9), name(i + 9))
             })
             .collect()
+    }
+
+    #[test]
+    fn many_names_need_few_searches() {
+        let (_lock, mut vm) = vm();
+        let names: Vec<Sym> = (0..5000).map(|i| vm.name_of(format!("n{}", i * 7919 % 5003).as_bytes())).collect();
+        let shuffled: Vec<Sym> = (0..5000).map(|i| names[i * 4003 % 5000]).collect();
+        let mut order = vm.in_order(shuffled.iter().copied());
+        let found: Vec<Sym> = std::iter::from_fn(|| vm.next_made(&mut order)).map(|i| shuffled[i as usize]).collect();
+        assert!(found == names && order.searches <= FEW + 1, "{}", order.searches);
+        // The first name needs no search for the others.
+        vm.ranks.known.clear();
+        let mut order = vm.in_order(shuffled);
+        assert!(vm.next_made(&mut order).is_some() && order.unknown.len() > 4900);
     }
 
     #[test]

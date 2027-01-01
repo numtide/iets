@@ -510,3 +510,5 @@ fault("span-from-before-a-sweep", "ways messages-of-helpers messages-of-two-step
       ("eval/src/early.rs", "            (self.next, self.end, self.last_span) = (0, 0, None);\n            self.known.fill(Known::default());\n", ""))
 fault("useless-and-alone", "unit nixeval --lib useless_guesses_count_together",
       ("eval/src/par/schedule.rs", "let all = waited + useless.time(signs);", "let all = waited;"))
+fault("search-for-each-name", "unit nixeval --lib many_names_need_few_searches",
+      ("eval/src/rank.rs", "if order.searches > FEW && order.unknown.len() > FEW {", "if false && order.searches > FEW {"))

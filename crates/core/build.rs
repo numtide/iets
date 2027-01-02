@@ -24,14 +24,6 @@ fn hash_tree(h: &mut Sha256, dir: &Path) {
 
 fn main() -> Result<(), Box<dyn error::Error>> {
     println!("cargo::rerun-if-env-changed=PROTOC");
-    tonic_prost_build::configure()
-        .build_server(false)
-        .build_client(true)
-        // The service has its own `Connect` RPC (the worker-protocol tunnel),
-        // whose generated method would clash with the transport constructor.
-        .build_transport(false)
-        .compile_protos(&["proto/nix_remote.proto"], &["proto"])?;
-
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("wasi") {
         let mut buffa = CodeGenConfig::default();
         buffa.bytes_fields.push((".".into(), BytesRepr::Bytes));
@@ -48,11 +40,14 @@ fn main() -> Result<(), Box<dyn error::Error>> {
                 ".nix.eval.v1.Output",
                 ".nix.eval.v1.SourceNode",
                 ".nix.eval.v1.SubmitResponse",
+                ".nix.remote.BuildDerivationChunk",
+                ".nix.remote.ClientMsg",
+                ".nix.remote.SchedMsg",
             ]
             .map(String::from),
         );
         connectrpc_build::Config::new()
-            .files(&["proto/nix/eval/v1/eval.proto"])
+            .files(&["proto/nix/eval/v1/eval.proto", "proto/nix_remote.proto"])
             .includes(&["proto"])
             .buffa_config(buffa)
             .file_per_package(true)

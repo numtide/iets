@@ -29,7 +29,7 @@ and uses a shim for those imports. The shim above has all of them.
 `builtins.currentSystem` is `wasm32-wasi`, in impure evaluation. Store paths
 are hashes, so `drvPath` and `outPath` work with no store.
 
-The network is out at the dependency level. `tokio`, `rustls`, `tonic` and
+The network is out at the dependency level. `tokio`, `rustls`, `connectrpc` and
 `mimalloc` do not compile for this target, or have no use on it, so
 `crates/core/Cargo.toml` leaves them out, and `crates/core/src/fetch/http/client_none.rs` and
 `crates/core/src/remote/grpc_none.rs` take their place.

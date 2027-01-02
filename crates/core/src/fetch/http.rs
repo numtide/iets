@@ -29,7 +29,7 @@ mod url;
 
 pub use client::Kept;
 #[cfg(not(target_os = "wasi"))]
-pub(crate) use client::tls_config;
+pub(crate) use client::{tls_builder, tls_config};
 #[cfg(not(target_os = "wasi"))]
 pub(crate) use netrc::authorization as netrc_authorization;
 pub use url::Url;

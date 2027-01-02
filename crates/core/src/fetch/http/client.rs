@@ -1,7 +1,7 @@
-//! The network half of [`super`]: hyper over tokio-rustls, the stack tonic
-//! already brings; no libcurl. Redirects are followed like filetransfer.cc
-//! (`CURLOPT_FOLLOWLOCATION`, `CURLOPT_MAXREDIRS` 10). Credentials follow a
-//! redirect only as libcurl lets them: see `redirect`.
+//! The network half of [`super`]: hyper over tokio-rustls; no libcurl.
+//! Redirects are followed like filetransfer.cc (`CURLOPT_FOLLOWLOCATION`,
+//! `CURLOPT_MAXREDIRS` 10). Credentials follow a redirect only as libcurl lets
+//! them: see `redirect`.
 //!
 //! The body is never held whole: hyper runs on a thread of its own and hands
 //! its frames to a bounded queue, the caller's thread reads that queue through
@@ -18,6 +18,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{result, thread};
 
 use http_body_util::BodyExt;
+use rustls::ConfigBuilder;
+use rustls::client::WantsClientCert;
+use rustls::pki_types::CertificateDer;
 use tokio::sync::oneshot;
 
 use super::{Limits, MAX_FILTERS, Url, bad, get_or_read, local_path, read, shown};
@@ -175,15 +178,22 @@ pub(crate) fn tls_config(
     if let Some(cfg) = cell.get() {
         return Ok(cfg.clone());
     }
-    let roots = rustls::RootCertStore::from_iter(roots::roots()?.iter().cloned());
+    let mut cfg = tls_builder(Vec::new())?.with_no_client_auth();
+    cfg.alpn_protocols = vec![alpn.to_vec()];
+    Ok(cell.get_or_init(|| Arc::new(cfg)).clone())
+}
+
+/// A TLS client that trusts the shared roots and `extra`.
+pub(crate) fn tls_builder(
+    extra: Vec<CertificateDer<'static>>,
+) -> Result<ConfigBuilder<rustls::ClientConfig, WantsClientCert>> {
+    let mut roots = rustls::RootCertStore::from_iter(roots::roots()?.iter().cloned());
+    roots.add_parsable_certificates(extra);
     // rustls deprecates ring for its lack of post-quantum key exchange; the
     // alternative, aws-lc, needs a C library.
     #[allow(deprecated)]
-    let mut cfg = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    cfg.alpn_protocols = vec![alpn.to_vec()];
-    Ok(cell.get_or_init(|| Arc::new(cfg)).clone())
+    let builder = rustls::ClientConfig::builder();
+    Ok(builder.with_root_certificates(roots))
 }
 
 fn tls() -> Result<Arc<rustls::ClientConfig>> {

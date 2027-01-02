@@ -1,7 +1,7 @@
 //! Binary format of the cache entry files: a tag byte per record, LEB128
 //! lengths, raw bytes. One format version byte leads every file.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::str;
@@ -17,7 +17,7 @@ use crate::store::source::{Accepted, SourceKind, SourceOrigin, Src, SrcPath};
 use crate::syntax::symbol::FxHashMap;
 use crate::sys::OsStringExt;
 
-const VERSION: u8 = 7;
+const VERSION: u8 = 8;
 
 struct Enc(Vec<u8>);
 
@@ -481,6 +481,7 @@ pub fn encode_sources(sources: &HashMap<StorePath, SourceOrigin>) -> Vec<u8> {
     let mut e = Enc::new();
     let mut items: Vec<(&StorePath, &SourceOrigin)> = sources.iter().collect();
     items.sort_by(|a, b| a.0.cmp(b.0));
+    let mut sets = HashMap::new();
     e.u64(items.len() as u64);
     for (p, o) in items {
         e.bytes(p.base_name().as_bytes());
@@ -488,12 +489,12 @@ pub fn encode_sources(sources: &HashMap<StorePath, SourceOrigin>) -> Vec<u8> {
             Src::Fs { root, accepted } => {
                 e.u8(0);
                 e.bytes(root.as_os_str().as_encoded_bytes());
-                accepted_set(&mut e, accepted);
+                accepted_set(&mut e, &mut sets, accepted);
             }
             Src::Spool { name, accepted } => {
                 e.u8(1);
                 e.bytes(name.as_bytes());
-                accepted_set(&mut e, accepted);
+                accepted_set(&mut e, &mut sets, accepted);
             }
             Src::Mem(contents) => {
                 e.u8(2);
@@ -529,34 +530,41 @@ fn path_buf(b: &[u8]) -> PathBuf {
     PathBuf::from(<std::ffi::OsStr as crate::sys::OsStrExt>::from_bytes(b))
 }
 
-fn accepted_set(e: &mut Enc, accepted: &Accepted) {
-    match accepted {
-        None => e.u8(0),
-        Some(a) => {
-            e.u8(1);
-            let mut paths: Vec<_> = a.iter().map(|p| p.as_os_str().as_encoded_bytes()).collect();
-            paths.sort_unstable();
-            e.list(paths.into_iter());
-        }
+/// Writes the number of the set, 0 for no filter, and its members the first
+/// time: many sources can share the set of one filtered nixpkgs.
+fn accepted_set(
+    e: &mut Enc,
+    sets: &mut HashMap<*const HashSet<PathBuf>, u64>,
+    accepted: &Accepted,
+) {
+    let Some(a) = accepted else {
+        return e.u64(0);
+    };
+    let next = sets.len() as u64 + 1;
+    let n = *sets.entry(Arc::as_ptr(a)).or_insert(next);
+    e.u64(n);
+    if n == next {
+        let mut paths: Vec<_> = a.iter().map(|p| p.as_os_str().as_encoded_bytes()).collect();
+        paths.sort_unstable();
+        e.list(paths.into_iter());
     }
 }
 
-fn read_accepted(d: &mut Dec<'_>) -> Option<Accepted> {
-    match d.u8().ok()? {
-        0 => Some(None),
-        1 => Some(Some(Arc::new(
-            d.list()
-                .ok()?
-                .into_iter()
-                .map(|p| PathBuf::from(OsString::from_vec(p)))
-                .collect(),
-        ))),
-        _ => None,
+fn read_accepted(d: &mut Dec<'_>, sets: &mut Vec<Arc<HashSet<PathBuf>>>) -> Option<Accepted> {
+    let Some(i) = usize::try_from(d.u64().ok()?).ok()?.checked_sub(1) else {
+        return Some(None);
+    };
+    if i == sets.len() {
+        let paths = d.list().ok()?.into_iter();
+        let paths = paths.map(|p| PathBuf::from(OsString::from_vec(p)));
+        sets.push(Arc::new(paths.collect()));
     }
+    Some(Some(sets.get(i)?.clone()))
 }
 
 pub fn decode_sources(b: &[u8]) -> Option<HashMap<StorePath, SourceOrigin>> {
     let mut d = Dec::new(b).ok()?;
+    let mut sets = Vec::new();
     let n = d.count().ok()?;
     let mut m = HashMap::with_capacity(n.min(1 << 20));
     for _ in 0..n {
@@ -564,11 +572,11 @@ pub fn decode_sources(b: &[u8]) -> Option<HashMap<StorePath, SourceOrigin>> {
         let src = match d.u8().ok()? {
             0 => Src::Fs {
                 root: path_buf(d.bytes().ok()?),
-                accepted: read_accepted(&mut d)?,
+                accepted: read_accepted(&mut d, &mut sets)?,
             },
             1 => Src::Spool {
                 name: String::from_utf8(d.vec().ok()?).ok()?,
-                accepted: read_accepted(&mut d)?,
+                accepted: read_accepted(&mut d, &mut sets)?,
             },
             2 => Src::Mem(Arc::new(d.vec().ok()?)),
             _ => return None,
@@ -645,12 +653,12 @@ mod tests {
 
     #[test]
     fn trace_count_must_fit_the_remaining_payload() {
-        assert!(decode_readset(&[7, 0x80, 0]).unwrap().is_empty());
+        assert!(decode_readset(&[VERSION, 0x80, 0]).unwrap().is_empty());
         let mut overflow = vec![VERSION];
         overflow.extend([0x80; 9]);
         overflow.push(2); // 2^64 records would wrap to an empty readset
         assert!(decode_readset(&overflow).is_none());
-        let mut d = Dec::new(&[7, 0x80, 0x80, 0x40]).unwrap();
+        let mut d = Dec::new(&[VERSION, 0x80, 0x80, 0x40]).unwrap();
         assert!(d.count().is_err());
     }
 
@@ -807,6 +815,39 @@ mod tests {
 
         let roots = vec![(p.clone(), Some("out".to_string())), (p, None)];
         assert_eq!(decode_roots(&encode_roots(&roots)).unwrap(), roots);
+    }
+
+    #[test]
+    fn sources_of_one_filtered_tree_share_its_set() {
+        let tree = |root: &str| {
+            let member = Path::new(root).join("member");
+            SrcPath::fs(root, Some(Arc::new([member].into())))
+        };
+        let (a, b) = (tree("/a"), tree("/b"));
+        let hash = nar::nar_hash_of_string(b"x");
+        let path = |i: usize| {
+            StorePath::from_base_name(&format!("a3ck4d9zzk4l1r76rz5zv2wgycmpsy1y-s{i}")).unwrap()
+        };
+        let sources = [&a, &b, &a, &b].into_iter().enumerate();
+        let sources = sources
+            .map(|(i, at)| (path(i), SourceOrigin::tree(at.clone(), hash, 1)))
+            .collect();
+        let bytes = encode_sources(&sources);
+        let members = bytes.windows(6).filter(|w| w == b"member").count();
+        assert_eq!(members, 2);
+
+        let back = decode_sources(&bytes).unwrap();
+        let set = |i| match &back[&path(i)].at.src {
+            Src::Fs {
+                accepted: Some(set),
+                ..
+            } => set,
+            other => panic!("lost its filter: {other:?}"),
+        };
+        for (i, root) in ["/a", "/b"].into_iter().enumerate() {
+            assert_eq!(**set(i), [Path::new(root).join("member")].into());
+            assert!(Arc::ptr_eq(set(i), set(i + 2)));
+        }
     }
 
     fn bytes(tc: &TestCase) -> Vec<u8> {

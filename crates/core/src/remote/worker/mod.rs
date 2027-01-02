@@ -1162,12 +1162,7 @@ impl Connection {
                 }
             }
         }
-        let r = self.r();
-        let outputs = read_u64(r)?;
-        for _ in 0..outputs {
-            wire::drv_output(&read_str(r)?).map_err(conn)?;
-            wire::realisation(&wire::read_bytes(r, wire::MAX_STRING)?).map_err(conn)?;
-        }
+        wire::read_built_outputs(self.r()).map_err(conn)?;
         Ok(BuildResult { path, status, msg })
     }
 

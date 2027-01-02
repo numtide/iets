@@ -73,8 +73,8 @@ pub struct EvalArgs {
     /// `--no-ir-cache` or `IETS_CACHE=0`: compile every import from source.
     pub no_ir_cache: bool,
     pub cache_dir: Option<String>,
-    /// `eval-jobs --flake DIR` with no fragment: the whole `callFlake` result,
-    /// not its `outputs`.
+    /// `eval-jobs --flake DIR`: with no fragment, the whole `callFlake` result,
+    /// not its `outputs`; with a fragment, that path of `outputs` only.
     pub flake_whole: bool,
     /// The last of `--pure-eval`, `--no-pure-eval`, `--impure` and `--option
     /// pure-eval`; `None` when none was given (docs/reference/settings.md).
@@ -401,6 +401,10 @@ fn input_and_args(
             if a.flake_whole && fr.attr.is_empty() {
                 whole
             } else {
+                // nix-eval-jobs looks in `outputs` only, as after a leading `.`
+                if a.flake_whole && !fr.attr[0].is_empty() {
+                    fr.attr.insert(0, String::new());
+                }
                 select_output(ev, &fr, whole)?
             }
         }

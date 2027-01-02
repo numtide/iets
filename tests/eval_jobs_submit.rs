@@ -25,10 +25,10 @@ use flate2::write::GzEncoder;
 use futures::StreamExt;
 use iets::jobs::proto::eval_event::Event;
 use iets::jobs::proto::output::Kind as OutputKind;
-use iets::jobs::proto::source_entry::Entry as SourceEntryKind;
 use iets::jobs::proto::source_node::{ContentAddress, Delivery};
 use iets::jobs::proto::submit_request::Message as ReqMsg;
 use iets::jobs::proto::submit_response::Message as RespMsg;
+use iets::jobs::proto::tree_entry::Entry as TreeEntryKind;
 use iets::jobs::proto::{
     self, ContentAddressMethod, HashAlgorithm, RunStatus, SubmissionService, SubmissionServiceExt,
 };
@@ -69,7 +69,7 @@ struct RecordedStream {
     content_encoding: Option<String>,
     offers: Vec<proto::OfferNodes>,
     events: Vec<Event>,
-    source_frames: BTreeMap<u32, Vec<proto::SourceEntry>>,
+    source_frames: BTreeMap<u32, Vec<proto::TreeEntry>>,
     source_frame_counts: BTreeMap<u32, usize>,
 }
 
@@ -138,13 +138,13 @@ impl SubmissionService for SharedMock {
                             Fault::BadWaveId => offer.wave_id.map(|w| w + 99),
                             _ => offer.wave_id,
                         };
-                        let mut missing_drv_digests = Vec::new();
+                        let mut missing_node_digests = Vec::new();
                         for n in &offer.nodes {
-                            let d: [u8; 20] = n.drv_digest.as_deref().unwrap().try_into().unwrap();
+                            let d: [u8; 20] = n.digest.as_deref().unwrap().try_into().unwrap();
                             if !known_drvs.contains(&d) {
-                                missing_drv_digests.push(Bytes::copy_from_slice(&d));
+                                missing_node_digests.push(Bytes::copy_from_slice(&d));
                                 if matches!(fault, Fault::DuplicateDigest) {
-                                    missing_drv_digests.push(Bytes::copy_from_slice(&d));
+                                    missing_node_digests.push(Bytes::copy_from_slice(&d));
                                 }
                             }
                         }
@@ -167,7 +167,7 @@ impl SubmissionService for SharedMock {
                         let resp = proto::SubmitResponse {
                             message: Some(RespMsg::RequestNodes(proto::RequestNodes {
                                 wave_id,
-                                missing_drv_digests,
+                                missing_node_digests,
                                 missing_source_digests,
                                 local_source_digests,
                             })),
@@ -179,7 +179,7 @@ impl SubmissionService for SharedMock {
                     Some(ReqMsg::EventBatch(batch)) => {
                         assert!(
                             pending_streamed.is_none(),
-                            "EventBatch arrived before SourceData for {pending_streamed:?} ended"
+                            "EventBatch arrived before TreeData for {pending_streamed:?} ended"
                         );
                         for ev in batch.events {
                             let kind = ev.event.expect("EvalEvent.event");
@@ -200,18 +200,18 @@ impl SubmissionService for SharedMock {
                             rec.events.push(kind);
                         }
                     }
-                    Some(ReqMsg::SourceData(data)) => {
-                        let h = data.handle.expect("SourceData.handle");
+                    Some(ReqMsg::TreeData(data)) => {
+                        let h = data.handle.expect("TreeData.handle");
                         assert_eq!(pending_streamed, Some(h));
                         *rec.source_frame_counts.entry(h).or_default() += 1;
                         let out = rec.source_frames.entry(h).or_default();
                         for entry in data.entries {
                             match entry.entry {
-                                Some(SourceEntryKind::End(_)) => {
+                                Some(TreeEntryKind::End(_)) => {
                                     sources += 1;
                                     pending_streamed = None;
                                 }
-                                Some(SourceEntryKind::Abort(_)) => {
+                                Some(TreeEntryKind::Abort(_)) => {
                                     pending_streamed = None;
                                 }
                                 _ => {}
@@ -347,9 +347,9 @@ impl Drop for TestServer {
     }
 }
 
-/// Re-encodes a `SourceData` entry stream into canonical NAR bytes to verify
+/// Re-encodes a `TreeData` entry stream into canonical NAR bytes to verify
 /// `SourceNode.nar.sha256` and `size_bytes` end-to-end.
-fn entries_to_nar(entries: &[proto::SourceEntry]) -> Vec<u8> {
+fn entries_to_nar(entries: &[proto::TreeEntry]) -> Vec<u8> {
     enum FsNode {
         File { exec: bool, data: Vec<u8> },
         Symlink(Vec<u8>),
@@ -406,13 +406,13 @@ fn entries_to_nar(entries: &[proto::SourceEntry]) -> Vec<u8> {
     };
 
     for e in entries {
-        assert!(!saw_end, "entry after SourceEnd");
-        match e.entry.as_ref().expect("SourceEntry.entry") {
-            SourceEntryKind::FileChunk(c) => {
+        assert!(!saw_end, "entry after TreeEnd");
+        match e.entry.as_ref().expect("TreeEntry.entry") {
+            TreeEntryKind::FileChunk(c) => {
                 let open = open_file.as_mut().expect("FileChunk without FileEntry");
                 open.3.extend_from_slice(c.data.as_deref().unwrap());
             }
-            SourceEntryKind::File(f) => {
+            TreeEntryKind::File(f) => {
                 flush_file(&mut root, &mut open_file);
                 let size = f.size_bytes.expect("size_bytes");
                 open_file = Some((
@@ -422,7 +422,7 @@ fn entries_to_nar(entries: &[proto::SourceEntry]) -> Vec<u8> {
                     Vec::with_capacity(usize::try_from(size).unwrap()),
                 ));
             }
-            SourceEntryKind::Directory(d) => {
+            TreeEntryKind::Directory(d) => {
                 flush_file(&mut root, &mut open_file);
                 let node = FsNode::Dir(BTreeMap::new());
                 match d.path.as_deref() {
@@ -430,7 +430,7 @@ fn entries_to_nar(entries: &[proto::SourceEntry]) -> Vec<u8> {
                     Some(p) => insert(root.as_mut().expect("root dir"), p, node),
                 }
             }
-            SourceEntryKind::Symlink(s) => {
+            TreeEntryKind::Symlink(s) => {
                 flush_file(&mut root, &mut open_file);
                 let node = FsNode::Symlink(s.target.as_deref().unwrap().to_vec());
                 match s.path.as_deref() {
@@ -438,14 +438,14 @@ fn entries_to_nar(entries: &[proto::SourceEntry]) -> Vec<u8> {
                     Some(p) => insert(root.as_mut().expect("root dir"), p, node),
                 }
             }
-            SourceEntryKind::End(_) => {
+            TreeEntryKind::End(_) => {
                 flush_file(&mut root, &mut open_file);
                 saw_end = true;
             }
-            SourceEntryKind::Abort(a) => panic!("unexpected SourceAbort: {:?}", a.message),
+            TreeEntryKind::Abort(a) => panic!("unexpected TreeAbort: {:?}", a.message),
         }
     }
-    assert!(saw_end, "missing SourceEnd");
+    assert!(saw_end, "missing TreeEnd");
     let mut out = Vec::new();
     let mut w = TreeWriter::new(&mut out);
     w.header().unwrap();
@@ -553,7 +553,7 @@ fn derivation(name: String, b: &proto::BuildNode, paths: &HashMap<u32, StorePath
                 )
             })
             .collect(),
-        platform: b.system.clone().unwrap(),
+        platform: b.platform.clone().unwrap(),
         builder: String::from_utf8(b.builder.as_ref().unwrap().to_vec()).unwrap(),
         args: b.args.iter().map(|a| a.to_vec()).collect(),
         env: b
@@ -751,7 +751,7 @@ fn submit_rebuilds_every_drv_and_verifies_source_nars(bin: Iets) {
             }
             Event::Build(b) => {
                 let h = b.handle.unwrap();
-                let sp = store_path(b.drv_path.as_option().unwrap());
+                let sp = store_path(b.derivation_path.as_option().unwrap());
                 assert!(paths.insert(h, sp.clone()).is_none());
                 let name = sp.name().strip_suffix(".drv").unwrap().to_string();
                 let got = derivation(name, b, &paths);
@@ -871,7 +871,7 @@ fn submit_prunes_known_derivations_and_sources(bin: Iets) {
     for ev in &first.events {
         match ev {
             Event::Build(b) => {
-                let p = b.drv_path.as_option().unwrap();
+                let p = b.derivation_path.as_option().unwrap();
                 let d: [u8; 20] = p.digest.as_deref().unwrap().try_into().unwrap();
                 match p.name.as_deref() {
                     Some("mid.drv") => mid_digest = Some(d),
@@ -917,7 +917,7 @@ fn submit_prunes_known_derivations_and_sources(bin: Iets) {
             offer
                 .nodes
                 .iter()
-                .all(|n| n.drv_digest.as_deref() != Some(&leaf_digest))
+                .all(|n| n.digest.as_deref() != Some(&leaf_digest))
         );
     }
     assert!(second.source_frames.is_empty());
@@ -925,7 +925,7 @@ fn submit_prunes_known_derivations_and_sources(bin: Iets) {
         .events
         .iter()
         .filter_map(|e| match e {
-            Event::Build(b) => b.drv_path.as_option().unwrap().name.clone(),
+            Event::Build(b) => b.derivation_path.as_option().unwrap().name.clone(),
             _ => None,
         })
         .collect();
@@ -933,7 +933,7 @@ fn submit_prunes_known_derivations_and_sources(bin: Iets) {
         .events
         .iter()
         .filter_map(|e| match e {
-            Event::Pruned(p) => p.drv_path.as_option().unwrap().name.clone(),
+            Event::Pruned(p) => p.derivation_path.as_option().unwrap().name.clone(),
             _ => None,
         })
         .collect();
@@ -1162,7 +1162,7 @@ fn submit_pure_eval_refuses_host_store_drv(bin: Iets) {
         .events
         .iter()
         .find_map(|e| match e {
-            Event::Build(b) => Some(store_path(b.drv_path.as_option().unwrap())),
+            Event::Build(b) => Some(store_path(b.derivation_path.as_option().unwrap())),
             _ => None,
         })
         .unwrap();

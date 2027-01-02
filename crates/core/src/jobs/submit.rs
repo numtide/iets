@@ -1229,7 +1229,7 @@ impl SubmitSession {
                         continue;
                     };
                     let node = proto::OfferedNode {
-                        drv_digest: Some(entry.digest_bytes.clone()),
+                        digest: Some(entry.digest_bytes.clone()),
                         hash_derivation_modulo: entry.modulo.clone(),
                         outputs: offered_outputs(&entry.outputs),
                     };
@@ -1355,8 +1355,8 @@ impl SubmitSession {
         };
 
         let missing_drvs = parse_digest_set(
-            req.missing_drv_digests.iter().copied(),
-            "missing_drv_digests",
+            req.missing_node_digests.iter().copied(),
+            "missing_node_digests",
             |d| wave.offered_drvs.contains(d),
         )?;
         let missing_srcs = parse_digest_set(
@@ -1440,7 +1440,7 @@ impl SubmitSession {
     }
 
     /// Emits every source reachable from an unpruned derivation of `jobs`
-    /// before any `BuildNode`, so per-source `SourceData` flushes do not split
+    /// before any `BuildNode`, so per-source `TreeData` flushes do not split
     /// `BuildNode` `EventBatch` frames and their compression window.
     fn emit_batch_sources(&mut self, batch: &mut Batch, jobs: &[Job]) -> Result<()> {
         if batch.srcs.is_empty() {
@@ -1614,7 +1614,7 @@ impl SubmitSession {
                     let event = if pruned {
                         Event::Pruned(Box::new(proto::PrunedNode {
                             handle: Some(handle),
-                            drv_path: MessageField::some(drv_path),
+                            derivation_path: MessageField::some(drv_path),
                             hash_derivation_modulo: entry.modulo,
                             outputs: entry.outputs,
                         }))
@@ -1748,7 +1748,7 @@ impl SubmitSession {
             return Ok(Ok(handle));
         }
 
-        // Flush so the server sees SourceNode strictly before its SourceData frames.
+        // Flush so the server sees SourceNode strictly before its TreeData frames.
         self.wire.flush_events()?;
         let src_path = match origin {
             Some(o) => o.at,
@@ -1756,7 +1756,7 @@ impl SubmitSession {
         };
         let wire = &mut self.wire;
         let mut writer = SourceWriter::new(handle, &mut self.slab, |frame| {
-            wire.send_req(ReqMsg::SourceData(Box::new(frame)))
+            wire.send_req(ReqMsg::TreeData(Box::new(frame)))
         });
         let streamed = match &src_path.src {
             Src::Mem(b) => writer.write_bytes(shared_bytes(Arc::clone(b))),

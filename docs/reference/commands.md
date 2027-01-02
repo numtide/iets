@@ -775,10 +775,10 @@ URL `user:password` (`https://` only), or `netrc-file` (`https://` only).
 Credentials are refused over cleartext `http://` and stripped from diagnostics.
 
 Before sending a derivation or source, iets offers its 20-byte store path digest
-in `OfferNodes`. Derivations omitted from `RequestNodes.missing_drv_digests` are
+in `OfferNodes`. Derivations omitted from `RequestNodes.missing_node_digests` are
 sent as `PrunedNode` stubs without walking their inputs. Missing sources are
 sent inline when small (up to 64 KiB) or streamed as batched typed file system
-entries (`SourceData`) in canonical sorted order. On `unix://`, a server may
+entries (`TreeData`) in canonical sorted order. On `unix://`, a server may
 instead request `local_hint` (`LocalPath` and optional `PathFilter`) for
 sources on the local file system.
 

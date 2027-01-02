@@ -1,105 +1,94 @@
 # Fuzz iets against Nix
 
-`fuzz/` feeds the same input to iets and to Nix 2.36.0 and tells you when
-their answers differ. Each target, its kinds of difference and the file
-formats are in [Fuzz targets](../reference/fuzz.md).
+You changed iets and want to know whether it still gives the answers Nix
+gives. The fuzzers feed the same generated input to iets and to Nix 2.36.0
+and stop when the answers differ:
+
+```sh
+nix build .#checks.x86_64-linux.fuzz-eval -L
+```
+
+[Fuzz targets](../reference/fuzz.md) lists what each target compares, its
+kinds of difference and the file formats. Everything here needs Linux.
 
 ## Checks
 
-The flake has one check for each family of targets, and one for the
-nix-conformance cases:
+Pick the check for the part you changed. Most take about a minute once
+they're built:
+
+| You changed | Check |
+|:---|:---|
+| the parser | `fuzz-parse` |
+| the evaluator or a builtin | `fuzz-eval` |
+| `derivation` or `.drv` files | `fuzz-drv-eval`, `fuzz-drv` |
+| NAR reading or writing | `fuzz-nar` |
+| the Nix daemon client | `fuzz-wire` |
+| any of these | `conformance`, a fixed set of cases with Nix's answers |
+
+A check fails on the first difference that isn't a known divergence, and
+prints the input in base64. Save it to a file to replay it:
 
 ```sh
-nix build .#checks.x86_64-linux.fuzz-parse -L
-nix build .#checks.x86_64-linux.fuzz-nar -L
-nix build .#checks.x86_64-linux.fuzz-wire -L
-nix build .#checks.x86_64-linux.fuzz-eval -L
-nix build .#checks.x86_64-linux.fuzz-drv -L
-nix build .#checks.x86_64-linux.fuzz-drv-eval -L
-nix build .#checks.x86_64-linux.conformance -L
+echo 'BASE64' | base64 -d > crash
 ```
 
-A check fails when it finds a difference that `fuzz/divergences.toml` does
-not list, and it prints the input in base64.
+Rebuilding a check repeats the same inputs until you change the code. To try
+more of them, run a fuzzer yourself.
 
-Each check runs a fixed number of inputs (`runs` in `nix/fuzz.nix`) with a
-seed taken from its derivation. A slow builder runs as many inputs as a fast
-one, and two runs of one check keep the same inputs. Each target prints the
-number and the digest of the inputs it kept, so you can compare two runs.
-This holds only while libFuzzer sees the same coverage and the same compared
-values for the same input:
+## Setup
 
-- The check runs the fuzzer under `setarch -R`, without address
-  randomization, because the evaluator keeps sets keyed on pointers.
-- The check puts the scratch trees on tmpfs (`TMPDIR=/dev/shm`). Other file
-  systems list a directory in an order of their own.
-- Code that a target reaches must not compare a clock reading. Use
-  `sys::elapsed` for timings, which is zero in a fuzzing build.
-- Code that a target reaches must not use a hash table with a random seed
-  (`std::collections::HashMap::new`). Use `FxHashMap`, `BTreeMap` or a
-  `Vec`.
-- Code that a target reaches must not run in a thread beside the input. The
-  wire target runs its scripted daemon as a child process.
-- The `-timeout` alarm must not interrupt a system call of the input:
-  `restart_on_alarm` (fuzz/src/lib.rs) has the kernel restart it.
-
-The inputs in `fuzz/regressions/drv-read/` once diverged; `fuzz-drv` runs
-them each time as seeds.
-
-## Properties of nix-pbt
-
-[nix-pbt](https://github.com/yorickvP/nix-pbt) draws expressions with Hegel
-and compares what each evaluator makes of them. `nix-pbt` runs its suites
-with the reference Nix first and iets second, on x86_64-linux:
-
-```sh
-nix run .#nix-pbt                  # every suite
-nix run .#nix-pbt -- arith lists   # some of them
-HEGEL_TEST_CASES=2000 nix run .#nix-pbt -- strings -- substring
-```
-
-No check runs it. The `arith`, `attrs`, `builtins`, `exprs`, `lists`,
-`strings` and `versions` suites pass; the suites of the store, the fetchers and flakes
-report differences that nobody has sorted into bugs and known divergences.
-
-## Manual fuzzing
-
-To run a fuzzer yourself you need only the flake's stable Rust. `cargo fuzz`
-runs on it with `--sanitizer none`, because AddressSanitizer needs nightly.
+To run a fuzzer or replay an input yourself, build the tools and set
+the path of each oracle, the program that gives Nix's answer:
 
 ```sh
 nix build .#fuzz-oracles -o oracles
 nix build .#fuzzers -o fuzzers
+nix build .#fuzz-diff -o fuzz-diff
 export IETS_PARSE_ORACLE=$PWD/oracles/bin/parse-oracle
+export IETS_EVAL_ORACLE=$PWD/oracles/bin/eval-oracle
+export IETS_DRV_ORACLE=$PWD/oracles/bin/drv-oracle
 export IETS_NAR_ORACLE=$PWD/oracles/bin/nar-oracle
-mkdir -p corpus && cp tests/lang/*.nix corpus/
-fuzzers/bin/fuzz-parse -dict=fuzz/parse.dict -max_len=4096 corpus
-fuzzers/bin/fuzz-nar-gen -max_len=4096 nar-corpus
+export IETS_WIRE_ORACLE=$PWD/oracles/bin/wire-oracle
 ```
 
-`nix/fuzz.nix` has the flags of each target. To use N cores and keep
-going after a difference, add `-fork=N -ignore_crashes=1`. Each difference is
-saved as a file named `crash-<sha1>`.
+Without its variable, a target reports every input as a `nix-crash` with
+`cannot start ...-oracle`.
 
-While you work on iets, build a single target with
-`cargo fuzz build -s none -O TARGET` in `fuzz/`.
+## Manual runs
+
+Give a fuzzer a directory for its corpus, the inputs that reached new code.
+It runs until it finds a difference, and saves that input as `crash-<sha1>`:
+
+```sh
+mkdir -p corpus/eval corpus/parse
+fuzzers/bin/fuzz-eval -max_len=4096 corpus/eval
+```
+
+For `parse`, start from real Nix files and pass the token dictionary:
+
+```sh
+cp tests/lang/*.nix corpus/parse/
+fuzzers/bin/fuzz-parse -max_len=4096 -dict=fuzz/parse.dict corpus/parse
+```
+
+Add `-max_total_time=600` to stop after ten minutes, and
+`-fork=8 -ignore_crashes=1` to use eight cores and keep going after a
+difference.
 
 ## Replays
 
-`fuzz-diff` runs files through a target without libFuzzer. Give it a crash
-file, a corpus, or a tree of `.nix` files (`--nix-only` reads only the
-`*.nix` files of a tree):
+`fuzz-diff` runs saved inputs through a target: a crash file, a corpus, or a
+tree of `.nix` files. It needs the variables from **Setup**.
 
 ```sh
-nix build .#fuzz-diff -o fuzz-diff
 fuzz-diff/bin/fuzz-diff parse crash-0123abcd
 fuzz-diff/bin/fuzz-diff --nix-only parse ~/src/nixpkgs
-fuzz-diff/bin/fuzz-diff --json nar-gen corpus/ > triage.jsonl
+fuzz-diff/bin/fuzz-diff --json eval corpus/eval > triage.jsonl
 ```
 
 ## Differences
 
-A difference looks like this:
+A difference shows both answers:
 
 ```
 parse divergence (position)
@@ -107,64 +96,69 @@ parse divergence (position)
   iets: error at 1:4: syntax error, unexpected end of path, expecting '${'
 ```
 
-1. Make the input small:
-   `fuzzers/bin/fuzz-parse -minimize_crash=1 -runs=10000 crash-0123abcd`.
-2. Check it with the real Nix.
-   - For the parser, write the input to a file and run
-     `nix-instantiate --parse FILE`. Don't use `-E` or standard input: with
-     those, Nix finds lines only in the text before the first NUL byte
-     (`Pos::getSource`, `position.cc`).
-   - For a NAR, run `nix-store --restore DIR < FILE` and
-     `nix-store --dump DIR`.
-3. Find the rule in the Nix source (`src/libexpr/parser.y`, `lexer.l`,
-   `parser-state.hh`, `src/libutil/archive.cc`). Then decide:
-   - **iets is wrong.** Fix it, and add a test next to the code. Also add
-     the small input to `parse/` or `nar/` of
-     [nix-conformance](https://github.com/numtide/nix-conformance), named
-     by its sha1 (`NAME.nix` or `NAME.nar`). Then write its expected answer
-     from the reference adapter:
-     `./expect "$(nix build .#adapter --print-out-paths)/bin/nix-conformance-adapter"`.
-     If Nix itself fails on the input, it isn't a case: put it in
-     `nix-bugs/` with a note.
-   - **iets differs on purpose.** Add a section to
-     `docs/reference/divergences.md` and an entry to
-     `fuzz/divergences.toml` (see **Record a known divergence**).
-   - **The oracle or the target is wrong.** Fix it there.
+1. Minimize the input:
 
-To see the input of the last run, set `IETS_WIRE_SCRIPT`, `IETS_EVAL_SOURCE`
-or `IETS_DRV_WRITE` to a file name and the target writes the input there. To
-serve a `wire` script to a client by hand, use for example
-`socat UNIX-LISTEN:SOCK,fork SYSTEM:'cat FILE'`.
+   ```sh
+   fuzzers/bin/fuzz-parse -minimize_crash=1 -runs=10000 crash-0123abcd
+   ```
+
+2. For a target that generates its input, save what it generated. Set the
+   variable and replay the crash file:
+
+   ```sh
+   IETS_EVAL_SOURCE=expr.nix fuzz-diff/bin/fuzz-diff eval crash-0123abcd
+   ```
+
+   `drv-eval` uses the same variable. For `drv-gen` it's `IETS_DRV_WRITE`,
+   and for `wire` it's `IETS_WIRE_SCRIPT`.
+
+3. Confirm the difference with Nix itself:
+   - an expression: `nix-instantiate --eval --strict expr.nix`
+   - a parser input: `nix-instantiate --parse FILE`. Use a file, because with
+     `-E` or standard input Nix reports wrong positions after a NUL byte.
+   - a NAR: `nix-store --restore DIR < FILE`, then `nix-store --dump DIR`
+
+4. Decide what to do:
+   - **iets is wrong.** Fix it and add a test. If the input is Nix source or
+     a NAR, also add it to
+     [nix-conformance](https://github.com/numtide/nix-conformance), so that
+     other Nix implementations can test it.
+   - **iets differs on purpose.** Record it as a known divergence.
+   - **Nix crashes.** Add the input to `nix-bugs/` in nix-conformance with a
+     note.
 
 ## Known divergences
 
-Add an entry to `fuzz/divergences.toml`, under the table of the target's
-family, with an `id`, a `doc` link to the section of
-`docs/reference/divergences.md`, and the fields that make it match
-([Fuzz targets](../reference/fuzz.md#fuzzdivergencestoml)).
-
-The fuzzer counts that difference as expected and stops adding it to the
-corpus. Keep entries narrow, because a broad one hides bugs. Each binary
-uses the list it was built with. To try another list, set
-`IETS_FUZZ_DIVERGENCES=FILE`.
+Describe the difference in
+[Known divergences](../reference/divergences.md), then add an entry to
+`fuzz/divergences.toml`
+([format](../reference/fuzz.md#fuzzdivergencestoml)). Keep it narrow, because
+a broad entry hides bugs. To try it without a rebuild, set
+`IETS_FUZZ_DIVERGENCES=fuzz/divergences.toml`.
 
 ## Campaigns
 
-A campaign is a long run of one family on every core. The flake has one
-for each family: `fuzz-parse-campaign`, `fuzz-nar-campaign`,
-`fuzz-wire-campaign`, `fuzz-eval-campaign` and `fuzz-drv-campaign`. Build
-one on a machine with many cores:
+A campaign fuzzes one target for an hour on every core of the builder. Run
+one after a large change, on a machine with many cores:
 
 ```sh
-nix build '.#fuzz-parse-campaign' -o campaign
+nix build .#fuzz-parse-campaign -o campaign
 ```
 
-A campaign fuzzes for an hour. `campaign/artifacts/` holds the inputs that
-differed, `campaign/triage.jsonl` holds those inputs replayed and classified,
-and `campaign/corpus/` holds the corpus it grew. To choose the target, the
-duration or a starting corpus, call
-`(import ./fuzz { ... }).campaign { target; seconds; corpus; }`.
+There is also one for `nar`, `wire`, `eval`, `drv` and `drv-eval`. Start with
+`campaign/triage.jsonl`, which lists the unexpected differences. The inputs
+are in `campaign/artifacts/`, and the grown corpus is in `campaign/corpus/`.
 
-The grown corpora aren't in the repository, so keep the ones you want. The
-parse seeds need no storage, because each run takes them from the pinned
-nixpkgs.
+## Property tests
+
+[nix-pbt](https://github.com/yorickvP/nix-pbt) is a separate test suite that
+compares evaluators on generated expressions. This runs it with iets and
+Nix 2.36.0:
+
+```sh
+nix run .#nix-pbt                  # every suite
+nix run .#nix-pbt -- arith lists   # some of them
+```
+
+The suites for the store, the fetchers and flakes report differences that are
+not triaged yet.

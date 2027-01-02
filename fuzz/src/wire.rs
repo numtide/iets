@@ -9,7 +9,9 @@
 //! each connection in turn and reads whatever the client sends. iets's
 //! `Connection` and Nix's `RemoteStore` (`wire-oracle`) each connect and run
 //! the same operation; the two answers must be the same line
-//! (nix-conformance's SPEC.md).
+//! (nix-conformance's SPEC.md). No script holds a reply that crashes Nix's
+//! client (nix-bugs/daemon-client/ of nix-conformance). For `add-multiple`
+//! that includes an answer before the whole upload is read.
 //!
 //! Oracle frames (`wire-oracle`): request u32 length and the line
 //! `SOCKET OP ARG...`, reply u32 length and the answer.

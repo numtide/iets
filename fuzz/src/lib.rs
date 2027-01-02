@@ -1,4 +1,14 @@
 //! Differential fuzzing of iets against Nix 2.36.0 (docs/how-to/fuzz.md).
+//!
+//! A check tries the same inputs on each run (`run` in nix/fuzz.nix), which
+//! holds only while an input gives libFuzzer the same coverage and compared
+//! values each time. So code that a target reaches must not
+//!
+//! - compare a clock reading: `sys::elapsed` is zero in a fuzzing build;
+//! - use a hash table with a random seed (`HashMap::new`): take `FxHashMap`,
+//!   `BTreeMap` or a `Vec`;
+//! - run in a thread beside the input: the wire target has a child process
+//!   for its daemon.
 
 pub mod canon;
 pub mod drv;

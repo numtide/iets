@@ -1162,12 +1162,7 @@ impl Connection {
                 }
             }
         }
-        let r = self.r();
-        let outputs = read_u64(r)?;
-        for _ in 0..outputs {
-            wire::drv_output(&read_str(r)?).map_err(conn)?;
-            wire::realisation(&wire::read_bytes(r, wire::MAX_STRING)?).map_err(conn)?;
-        }
+        wire::read_built_outputs(self.r()).map_err(conn)?;
         Ok(BuildResult { path, status, msg })
     }
 
@@ -1206,7 +1201,7 @@ impl Connection {
             check_name(&name).map_err(|e| {
                 // escaped: a newline in it would forge a log line
                 Error::Protocol(format!(
-                    "the daemon named an output '{}': {}",
+                    "invalid output name '{}' from the Nix daemon: {}",
                     name.escape_debug(),
                     e.0.escape_debug()
                 ))
@@ -1220,7 +1215,7 @@ impl Connection {
             // to `nix build -o`: a store that says /etc/passwd is broken
             StorePath::parse(&path).map_err(|e| {
                 Error::Protocol(format!(
-                    "the daemon named an output that is not a store path: {}",
+                    "invalid path of output '{name}' from the Nix daemon: {}",
                     e.to_string().escape_debug()
                 ))
             })?;

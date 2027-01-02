@@ -1,7 +1,7 @@
 //! Framing of the Nix worker protocol (libutil/serialise.hh): every integer is a u64 in
 //! little-endian; a string is its length, its bytes, and zero padding to a multiple of 8.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Read, Write};
 
@@ -229,41 +229,43 @@ pub fn derived_path(s: &str) -> io::Result<String> {
     Ok(format!("{drv}!{}", names.join(",")))
 }
 
-/// realisation.cc:DrvOutput::parse: a prefixed hash, `!`, an output name
-/// that is not checked.
-pub fn drv_output(s: &str) -> io::Result<()> {
-    let (hash, _) = s
-        .split_once('!')
-        .ok_or_else(|| bad(&format!("invalid derivation output id {s}")))?;
-    Hash::parse_any(hash, None).map_err(|e| bad(&e.to_string()))?;
+/// `builtOutputs` in `worker-protocol.cc:Serialise<BuildResult>`: a map from
+/// `HASH!OUTPUT` to the JSON of a realisation. Nix checks only that a key has
+/// the `!` and that `outPath` is the base name of a store path. Of two equal
+/// keys it reads the last.
+pub fn read_built_outputs(r: &mut dyn Read) -> io::Result<()> {
+    let n = read_u64(r)?;
+    let mut outputs = BTreeMap::new();
+    for _ in 0..n {
+        let id = read_bytes(r, MAX_STRING)?;
+        outputs.insert(id, read_bytes(r, MAX_STRING)?);
+    }
+    for (id, realisation) in &outputs {
+        if !id.contains(&b'!') {
+            return Err(bad(&format!(
+                "invalid derivation output id {}",
+                String::from_utf8_lossy(id)
+            )));
+        }
+        check_realisation(realisation)?;
+    }
     Ok(())
 }
 
-/// `common-protocol.cc:Serialise<Realisation>`: the JSON of realisation.cc,
-/// `outPath` a store path's base name, `signatures` if there, and `id`.
-pub fn realisation(raw: &[u8]) -> io::Result<()> {
+fn check_realisation(raw: &[u8]) -> io::Result<()> {
     let bad_json = |why: &str| bad(&format!("while parsing a realisation object: {why}"));
+    // nlohmann skips a byte order mark
+    let raw = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw);
     let v: serde_json::Value = serde_json::from_slice(raw).map_err(|e| bad_json(&e.to_string()))?;
-    let o = v.as_object().ok_or_else(|| bad_json("not an object"))?;
-    let string = |key: &str| {
-        o.get(key)
-            .ok_or_else(|| bad_json(&format!("no key '{key}'")))?
-            .as_str()
-            .ok_or_else(|| bad_json(&format!("'{key}' is not a string")))
-    };
-    StorePath::from_base_name(string("outPath")?).map_err(|e| bad(&e.to_string()))?;
-    if let Some(sigs) = o.get("signatures") {
-        for s in sigs
-            .as_array()
-            .ok_or_else(|| bad_json("'signatures' is not a list"))?
-        {
-            signature(
-                s.as_str()
-                    .ok_or_else(|| bad_json("a signature is not a string"))?,
-            )?;
-        }
-    }
-    drv_output(string("id")?)
+    let out_path = v
+        .as_object()
+        .ok_or_else(|| bad_json("not an object"))?
+        .get("outPath")
+        .ok_or_else(|| bad_json("no key 'outPath'"))?
+        .as_str()
+        .ok_or_else(|| bad_json("'outPath' is not a string"))?;
+    StorePath::from_base_name(out_path).map_err(|e| bad(&e.to_string()))?;
+    Ok(())
 }
 
 /// Mirrors serialise.hh:FramedSink: the payload of `AddMultipleToStore` goes out as
@@ -590,18 +592,35 @@ mod tests {
         assert!(derived_path(&format!("{d}!out!bin")).is_err());
         assert!(derived_path(&format!("{d}!")).is_err());
         assert!(derived_path("/etc/passwd!out").is_err());
-        let hex = "4ab29c33e1fd9f3e3e1ebf6e0da0e8f8c3a5e3a73c92c4e9d6e8c04b1a5f2b3d";
-        assert!(drv_output(&format!("sha256:{hex}!out")).is_ok());
-        assert!(drv_output(&format!("{hex}!out")).is_err());
-        let out = "0c6ld7f4z8xbwgaz1mqk5c5bkwlhypzb-hello-2.12.3";
-        let id = format!("sha256:{hex}!out");
-        let ok = format!(r#"{{"id":"{id}","outPath":"{out}","signatures":["k:dGVzdA=="]}}"#);
-        assert!(realisation(ok.as_bytes()).is_ok());
-        let null_sigs = format!(r#"{{"id":"{id}","outPath":"{out}","signatures":null}}"#);
-        assert!(realisation(null_sigs.as_bytes()).is_err());
-        let full = format!(r#"{{"id":"{id}","outPath":"/nix/store/{out}"}}"#);
-        assert!(realisation(full.as_bytes()).is_err());
-        assert!(realisation(b"[]").is_err());
         assert!(read_num(&mut &256u64.to_le_bytes()[..], u8::MAX.into()).is_err());
+    }
+
+    #[test]
+    fn built_outputs_are_read_as_nix_reads_them() {
+        let read = |outputs: &[(&[u8], &str)]| {
+            let mut v = Vec::new();
+            write_u64(&mut v, outputs.len() as u64).unwrap();
+            for (id, realisation) in outputs {
+                write_str(&mut v, id).unwrap();
+                write_str(&mut v, realisation.as_bytes()).unwrap();
+            }
+            read_built_outputs(&mut &v[..])
+        };
+        let out = "0c6ld7f4z8xbwgaz1mqk5c5bkwlhypzb-hello-2.12.3";
+        let ok = format!(r#"{{"outPath":"{out}"}}"#);
+        assert!(read(&[(b"sha256:00!out", &ok)]).is_ok());
+        assert!(read(&[(b"no-separator", &ok)]).is_err());
+
+        let unread = format!(r#"{{"id":1,"outPath":"{out}","signatures":null}}"#);
+        assert!(read(&[(b"!out", &unread)]).is_ok());
+        assert!(read(&[(b"!out", &format!("\u{feff}{ok}"))]).is_ok());
+        let full = format!(r#"{{"outPath":"/nix/store/{out}"}}"#);
+        for bad in [&full, "{}", "[]", "not JSON"] {
+            assert!(read(&[(b"!out", bad)]).is_err(), "{bad}");
+        }
+
+        assert!(read(&[(b"!out", "[]"), (b"!out", &ok)]).is_ok());
+        assert!(read(&[(b"!out", &ok), (b"!out", "[]")]).is_err());
+        assert!(read(&[(b"\xfe!out", "[]"), (b"\xff!out", &ok)]).is_err());
     }
 }

@@ -951,7 +951,8 @@ entered or built, and `nix-build --no-out-link` (`nix build --no-link`)
 keeps one of every output it was told not to link. Nix keeps none of these:
 after its run the output is collectable, which is why a second shell
 rebuilds it and why nix-direnv and flake-fmt exist. The roots live in
-`~/.cache/iets/roots`, with a 30-day TTL and `iets cache gc`
+`~/.cache/iets/roots`. The next command that keeps a root, or
+`iets cache gc`, removes those unused for 30 days
 (`docs/explanation/caching.md`); `shell-gc-root` and `build-gc-root` turn
 them off (`docs/reference/settings.md`).
 

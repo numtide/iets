@@ -212,7 +212,8 @@ project file).
 for themselves. When it is on, a shell links what it realised in
 `~/.cache/iets/roots`, so the next `nix collect-garbage` keeps it
 (`docs/explanation/caching.md`). Turn it off on a small disk: a dev shell's
-closure is large, and the root pins it for the roots TTL.
+closure is large, and the root pins it until 30 days after you last entered
+the shell.
 
 **`build-gc-root`** is the same switch for build outputs. `iets build` roots
 every path it prints, and `nix-build --no-out-link` and `nix build --no-link`

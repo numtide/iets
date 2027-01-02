@@ -4,7 +4,7 @@
 use std::ffi::OsStr;
 use std::fmt::Display;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -476,6 +476,17 @@ pub fn ls(dir: &Path) -> Vec<String> {
         .unwrap_or_default();
     v.sort();
     v
+}
+
+/// A root in `cache` older than any TTL.
+pub fn stale_root(cache: &Path) -> PathBuf {
+    let link = cache.join("roots").join("0".repeat(64));
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    symlink("/nonexistent", &link).unwrap();
+    ok(Command::new("touch")
+        .args(["-h", "-t", "200001010000"])
+        .arg(&link));
+    link
 }
 
 /// Collects failed verdicts, so one run reports every failing case.

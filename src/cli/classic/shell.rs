@@ -477,6 +477,7 @@ fn keep_inputs(
         };
         devenv::keep_root(transport, &link, p, Some(&mut w.conn));
     }
+    cachefs::sweep_roots();
 }
 
 #[cfg(target_os = "linux")]

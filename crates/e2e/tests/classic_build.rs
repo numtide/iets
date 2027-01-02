@@ -591,6 +591,7 @@ fn the_roots_a_build_keeps() {
         stderr(&o),
     );
     let nv = s.dir().join("broots-native");
+    let stale = e2e::stale_root(&nv);
     let o = s
         .iets()
         .env("IETS_CACHE_DIR", &nv)
@@ -602,6 +603,11 @@ fn the_roots_a_build_keeps() {
         "iets build roots the path it printed",
         o.status.success() && ls.len() == 1 && link(&ls[0]) == stdout(&o),
         format!("{ls:?}: {}", stderr(&o)),
+    );
+    c.check(
+        "iets build sweeps a root unused for the TTL",
+        !stale.is_symlink(),
+        "",
     );
 }
 

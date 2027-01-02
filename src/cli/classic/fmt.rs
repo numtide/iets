@@ -166,6 +166,7 @@ fn keep(link: Option<&Path>, out_path: &str) {
             l.display()
         )),
     }
+    cachefs::sweep_roots();
 }
 
 fn link_dir(link: &Path) -> error::Result<()> {

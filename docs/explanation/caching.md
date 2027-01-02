@@ -153,8 +153,8 @@ for your shells and builds in `~/.cache/iets/roots`, so the next
 | `nix-build --no-out-link`, `nix build --no-link` | the outputs it built | `build-gc-root` |
 | `nix fmt` | the formatter | always on |
 
-A root stays until you run `iets cache gc`, which removes the roots that were
-last used more than 30 days ago. Each run of the command counts as a use.
+A root stays for 30 days after you last ran the command. iets removes older
+roots the next time one of these commands keeps a root.
 
 Running the same command again replaces its root, so the previous version of
 your shell can be collected. When you choose the path yourself, with
@@ -166,9 +166,8 @@ save disk space ([Settings](../reference/settings.md)).
 
 ## Disk space
 
-iets removes cached data that was last used more than 30 days ago. It checks
-at most once a day, when it writes to the cache. To remove old GC roots as
-well, or to clean up sooner, run:
+iets removes cached data and GC roots that were last used more than 30 days
+ago. This happens while you use iets. To clean up sooner, run:
 
 ```
 iets cache gc --dry-run    # show what would go

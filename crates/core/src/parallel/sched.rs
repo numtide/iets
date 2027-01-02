@@ -540,7 +540,19 @@ impl Runtime {
                 }
                 // A waker may already have moved PARKING to WOKEN.
                 fiber::PARKING | fiber::WOKEN => {
-                    if s.fiber.state.swap(fiber::SUSPENDED, Ordering::AcqRel) == fiber::WOKEN {
+                    // A woken fiber goes from WOKEN to RUNNABLE. In SUSPENDED
+                    // a second waker would queue it again.
+                    let st = &s.fiber.state;
+                    if st
+                        .compare_exchange(
+                            fiber::PARKING,
+                            fiber::SUSPENDED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_err()
+                    {
+                        st.store(fiber::RUNNABLE, Ordering::Release);
                         self.push_ready(w, slot);
                     }
                 }
@@ -1029,6 +1041,7 @@ mod tests {
     const SPAWN: u8 = 2;
     const PARK: u8 = 3;
     const WAKE: u8 = 4;
+    const PARK_WOKEN: u8 = 5;
 
     impl Driver for TestDriver {
         fn new_user(&self, _rt: &Runtime) -> *mut () {
@@ -1067,6 +1080,15 @@ mod tests {
                     c.sum.fetch_add(1000, Ordering::Relaxed);
                     c.done.fetch_add(1, Ordering::Release);
                 }
+                PARK_WOKEN => {
+                    slot.fiber.state.store(fiber::PARKING, Ordering::Release);
+                    let p: *mut Slot = slot;
+                    c.parked.store(p, Ordering::Release);
+                    // SAFETY: this fiber runs on `p`, whose worker is live.
+                    unsafe { rt.wake(&mut *(*p).worker, p) };
+                    // SAFETY: we are on this slot's fiber stack.
+                    unsafe { (*p).park() };
+                }
                 WAKE => loop {
                     let p = c.parked.load(Ordering::Acquire);
                     if !p.is_null() {
@@ -1090,6 +1112,26 @@ mod tests {
             }
             c.done.fetch_add(1, Ordering::Release);
         }
+    }
+
+    #[test]
+    fn a_fiber_woken_twice_while_it_parks_is_queued_once() {
+        let c = counter();
+        let rt = Runtime::start(1, Box::new(TestDriver(c)), 1 << 20).unwrap();
+        let mut w = Worker::new(0);
+        let park = Task {
+            kind: PARK_WOKEN,
+            obj: Word::EMPTY,
+            start: 0,
+            len: 0,
+        };
+        // the first wake comes before the fiber is off its stack
+        rt.run_task(&mut w, park);
+        // SAFETY: `parked` is the slot `run_task` just ran.
+        unsafe { rt.wake(&mut w, c.parked.load(Ordering::Acquire)) };
+        assert!(rt.take_ready(&mut w).is_some());
+        assert!(rt.take_ready(&mut w).is_none(), "queued twice");
+        rt.run_main(ptr::null_mut(), Box::new(|_| {})).unwrap();
     }
 
     fn counter() -> &'static Counter {

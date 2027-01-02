@@ -273,6 +273,11 @@ Cancelling the helper, as `trace` does, was measured at 15 % of the wall
 for lints, and turning the fan-out off in the builtins that stop early costs
 37 % at four workers, so neither is the answer.
 
+An implicit source copy fills the shared path cache on its first demanded
+use. This gives directory, Git and size findings the source position and
+lint permissions of that use. A helper that reaches an uncached input
+stops before hashing it or recording its tree in the evaluation trace.
+
 Effects come out in the order of the sequential run, as in Nix. A thunk's
 parked effects keep their order, and a read of another speculated thunk
 with effects is one of them. The demand path runs a thunk's effects the

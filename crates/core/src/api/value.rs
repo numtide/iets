@@ -89,10 +89,11 @@ impl<'e> Value<'e> {
     /// The forced view, or `None` while the value is still a thunk.
     #[inline]
     fn view(self) -> Option<View> {
-        if self.w == Word::EMPTY || self.w.is_thunk() || self.w.is_blackhole() {
+        let w = self.w.peek_demanded();
+        if w == Word::EMPTY || w.is_thunk() || w.is_blackhole() {
             None
         } else {
-            Some(self.w.view())
+            Some(w.view())
         }
     }
 
@@ -331,6 +332,8 @@ impl<'e> Eval<'e> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(target_os = "wasi"))]
+    use crate::parallel::try_run;
 
     fn eval<R>(src: &str, f: impl for<'e> FnOnce(&mut Eval<'e>, Value<'e>) -> R) -> R {
         let mut ev = Evaluator::new();
@@ -531,12 +534,46 @@ mod tests {
         });
     }
 
+    #[cfg(not(target_os = "wasi"))]
+    #[test]
+    fn serial_deep_force_demands_a_retained_speculative_function() {
+        let mut ev = Evaluator::new();
+        let list = try_run(2, ev.clone(), |ev| {
+            let list = ev
+                .eval_string(
+                    "builtins.attrValues (builtins.mapAttrs (_: v: v) {
+                     a = x: x; b = builtins.add; c = builtins.add 1;
+                 }) ++ [ (builtins.seq 1 (x: x)) ]",
+                    b"/",
+                )
+                .unwrap();
+            // Perform the speculative force used by the main fiber's look-ahead.
+            ev.par.is_main = false;
+            for cell in list.as_list().unwrap().cells() {
+                ev.force_cell(cell).unwrap();
+            }
+            ev.par.is_main = true;
+            list
+        })
+        .unwrap();
+        let mut e = Eval::new(&mut ev);
+        let list = val(list);
+        for i in 0..4 {
+            assert_eq!(list.list_get(i).unwrap().kind(), ValueKind::Thunk);
+        }
+        let demanded = e.force_deep(list).unwrap();
+        for i in 0..4 {
+            assert_eq!(demanded.list_get(i).unwrap().kind(), ValueKind::Function);
+        }
+    }
+
     #[test]
     fn force_deep_forces_the_whole_tree() {
-        eval("{ a = [ (1 + 1) ]; }", |e, v| {
+        eval("{ a = [ (1 + 1) (builtins.seq 1 (x: x)) ]; }", |e, v| {
             let v = e.force_deep(v).unwrap();
             let a = e.attr(v, b"a").unwrap().unwrap();
             assert_eq!(a.list_get(0).unwrap().as_int(), Some(2));
+            assert_eq!(a.list_get(1).unwrap().kind(), ValueKind::Function);
         });
     }
 }

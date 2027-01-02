@@ -73,6 +73,12 @@ doc = "docs/reference/divergences.md#a-store-path-without-a-dash"
 kind = "nix-only"
 iets = "is not a valid store path: missing dash"
 
+[[wire]]
+id = "output-name-from-the-daemon"
+doc = "docs/reference/divergences.md#an-invalid-output-name-from-the-daemon"
+kind = "nix-only"
+iets = "invalid output name '"
+
 [[eval]]
 id = "repeated-list"
 doc = "docs/reference/divergences.md#repeated-for-a-list"

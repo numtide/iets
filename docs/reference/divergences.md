@@ -797,6 +797,23 @@ valid store path to Nix, with the name `n-`. iets refuses it with
 `missing dash`. The wire fuzz target lists the case as
 `store-path-without-a-dash`.
 
+## An invalid output name from the daemon
+
+For `QueryDerivationOutputMap`, Nix 2.36.0's client takes any string from
+the daemon as an output name. iets refuses an answer with a name that is
+not a valid store path name, with
+`invalid output name '...' from the Nix daemon`. The name becomes part of
+the file name of an out link, so `../x` would put the link in another
+directory. The wire fuzz target lists the case as
+`output-name-from-the-daemon`.
+
+## The JSON of a build result
+
+The daemon describes each output of a build in JSON (`builtOutputs`). iets
+refuses it when it is nested deeper than 128 levels or has a NUL byte after
+it. Nix 2.36.0 has no limit, and ignores the NUL byte and what follows. A
+Nix daemon sends neither.
+
 ## The tracing cache in classic mode
 
 `nix eval`, `nix build`, `nix derivation show`, `nix develop`,

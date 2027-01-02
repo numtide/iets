@@ -5,13 +5,13 @@
 { lib, runCommand, lndir, iets, nix }:
 runCommand "iets-classic-${nix.version}" {
   # NixOS reads pname and version of nix.package.
-  passthru = { inherit (nix) pname version; };
+  # Let buildEnv select the original documentation outputs independently.
+  passthru = { inherit (nix) pname version; }
+    // lib.getAttrs (lib.intersectLists [ "man" "doc" ] nix.outputs) nix;
   meta.mainProgram = "nix";
 } ''
   mkdir -p $out/bin $out/share/iets
-  for o in ${toString (map (o: nix.${o}) (lib.intersectLists [ "out" "man" "doc" ] nix.outputs))}; do
-    ${lndir}/bin/lndir -silent $o $out
-  done
+  ${lndir}/bin/lndir -silent ${nix} $out
   # Nix's bin holds relative links to `nix`, which would reach iets here.
   for f in ${nix}/bin/*; do
     ln -sf $f $out/bin/

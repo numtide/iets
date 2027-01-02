@@ -405,11 +405,12 @@ pub fn note_ssh(overrides: &[(String, String)]) {
 }
 
 /// `note_unsent` for `iets build` over the worker protocol: it sends the
-/// fields of `SetOptions` and no override map.
+/// fields of `SetOptions` and, of the override map, `timeout`.
 pub fn note_unsent_overrides(overrides: &[(String, String)]) {
-    let why =
-        "'iets build' sends the daemon only the fields of SetOptions; classic mode sends the rest";
-    note_unsent(overrides, SET_OPTIONS_FIELDS, why);
+    let why = "'iets build' sends the daemon only the fields of SetOptions and timeout; classic mode sends the rest";
+    let mut applied = SET_OPTIONS_FIELDS.to_vec();
+    applied.push("timeout");
+    note_unsent(overrides, &applied, why);
     ignored::flush();
 }
 
@@ -982,6 +983,17 @@ mod tests {
         for applied in FETCHER_READS {
             assert!(!ignored.iter().any(|n| n == applied), "{applied}");
         }
+    }
+
+    #[test]
+    fn a_worker_builder_takes_timeout() {
+        note_unsent_overrides(&[
+            ("timeout".to_string(), "1".to_string()),
+            ("builders".to_string(), String::new()),
+        ]);
+        let ignored = ignored::noted("ignored-setting");
+        assert!(!ignored.iter().any(|n| n == "timeout"));
+        assert!(ignored.iter().any(|n| n == "builders"));
     }
 
     /// An `ssh-ng://` builder gets no `SetOptions`, so even its fields are

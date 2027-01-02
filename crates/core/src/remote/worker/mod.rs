@@ -79,9 +79,12 @@ impl TryFrom<&Config> for Options {
 }
 
 impl Options {
-    /// Native builds send the fixed fields only. Classic mode also forwards
-    /// store overrides, which can change the keys and substituters a daemon trusts.
+    /// Native builds send the fixed fields, and `timeout`, which Nix has in
+    /// the override map. Classic mode also forwards the other store overrides,
+    /// which can change the keys and substituters a daemon trusts.
     pub fn fields(c: &Config) -> Result<Options> {
+        let mut overrides = c.forwarded();
+        overrides.retain(|(name, _)| name == "timeout");
         Ok(Options {
             max_jobs: c.max_jobs()?,
             cores: c.cores()?,
@@ -91,7 +94,7 @@ impl Options {
             try_fallback: c.bool("fallback")?.unwrap_or(false),
             max_silent_time: c.int("max-silent-time")?.unwrap_or(0),
             build_timeout: c.int("timeout")?.unwrap_or(0),
-            overrides: Vec::new(),
+            overrides,
         })
     }
 }
@@ -1382,6 +1385,15 @@ mod tests {
     }
 
     use super::*;
+
+    /// A `timeout` of 0 goes too: it turns the daemon's own limit off.
+    #[test]
+    fn a_native_build_overrides_only_the_timeout() {
+        let o = |n: &str, v: &str| (n.to_string(), v.to_string());
+        let set = [o("timeout", "0"), o("sandbox", "false")];
+        let c = Config::read_in(&Env::isolated(), &set).unwrap();
+        assert_eq!(Options::fields(&c).unwrap().overrides, set[..1]);
+    }
 
     #[test]
     fn transport_from_url() {

@@ -1201,7 +1201,7 @@ impl Connection {
             check_name(&name).map_err(|e| {
                 // escaped: a newline in it would forge a log line
                 Error::Protocol(format!(
-                    "the daemon named an output '{}': {}",
+                    "invalid output name '{}' from the Nix daemon: {}",
                     name.escape_debug(),
                     e.0.escape_debug()
                 ))
@@ -1215,7 +1215,7 @@ impl Connection {
             // to `nix build -o`: a store that says /etc/passwd is broken
             StorePath::parse(&path).map_err(|e| {
                 Error::Protocol(format!(
-                    "the daemon named an output that is not a store path: {}",
+                    "invalid path of output '{name}' from the Nix daemon: {}",
                     e.to_string().escape_debug()
                 ))
             })?;

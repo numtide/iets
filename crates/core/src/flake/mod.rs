@@ -42,6 +42,9 @@ pub struct FlakeRef {
     pub probed: bool,
     /// `--reference-lock-file PATH`, read in place of `dir/flake.lock`.
     pub lock: Option<PathBuf>,
+    /// The flake directory as given and its canonical path. Kept for the
+    /// trace, because the link may move before the flake loads.
+    pub link: Option<(PathBuf, PathBuf)>,
 }
 
 /// A command-line input that names a flake rather than a `.nix` file: it
@@ -193,6 +196,7 @@ fn scm_flake(
         )));
     }
     let dir = root.join(&p.dir);
+    let mut link = None;
     let source = if let Some(rev) = source::str_attr(&p.input, "rev") {
         if !flakeref::is_rev(rev) {
             return Err(Error::Flake(format!(
@@ -222,9 +226,11 @@ fn scm_flake(
                 scm.title()
             )));
         }
+        let real = sys::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        link = Some((root, real.clone()));
         SourceRef::Tracked {
             scm,
-            root: sys::fs::canonicalize(&root).unwrap_or(root),
+            root: real,
             subdir: p.dir.clone(),
         }
     };
@@ -234,6 +240,7 @@ fn scm_flake(
         attr,
         probed: false,
         lock: None,
+        link,
     })
 }
 
@@ -254,12 +261,14 @@ fn local_flake(full: &[u8], explicit_path: bool, attr: Vec<String>) -> Result<Fl
             dir.display()
         )));
     }
+    let mut link = None;
     let source = if explicit_path {
         SourceRef::Path(dir.clone())
     } else {
         // git.cc opens the repository, which resolves the directory: a link to
         // a working tree is that tree, not a copy of the link object
         let real = sys::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        link = Some((dir.clone(), real.clone()));
         source::scm::detect(&real).map_or_else(
             || SourceRef::Path(dir.clone()),
             |(scm, root)| SourceRef::Tracked {
@@ -278,6 +287,7 @@ fn local_flake(full: &[u8], explicit_path: bool, attr: Vec<String>) -> Result<Fl
         attr,
         probed: !explicit_path,
         lock: None,
+        link,
     })
 }
 
@@ -321,6 +331,9 @@ pub fn eval_flake_value(ev: &mut Evaluator, fr: &FlakeRef) -> EvalResult<Word> {
 /// `builtins.getFlake` loads one that is not.
 fn load_flake(ev: &mut Evaluator, fr: &FlakeRef, top: bool) -> EvalResult<Word> {
     let pos = Pos::NONE;
+    if let Some((given, real)) = &fr.link {
+        ev.trace().canon(&sys::path_to_internal(given), Some(real));
+    }
     if fr.probed {
         let found = match &fr.source {
             SourceRef::Tracked { root, .. } | SourceRef::Submodules { root, .. } => {
@@ -328,7 +341,8 @@ fn load_flake(ev: &mut Evaluator, fr: &FlakeRef, top: bool) -> EvalResult<Word> 
             }
             _ => None,
         };
-        source::scm::record_detect(ev.trace(), &fr.dir, found);
+        let from = fr.link.as_ref().map_or(&fr.dir, |(_, real)| real);
+        source::scm::record_detect(ev.trace(), from, found);
     }
     let root = source::tree(ev, &fr.source, pos)?;
     load_flake_tree(ev, fr, root, top, true)
@@ -505,11 +519,7 @@ pub fn get_flake(ev: &mut Evaluator, args: &[Word], pos: Pos) -> EvalResult<Word
             ev.trace()
                 .stat_now(&sys::path_to_internal(&scm.root_marker(&root)), true);
         }
-        let fr =
-            scm_flake(&p, scm, &s, Vec::new(), root.clone()).map_err(|e| eval_error(e, pos))?;
-        if let SourceRef::Tracked { root: real, .. } = &fr.source {
-            ev.trace().canon(&sys::path_to_internal(&root), Some(real));
-        }
+        let fr = scm_flake(&p, scm, &s, Vec::new(), root).map_err(|e| eval_error(e, pos))?;
         return load_flake(ev, &fr, false);
     }
     if matches!(
@@ -640,6 +650,7 @@ fn fetched_flake(
         attr: Vec::new(),
         probed: false,
         lock: None,
+        link: None,
     };
     load_flake_tree(ev, &fr, root, false, true)
 }

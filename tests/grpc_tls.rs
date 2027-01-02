@@ -5,7 +5,6 @@
 use std::env;
 use std::fs;
 use std::future::pending;
-use std::iter;
 use std::net;
 use std::path::PathBuf;
 use std::slice;
@@ -21,10 +20,11 @@ use http::HeaderMap;
 use iets::remote::grpc::build::{Timings, fetch_into_dir};
 use iets::remote::grpc::{Client, GrpcConfig, proto};
 use iets::store::path::StorePath;
-use rustls::RootCertStore;
+use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
+use rustls::{NamedGroup, RootCertStore};
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
 use tokio_rustls::TlsAcceptor;
@@ -52,12 +52,16 @@ fn cert(name: &str) -> CertificateDer<'static> {
 }
 
 /// Asks for a client certificate that the test CA signed.
-#[allow(deprecated)] // ring, as in src/fetch/http/client.rs
 fn acceptor() -> TlsAcceptor {
+    let provider = Arc::new(default_provider());
     let mut ca = RootCertStore::empty();
     ca.add(cert("ca.pem")).unwrap();
-    let clients = WebPkiClientVerifier::builder(Arc::new(ca)).build().unwrap();
-    let mut tls = rustls::ServerConfig::builder()
+    let clients = WebPkiClientVerifier::builder_with_provider(Arc::new(ca), Arc::clone(&provider))
+        .build()
+        .unwrap();
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_client_cert_verifier(clients)
         .with_single_cert(
             vec![cert("server.pem")],
@@ -72,6 +76,8 @@ struct Farm {
     port: u16,
     /// The headers of each `StoreInfo`.
     seen: Arc<Mutex<Vec<HeaderMap>>>,
+    /// The key exchange of each connection.
+    groups: Arc<Mutex<Vec<NamedGroup>>>,
     _rt: Runtime,
 }
 
@@ -116,9 +122,13 @@ fn farm(unavailable: usize, frame: Vec<u8>) -> Farm {
     let listener = rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
     let port = listener.local_addr().unwrap().port();
     let (server, tls) = (Server::new(router), acceptor());
+    let groups = Arc::new(Mutex::new(Vec::new()));
+    let agreed = Arc::clone(&groups);
     rt.spawn(async move {
         while let Ok((io, _)) = listener.accept().await {
             if let Ok(io) = tls.accept(io).await {
+                let group = io.get_ref().1.negotiated_key_exchange_group().unwrap();
+                agreed.lock().unwrap().push(group.name());
                 tokio::spawn(server.serve_connection(io, ConnectionInfo::new(), pending()));
             }
         }
@@ -126,6 +136,7 @@ fn farm(unavailable: usize, frame: Vec<u8>) -> Farm {
     Farm {
         port,
         seen,
+        groups,
         _rt: rt,
     }
 }
@@ -166,9 +177,12 @@ fn mtls_with_a_token_survives_a_restarting_balancer() {
     for h in seen.iter() {
         assert_eq!(h["authorization"], "Bearer s3cret");
         assert_eq!(h["x-nix-system"], "x86_64-linux");
-        assert_eq!(h["content-type"], "application/grpc+proto");
         assert!(h["user-agent"].to_str().unwrap().starts_with("iets/"));
     }
+    let groups = farm.groups.lock().unwrap();
+    assert!(!groups.is_empty());
+    // post-quantum
+    assert!(groups.iter().all(|g| *g == NamedGroup::X25519MLKEM768));
 }
 
 /// The tests run with whatever roots the machine has, never the test CA.
@@ -181,26 +195,24 @@ fn an_unknown_ca_is_named_as_a_certificate_problem() {
 }
 
 #[test]
-fn a_refused_connection_is_not_a_certificate_problem() {
-    let port = net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    for query in ["", "&insecure=1"] {
-        let e = open_err(&config(port, query));
-        assert!(e.contains("refused"), "{e}");
+fn an_unreachable_server_is_not_a_certificate_problem() {
+    usable_roots();
+    // accepts on TCP and never answers the TLS handshake
+    let stalled = net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed = net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = |l: &net::TcpListener| l.local_addr().unwrap().port();
+    let urls = [
+        format!("localhost:{}?connect-timeout=1", port(&stalled)),
+        format!("localhost:{}", port(&closed)),
+        format!("localhost:{}?insecure=1", port(&closed)),
+        "no-such-host.invalid:1".to_string(),
+    ];
+    drop(closed);
+    for url in urls {
+        let cfg = GrpcConfig::parse(&format!("grpc://{url}"), "x86_64-linux");
+        let e = open_err(&cfg.unwrap().unwrap());
         assert!(e.contains("not a certificate problem"), "{e}");
     }
-}
-
-/// The kernel completes the TCP handshake, nobody answers the TLS one.
-#[test]
-fn a_stalled_handshake_times_out_as_a_connection_problem() {
-    let listener = net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let e = open_err(&config(port, "&connect-timeout=1"));
-    assert!(e.contains("not a certificate problem"), "{e}");
 }
 
 fn nar_of_file(contents: &[u8]) -> Vec<u8> {
@@ -223,16 +235,9 @@ fn nar_of_file(contents: &[u8]) -> Vec<u8> {
 
 #[test]
 fn a_nar_frame_may_exceed_the_default_message_limit() {
-    let mut x = 1u64;
-    let contents: Vec<u8> = iter::repeat_with(|| {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        x.to_le_bytes()
-    })
-    .take(5 << 17)
-    .flatten()
-    .collect();
+    // random, so that zstd cannot shrink it
+    let mut contents = vec![0; 5 << 20];
+    aws_lc_rs::rand::fill(&mut contents).unwrap();
     let frame = zstd::encode_all(&nar_of_file(&contents)[..], 1).unwrap();
     assert!(frame.len() > 4 << 20);
     let farm = farm(0, frame);

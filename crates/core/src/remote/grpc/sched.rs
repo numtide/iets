@@ -164,14 +164,16 @@ enum End {
     Failed(ConnectError),
 }
 
-/// build.cc:`schedulerGone`: worth reconnecting for, unlike auth or TLS.
+/// build.cc:`schedulerGone`: worth reconnecting for, unlike auth or TLS. A
+/// connection lost during the handshake is no TLS problem.
 fn scheduler_gone(e: &ConnectError) -> bool {
     let msg = message(e);
     matches!(
         e.code,
         ErrorCode::Unavailable | ErrorCode::Unknown | ErrorCode::Internal
-    ) && !msg.contains("andshake")
-        && !msg.contains("certificate")
+    ) && (msg.contains("(os error ")
+        || msg.contains("handshake eof")
+        || !msg.contains("andshake") && !msg.contains("certificate"))
 }
 
 async fn pump(
@@ -289,4 +291,27 @@ fn fail(state: &Mutex<State>, e: String) {
     s.fatal = Some(e);
     s.open.clear();
     s.tx = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    #[case::reset("Connection reset by peer (os error 104)", true)]
+    #[case::reset_on_windows(
+        "An existing connection was forcibly closed by the remote host. (os error 10054)",
+        true
+    )]
+    #[case::closed("tls handshake eof", true)]
+    #[case::unknown_ca("invalid peer certificate: UnknownIssuer", false)]
+    fn a_handshake_is_tried_again_only_after_a_lost_connection(
+        #[case] why: &str,
+        #[case] gone: bool,
+    ) {
+        let e = ConnectError::unavailable(format!("TLS handshake failed: {why}"));
+        assert_eq!(scheduler_gone(&e), gone);
+    }
 }

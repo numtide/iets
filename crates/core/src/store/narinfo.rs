@@ -4,7 +4,8 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-use ring::signature::{ED25519, UnparsedPublicKey};
+#[cfg(not(target_os = "wasi"))]
+use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 
 use crate::fetch::http::Url;
 use crate::store::hash::{Hash, HashAlgo, HashFormat, base64_decode};
@@ -235,11 +236,21 @@ fn verify(data: &[u8], sig: &str, keys: &[String]) -> bool {
         .filter_map(|k| k.split_once(':'))
         .filter(|(n, _)| *n == name)
         .filter_map(|(_, k)| base64_decode(k).ok())
-        .any(|k| {
-            UnparsedPublicKey::new(&ED25519, k)
-                .verify(data, &sig)
-                .is_ok()
-        })
+        .any(|k| verify_ed25519(&k, data, &sig))
+}
+
+#[cfg(not(target_os = "wasi"))]
+fn verify_ed25519(key: &[u8], data: &[u8], sig: &[u8]) -> bool {
+    UnparsedPublicKey::new(&ED25519, key)
+        .verify(data, sig)
+        .is_ok()
+}
+
+/// aws-lc does not build for WASI, which has no network to fetch a narinfo
+/// from. So no signature is good there.
+#[cfg(target_os = "wasi")]
+fn verify_ed25519(_key: &[u8], _data: &[u8], _sig: &[u8]) -> bool {
+    false
 }
 
 #[cfg(test)]

@@ -20,6 +20,7 @@ use std::{result, thread};
 use http_body_util::BodyExt;
 use rustls::ConfigBuilder;
 use rustls::client::WantsClientCert;
+use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::pki_types::CertificateDer;
 use tokio::sync::oneshot;
 
@@ -169,36 +170,28 @@ fn redirect(first: &Url, from: &Url, to: &Url) -> result::Result<bool, &'static 
     Ok(first.scheme() == to.scheme() && first.host() == to.host() && first.port() == to.port())
 }
 
-/// Process-wide on purpose: it is immutable, costly to build, and holds no
-/// run state, so two sessions may share it.
-pub(crate) fn tls_config(
-    cell: &'static OnceLock<Arc<rustls::ClientConfig>>,
-    alpn: &[u8],
-) -> Result<Arc<rustls::ClientConfig>> {
-    if let Some(cfg) = cell.get() {
-        return Ok(cfg.clone());
-    }
-    let mut cfg = tls_builder(Vec::new())?.with_no_client_auth();
-    cfg.alpn_protocols = vec![alpn.to_vec()];
-    Ok(cell.get_or_init(|| Arc::new(cfg)).clone())
-}
-
 /// A TLS client that trusts the shared roots and `extra`.
 pub(crate) fn tls_builder(
     extra: Vec<CertificateDer<'static>>,
 ) -> Result<ConfigBuilder<rustls::ClientConfig, WantsClientCert>> {
     let mut roots = rustls::RootCertStore::from_iter(roots::roots()?.iter().cloned());
     roots.add_parsable_certificates(extra);
-    // rustls deprecates ring for its lack of post-quantum key exchange; the
-    // alternative, aws-lc, needs a C library.
-    #[allow(deprecated)]
-    let builder = rustls::ClientConfig::builder();
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Error::Protocol(format!("TLS: {e}")))?;
     Ok(builder.with_root_certificates(roots))
 }
 
-fn tls() -> Result<Arc<rustls::ClientConfig>> {
+/// Process-wide on purpose: it is immutable, costly to build, and holds no
+/// run state, so two sessions may share it. connectrpc sets its own ALPN.
+pub(crate) fn tls() -> Result<Arc<rustls::ClientConfig>> {
     static TLS: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-    tls_config(&TLS, b"http/1.1")
+    if let Some(cfg) = TLS.get() {
+        return Ok(cfg.clone());
+    }
+    let mut cfg = tls_builder(Vec::new())?.with_no_client_auth();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(TLS.get_or_init(|| Arc::new(cfg)).clone())
 }
 
 const ACCEPT_ENCODING: &str = "gzip, deflate, br, zstd";

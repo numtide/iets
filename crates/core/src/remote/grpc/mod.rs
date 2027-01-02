@@ -17,7 +17,7 @@ use std::fmt::Display;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use std::{fs, io, result, thread};
+use std::{fs, result, thread};
 
 use buffa::view::{MessageView, OwnedView};
 use connectrpc::client::{
@@ -26,11 +26,8 @@ use connectrpc::client::{
 use connectrpc::{CompressionRegistry, ConnectError, ErrorCode, Protocol};
 use http::Uri;
 use http::header::USER_AGENT;
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::TokioIo;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use tower::{ServiceExt, service_fn};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 use crate::error::{Error, Result};
 use crate::fetch::http::tls_builder;
@@ -77,7 +74,7 @@ impl GrpcConfig {
     fn tls(&self) -> Result<rustls::ClientConfig> {
         let ca = self.ca_cert.as_deref().map(certs).transpose()?;
         let builder = tls_builder(ca.unwrap_or_default())?;
-        let mut tls = match (&self.client_cert, &self.client_key) {
+        Ok(match (&self.client_cert, &self.client_key) {
             (Some(cert), Some(key)) => {
                 let key_der = PrivateKeyDer::from_pem_slice(&read(key)?)
                     .map_err(|e| Error::Usage(format!("'{}': {e}", key.display())))?;
@@ -86,9 +83,7 @@ impl GrpcConfig {
                     .map_err(|e| Error::Protocol(format!("grpc://{}: TLS: {e}", self.authority)))?
             }
             _ => builder.with_no_client_auth(),
-        };
-        tls.alpn_protocols = vec![b"h2".to_vec()];
-        Ok(tls)
+        })
     }
 
     async fn connect(&self, uri: Uri) -> Result<SharedHttp2Connection> {
@@ -101,29 +96,7 @@ impl GrpcConfig {
         let conn = if self.insecure {
             builder.connect_plaintext(uri).await
         } else {
-            // not `connectrpc/client-tls`, which pulls in `aws-lc-rs`
-            let tls = tokio_rustls::TlsConnector::from(Arc::new(self.tls()?));
-            let host = uri.host().unwrap_or_default().trim_matches(['[', ']']);
-            let name = ServerName::try_from(host.to_string())
-                .map_err(|e| Error::Usage(format!("grpc://{}: {e}", self.authority)))?;
-            let mut tcp = HttpConnector::new();
-            tcp.enforce_http(false);
-            tcp.set_nodelay(true);
-            tcp.set_connect_timeout(Some(limit));
-            let connector = service_fn(move |uri: Uri| {
-                let (tcp, tls, name) = (tcp.clone(), tls.clone(), name.clone());
-                async move {
-                    let tcp = tcp.oneshot(uri).await.map_err(io::Error::other)?;
-                    let stream = tls.connect(name, tcp.into_inner()).await?;
-                    if stream.get_ref().1.alpn_protocol() != Some(b"h2") {
-                        return Err(io::Error::other(
-                            "the TLS server did not negotiate HTTP/2 (ALPN h2)",
-                        ));
-                    }
-                    Ok(TokioIo::new(stream))
-                }
-            });
-            builder.connect_with_connector(connector, uri).await
+            builder.connect_tls(uri, Arc::new(self.tls()?)).await
         };
         let conn = conn.map_err(|e| connect_error(self, &message(&e)))?;
         Ok(conn.shared(MAX_QUEUED))
@@ -304,7 +277,7 @@ fn transport_error(msg: &str) -> bool {
         "unreachable",
         "timed out",
         "did not complete within", // connectrpc's `establishment_timeout`
-        "DNS",
+        "dns error",
         "GOAWAY",
         "error trying to connect",
         "tcp connect error",
@@ -338,7 +311,6 @@ fn connect_hint(cfg: &GrpcConfig, msg: &str) -> String {
         "handshake",
         "Handshake",
         "SSL",
-        "TLS",
         "certificate",
         "Socket closed",
     ]

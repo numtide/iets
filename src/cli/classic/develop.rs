@@ -61,6 +61,11 @@ fn parse(argv: &[String]) -> Result<Develop, String> {
     Ok(d)
 }
 
+/// The installable on a command line that parses.
+pub(super) fn installable(argv: &[String]) -> Option<String> {
+    parse(argv).ok()?.installable
+}
+
 /// `nix develop [INSTALLABLE]`. `rest` is the arguments after the subcommand.
 pub fn main(argv: &[String], rest: &[String]) -> i32 {
     let mut d = match parse(rest) {

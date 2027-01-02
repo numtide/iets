@@ -9,6 +9,8 @@ use iets::store::hash::{HashAlgo, hash_bytes};
 use iets::sys::path_to_internal;
 use rstest::rstest;
 #[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 #[cfg(unix)]
@@ -391,6 +393,120 @@ fn a_flake_fragment_completes_to_the_outputs_attribute_names(bin: Iets) {
     // nothing matches, or the flake is not there: no candidates, no noise
     assert_eq!(complete(".#zzz"), ":6\n");
     assert_eq!(complete("/nonexistent#a"), ":6\n");
+}
+
+/// A shell completes `nix build .#he` by running it with NIX_GET_COMPLETIONS.
+#[cfg(unix)]
+#[rstest]
+fn a_completion_request_for_nix_never_runs_the_command(bin: Iets) {
+    let d = tempdir().unwrap();
+    let system = iets::config::DEFAULT_SYSTEM;
+    fs::write(
+        d.path().join("flake.nix"),
+        format!(
+            "{{ outputs = _: {{ \
+             packages.{system} = {{ hello = 1; help = 2; \"he\\nodd\" = 5; }}; \
+             devShells.{system}.hero = 3; apps.{system}.heap = 4; }}; }}"
+        ),
+    )
+    .unwrap();
+    let real = d.path().join("bin");
+    fs::create_dir(&real).unwrap();
+    let nix = real.join("nix");
+    fs::write(&nix, "#!/bin/sh\necho \"real $NIX_GET_COMPLETIONS $*\"\n").unwrap();
+    fs::set_permissions(&nix, fs::Permissions::from_mode(0o755)).unwrap();
+    let conf = d.path().join("conf/iets");
+    fs::create_dir_all(&conf).unwrap();
+    let settings = |text: &str| fs::write(conf.join("iets.toml"), text).unwrap();
+    let command = |index: usize, words: &[&str]| {
+        let mut c = bin.cmd();
+        c.current_dir(d.path())
+            .env("XDG_CONFIG_HOME", d.path().join("conf"))
+            .env("NIX_GET_COMPLETIONS", index.to_string())
+            .arg("nix")
+            .args(words);
+        c
+    };
+    // completes the last of `words`
+    let complete = |words: &[&str]| command(words.len(), words).output().unwrap();
+    let dir = format!("nix-bin-dir = \"{}\"\n", real.display());
+    settings(&dir);
+
+    let packages = [".#hello", ".#help"];
+    for (words, want) in [
+        (&["build", ".#he"][..], &packages[..]),
+        (&["build", "--out-link", "x", ".#a", ".#he"], &packages),
+        (&["shell", "-k", "HOME", "-i", ".#he"], &packages),
+        (&["path-info", ".#he"], &packages),
+        (&["--impure", "develop", ".#he"], &[".#hero"]),
+        (&["--option", "cores", "1", "run", ".#he"], &[".#heap"]),
+        (&["run", "--", ".#he"], &[".#heap"]),
+    ] {
+        let o = complete(words);
+        let got = stdout(&o);
+        let mut lines = got.lines().map(str::trim_end);
+        assert_eq!(
+            lines.next(),
+            Some("attrs"),
+            "{words:?}: {got}{}",
+            stderr(&o)
+        );
+        let got: Vec<&str> = lines.collect();
+        for name in want {
+            assert!(got.contains(name), "{words:?}: {got:?}");
+        }
+        // a name with a newline would be two candidates
+        let whole = got.iter().all(|n| n.starts_with(".#"));
+        assert!(whole, "{words:?}: {got:?}");
+        let shell = got.contains(&".#hero");
+        assert_eq!(shell, want.contains(&".#hero"), "{words:?}: {got:?}");
+    }
+    // the real Nix knows its subcommands, its flags and the flake registry,
+    // and what a word is that is not an installable
+    for words in [
+        &["bui"][..],
+        &["build", "--no"],
+        &["build", ".#zzz"],
+        &["build", "--out-link", ".#he"],
+        &["build", "--file", "x.nix", ".#he"],
+        &["build", "--unknown", ".#he"],
+        &["run", ".#heap", "--", ".#he"],
+        &["develop", "-c", "echo", ".#he"],
+        &["flake", "show", ".#he"],
+    ] {
+        let o = complete(words);
+        let want = format!("real {} {}", words.len(), words.join(" "));
+        assert_eq!(stdout(&o), want, "{}", stderr(&o));
+    }
+    // the words after the cursor count too
+    let o = command(2, &["build", ".#he", "--no-link"])
+        .output()
+        .unwrap();
+    assert!(stdout(&o).starts_with("attrs\n"), "{}", stdout(&o));
+    let o = command(2, &["build", ".#he", "--file", "flake.nix"])
+        .output()
+        .unwrap();
+    assert_eq!(stdout(&o), "real 2 build .#he --file flake.nix");
+
+    settings(&format!("{dir}nix-fallback = \"always\"\n"));
+    assert_eq!(stdout(&complete(&["build", ".#he"])), "real 2 build .#he");
+    // a lookup that finds nothing leaves the settings and the log alone
+    settings(&format!("{dir}nix-fallback = \"never\"\n"));
+    let o = complete(&["build", ".#zzz"]);
+    assert_eq!((o.status.code(), stdout(&o).as_str()), (Some(1), ""));
+    assert!(
+        stderr(&o).contains("nix-fallback is never"),
+        "{}",
+        stderr(&o)
+    );
+    // and a broken file does not undo the switch
+    settings(&format!("{dir}bogus = 1\n"));
+    let o = command(2, &["build", ".#zzz"])
+        .env("IETS_NIX_BIN_DIR", &real)
+        .env("IETS_NIX_FALLBACK", "never")
+        .output()
+        .unwrap();
+    assert_eq!((o.status.code(), stdout(&o).as_str()), (Some(1), ""));
 }
 
 #[rstest]

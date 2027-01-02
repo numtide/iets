@@ -16,15 +16,21 @@ use crate::session::{self, Session};
 
 static ANSWERED: AtomicBool = AtomicBool::new(false);
 
-/// Call it on the evaluator's stack.
-pub fn flake_fragment(p: Prefixes, word: &str) -> Vec<String> {
+/// What `iets __complete` prints for no candidates.
+pub fn no_candidates() -> String {
+    format!(":{}\n", NO_SPACE | NO_FILES)
+}
+
+/// Call it on the evaluator's stack. `out_of_time` is printed when the budget
+/// runs out.
+pub fn flake_fragment(p: Prefixes, word: &str, out_of_time: String) -> Vec<String> {
     let Some((loc, fragment)) = word.split_once('#') else {
         return Vec::new();
     };
     let at = if loc.is_empty() { "." } else { loc }.to_string();
     let fragment = fragment.to_string();
     let args = args(Input::Flake(at.clone()));
-    let names = guarded(|| {
+    let names = guarded(out_of_time, || {
         let run = Run::new(&args).ok()?;
         run.go(move |ev, _| installable::complete_in_flake(ev, &at, p, &fragment))
             .ok()?
@@ -35,7 +41,7 @@ pub fn flake_fragment(p: Prefixes, word: &str) -> Vec<String> {
 pub fn attr_path(input: Input, prefix: &str) -> Vec<String> {
     let prefix = prefix.to_string();
     let args = args(input.clone());
-    guarded(|| {
+    guarded(no_candidates(), || {
         let run = Run::new(&args).ok()?;
         run.go(move |ev, _| installable::complete_in_input(ev, &input, &prefix))
             .ok()?
@@ -51,9 +57,9 @@ fn args(input: Input) -> EvalArgs {
     }
 }
 
-fn guarded(f: impl FnOnce() -> Option<Vec<String>>) -> Vec<String> {
+fn guarded(out_of_time: String, f: impl FnOnce() -> Option<Vec<String>>) -> Vec<String> {
     Session::current().log.write_to(Box::new(io::sink()));
-    watchdog();
+    watchdog(out_of_time);
     let names = f().unwrap_or_default();
     if ANSWERED.swap(true, Ordering::SeqCst) {
         loop {
@@ -63,7 +69,7 @@ fn guarded(f: impl FnOnce() -> Option<Vec<String>>) -> Vec<String> {
     names
 }
 
-fn watchdog() {
+fn watchdog(out_of_time: String) {
     let ms = Session::current().settings().complete_ms;
     if ms == 0 {
         return;
@@ -71,7 +77,7 @@ fn watchdog() {
     let work = session::bind(move || {
         thread::sleep(Duration::from_millis(ms));
         if !ANSWERED.swap(true, Ordering::SeqCst) {
-            help::out(&format!(":{}\n", NO_SPACE | NO_FILES));
+            help::out(&out_of_time);
             exit(0);
         }
     });

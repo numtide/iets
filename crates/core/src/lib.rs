@@ -39,6 +39,8 @@ pub mod progress;
 pub mod project;
 pub mod provenance;
 pub mod remote;
+#[cfg(not(target_os = "wasi"))]
+mod rpc;
 pub mod runtime;
 pub mod session;
 pub mod settings;

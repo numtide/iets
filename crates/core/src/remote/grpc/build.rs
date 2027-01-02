@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 use std::{mem, result, thread};
 use zstd::stream::raw::{InBuffer, Operation, OutBuffer};
 
-use tokio_stream::StreamExt;
+use buffa::bytes::Bytes;
+use connectrpc::{ConnectError, ErrorCode};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::build::backend::{self, Drv};
@@ -37,7 +38,7 @@ use super::super::worker::Connection;
 use super::super::worker::wire::{write_object, write_u64};
 use super::drvwire::{BUILD_PROTOCOL, BuildResult, PathInfo, write_basic_derivation};
 use super::sched::{Answer, Sched};
-use super::{Client, Headers, c_request, first_line, gone_away, proto};
+use super::{Client, Headers, call_options, first_line, gone_away, message, proto};
 
 /// The shared timings, and what only this transport counts.
 #[derive(Debug, Default, Clone)]
@@ -132,9 +133,8 @@ pub fn query_outputs(
         let req = proto::QueryMissingRequest {
             targets: paths.iter().map(ToString::to_string).collect(),
         };
-        let reply = c.call("QueryMissing", |mut stub, h| {
-            let req = req.clone();
-            async move { stub.query_missing(c_request(req, &h)).await }
+        let reply = c.call("QueryMissing", async |stub, o| {
+            stub.query_missing_with_options(req.clone(), o).await
         });
         // This is speculative. If the endpoint lacks QueryMissing or a
         // lookup fails, try substitution as each output is reached.
@@ -169,9 +169,8 @@ fn query_valid(c: &Client, names: &[String], substitute: bool) -> Result<HashSet
         paths: names.to_vec(),
         substitute,
     };
-    let reply = c.call("QueryValidPaths", |mut stub, h| {
-        let req = req.clone();
-        async move { stub.query_valid_paths(c_request(req, &h)).await }
+    let reply = c.call("QueryValidPaths", async |stub, o| {
+        stub.query_valid_paths_with_options(req.clone(), o).await
     })?;
     Ok(reply.paths.into_iter().collect())
 }
@@ -191,9 +190,8 @@ pub fn query_path_infos(
     let req = proto::QueryPathInfosRequest {
         paths: paths.iter().map(|p| p.base_name().to_string()).collect(),
     };
-    let reply = c.call("QueryPathInfos", |mut stub, h| {
-        let req = req.clone();
-        async move { stub.query_path_infos(c_request(req, &h)).await }
+    let reply = c.call("QueryPathInfos", async |stub, o| {
+        stub.query_path_infos_with_options(req.clone(), o).await
     })?;
     let mut out = HashMap::new();
     for entry in reply.infos {
@@ -223,7 +221,7 @@ impl ChunkShip {
         tx.blocking_send(proto::AddMultipleChunk {
             repair: false,
             check_sigs: true,
-            data: Vec::new(),
+            data: Bytes::new(),
         })
         .map_err(|_| closed())?;
         Ok(Self {
@@ -243,7 +241,7 @@ impl ChunkShip {
             .blocking_send(proto::AddMultipleChunk {
                 repair: false,
                 check_sigs: true,
-                data,
+                data: data.into(),
             })
             .map_err(|_| closed())
     }
@@ -281,7 +279,11 @@ pub fn add_multiple(c: &mut Client, objects: &[&Object], t: &mut Timings) -> Res
                 if !gone_away(&s) || Instant::now() + pause > deadline {
                     return Err(c.status_error(&s, "AddMultipleToStore"));
                 }
-                errln!("{}: {}, retrying", c.cfg.authority, first_line(s.message()));
+                errln!(
+                    "{}: {}, retrying",
+                    c.cfg.authority,
+                    first_line(&message(&s))
+                );
                 thread::sleep(pause);
                 pause = (pause * 2).min(Duration::from_secs(4));
             }
@@ -291,14 +293,8 @@ pub fn add_multiple(c: &mut Client, objects: &[&Object], t: &mut Timings) -> Res
 
 /// One `AddMultipleToStore` attempt. The NAR dump is synchronous and borrows
 /// the plan, so it runs on a scoped thread while this one drives the stream.
-fn upload(
-    c: &Client,
-    objects: &[&Object],
-    headers: &Headers,
-) -> result::Result<u64, tonic::Status> {
+fn upload(c: &Client, objects: &[&Object], headers: &Headers) -> result::Result<u64, ConnectError> {
     let (tx, rx) = tokio::sync::mpsc::channel::<proto::AddMultipleChunk>(4);
-    let mut stub = c.stub.clone();
-    let rt = &c.rt;
     let n = objects.len();
     plan::prehash_drvs(objects);
     let sent = Arc::new(AtomicU64::new(0));
@@ -317,12 +313,12 @@ fn upload(
             }))
         };
         drop(tx);
-        let reply = rt.block_on(async {
-            stub.add_multiple_to_store(c_request(ReceiverStream::new(rx), headers))
-                .await
-        });
+        let reply = c.rt.block_on(
+            c.stub
+                .add_multiple_to_store_with_options(ReceiverStream::new(rx), call_options(headers)),
+        );
         let written = producer.join().map_err(|_| {
-            tonic::Status::internal("the AddMultipleToStore producer thread panicked")
+            ConnectError::internal("the AddMultipleToStore producer thread panicked")
         })?;
         upload_outcome(reply, written).map(|()| sent.load(Ordering::Relaxed))
     })
@@ -337,15 +333,15 @@ fn closed() -> io::Error {
 /// broke, a source that no longer dumps as evaluated, reaches the server only
 /// as its end ("gRPC stream ended"), so the local error wins then.
 fn upload_outcome<T>(
-    reply: result::Result<T, tonic::Status>,
+    reply: result::Result<T, ConnectError>,
     written: io::Result<()>,
-) -> result::Result<(), tonic::Status> {
+) -> result::Result<(), ConnectError> {
     match (reply, written) {
         (_, Err(e)) if e.kind() != io::ErrorKind::BrokenPipe => {
-            Err(tonic::Status::internal(e.to_string()))
+            Err(ConnectError::internal(e.to_string()))
         }
         (Err(status), _) => Err(status),
-        (Ok(_), w) => w.map_err(|e| tonic::Status::internal(e.to_string())),
+        (Ok(_), w) => w.map_err(|e| ConnectError::internal(e.to_string())),
     }
 }
 
@@ -413,7 +409,7 @@ impl Job {
         Ok(proto::BuildDerivationRequest {
             // `StorePath::to_string()` on the C++ side: the base name.
             drv_path: self.drv_path.base_name().to_string(),
-            drv,
+            drv: drv.into(),
             build_mode: 0,
             protocol: BUILD_PROTOCOL,
             assign_id,
@@ -560,24 +556,24 @@ fn build_derivation(
 
     *calls += 1;
     let mut r = try_build_derivation(c, &req, &headers, &job.shown, tx, act);
-    if matches!(&r, Err(s) if s.code() == tonic::Code::NotFound) {
+    if matches!(&r, Err(s) if s.code == ErrorCode::NotFound) {
         *calls += upload_closure(c, objects, job, &headers)? + 1;
         r = try_build_derivation(c, &req, &headers, &job.shown, tx, act);
     }
     match r {
         Ok(res) => Ok(Some(res)),
-        Err(s) => match s.code() {
+        Err(s) => match s.code {
             // Superseded, not expected there (any more), worker draining or
             // gone, or died mid-stream.
-            tonic::Code::Aborted
-            | tonic::Code::FailedPrecondition
-            | tonic::Code::Unavailable
-            | tonic::Code::Unknown
-            | tonic::Code::Internal => {
+            ErrorCode::Aborted
+            | ErrorCode::FailedPrecondition
+            | ErrorCode::Unavailable
+            | ErrorCode::Unknown
+            | ErrorCode::Internal => {
                 errln!(
                     "{}: {}, asking the scheduler again",
                     job.shown,
-                    first_line(s.message())
+                    first_line(&message(&s))
                 );
                 Ok(None)
             }
@@ -595,22 +591,21 @@ fn try_build_derivation(
     shown: &StorePath,
     tx: &Sender<Event>,
     act: &Activity,
-) -> result::Result<BuildResult, tonic::Status> {
-    let mut stub = c.stub.clone();
-    let req = c_request(req.clone(), headers);
-    let mut stream =
-        c.rt.block_on(async { stub.build_derivation(req).await })?
-            .into_inner();
+) -> result::Result<BuildResult, ConnectError> {
+    let call = c
+        .stub
+        .build_derivation_with_options(req.clone(), call_options(headers));
+    let mut stream = c.rt.block_on(call)?;
     let drv = shown.to_string();
     let mut res: Option<BuildResult> = None;
-    while let Some(msg) = c.rt.block_on(stream.next()).transpose()? {
-        match msg.event {
+    while let Some(msg) = (c.rt).block_on(stream.message::<proto::BuildDerivationChunk>())? {
+        match msg.to_owned_message().event {
             Some(proto::build_derivation_chunk::Event::LogLine(line)) => {
                 let l = String::from_utf8_lossy(&line);
                 act.result(RES_BUILD_LOG_LINE, vec![l.trim_end_matches('\n').into()]);
                 let _ = tx.send(Event::Log(Log {
                     drv_path: drv.clone(),
-                    line,
+                    line: line.into(),
                 }));
             }
             // The call knows its derivation, so the phase is attributed the
@@ -622,14 +617,14 @@ fn try_build_derivation(
             }
             Some(proto::build_derivation_chunk::Event::Done(done)) => {
                 res = Some(
-                    BuildResult::read(&mut done.result.as_slice())
-                        .map_err(|e| tonic::Status::internal(e.to_string()))?,
+                    BuildResult::read(&mut &done.result[..])
+                        .map_err(|e| ConnectError::internal(e.to_string()))?,
                 );
             }
             None => {}
         }
     }
-    res.ok_or_else(|| tonic::Status::internal("gRPC BuildDerivation stream ended without a result"))
+    res.ok_or_else(|| ConnectError::internal("gRPC BuildDerivation stream ended without a result"))
 }
 
 /// What this run can re-send, by store path base name, so a `NOT_FOUND` retry
@@ -706,8 +701,8 @@ fn upload_closure(c: &Client, objects: &Objects, job: &Job, headers: &Headers) -
                     paths: farm,
                     substitute: true,
                 };
-                let mut stub = c.stub.clone();
-                c.rt.block_on(async { stub.query_valid_paths(c_request(req, headers)).await })
+                let options = call_options(headers);
+                c.rt.block_on(c.stub.query_valid_paths_with_options(req, options))
                     .map_err(|s| c.status_error(&s, "QueryValidPaths"))?;
                 calls += 1;
             }
@@ -719,7 +714,6 @@ fn upload_closure(c: &Client, objects: &Objects, job: &Job, headers: &Headers) -
     if closure.is_empty() {
         return Ok(calls);
     }
-    let mut stub = c.stub.clone();
     let req = proto::QueryValidPathsRequest {
         paths: closure
             .iter()
@@ -728,12 +722,15 @@ fn upload_closure(c: &Client, objects: &Objects, job: &Job, headers: &Headers) -
         substitute: false,
     };
     let valid: HashSet<String> =
-        c.rt.block_on(async { stub.query_valid_paths(c_request(req, headers)).await })
-            .map_err(|s| c.status_error(&s, "QueryValidPaths"))?
-            .into_inner()
-            .paths
-            .into_iter()
-            .collect();
+        c.rt.block_on(
+            c.stub
+                .query_valid_paths_with_options(req, call_options(headers)),
+        )
+        .map_err(|s| c.status_error(&s, "QueryValidPaths"))?
+        .into_owned()
+        .paths
+        .into_iter()
+        .collect();
     let missing: Vec<&Object> = closure
         .into_iter()
         .filter(|o| !valid.contains(o.store_path().base_name()))
@@ -790,20 +787,18 @@ type OnFrame<'a> = &'a mut dyn FnMut(usize, &[u8], bool) -> io::Result<()>;
 /// `FetchNars(paths)`, frame by frame.
 fn fetch_nars(c: &Client, paths: &[StorePath], on_frame: OnFrame<'_>) -> Result<()> {
     let headers = c.headers()?;
-    let mut stub = c.stub.clone();
     let req = proto::FetchNarsRequest {
         paths: paths.iter().map(|p| p.base_name().to_string()).collect(),
     };
     let mut stream =
-        c.rt.block_on(async { stub.fetch_nars(c_request(req, &headers)).await })
-            .map_err(|s| c.status_error(&s, "FetchNars"))?
-            .into_inner();
+        c.rt.block_on(c.stub.fetch_nars_with_options(req, call_options(&headers)))
+            .map_err(|s| c.status_error(&s, "FetchNars"))?;
     let mut dec = NarDecoder::new().map_err(|e| Error::io("zstd", e))?;
     while let Some(frame) =
-        c.rt.block_on(stream.next())
-            .transpose()
+        c.rt.block_on(stream.message::<proto::NarFrame>())
             .map_err(|s| c.status_error(&s, "FetchNars"))?
     {
+        let frame = frame.view();
         let i = frame.path_index as usize;
         if i >= paths.len() {
             return Err(Error::Protocol(format!(
@@ -811,7 +806,7 @@ fn fetch_nars(c: &Client, paths: &[StorePath], on_frame: OnFrame<'_>) -> Result<
                 paths.len()
             )));
         }
-        dec.feed(&frame.data, &mut |b| on_frame(i, b, false))
+        dec.feed(frame.data, &mut |b| on_frame(i, b, false))
             .map_err(|e| Error::io("restoring a NAR", e))?;
         on_frame(i, &[], frame.eof).map_err(|e| Error::io("restoring a NAR", e))?;
     }
@@ -1075,12 +1070,12 @@ mod tests {
 
     #[test]
     fn a_local_upload_failure_beats_the_stream_ended_status() {
-        let ended = || Err::<(), _>(tonic::Status::unavailable("gRPC stream ended"));
+        let ended = || Err::<(), _>(ConnectError::unavailable("gRPC stream ended"));
         let local = io::Error::other("source 'x' changed since evaluation");
         let e = upload_outcome(ended(), Err(local)).unwrap_err();
-        assert!(e.message().contains("changed since evaluation"), "{e}");
+        assert!(message(&e).contains("changed since evaluation"), "{e}");
         let e = upload_outcome(ended(), Err(closed())).unwrap_err();
-        assert_eq!(e.code(), tonic::Code::Unavailable);
+        assert_eq!(e.code, ErrorCode::Unavailable);
         assert!(upload_outcome(Ok(()), Ok(())).is_ok());
     }
 

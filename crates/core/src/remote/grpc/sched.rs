@@ -8,22 +8,23 @@
 //! (`scheduleUntilDone`).
 
 use std::collections::HashMap;
+use std::convert::Infallible;
+use std::future;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use connectrpc::client::SharedHttp2Connection;
+use connectrpc::{ConnectError, ErrorCode};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio_stream::StreamExt;
-use tokio_stream::wrappers::UnboundedReceiverStream;
-use tonic::transport::Channel;
 
 use crate::error::{Error, Result};
 use crate::log;
 
 use super::health::Health;
+use super::proto::SchedulerClient;
 use super::proto::sched_msg::Msg;
-use super::proto::scheduler_client::SchedulerClient;
-use super::{Client, GrpcConfig, Headers, c_request, first_line, proto};
+use super::{Client, GrpcConfig, Headers, call_options, first_line, message, proto};
 
 pub enum Answer {
     Assigned {
@@ -160,20 +161,23 @@ fn batch(wants: Vec<proto::Want>) -> proto::ClientMsgs {
 enum End {
     Restarting,
     Closed,
-    Failed(tonic::Status),
+    Failed(ConnectError),
 }
 
-/// build.cc:`schedulerGone`: worth reconnecting for, unlike auth or TLS.
-fn scheduler_gone(s: &tonic::Status) -> bool {
+/// build.cc:`schedulerGone`: worth reconnecting for, unlike auth or TLS. A
+/// connection lost during the handshake is no TLS problem.
+fn scheduler_gone(e: &ConnectError) -> bool {
+    let msg = message(e);
     matches!(
-        s.code(),
-        tonic::Code::Unavailable | tonic::Code::Unknown | tonic::Code::Internal
-    ) && !s.message().contains("andshake")
-        && !s.message().contains("certificate")
+        e.code,
+        ErrorCode::Unavailable | ErrorCode::Unknown | ErrorCode::Internal
+    ) && (msg.contains("(os error ")
+        || msg.contains("handshake eof")
+        || !msg.contains("andshake") && !msg.contains("certificate"))
 }
 
 async fn pump(
-    mut stub: SchedulerClient<Channel>,
+    stub: SchedulerClient<SharedHttp2Connection>,
     headers: Headers,
     cfg: GrpcConfig,
     state: Arc<Mutex<State>>,
@@ -192,7 +196,7 @@ async fn pump(
             }
             s.tx = Some(tx);
         }
-        let (answered, end) = stream(&mut stub, &headers, rx, &state).await;
+        let (answered, end) = stream(&stub, &headers, rx, &state).await;
         lock(&state).tx = None;
         let status = match end {
             End::Restarting => {
@@ -220,7 +224,7 @@ async fn pump(
         errln!(
             "scheduler at {}: {}, reconnecting",
             cfg.authority,
-            first_line(status.message())
+            first_line(&message(&status))
         );
         tokio::time::sleep(pause).await;
         pause = (pause * 2).min(Duration::from_secs(8));
@@ -229,22 +233,35 @@ async fn pump(
 
 /// One `Schedule` stream until it ends: whether it answered anything, and how.
 async fn stream(
-    stub: &mut SchedulerClient<Channel>,
+    stub: &SchedulerClient<SharedHttp2Connection>,
     headers: &Headers,
-    rx: UnboundedReceiver<proto::ClientMsgs>,
+    mut rx: UnboundedReceiver<proto::ClientMsgs>,
     state: &Mutex<State>,
 ) -> (bool, End) {
-    let req = c_request(UnboundedReceiverStream::new(rx), headers);
-    let mut stream = match stub.schedule(req).await {
-        Ok(r) => r.into_inner(),
-        Err(s) => return (false, End::Failed(s)),
+    let (mut send, mut recv) = match stub.schedule_with_options(call_options(headers)).await {
+        Ok(s) => s.into_split(),
+        Err(e) => return (false, End::Failed(e)),
     };
+    // A failed send is not the reason: `recv` gets the server's error.
+    let forward = async {
+        while let Some(msgs) = rx.recv().await {
+            if send.send(msgs).await.is_err() {
+                break;
+            }
+        }
+        future::pending::<Infallible>().await
+    };
+    tokio::pin!(forward);
     let mut answered = false;
     loop {
-        let msgs = match stream.next().await {
-            None => return (answered, End::Closed),
-            Some(Err(s)) => return (answered, End::Failed(s)),
-            Some(Ok(m)) => m,
+        let reply = tokio::select! {
+            never = &mut forward => match never {},
+            reply = recv.message::<proto::SchedMsgs>() => reply,
+        };
+        let msgs = match reply {
+            Ok(None) => return (answered, End::Closed),
+            Err(e) => return (answered, End::Failed(e)),
+            Ok(Some(m)) => m.to_owned_message(),
         };
         answered = true;
         let mut s = lock(state);
@@ -274,4 +291,27 @@ fn fail(state: &Mutex<State>, e: String) {
     s.fatal = Some(e);
     s.open.clear();
     s.tx = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    #[case::reset("Connection reset by peer (os error 104)", true)]
+    #[case::reset_on_windows(
+        "An existing connection was forcibly closed by the remote host. (os error 10054)",
+        true
+    )]
+    #[case::closed("tls handshake eof", true)]
+    #[case::unknown_ca("invalid peer certificate: UnknownIssuer", false)]
+    fn a_handshake_is_tried_again_only_after_a_lost_connection(
+        #[case] why: &str,
+        #[case] gone: bool,
+    ) {
+        let e = ConnectError::unavailable(format!("TLS handshake failed: {why}"));
+        assert_eq!(scheduler_gone(&e), gone);
+    }
 }

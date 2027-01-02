@@ -9,7 +9,7 @@ use std::io;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::result;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -20,13 +20,10 @@ use connectrpc::{CompressionRegistry, ConnectError, Protocol, StreamMessage, Zst
 use http::Uri;
 use http::header::{AUTHORIZATION, HeaderValue};
 use hyper::body::Incoming;
-use hyper_util::rt::TokioIo;
 use percent_encoding::percent_decode_str;
-use tokio::net::TcpStream;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
-use tower::service_fn;
 
 use super::line::{ErrorLine, Job, Line};
 use super::lower::{
@@ -45,7 +42,7 @@ use crate::builtins::derivation::DrvState;
 use crate::builtins::store_hooks;
 use crate::error::{Error, Result};
 use crate::eval::{Evaluator, Known};
-use crate::fetch::http::{Url, netrc_authorization, tls_config};
+use crate::fetch::http::{Url, netrc_authorization, tls};
 use crate::parallel::shared::SharedMap;
 use crate::remote::plan::load_drv;
 use crate::session;
@@ -116,8 +113,6 @@ impl RunId {
 #[derive(Clone)]
 enum Target {
     Tcp {
-        host: String,
-        port: u16,
         tls: bool,
     },
     #[cfg(unix)]
@@ -175,15 +170,9 @@ impl SubmitEndpoint {
                 )));
             }
         };
-        let host = parsed
-            .host_str()
-            .filter(|h| !h.is_empty())
-            .ok_or_else(|| Error::Usage("--submit URL is missing a host".into()))?
-            .trim_matches(['[', ']'])
-            .to_string();
-        let port = parsed
-            .port_or_known_default()
-            .ok_or_else(|| Error::Usage("--submit URL is missing a port".into()))?;
+        if parsed.host_str().is_none_or(str::is_empty) {
+            return Err(Error::Usage("--submit URL is missing a host".into()));
+        }
         let token_file = parse_query(parsed.query())?;
         let has_userinfo = !parsed.username().is_empty() || parsed.password().is_some();
         if !is_https && (token_file.is_some() || has_userinfo) {
@@ -217,11 +206,7 @@ impl SubmitEndpoint {
             None
         };
         let authorization = auth_str.map(|v| sensitive_header(&v)).transpose()?;
-        let target = Target::Tcp {
-            host,
-            port,
-            tls: is_https,
-        };
+        let target = Target::Tcp { tls: is_https };
         Ok(Self {
             target,
             base_uri,
@@ -339,11 +324,6 @@ fn sensitive_header(value: &str) -> Result<HeaderValue> {
     Ok(hv)
 }
 
-fn tls_h2() -> Result<Arc<rustls::ClientConfig>> {
-    static TLS: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-    tls_config(&TLS, b"h2")
-}
-
 async fn connect_h2(endpoint: &SubmitEndpoint) -> Result<SharedHttp2Connection> {
     let builder = Http2Connection::builder()
         .establishment_timeout(CONNECT_TIMEOUT)
@@ -355,41 +335,8 @@ async fn connect_h2(endpoint: &SubmitEndpoint) -> Result<SharedHttp2Connection> 
             b.max_send_buf_size(H2_MAX_SEND_BUF_BYTES);
         });
     let conn = match &endpoint.target {
-        Target::Tcp { tls: false, .. } => {
-            builder.connect_plaintext(endpoint.base_uri.clone()).await
-        }
-        Target::Tcp {
-            host,
-            port,
-            tls: true,
-        } => {
-            // Dial TLS with iets's existing rustls/ring config instead of
-            // enabling `connectrpc/client-tls`, which pulls in `aws-lc-rs`.
-            let server_name = rustls::pki_types::ServerName::try_from(host.clone())
-                .map_err(|e| Error::Usage(format!("invalid TLS host '{host}': {e}")))?;
-            let tls = tokio_rustls::TlsConnector::from(tls_h2()?);
-            let host = host.clone();
-            let port = *port;
-            let connector = service_fn(move |_: Uri| {
-                let tls = tls.clone();
-                let server_name = server_name.clone();
-                let host = host.clone();
-                async move {
-                    let tcp = TcpStream::connect((host.as_str(), port)).await?;
-                    let _ = tcp.set_nodelay(true);
-                    let stream = tls.connect(server_name, tcp).await?;
-                    if stream.get_ref().1.alpn_protocol() != Some(b"h2") {
-                        return Err(io::Error::other(
-                            "server did not negotiate HTTP/2 (ALPN h2)",
-                        ));
-                    }
-                    Ok(TokioIo::new(stream))
-                }
-            });
-            builder
-                .connect_with_connector(connector, endpoint.base_uri.clone())
-                .await
-        }
+        Target::Tcp { tls: false } => builder.connect_plaintext(endpoint.base_uri.clone()).await,
+        Target::Tcp { tls: true } => builder.connect_tls(endpoint.base_uri.clone(), tls()?).await,
         #[cfg(unix)]
         Target::Unix(path) => builder.connect_unix(path, endpoint.base_uri.clone()).await,
     }

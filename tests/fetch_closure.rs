@@ -3,12 +3,12 @@
 
 use iets_e2e::hermetic;
 
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use hermetic::{Iets, bin, stderr, stdout};
 use iets::store::hash::{HashAlgo, base64_encode, hash_bytes};
 use iets::store::narinfo::NarInfo;
 use iets::store::path::{IngestionMethod, make_fixed_output_path};
-use ring::rand::SystemRandom;
-use ring::signature::{Ed25519KeyPair, KeyPair};
 use rstest::rstest;
 use std::collections::BTreeSet;
 use std::fs;

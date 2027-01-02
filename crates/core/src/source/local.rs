@@ -91,7 +91,7 @@ fn record_path_tree(trace: &Trace, dir: &Path, hash: &Hash, mtime: i64, fp: Opti
 /// Whether `dir` is the store path that `hash` and the path's own name
 /// compute: a locked input that is already in `/nix/store`. The tracing cache
 /// then checks that it is still there and walks none of it, as it does for an
-/// input store entry (docs/explanation/caching.md).
+/// input store entry.
 fn is_store_path_of(dir: &Path, hash: &Hash) -> bool {
     let Some(p) = dir.to_str().and_then(|s| StorePath::parse(s).ok()) else {
         return false;

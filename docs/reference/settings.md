@@ -501,5 +501,5 @@ Classic mode falls back to the real nix on these, so the answer is Nix's:
 
 ### Caches
 
-`pure-eval` is part of the tracing-cache key. The IR cache gives the right
-answer in both modes without it (`docs/explanation/caching.md`).
+Pure and impure runs have separate entries in the tracing cache and the IR
+cache (`docs/explanation/caching.md`).

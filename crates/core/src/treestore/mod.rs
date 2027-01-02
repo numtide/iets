@@ -4,9 +4,8 @@
 //! Two different things are called a store in iets. `crate::remote` is a Nix
 //! store reached over a protocol, with its trust model. This is the other one:
 //! content we own on local disk, under `crate::cachefs`'s rules — a version
-//! file, one writer at a time, an atomic rename into place, a TTL sweep
-//! (docs/explanation/caching.md) — like the IR cache and the tracing store. `cachefs` does
-//! not know about this module; this module is one of its users.
+//! file, one writer at a time, an atomic rename into place, a TTL sweep —
+//! like the IR cache and the tracing store.
 //!
 //! Put a tree in, get a store path. Read bytes back for evaluation. Stream a
 //! NAR out for an upload. Nothing else.
@@ -279,10 +278,8 @@ pub fn has(name: &[u8], version: u8) -> bool {
     if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
         return false;
     }
-    // a tracing-cache hit reads nothing out of the entry, so this is the only
-    // thing that keeps the TTL sweep from removing an input that is in use.
-    // `touch` compares the mtime first, so a hit inside the interval writes
-    // nothing (docs/explanation/caching.md)
+    // a tracing-cache hit skips reading the entry, so mark it as used here to
+    // protect it from the TTL sweep
     cachefs::touch(&path);
     true
 }
@@ -597,8 +594,7 @@ pub fn collect(root: &Path, dry_run: bool) -> pack::Collected {
 
 /// The one observation a read of the tree store leaves in the read set. The
 /// entry's name is the NAR hash of its tree, so its presence, plus the index
-/// version that says the entry can still be read, is the whole check: there is
-/// nothing per file to stat and nothing to rehash (docs/explanation/caching.md).
+/// version that says the entry can still be read, is the whole check.
 pub fn record(ev: &Evaluator, tree: &StoredTree, name: &str) {
     if let Some(id) = ev.trace().readset_id()
         && tree.recorded_by.load(Relaxed) != id

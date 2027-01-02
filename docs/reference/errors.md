@@ -178,8 +178,8 @@ every command that read the file. You see the record only when an entry
 existed and something had changed. In classic mode it goes to
 `json-log-path` only (`docs/reference/divergences.md`).
 
-`raw_msg` names one observation from the table in
-`docs/explanation/caching.md`: `PATH changed`, `PATH is gone`,
+`raw_msg` names one change (`docs/explanation/caching.md` lists what can
+cause one): `PATH changed`, `PATH is gone`,
 `directory PATH has different entries`, `environment variable $NAME
 changed`, `the SCM working tree in DIR changed` and so on. The same change
 always gives the same line.

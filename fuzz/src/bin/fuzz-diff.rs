@@ -19,6 +19,8 @@ A directory is walked; with --nix-only only its *.nix files are read.
 --json prints one JSON object per divergence and a summary object.";
 
 fn main() {
+    // the wire target runs this binary again as its daemon
+    iets_fuzz::wire::daemon_if_asked();
     process::exit(run());
 }
 

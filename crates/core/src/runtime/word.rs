@@ -176,6 +176,11 @@ impl Word {
     }
 
     #[inline]
+    pub(crate) fn is_packed_map(self) -> bool {
+        self.tag() == TAG_THUNK_MAP
+    }
+
+    #[inline]
     pub(crate) fn is_ptr(self) -> bool {
         self.tag() == TAG_PTR && self.0 != 0
     }

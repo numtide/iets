@@ -5,10 +5,11 @@ use std::ffi::OsStr;
 use std::fmt::Display;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 use std::{env, fs, thread};
 
 use tempfile::TempDir;
@@ -43,42 +44,39 @@ pub fn which(prog: &str) -> Option<PathBuf> {
 }
 
 /// Wait for the daemon to open its store and complete a client handshake.
-fn wait_for_daemon(env: &Path, root: &Path, daemon: &mut Child) {
+/// No deadline: the daemon listens once it binds, so until a connect
+/// succeeds every connect error means "not yet" unless the daemon exited,
+/// and after it one probe decides. Two cases are left to the test runner's
+/// timeout: a live daemon that never listens, and one that never answers.
+pub fn wait_for_daemon(env: &Path, root: &Path, daemon: &mut Child) {
     let socket = root.join("socket");
-    let nix = resolved("nix-daemon").with_file_name("nix");
-    let mut info = Command::new(if nix.is_file() { nix } else { resolved("nix") });
-    Store::env(env, &mut info);
-    info.args(["store", "info", "--store"])
-        .arg(format!("unix://{}", socket.display()))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null());
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut client: Option<Child> = None;
-    loop {
-        if let Some(child) = &mut client
-            && let Some(status) = child.try_wait().unwrap()
-        {
-            if status.success() {
-                return;
-            }
-            client = None;
-        }
-        if daemon.try_wait().unwrap().is_some() || Instant::now() >= deadline {
-            if let Some(mut child) = client {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
+    let log = || fs::read_to_string(root.join("daemon.log")).unwrap_or_default();
+    while UnixStream::connect(&socket).is_err() {
+        if let Some(status) = daemon.try_wait().unwrap() {
             panic!(
-                "daemon at {} did not answer: {}",
+                "daemon at {} exited ({status}) before it listened: {}",
                 socket.display(),
-                fs::read_to_string(root.join("daemon.log")).unwrap_or_default()
+                log()
             );
-        }
-        if client.is_none() && socket.exists() {
-            client = Some(info.spawn().expect("spawn nix store info"));
         }
         thread::sleep(Duration::from_millis(20));
     }
+    let nix = resolved("nix-daemon").with_file_name("nix");
+    let mut info = Command::new(if nix.is_file() { nix } else { resolved("nix") });
+    Store::env(env, &mut info);
+    let status = info
+        .args(["store", "info", "--store"])
+        .arg(format!("unix://{}", socket.display()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .status()
+        .expect("run nix store info");
+    assert!(
+        status.success(),
+        "daemon at {} did not answer nix store info ({status}): {}",
+        socket.display(),
+        log()
+    );
 }
 
 /// `prog` on `PATH` in the real store, out of any profile.

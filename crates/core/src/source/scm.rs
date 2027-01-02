@@ -13,6 +13,7 @@ use crate::sys::{self, OsStrExt};
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fmt::{self, Debug, Formatter};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use crate::trace::key::Key;
@@ -40,8 +41,11 @@ pub struct Snapshot {
 
 /// One entry of a revision's tree.
 pub enum Entry {
+    /// A regular file whose bytes live in [`Commit::spool`] at
+    /// `offset..offset + size`.
     File {
-        bytes: Vec<u8>,
+        offset: u64,
+        size: u64,
         exec: bool,
     },
     Symlink(Vec<u8>),
@@ -60,6 +64,16 @@ pub struct Commit {
     /// The entries of the tree, by their paths below the root with `/`
     /// between the parts. A directory is implied by the entries below it.
     pub entries: Vec<(Vec<u8>, Entry)>,
+    /// Unnamed scratch file holding the bytes of every [`Entry::File`].
+    pub spool: File,
+}
+
+/// Reads `offset..offset + size` from a [`Commit::spool`] file.
+pub(crate) fn read_spool(spool: &File, offset: u64, size: u64) -> Result<Vec<u8>, String> {
+    let len = usize::try_from(size).map_err(|_| "iets: blob does not fit in memory".to_string())?;
+    let mut buf = vec![0u8; len];
+    sys::fs::read_exact_at(spool, &mut buf, offset).map_err(|e| e.to_string())?;
+    Ok(buf)
 }
 
 pub trait Scm: Sync {

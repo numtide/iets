@@ -50,7 +50,7 @@ pub type Dir = Vec<(Vec<u8>, Node)>;
 type Parts = Vec<Vec<u8>>;
 
 /// Bytes moved per `pread` when a member is copied out of the spool.
-const CHUNK: usize = 128 * 1024;
+pub(crate) const CHUNK: usize = 128 * 1024;
 
 #[derive(Debug)]
 pub enum Node {

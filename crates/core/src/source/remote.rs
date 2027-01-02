@@ -660,8 +660,6 @@ pub fn store_commit(
     pos: Pos,
 ) -> EvalResult<(StorePath, Hash)> {
     let fail = |e: String| Error::boxed(ErrorKind::Io, e, pos);
-    let mut file = spool::scratch().map_err(|e| fail(e.to_string()))?;
-    let mut offset = 0;
     let mut root = Building::default();
     for (path, entry) in commit.entries {
         let parts: Vec<&[u8]> = path.split(|&b| b == b'/').collect();
@@ -672,21 +670,18 @@ pub fn store_commit(
                 continue;
             }
             Entry::Symlink(target) => spool::Node::Symlink(target),
-            Entry::File { bytes, exec } => {
-                file.write_all(&bytes).map_err(|e| fail(e.to_string()))?;
-                let size = bytes.len() as u64;
-                let at = spool::Blob::Spool {
+            Entry::File { offset, size, exec } => spool::Node::File {
+                at: spool::Blob::Spool {
                     offset,
                     size,
                     sparse: false,
-                };
-                offset += size;
-                spool::Node::File { at, exec }
-            }
+                },
+                exec,
+            },
         };
         root.dir(dirs).0.insert(last.to_vec(), Built::Leaf(node));
     }
-    let tree = spool::Tree::spooled(file, root.node());
+    let tree = spool::Tree::spooled(commit.spool, root.node());
     store_tree(ev, name, tree).map_err(fail)
 }
 

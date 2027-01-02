@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::{env, str, thread};
@@ -19,7 +20,7 @@ use crate::log;
 use crate::remote::worker::shell_split;
 use crate::session::{self, Session};
 use crate::source::nix_conf;
-use crate::source::scm::{self, Entry};
+use crate::source::scm::{self, Commit, Entry};
 use crate::store::hash::{HashAlgo, hash_bytes};
 use crate::sys;
 use crate::trace::Trace;
@@ -256,15 +257,11 @@ fn download(cache: &Path, d: &Download, limits: Limits) -> Result<(), String> {
     cachefs::write_atomic(cache, &p.oid, &[&bytes]).map_err(|e| e.to_string())
 }
 
-/// Replaces the pointer in each LFS file of `rev`'s `entries` by the
+/// Replaces the pointer in each LFS file of `rev`'s `commit` by the
 /// object it names.
-pub fn smudge(
-    trace: &Trace,
-    repo: &Path,
-    rev: &str,
-    entries: &mut [(Vec<u8>, Entry)],
-) -> Result<(), String> {
-    let files = entries
+pub fn smudge(trace: &Trace, repo: &Path, rev: &str, commit: &mut Commit) -> Result<(), String> {
+    let files = commit
+        .entries
         .iter()
         .filter(|(_, e)| matches!(e, Entry::File { .. }))
         .map(|(p, _)| p);
@@ -280,23 +277,25 @@ pub fn smudge(
         return Ok(());
     }
     let mut wanted: HashMap<Vec<u8>, Pointer> = HashMap::new();
-    for (path, entry) in entries.iter() {
-        let Entry::File { bytes, .. } = entry else {
+    for (path, entry) in commit.entries.iter() {
+        let Entry::File { offset, size, .. } = *entry else {
             continue;
         };
         if !marked.contains(path) {
             continue;
         }
         let shown = String::from_utf8_lossy(path);
-        let why = match bytes.len() >= 1024 {
-            true => "is too large",
-            false => match parse_pointer(bytes) {
+        let why = if size >= 1024 {
+            "is too large"
+        } else {
+            let bytes = scm::read_spool(&commit.spool, offset, size)?;
+            match parse_pointer(&bytes) {
                 Some(p) => {
                     wanted.insert(path.clone(), p);
                     continue;
                 }
                 None => "is invalid",
-            },
+            }
         };
         log::line(&format!(
             "warning: encountered file '/{shown}' that should have been a git-lfs pointer, but {why}"
@@ -340,16 +339,27 @@ pub fn smudge(
         });
         results.into_iter().collect::<Result<(), String>>()?;
     }
-    for (path, entry) in entries.iter_mut() {
-        let (Some(p), Entry::File { bytes, .. }) = (wanted.get(path), entry) else {
+    let mut end = commit
+        .spool
+        .seek(SeekFrom::End(0))
+        .map_err(|e| e.to_string())?;
+    for (path, entry) in commit.entries.iter_mut() {
+        let (Some(p), Entry::File { offset, size, .. }) = (wanted.get(path), entry) else {
             continue;
         };
+        let loaded;
         let got = match have.get(p.oid.as_str()) {
-            Some(b) => b.clone(),
-            None => cached(&cache, p)
-                .ok_or_else(|| format!("iets: cannot read the LFS object {}", p.oid))?,
+            Some(b) => b.as_slice(),
+            None => {
+                loaded = cached(&cache, p)
+                    .ok_or_else(|| format!("iets: cannot read the LFS object {}", p.oid))?;
+                loaded.as_slice()
+            }
         };
-        *bytes = got;
+        commit.spool.write_all(got).map_err(|e| e.to_string())?;
+        *offset = end;
+        *size = got.len() as u64;
+        end += *size;
     }
     Ok(())
 }

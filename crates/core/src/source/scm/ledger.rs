@@ -7,12 +7,14 @@
 //! `revs/<rev>` holds the date of a revision, then one `<path>=<text>` line
 //! for each of its files.
 
+use crate::fetch::spool;
 use crate::sys::OsStrExt;
 use std::ffi::OsStr;
+use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::{fs, io};
 
-use super::{Commit, Entry, Scm, Snapshot};
+use super::{Commit, Entry, Scm, Snapshot, read_spool};
 use crate::trace::{Kind, Obs, Trace};
 
 pub struct Ledger;
@@ -94,15 +96,31 @@ impl Scm for Ledger {
         let mut lines = text.lines();
         let date = lines.next().and_then(|d| d.parse().ok());
         let date = date.ok_or_else(|| format!("ledger: '{rev}' has no date"))?;
-        let entries = lines.filter_map(|l| {
-            let (path, text) = l.split_once('=')?;
+        let mut file = spool::scratch().map_err(|e| e.to_string())?;
+        let mut offset = 0;
+        let mut entries = Vec::new();
+        for l in lines {
+            let Some((path, text)) = l.split_once('=') else {
+                continue;
+            };
             let bytes = format!("{text}\n").into_bytes();
-            Some((path.as_bytes().to_vec(), Entry::File { bytes, exec: false }))
-        });
+            file.write_all(&bytes).map_err(|e| e.to_string())?;
+            let size = bytes.len() as u64;
+            entries.push((
+                path.as_bytes().to_vec(),
+                Entry::File {
+                    offset,
+                    size,
+                    exec: false,
+                },
+            ));
+            offset += size;
+        }
         Ok(Some(Commit {
             rev: rev.to_string(),
             last_modified: date,
-            entries: entries.collect(),
+            entries,
+            spool: file,
         }))
     }
 
@@ -343,15 +361,20 @@ mod tests {
         );
         let c = Ledger.tree_at(&trace, &root, "r3", true).unwrap().unwrap();
         assert_eq!((c.rev.as_str(), c.last_modified), ("r3", 1600000000));
-        let files: Vec<(&[u8], &[u8])> = c
+        let files: Vec<(&[u8], Vec<u8>)> = c
             .entries
             .iter()
-            .map(|(p, e)| match e {
-                Entry::File { bytes, .. } => (p.as_slice(), bytes.as_slice()),
+            .map(|(p, e)| match *e {
+                Entry::File { offset, size, .. } => {
+                    (p.as_slice(), read_spool(&c.spool, offset, size).unwrap())
+                }
                 _ => panic!("ledger has files only"),
             })
             .collect();
-        assert_eq!(files, [(&b"a"[..], &b"1\n"[..]), (b"sub/b", b"2\n")]);
+        assert_eq!(
+            files,
+            [(&b"a"[..], b"1\n".to_vec()), (b"sub/b", b"2\n".to_vec())]
+        );
         assert!(trace.take().is_empty());
     }
 

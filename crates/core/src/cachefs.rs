@@ -120,6 +120,19 @@ pub fn roots(override_dir: Option<&str>) -> Option<PathBuf> {
     Some(root(override_dir)?.join("roots"))
 }
 
+/// Sweeps the roots store. Call it after touching the roots this run keeps,
+/// because they may be older than the TTL.
+pub fn sweep_roots() {
+    if let Some(dir) = roots(None) {
+        sweep(
+            &dir,
+            Shape::Links,
+            Duration::from_secs(TTL_DAYS * DAY),
+            false,
+        );
+    }
+}
+
 /// The link in the roots store that `parts` name — what the root is for, then
 /// whatever tells two of them apart. They are length-prefixed into one 64-hex
 /// key, so no part can spell another one's boundary.

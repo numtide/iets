@@ -72,6 +72,7 @@ impl GcRoot {
             GcRoot::Given(p) => ensure_gc_root(transport, p, out_path, conn, true),
             GcRoot::Store(p) => {
                 keep_root(transport, p, out_path, conn);
+                cachefs::sweep_roots();
                 Ok(())
             }
         }
@@ -143,6 +144,7 @@ pub(crate) fn keep_outputs(transport: &Transport, key: &[Vec<u8>], outputs: &[(S
         };
         keep_root(transport, &link, path, conn.as_mut());
     }
+    cachefs::sweep_roots();
 }
 
 /// Links `out_path` at `link` in the roots store, registers the link with the

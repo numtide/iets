@@ -228,7 +228,13 @@ in derivation {
     // the collection keeps the rooted output, so the next entry builds nothing
     let collected = gc();
     let kept = b.real(&target).exists();
+    let stale = e2e::stale_root(&cache);
     let s2 = enter(&cache, &[]);
+    c.check(
+        "nix-shell sweeps a root unused for the TTL",
+        !stale.is_symlink(),
+        "",
+    );
     c.check(
         "a collection leaves nix-shell's root, and the next entry builds nothing",
         collected && kept && s2.status.success() && !stderr(&s2).contains("building the dep"),
@@ -337,7 +343,13 @@ fn nix_develop() {
             .output()
             .unwrap()
     };
+    let stale = e2e::stale_root(&cache);
     let (a, b) = (run(&cache, &[]), run(&cache, &[]));
+    c.check(
+        "nix develop sweeps a root unused for the TTL",
+        !stale.is_symlink(),
+        "",
+    );
     let (ls, target, held) = rooted(&s, &cache, &[]);
     c.check(
         "nix develop keeps the shell's environment under a GC root",
@@ -397,8 +409,14 @@ fn nix_fmt() {
             c.env("IETS_CACHE_DIR", &cache).current_dir(&dir);
         })
     };
+    let stale = e2e::stale_root(&cache);
     let first = both(&["fmt"]);
     c.same("nix fmt with no arguments", &first);
+    c.check(
+        "nix fmt sweeps a root unused for the TTL",
+        !stale.is_symlink(),
+        "",
+    );
     c.check(
         "nix fmt runs the formatter",
         stdout(&first.ours).contains("args:"),

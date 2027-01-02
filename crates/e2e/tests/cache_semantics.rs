@@ -6,6 +6,7 @@
 use iets_e2e::hermetic;
 
 use hermetic::{Iets, stderr, stdout};
+use iets_e2e::e2e::git;
 use rstest::{fixture, rstest};
 
 use std::os::unix::fs::symlink;
@@ -1029,6 +1030,68 @@ fn a_flake_keeps_one_entry(work: Work) {
         g.why,
         format!("re-evaluating: source tree {lm} has another modification time")
     );
+}
+
+fn commit_flake(work: &Work, repo: &str, dir: &str, x: i32) {
+    work.write(
+        &format!("{repo}/{dir}/flake.nix"),
+        &format!("{{ outputs = _: {{ x = {x}; }}; }}\n"),
+    );
+    work.write(&format!("{repo}/{dir}/flake.lock"), LOCK);
+    let repo = work.path(repo);
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "one"]);
+}
+
+#[rstest]
+#[case::flake("link", "a/sub", "b/sub")]
+#[case::parent("link/sub", "a", "b")]
+fn retargeting_a_link_to_a_flake_is_a_miss(
+    work: Work,
+    #[case] flake_dir: &str,
+    #[case] from: &str,
+    #[case] to: &str,
+    #[values("", "git+file://")] scheme: &str,
+) {
+    commit_flake(&work, "a/sub", ".", 1);
+    commit_flake(&work, "b/sub", ".", 2);
+    let link = work.path("link");
+    symlink(from, &link).unwrap();
+    let flake_dir = work.s(flake_dir);
+    let flake = format!("{scheme}{flake_dir}#x");
+    let ev = || work.eval(&[&flake]);
+    assert_eq!(ev().out, "1");
+    assert!(ev().status.contains("cache: hit"));
+
+    fs::remove_file(&link).unwrap();
+    symlink(to, &link).unwrap();
+    let moved = ev();
+    assert_eq!(moved.out, "2");
+    assert_eq!(
+        moved.why,
+        format!("re-evaluating: {flake_dir} resolves to a different path")
+    );
+    assert!(ev().status.contains("cache: hit"));
+}
+
+/// The search for a working tree starts at the link's target.
+#[rstest]
+fn a_new_repository_above_the_link_target_is_a_miss(work: Work) {
+    commit_flake(&work, "repo", "sub/deep", 3);
+    symlink("repo/sub/deep", work.path("link")).unwrap();
+    let flake = format!("{}#x", work.s("link"));
+    let ev = || work.eval(&[&flake]);
+    assert_eq!(ev().out, "3");
+
+    git(work.dir.path(), &["init", "-q"]);
+    assert!(ev().status.contains("cache: hit"));
+
+    // deep/flake.nix is untracked in the nested repository
+    git(&work.path("repo/sub"), &["init", "-q"]);
+    let nested = ev();
+    assert_ne!(nested.rc, 0);
+    assert!(nested.status.contains("miss ("), "{}", nested.status);
 }
 
 /// iets owns only the store subdirectories it makes in `--cache-dir`.

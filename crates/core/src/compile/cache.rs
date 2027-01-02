@@ -1,6 +1,6 @@
 //! Compiled-IR cache on disk. The first compile of a file writes its IR.
 //! Later runs load it and do not parse or compile the file again
-//! (docs/explanation/caching.md, "The IR cache: the same file, compiled once").
+//! (docs/explanation/caching.md, "The IR cache").
 //!
 //! The IR depends on the process in three ways, and the entry undoes each:
 //!

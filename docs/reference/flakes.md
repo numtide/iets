@@ -247,8 +247,8 @@ The input store is where iets keeps the inputs it fetched, in
 `$XDG_CACHE_HOME/iets/inputs/`. `--cache-dir DIR` or `IETS_CACHE_DIR` moves
 it to `DIR/inputs`. An entry `<base name>` holds one input's NAR hash, size
 and file tree, and `packs/<hex>.pack` holds the file contents, each stored
-once. Entries are written only under the hash of their content, and follow
-the rules of the other two caches (`docs/explanation/caching.md`).
+once. Entries are written only under the hash of their content
+(`docs/explanation/caching.md`).
 
 **Reads.** `import`, `readFile`, `readDir`, `pathExists`, `readFileType`,
 `hashFile`, `findFile`, `storePath`, `fetchTree { type = "path"; }`,

@@ -1,6 +1,6 @@
 //! Tracing evaluation cache: the read set an evaluation records, its
-//! validation against the file system, and the on-disk entry. Design:
-//! docs/explanation/caching.md.
+//! validation against the file system, and the on-disk entry. User
+//! documentation: docs/explanation/caching.md.
 
 pub mod key;
 pub mod run;
@@ -351,9 +351,9 @@ impl Trace {
         })))
     }
 
-    /// What was seen at or below the realised output `out` is no
-    /// observation: the derivation fixes it (docs/explanation/caching.md).
-    /// A path seen missing stays, so replay notices that it is there.
+    /// Leaves what was seen at or below the realised output `out` out of the
+    /// read set, because the derivation fixes it. A path seen missing stays, so
+    /// replay notices when it appears.
     pub fn realised(&self, out: &[u8]) {
         if let Some(i) = &self.0 {
             i.realised.lock().unwrap().insert(out.to_vec());
@@ -779,8 +779,7 @@ pub fn dir_listing_hash(entries: &mut [(Vec<u8>, Kind)]) -> Digest32 {
 /// Scratch for [`dir_hash`], reused across the directories of one walk: every
 /// entry name in one buffer, and a side table that is what gets sorted. The
 /// listing of a validation is read once and thrown away, so holding 20k live
-/// `Vec<u8>` allocations to sort pointers at them is the whole cost
-/// (docs/explanation/caching.md).
+/// `Vec<u8>` allocations to sort pointers at them is the whole cost.
 #[derive(Default)]
 pub struct DirBuf {
     names: Vec<u8>,

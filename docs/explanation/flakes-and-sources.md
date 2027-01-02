@@ -118,8 +118,8 @@ status` doesn't report an entry that git no longer checks (a sparse checkout,
 `revCount` is a lazy value. The attribute is in the set when Nix gives
 one, so `self ? revCount` and `builtins.attrNames self` are those of Nix.
 `rev-list --count` runs only when the evaluation reads the value, and iets
-keeps the count by revision ([How caching works](caching.md)). A read gives
-the `rev-count` warning ([Lints](../reference/lints.md)): use
+keeps the count by revision. A read gives the `rev-count` warning
+([Lints](../reference/lints.md)): use
 `lastModifiedDate` and `shortRev` for a version string.
 
 iets computes the store path from the NAR hash of that tree, and **nothing
